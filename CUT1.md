@@ -11,3 +11,5 @@
 | Removing an installation | stop the units and delete the folders by hand. Nothing is ever deleted by `setup` |
 | Setup on anything but Debian 13 | refused |
 | Setup on amd64 | the checksums are in the source, but only arm64 was run |
+| Starting an operation of a definition, such as `rotate` of `Postgres` | section 9 has no command for it, `client::Request` has no request, and the core always sends `Subject.operation: None` |
+| Several keys of one `Secret` from standard input | one key only. The core wants all keys of a `Secret` at once, so a `Secret` with several needs the terminal |

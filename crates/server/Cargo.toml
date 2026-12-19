@@ -12,5 +12,7 @@ kermanich-proto.workspace = true
 kermanich-file.workspace = true
 kermanich-model.workspace = true
 tokio.workspace = true
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
 [lints]
 workspace = true

@@ -94,6 +94,7 @@ async fn run() -> Result<(), String> {
     let own = fs::metadata(run.join("node.sock")).map_err(|e| e.to_string())?.uid();
     eprintln!("core: listening in {}, the store is at revision {}", run.display(), db.view().revision());
 
+    tokio::spawn(give_memory_back(db.clone()));
     tokio::spawn(async move { syncer.run().await });
     tokio::spawn(async move {
         loop {
@@ -139,6 +140,21 @@ async fn run() -> Result<(), String> {
         () = stop_signal() => {
             eprintln!("core: stopping");
             Ok(())
+        }
+    }
+}
+/// Planning thousands of objects needs much memory for a moment, and glibc keeps what was freed.
+/// Only looks at the store, so a quiet hour still writes nothing.
+async fn give_memory_back(db: Db) {
+    let mut last = 0;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let now = db.view().revision();
+        if now != last {
+            last = now;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: takes no pointers, and may be called from any thread at any time.
+            let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
         }
     }
 }

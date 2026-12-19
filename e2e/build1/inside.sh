@@ -115,7 +115,9 @@ step7() {
     check "7 the shop works with everything else off" web /orders -d second-order -o /dev/null
     systemctl start openbao kermanich-courier kermanich-engine-postgres kermanich-core
     check "7 settles again" all_settled 300
-    : > $LOG/load.failed
+    # The client may notice the kill itself, but not the ten minutes after it.
+    local bad; bad=$(wc -l < $LOG/load.failed)
+    check "7 at most 4 of $((bad + $(wc -l < $LOG/load.good))) requests failed ($bad)" [ "$bad" -le 4 ]
 }
 step8_before() { systemctl disable kermanich-core kermanich-courier openbao kermanich-engine-postgres 2>/dev/null; sync; }
 step8_after() {
@@ -129,6 +131,7 @@ step8_after() {
 step9() {
     load_start
     local id; id=$(k get Postgres/orders -n /shop --json | grep -m1 '"id"')
+    rm -rf /root/dev.good; cp -r $WORK/targets/dev /root/dev.good
     echo 'kind: [' > $WORK/targets/dev/bad.yaml; commit "Break a file"; sleep 5
     check "9 a broken file is reported with its line" bash -c "kermanich status | grep -q 'bad.yaml:'"
     rm -rf $WORK/targets/dev/*; touch $WORK/targets/dev/.keep; commit "Empty the folder"; sleep 5
@@ -136,7 +139,7 @@ step9() {
     rm -rf $WORK/targets/dev; commit "Remove the folder"; sleep 5
     check "9 objects are detached" bash -c "kermanich get Postgres/orders -n /shop | grep -qi detached"
     check "9 still serving" is orders 2
-    mkdir -p $WORK/targets/dev; cp "$HERE/repo/targets/dev/target.yaml" $WORK/targets/dev; commit "Bring it back"
+    mkdir -p $WORK/targets; cp -r /root/dev.good $WORK/targets/dev; commit "Bring it back"
     check "9 settles" all_settled
     check "9 the same database" [ "$(k get Postgres/orders -n /shop --json | grep -m1 '"id"')" = "$id" ]
     load_stop; load_check "9 broken, empty, removed, returned"
@@ -161,9 +164,21 @@ P
     check "10 after the permission it goes" until_ok 180 gone
 }
 step11() {
-    local n; n=$(cat /root/marker)
-    sync
-    check "11 the planted secret is nowhere" bash -c "! grep -rqsF '$n' /var/lib/kermanich /var/lib/kermanich-node /var/log /var/lib/openbao /tmp && ! journalctl --no-pager | grep -qF '$n'"
+    local n control; n=$(cat /root/marker) control="control-$RANDOM$RANDOM$RANDOM"
+    # Core dumps are in /var/lib/systemd.
+    found() {
+        grep -rqsF "$1" /var/lib/kermanich /var/lib/kermanich-node /var/lib/kermanich-courier /var/lib/openbao \
+            /var/lib/systemd /var/log /tmp /etc/kermanich || journalctl --no-pager | grep -F "$1" >/dev/null
+    }
+    # A search that finds nothing proves something only if it can find something.
+    logger "$control"; sleep 1
+    check "11 the search works in the journal" found "$control"
+    echo "$control-file" > /var/lib/kermanich/control
+    check "11 the search works in files" found "$control-file"
+    rm /var/lib/kermanich/control; sync
+    check "11 the program has the planted secret" bash -c "grep -rqsF '$n' /run/kermanich-node"
+    nowhere() { ! found "$n"; }
+    check "11 the planted secret is nowhere" nowhere
 }
 plant() {
     cat > $WORK/targets/dev/planted.yaml <<'Y'

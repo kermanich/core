@@ -17,4 +17,3 @@
 | `from` inside the files of a `Config` | refused in the plan |
 | References to objects of another namespace | refused in the plan |
 | Duplicates of objects that no longer exist | the sweep every 10 minutes looks only at objects that are there. Others need a person and the tool of the provider |
-| `drop` of `Postgres` | the request waits for `Allow` and reaches the engine, which does not act on it. Taking the object out of its files drops the database |

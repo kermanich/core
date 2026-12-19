@@ -1,6 +1,6 @@
 # core, build 1: store, plan, apply, Git sync, command line
 
-Status: ready to build, 2026-12-19. Nothing here exists yet. Numbers marked *(estimate)* are ours.
+Status: built, 2026-12-19. Numbers marked *(estimate)* are ours.
 
 `core` is the control plane: one program that stores what should exist, plans every change, and drives engines and nodes until it is true. This repository also holds the command line and the end-to-end test of the whole build.
 

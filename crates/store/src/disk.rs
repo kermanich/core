@@ -48,10 +48,10 @@ impl Default for Options {
             snapshot_records: 100_000,
             snapshot_bytes: 256 << 20,
             history: 10_000,
-            history_bytes: 64 << 20,
+            history_bytes: 16 << 20,
             check_every: Duration::from_secs(3600),
             state_every: Duration::from_secs(5),
-            cache: 64 << 20,
+            cache: 32 << 20,
             objects: "objects",
             audit: "audit",
             free: Arc::new(|p| {

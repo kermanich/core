@@ -648,6 +648,7 @@ dependencies = [
  "kermanich-model",
  "kermanich-proto",
  "kermanich-store",
+ "libc",
  "tokio",
 ]
 

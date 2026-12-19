@@ -168,6 +168,38 @@ async fn versions_never_change_and_go_only_where_they_may() {
     assert_eq!(code(w.core(use_it(1)).await), "NotAllowed");
     assert_eq!(code(c.answer(Caller::Engine, 502, use_it(2)).await), "NotAllowed");
 
+    // An engine acts for a parent that may use the values of its child `Secret`. The table names
+    // object, secret and version, and only exactly that is given out.
+    let child = |s: u128, n| VersionRef { namespace: id(1), secret: id(s), version: n };
+    for v in [child(41, 1), child(41, 2), child(42, 1)] {
+        let keys = vec![("password".into(), Recipe::Password(24))];
+        w.core(Request::Generate { what: v, keys }).await.unwrap();
+    }
+    let use_as = |object: u128, what| {
+        let q = Request::Use { what, for_object: id(object) };
+        c.answer(Caller::Engine, 502, q)
+    };
+    assert_eq!(code(use_as(40, child(41, 1)).await), "NotAllowed", "before the core allows it");
+    w.place(&Placements { uses: vec![(id(40), child(41, 1))], ..Placements::default() });
+    assert_eq!(values(use_as(40, child(41, 1)).await)[0].1.reveal().len(), 24);
+    let elsewhere = VersionRef { namespace: id(3), ..child(41, 1) };
+    for (object, what, why) in [
+        (40, child(41, 2), "another version"),
+        (40, child(42, 1), "another child"),
+        (40, elsewhere, "another namespace"),
+        (43, child(41, 1), "another parent"),
+        (41, child(41, 1), "the child itself"),
+    ] {
+        assert_eq!(code(use_as(object, what).await), "NotAllowed", "{why}");
+    }
+    let forget = Request::Forget { what: vec![child(41, 1)], permit: "p".into() };
+    assert_eq!(code(w.core(forget).await), "InUse");
+    w.place(&Placements::default());
+    assert_eq!(code(use_as(40, child(41, 1)).await), "NotAllowed", "after it was taken back");
+    std::fs::remove_file(w.dir.join("placements.cbor")).unwrap();
+    assert_eq!(code(use_as(40, child(41, 1)).await), "NoPlacements");
+    w.place(&Placements::default());
+
     // Envelopes follow the table, and nothing else.
     let (secret, public) = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::gen_keypair();
     let public = hpke::Serializable::to_bytes(&public).to_vec();

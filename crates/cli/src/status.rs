@@ -90,6 +90,7 @@ pub fn print(v: &Value, p: &Paint) -> String {
         explain(s, &mut o);
     }
     for w in list(v, "waits") {
+        let question = w.get("question").and_then(Value::as_bool) == Some(true);
         let object = clean(text(w, "object"));
         o.push(p.warn(&format!(
             "{object} in {}: {} waits for a person",
@@ -97,9 +98,10 @@ pub fn print(v: &Value, p: &Paint) -> String {
             clean(text(w, "step"))
         )));
         for l in list(w, "loses").iter().filter_map(Value::as_text) {
-            o.push(format!("  loses {}", clean(l)));
+            o.push(format!("  {}{}", if question { "" } else { "loses " }, clean(l)));
         }
-        o.push(format!("  kermanich allow {}", clean(text(w, "id"))));
+        let verb = if question { "answer" } else { "allow" };
+        o.push(format!("  kermanich {verb} {}", clean(text(w, "id"))));
     }
     for x in list(v, "problems") {
         o.push(p.bad(&format!("{} in {}", clean(text(x, "object")), clean(text(x, "namespace")))));
@@ -129,12 +131,17 @@ mod tests {
                 "commit": "1".repeat(40), "seen": "2".repeat(40), "text": "a file cannot be read",
                 "errors": [{"file": "targets/dev/bad.yaml", "line": 1, "what": "not \u{1b}[31mYAML"}]}],
             "waits": [{"id": "op-7f3a", "object": "Postgres/orders", "namespace": "/shop", "step": "delete",
-                "loses": ["all data"]}],
+                "loses": ["all data"]}, {"id": "q-1", "object": "Volume/a", "namespace": "/shop",
+                "step": "DataMissing", "loses": ["its disk is gone"], "question": true}],
         });
         let t = print(&Value::from_json(&j), &Paint(false));
-        for want in
-            ["targets/dev/bad.yaml:1: ", "kermanich allow op-7f3a\n", "1 detached", "newest is 22222222"]
-        {
+        for want in [
+            "targets/dev/bad.yaml:1: ",
+            "kermanich allow op-7f3a\n",
+            "kermanich answer q-1\n",
+            "1 detached",
+            "newest is 22222222",
+        ] {
             assert!(t.contains(want), "{want} not in {t}");
         }
         assert!(!t.contains('\u{1b}'), "text from a repository must not control the terminal");

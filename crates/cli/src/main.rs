@@ -128,8 +128,8 @@ enum What {
         #[arg(long)]
         yes: bool,
     },
-    /// Answer a question of the installation.
-    Answer { question: String, choice: String },
+    /// Answer a question of the installation. Without a choice it shows the question.
+    Answer { question: String, choice: Option<String> },
     /// Bring back an object that was deleted and can still be undone.
     Undelete(Named),
     #[command(subcommand)]
@@ -405,7 +405,20 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             done(ask(Request::SetSecret { namespace, name, keys }, 30.0).await?)
         }
         What::Allow { operation, yes } => allow(operation, yes, &done).await,
-        What::Answer { question, choice } => done(ask(Request::Answer { question, choice }, SHORT).await?),
+        What::Answer { question, choice: Some(choice) } => {
+            done(ask(Request::Answer { question, choice }, SHORT).await?)
+        }
+        What::Answer { question: id, choice: None } => {
+            match ask(Request::Operation { id: id.clone() }, SHORT).await? {
+                Reply::Operation(o) if show::is_question(&o) => {
+                    Ok((format!("{}: {}\n", clean(&o.object), clean(&o.state)), 3))
+                }
+                Reply::Operation(_) => {
+                    Err(usage(format!("{id} needs a permit")).fix(format!("kermanich allow {id}")))
+                }
+                _ => Err(unexpected()),
+            }
+        }
         What::Undelete(o) => {
             let (namespace, label) = o.find().await?;
             done(ask(Request::Undelete { namespace, label }, SHORT).await?)
@@ -525,6 +538,9 @@ async fn allow(id: String, yes: bool, done: &(dyn Fn(Reply) -> Out + Sync)) -> O
     let Reply::Operation(o) = ask(Request::Operation { id: id.clone() }, SHORT).await? else {
         return Err(unexpected());
     };
+    if show::is_question(&o) {
+        return Err(usage(format!("{id} is a question")).fix(format!("kermanich answer {id}")));
+    }
     eprint!("{}", losses(&o));
     if !yes {
         if !io::stdin().is_terminal() {

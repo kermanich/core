@@ -1,6 +1,6 @@
 //! Text and JSON for people and scripts.
 use kermanich_model::{Action, Answer, Certainty, Loss, Object, PlanLine, State, Value};
-use kermanich_proto::client::{AuditEntry, Listed, Plan};
+use kermanich_proto::client::{AuditEntry, Listed, Operation, Plan};
 use serde_json::{Value as Json, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -207,6 +207,13 @@ pub fn yaml(v: &Value) -> String {
     t.chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
+/// Questions come as operations too, with their text and the possible answers in `state`.
+pub fn is_question(o: &Operation) -> bool {
+    o.state.starts_with("Question")
+}
+fn permit(o: &Operation) -> String {
+    format!("kermanich {} {}", if is_question(o) { "answer" } else { "allow" }, clean(&o.id))
+}
 pub fn plan(x: &Plan, p: &Paint) -> String {
     let mut rows: Vec<(String, String, String)> = Vec::new();
     let mut waits: Vec<_> = x.waits_for.iter().collect();
@@ -262,11 +269,7 @@ pub fn plan(x: &Plan, p: &Paint) -> String {
         last = &l.object;
         if x.lines.get(i + 1).is_none_or(|n| n.object != l.object) {
             for w in waits.extract_if(.., |w| w.object == l.object) {
-                rows.push((
-                    format!("    waits for: kermanich allow {}", clean(&w.id)),
-                    String::new(),
-                    String::new(),
-                ));
+                rows.push((format!("    waits for: {}", permit(w)), String::new(), String::new()));
             }
         }
     }
@@ -290,12 +293,7 @@ pub fn plan(x: &Plan, p: &Paint) -> String {
         t.push('\n');
     }
     for w in waits {
-        t += &format!(
-            "{}: {} waits for: kermanich allow {}\n",
-            clean(&w.object),
-            clean(&w.step),
-            clean(&w.id)
-        );
+        t += &format!("{}: {} waits for: {}\n", clean(&w.object), clean(&w.step), permit(w));
     }
     x.notes.iter().for_each(|n| t += &format!("note: {}\n", clean(n)));
     let mut seen: Vec<&str> = real.iter().map(|l| l.object.as_str()).collect();
@@ -362,7 +360,6 @@ pub fn history(l: &[AuditEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kermanich_proto::client::Operation;
 
     fn line(o: &str, a: Action, path: &str, why: &str) -> PlanLine {
         PlanLine { path: path.into(), why: why.into(), ..PlanLine::new(o, a) }

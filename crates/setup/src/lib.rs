@@ -87,6 +87,7 @@ type Done = Result<(), Fault>;
 pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let mut s = Setup { o, say, restart: vec![] };
     s.machine()?;
+    let _lock = alone()?;
     let programs = s.programs_to_copy()?;
     s.installation()?;
     s.packages()?;
@@ -97,6 +98,16 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     s.units()?;
     s.openbao().await?;
     s.start().await
+}
+
+/// Two at the same time would each make keys. The kernel gives the lock back, whatever ends us.
+fn alone() -> Result<fs::File, Fault> {
+    let path = "/run/kermanich-setup.lock";
+    let f = fs::File::create(path).map_err(|e| fault(format!("{path}: {e}")))?;
+    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(f),
+        Err(_) => Err(fault("another setup is running").fix("wait until it ends")),
+    }
 }
 
 struct Setup<'a> {
@@ -503,8 +514,11 @@ impl Setup<'_> {
         let birth = Zeroizing::new(birth);
         let birth: Birth =
             serde_json::from_slice(&birth).map_err(|_| fault(format!("{BIRTH} is damaged")))?;
-        bootstrap::configure(&bao, &birth, &key.public_pem()).await?;
-        self.recovery_file(&birth)?;
+        // Written after everything is configured, so from then on the root token may be revoked already.
+        if !Path::new(RECOVERY).exists() {
+            bootstrap::configure(&bao, &birth, &key.public_pem()).await?;
+            self.recovery_file(&birth)?;
+        }
         bootstrap::revoke_root(&bao, &birth).await?;
         Session::new(key).token(&bao).await?;
         // In this order: without `BIRTH`, `ASKED` would mean that the keys never arrived.
@@ -517,7 +531,7 @@ impl Setup<'_> {
     fn login_key(&mut self) -> Result<LoginKey, Fault> {
         let path = Path::new(LOGIN);
         let at = |e: std::io::Error| fault(format!("{LOGIN}: {e}"));
-        let unfinished = Path::new(BIRTH).exists();
+        let unfinished = Path::new(BIRTH).exists() && !Path::new(RECOVERY).exists();
         if path.exists() {
             own(path, "kermanich-secrets", "kermanich-secrets", 0o400)?;
             match LoginKey::load(path) {

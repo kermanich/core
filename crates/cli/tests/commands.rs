@@ -97,6 +97,13 @@ fn answer(q: &Request) -> Result<Reply, Fault> {
             }
             _ => plan(vec![PlanLine::new("Config/a", Action::Create)], vec![]),
         },
+        Request::Operation { id } if id == "q-1" => {
+            let state = "Question: what now? Answers: look-again, create-empty".into();
+            Ok(Reply::Operation(Operation { id: id.clone(), state, ..operation() }))
+        }
+        Request::Answer { question, choice } if question == "q-1" && choice == "look-again" => {
+            Ok(Reply::Done("noted".into()))
+        }
         Request::Operation { .. } => Ok(Reply::Operation(operation())),
         Request::Why { .. } => {
             Ok(Reply::Why(vec![WhyLine { what: "a".into(), cause: "b".into(), next: "c".into() }]))
@@ -157,6 +164,10 @@ fn commands_and_exit_codes() {
         ("get nothing", 0, "nothing"),
         ("why Postgres/orders", 0, "next: c"),
         ("sync", 0, "done"),
+        ("answer q-1 look-again", 0, "noted"),
+        ("answer q-1 other", 1, "extend it"),
+        ("answer op-7f3a", 1, "kermanich allow op-7f3a"),
+        ("allow q-1 --yes", 1, "kermanich answer q-1"),
         ("exec Postgres/orders -- false", 42, ""),
         ("run Postgres/orders", 1, "is no Job"),
         ("history Postgres/orders", 1, "next: extend it"),
@@ -169,6 +180,8 @@ fn commands_and_exit_codes() {
         let place = if code == 0 { &stdout } else { &stderr };
         assert!(place.contains(want), "{args}: `{want}` not in {stdout}{stderr}");
     }
+    let (code, stdout, _) = out(&run(&c.folder, "answer q-1", None));
+    assert!(code == 3 && stdout.contains("Answers: look-again, create-empty"), "{stdout}");
     let ids: std::collections::BTreeSet<_> = (0..3).map(|_| out(&run(&c.folder, "id", None)).1).collect();
     assert!(ids.len() == 3 && ids.iter().all(|i| Id::parse(i.trim()).is_some()));
 }

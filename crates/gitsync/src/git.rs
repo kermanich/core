@@ -18,9 +18,11 @@ pub const SEEN: &str = "refs/kermanich/seen";
 pub struct Failed {
     pub code: Option<i32>,
     pub text: String,
+    /// Everything it said, also the other side. Cleaned, at most 2000 characters.
+    pub said: String,
 }
 fn failed(text: impl Into<String>) -> Failed {
-    Failed { code: None, text: text.into() }
+    Failed { code: None, text: text.into(), said: String::new() }
 }
 
 pub struct Mirror {
@@ -141,7 +143,10 @@ impl Mirror {
         let out = out.map_err(|e| failed(e.to_string()))?;
         match out.status.success() {
             true => Ok(out.stdout),
-            false => Err(Failed { code: out.status.code(), text: first_error(&out.stderr) }),
+            false => {
+                let said = clean(&[out.stderr.as_slice(), b"\n", &out.stdout].concat(), 2000);
+                Err(Failed { code: out.status.code(), text: first_error(&out.stderr), said })
+            }
         }
     }
     pub async fn text(&self, args: &[&str]) -> Result<String, Failed> {
@@ -298,6 +303,11 @@ fn entries(out: &[u8]) -> Option<Vec<Entry>> {
         .collect()
 }
 
+/// Text of the other side without characters that could do something in a terminal.
+pub fn clean(b: &[u8], most: usize) -> String {
+    let t = String::from_utf8_lossy(b);
+    t.chars().filter(|c| !c.is_control() || *c == '\n').take(most).collect::<String>().trim().to_owned()
+}
 /// The first useful line of what git said. The other side can write into it, so it is cleaned.
 fn first_error(b: &[u8]) -> String {
     let t = String::from_utf8_lossy(b);

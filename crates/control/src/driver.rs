@@ -892,6 +892,18 @@ impl Driver {
             Again::Harmless if allowed => return self.call(r, i, &b).await,
             Again::Token if allowed && now < first + TOKEN_MS => return self.call(r, i, &b).await,
             Again::Never if allowed && self.off(Protection::AskUnknown) => return self.call(r, i, &b).await,
+            _ => {}
+        }
+        // A call that left can still land, and a listing can lag behind. Before that nothing is certain.
+        let longest = i.call.longest_seconds.max(info.longest_call_seconds) + info.listing_delay_seconds;
+        let sure = i.at + u64::from(longest) * 1000;
+        if now < sure && !self.off(Protection::SettleTime) {
+            let text = format!("the result of `{}` is not known yet. Looking for it soon", i.call.step);
+            r.ready(now, Answer::Unknown, "Unclear", &text, BY_ITSELF);
+            return self.keep(r, Pause::After(sure - now)).await;
+        }
+        // Nobody can look for this one except a person, and only now is there something to see.
+        match i.call.again {
             Again::Never if i.call.effect == Effect::Create => {
                 // A copy that nobody knows would stay for ever, so it has to go before the next try.
                 let q = format!(
@@ -928,14 +940,6 @@ impl Driver {
                 return Ok(Pause::Now);
             }
             _ => {}
-        }
-        // A call that left can still land, and a listing can lag behind. Before that nothing is certain.
-        let longest = i.call.longest_seconds.max(info.longest_call_seconds) + info.listing_delay_seconds;
-        let sure = i.at + u64::from(longest) * 1000;
-        if now < sure && !self.off(Protection::SettleTime) {
-            let text = format!("the result of `{}` is not known yet. Looking for it soon", i.call.step);
-            r.ready(now, Answer::Unknown, "Unclear", &text, BY_ITSELF);
-            return self.keep(r, Pause::After(sure - now)).await;
         }
         if matches!(i.call.effect, Effect::Create | Effect::Run) {
             let found = match b.engine.find(&self.repeatable(&r, &i, None)).await {

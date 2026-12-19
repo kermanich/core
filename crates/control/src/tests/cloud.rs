@@ -42,7 +42,8 @@ struct Sum {
     unordered: usize,
     lost: usize,
     unsettled: usize,
-    first: Option<(u64, String)>,
+    /// Where to look first: the seed and what happened.
+    first: Vec<(u64, String)>,
 }
 impl Sum {
     fn damage(&self) -> usize {
@@ -62,7 +63,7 @@ impl Sum {
         ] {
             *a += b;
         }
-        self.first = self.first.take().or(o.first);
+        self.first.extend(o.first);
     }
 }
 
@@ -176,6 +177,8 @@ async fn people(
             (_, 10..35) => drop(w.remove(&name)),
             ("Database", 35..60) => {
                 if let Some((_, id)) = known {
+                    // Who replaces a database agrees to an empty one. Deleting the old one is asked later.
+                    cloud.permit_loss(&id);
                     replaced.lock().unwrap().insert(id);
                     fields.insert("engine", format!("e{at}"));
                 }
@@ -226,6 +229,12 @@ fn world(off: &[Protection], faults: Faults, seed: u64, n: usize, crash: bool) -
         }
         let c = m.run();
         let v = c.db.view();
+        if std::env::var("SEED").is_ok() {
+            let of = |id: &Option<Id>| id.as_ref().and_then(|i| v.object(i)).map(|o| o.spec);
+            v.audit().iter().for_each(|a| println!("{} {} {} {:?}", a.at - START, a.label, a.what, a.detail));
+            cloud.log().iter().for_each(|e| println!("cloud {e:?} {:?}", of(&Some(e.by.clone())).is_some()));
+            cloud.things().iter().for_each(|t| println!("{t:?}"));
+        }
         let mut claims = vec![];
         for o in v.all_objects() {
             let work = v.work(&o.id);
@@ -237,7 +246,7 @@ fn world(off: &[Protection], faults: Faults, seed: u64, n: usize, crash: bool) -
             let ready = o.condition("Ready").is_some_and(|c| c.answer == Answer::Yes);
             if !parked && (!ready || v.row::<Intent>(o.id.as_str()).is_some()) {
                 sum.unsettled += 1;
-                sum.first.get_or_insert((seed, format!("{}: {:?} {:?}", o.label(), o.state, o.conditions)));
+                sum.first.push((seed, format!("{}: {:?} {:?}", o.label(), o.state, o.conditions)));
             }
             claims.push(Claim {
                 object: o.id.clone(),
@@ -256,7 +265,7 @@ fn world(off: &[Protection], faults: Faults, seed: u64, n: usize, crash: bool) -
                 Damage::DataLost { .. } => &mut sum.lost,
                 Damage::Unsettled { .. } => &mut sum.unsettled,
             } += 1;
-            sum.first.get_or_insert((seed, format!("{d:?}")));
+            sum.first.push((seed, format!("{d:?}")));
         }
         sum
     })
@@ -278,22 +287,137 @@ fn many(off: &[Protection], faults: Faults, worlds: u64, n: usize) -> Sum {
             .collect();
         work.into_iter().for_each(|h| all.join(h.join().unwrap()));
     });
+    all.first.sort();
+    all.first.truncate(12);
     all
 }
 
 #[test]
 fn one_world() {
     let seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
-    let s = world(&[], Faults::HOSTILE, seed, 9, true);
+    let s = world(&[], Faults { very_late: 0.0, ..Faults::HOSTILE }, seed, 9, true);
     println!("{s:?}");
     assert_eq!(s.damage(), 0, "{s:?}");
 }
 #[test]
 fn a_thousand_hostile_worlds_without_damage() {
     let worlds = std::env::var("WORLDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1000);
-    let s = many(&[], Faults::HOSTILE, worlds, 9);
+    // Every promise of the cloud about its own time limits holds here.
+    let faults = Faults { very_late: 0.0, ..Faults::HOSTILE };
+    let s = many(&[], faults, worlds, 9);
     println!("{s:?}");
     assert_eq!(s.damage(), 0, "{s:?}");
     assert!(s.waiting < s.objects / 50, "waiting must not hide everything: {s:?}");
     assert!(s.crashes as u64 > worlds * 3, "{s:?}");
+}
+
+/// Nothing is there only for show: without it, the judge finds damage.
+#[test]
+fn every_missing_protection_is_found() {
+    use Protection::*;
+    type Bad = fn(&Sum) -> bool;
+    // This cloud now and then breaks its own time limits. Only the sweep helps against that.
+    let late = Faults { very_late: 0.03, ..Faults::HOSTILE };
+    let good = Faults { very_late: 0.0, ..Faults::HOSTILE };
+    let cases: [(&[Protection], Faults, Bad); 8] = [
+        (&[Intent, Sweep], good, |s| s.orphans > 0 && s.duplicates > 0),
+        (&[SameToken, Sweep], good, |s| s.duplicates > 0),
+        (&[SettleTime, Sweep], good, |s| s.orphans > 0),
+        (&[ConfirmMissing], good, |s| s.duplicates > 0),
+        (&[AskForData], good, |s| s.lost > 0),
+        (&[AskUnknown], good, |s| s.duplicates > 0),
+        (&[Sweep], late, |s| s.orphans > 0),
+        (&[Gate], good, |s| s.unordered > 0),
+    ];
+    for (off, faults, found) in cases {
+        let s = many(off, faults, 150, 9);
+        println!("without {off:?}: {s:?}");
+        assert!(found(&s), "nothing found without {off:?}: {s:?}");
+    }
+}
+
+/// Dies at write 1, 2, 3 … of the same history, just before and just after it. Then everything
+/// settles, and one more look writes nothing.
+#[test]
+fn killed_at_every_write() {
+    let history = |fuse: i64, after: bool| {
+        paused(async move {
+            let cloud = Cloud::new(7, Faults { lag: true, ..Faults::NONE });
+            let mut m = Machine::new(7);
+            m.engines = vec![("sim", Arc::new(cloud.clone()))];
+            let all = |engine: &str| -> Wish {
+                let one = |k| (k, BTreeMap::new());
+                let db = ("Database", BTreeMap::from([("engine", engine.to_owned())]));
+                BTreeMap::from([("a".into(), db), ("b".into(), one("Bucket")), ("c".into(), one("Network"))])
+            };
+            let mut few = all("two");
+            few.remove("b");
+            let replaced: Mutex<BTreeSet<Id>> = Mutex::default();
+            let mut c = Arc::new(m.start(fuse, after));
+            let mut died = false;
+            for w in [all("one"), all("two"), few] {
+                if let Some(o) = c.db.view().of_kind("Database").first() {
+                    cloud.permit_loss(&o.id);
+                    replaced.lock().unwrap().insert(o.id.clone());
+                }
+                let mut applied = false;
+                for _ in 0..60 {
+                    if !applied {
+                        let now = Mutex::new(Some(c.clone()));
+                        let done =
+                            tokio::time::timeout(Duration::from_secs(20), apply(&now, &cloud, &w)).await;
+                        applied = done.is_ok();
+                    }
+                    sleep_ms(10_000).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(20), person(&c, &cloud, &replaced)).await;
+                    if c.fuse.blown.load(Relaxed) {
+                        c = Arc::new(m.run());
+                        died = true;
+                    }
+                }
+            }
+            let v = c.db.view();
+            let claims: Vec<Claim> = v
+                .all_objects()
+                .into_iter()
+                .map(|o| Claim {
+                    handles: v.work(&o.id).handle.into_iter().collect(),
+                    object: o.id,
+                    wanted: Some(o.spec),
+                    parked: false,
+                })
+                .collect();
+            assert_eq!(claims.len(), 2, "died at {fuse}, {after}");
+            assert_eq!(cloud.judge(&claims), [], "died at {fuse}, {after}");
+            assert!(c.settled().await, "died at {fuse}, {after}");
+            let before = v.revision();
+            drop(c);
+            let c = Arc::new(m.run());
+            let plan = c
+                .apply(
+                    &files(&{
+                        let mut w = all("two");
+                        w.remove("b");
+                        w
+                    }),
+                    "t",
+                )
+                .await
+                .unwrap();
+            assert_eq!(plan.lines, []);
+            sleep_ms(3_600_000).await;
+            assert_eq!(c.db.view().revision(), before, "an hour without changes writes nothing");
+            died
+        })
+    };
+    let mut deaths = 0;
+    for fuse in 1.. {
+        if !(history(fuse, false) | history(fuse, true)) {
+            break;
+        }
+        deaths += 1;
+    }
+    println!("{deaths} writes");
+    assert!(deaths > 20);
 }

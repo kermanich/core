@@ -219,7 +219,7 @@ impl Core {
     }
 }
 pub fn from(target: &str) -> From {
-    From { repository: "git".into(), folder: target.into(), commit: "c".into(), by: String::new() }
+    From { repository: String::new(), folder: target.into(), commit: "c".into(), by: String::new() }
 }
 pub const TARGET: &str = "01k9x3m7q2v8r4t6w0y1z5abcd";
 pub fn target_id() -> Id {

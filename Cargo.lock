@@ -631,6 +631,7 @@ dependencies = [
  "kermanich-file",
  "kermanich-model",
  "kermanich-proto",
+ "kermanich-sim",
  "kermanich-store",
  "kermanich-types",
  "serde",
@@ -728,6 +729,17 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "kermanich-sim"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "kermanich-model",
+ "kermanich-proto",
+ "kermanich-types",
+ "tokio",
 ]
 
 [[package]]

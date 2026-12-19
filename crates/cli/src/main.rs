@@ -132,6 +132,12 @@ enum What {
     Answer { question: String, choice: Option<String> },
     /// Bring back an object that was deleted and can still be undone.
     Undelete(Named),
+    /// Start an operation of an object, such as `operate Postgres/shop rotate`.
+    Operate {
+        #[command(flatten)]
+        object: Named,
+        operation: String,
+    },
     #[command(subcommand)]
     Source(SourceCommand),
     /// Write files in their canonical form.
@@ -422,6 +428,10 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Undelete(o) => {
             let (namespace, label) = o.find().await?;
             done(ask(Request::Undelete { namespace, label }, SHORT).await?)
+        }
+        What::Operate { object, operation } => {
+            let (namespace, label) = object.find().await?;
+            done(ask(Request::Operate { namespace, label, operation }, SHORT).await?)
         }
         What::Source(SourceCommand::Accept { commit, target }) => {
             done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)

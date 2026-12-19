@@ -194,6 +194,7 @@ kermanich allow <operation>          after showing exactly what will be lost
 kermanich answer <question> <choice>
 kermanich fmt <folder> [--check]
 kermanich undelete <kind>/<name>     while it can be undone
+kermanich operate <kind>/<name> <operation>   such as: operate Postgres/shop rotate
 kermanich source accept <commit> --target <folder>    after a history was rewritten
 kermanich id                         a new permanent ID
 ```

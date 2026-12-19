@@ -1,0 +1,122 @@
+# core, build 4: three machines, no single point of failure
+
+Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS3.md`.
+
+## 1. Scope
+
+**In:** the store on three or five members, joining and losing nodes, scheduling over many nodes, drain, `StatefulService`, `NodeService`, `NetworkPolicy`, `Domain`, `Identity`, OpenBao with three members, people's accounts and roles.
+**Out:** several cells, store members in different regions, automatic scaling of nodes.
+
+## 2. The replicated store
+
+- `openraft` (Apache-2.0, 0.10.2) behind the `Store` trait of build 1. The log format and the state file stay.
+- Three members by default, five possible, never two or four. `setup` refuses those numbers.
+- A commit is confirmed after a majority has it **flushed to disk**. No option switches the flush off.
+- Reads for plans and the gate come from the leader after it has confirmed its leadership. Lists for people may come from any member and carry their revision.
+- Election after 1 s of silence, with a vote in advance, so that a member that returns does not disturb the others.
+
+**What goes wrong with Raft in practice, and the rule for it**
+
+| Danger | Rule |
+|---|---|
+| A member comes back with an empty disk under its old identity and votes again | identity is created with the data. Empty disk means new member, with a new ID, that has to be added |
+| Two changes of membership at once | one at a time, the next only when the new member has caught up |
+| A member applies something differently | checksums every 10,000 records. A member that differs stops and is rebuilt |
+| One record crashes every member | records are checked before they are proposed. `kermanich store skip <number>` exists, needs a signature, and works on a stopped store |
+| Majority lost for good | `store recover --from <member>` on one machine, with a signature. It gets a new generation number and shows what may be missing |
+| Full disk on the leader | it hands over before it stops accepting writes |
+
+**One machine stays possible.** Growing from one to three is an operation: add, catch up, add, catch up.
+
+## 3. Work that must run once
+
+Driver loops run only on the leader in this build. Each lease number rises with the Raft term, and the store refuses a write with an older one. An engine call that started under an old leader is protected by its written intent, as before. Spreading work over members comes when it is needed.
+
+## 4. Nodes
+
+Follows [`node.md`](https://github.com/kermanich/design/blob/main/base-resources/node.md): joining, labels, drain, loss and return.
+
+- Silent after 15 s without a pulse. Lost after 30 s, **and only if none of three neighbours sees the node**. If one does, it is `unreachable` and nothing moves.
+- `Service` replaces copies at once when a node is lost. `StatefulService` waits until 60 s and then needs a proof. `Job` follows its own `guarantee`.
+- **If more than a third of a zone goes silent within two minutes, nothing moves** and an alert goes out, because the core is probably the one cut off. With three machines that means: two silent nodes move nothing.
+- After a new leader takes over, all nodes get 60 s of grace.
+- At most one node, or 10% of a zone if that is more, is being replaced at a time.
+
+## 5. Scheduler
+
+Two steps on a compact table in memory: filter (CPU type, room, groups, devices, volumes, spreading rules), then score a sample of 100 nodes that fit. The store refuses a placement whose room has gone.
+
+Spreading is counted per version, looked at again after 10 minutes, and corrected one copy at a time. `low` copies may be displaced, others never.
+
+**Target:** 10,000 copies on 500 simulated nodes in 5 s, including the commits.
+
+## 6. New controllers
+
+| Kind | Follows | Build 4 does |
+|---|---|---|
+| `StatefulService` | its design | names, addresses, volumes per copy, order of updates, `questions`, proofs 1, 3 and 5 of the cut-off list. Proof 2 comes with Ceph in build 5 |
+| `NodeService` | its design | one copy per matching node, waves, host access under a signed grant |
+| `NetworkPolicy` | its design | closed by default, `uses` gives permission, report mode for existing namespaces |
+| `Domain` | its design | internal names and aliases, public names through RFC 2136 or Cloudflare, certificates through ACME |
+| `Identity` | its design | an ID for each workload, certificates and tokens from OpenBao through the courier |
+
+## 7. People and roles
+
+- Sign-in through OpenID Connect, and one local administrator key for emergencies, kept in the recovery kit. Its use raises an alert.
+- Roles: `viewer`, `developer` (change in a namespace), `operator` (operations), `owner` (access), each on a namespace and everything below. Guardrails from above can only be tightened.
+- Reading a secret, `exec` and changing `access` are rights of their own and part of no role but `owner`.
+- AI agents get their own identity with at most `developer`. They can never sign.
+- The core listens on the network from now on, with certificates, and only for nodes and signed-in people.
+
+## 8. OpenBao with three members
+
+- One per core member, outside the cluster, as tested in `secret.md`: `static` seal with the same key everywhere, sealed by each machine's TPM.
+- Members join from a fixed list. Dead members are removed by `node retire` only.
+- `setup` makes the recovery kit, and finishes only after three shares have been typed back.
+- The test VMs have virtual TPMs. Unlocking with a real chip stays untested until the AMD machine tries it once by itself.
+
+## 9. When things fail
+
+| Failure | Result |
+|---|---|
+| One store member dies | a new leader within 3 s *(target)*. Open requests are repeated by the client with the same key |
+| Two of three die | no changes, no new placements. Everything running continues. Reading works on the last member and says how old the data is |
+| A node dies | its copies start elsewhere, except those whose volume cannot be taken safely |
+| Network split | the side with the majority goes on. Nodes on the other side keep running what they have |
+| OpenBao has no majority | as in build 1: only new envelopes and new certificates wait |
+
+## 10. Final test
+
+Three VMs, each store member and worker:
+
+1. Grow from one to three under load. No failed request from the shop.
+2. 200 times at random: kill, freeze, cut off or restart a machine, never more than one at a time. The shop answers, no confirmed change is lost, and the checksums are equal.
+3. Two of three off for 10 minutes: programs on the third keep running. Afterwards everything recovers without a person.
+4. Drain a machine: no failed request. Remove it and join an empty one.
+5. A copy with a local volume on a dead machine does **not** start elsewhere with an empty one.
+6. An unlisted connection between two programs is refused and shown by `why`.
+7. All three power cut at once. Everything is back within 5 minutes *(target)*, without a person.
+8. In the simulator: 10,000 seeds with five members, membership changes, lost messages and torn writes. Every history is checked for linearizability.
+
+## 11. Prior art
+
+| Source | Take |
+|---|---|
+| Kubernetes `1218fe6f`: `pkg/controller/nodelifecycle/node_lifecycle_controller.go:1057-1140` | stop everything when all nodes look dead, and start the clocks again when the controller itself was blind |
+| Our [measurements](https://github.com/kermanich/design/blob/main/LESSONS.md), section 11 | 1 million copies on 50,000 nodes in about 1 s with a sample of 100 |
+
+**Read before coding:** etcd's notes on learners, pre-vote and its data corruption of 3.5; openraft's documented guarantees and open issues about membership. Record file and commit here.
+
+## 12. Order of work and cut list
+
+| Hours | A | B | C | D |
+|---|---|---|---|---|
+| 0–2 | sdk | store on openraft, in the simulator | node: tunnel | node: joining |
+| 2–4 | scheduler, node loss, drain | store: faults, growth | node: addresses, names, services | node: protocol, loss and return |
+| 4–6 | `StatefulService`, `NodeService` | OpenBao cluster, `Identity`, roles | node: policy rules | node: proofs, host access |
+| 6–8 | final test and fixes, everyone | | | |
+
+**Cut first:** `Domain` with public names, OpenID Connect (the administrator key stays), `NodeService` waves, five members.
+**Never cut:** final tests 2, 3, 5 and 8.
+
+Size: 9,000–12,000 lines including tests *(estimate)*.

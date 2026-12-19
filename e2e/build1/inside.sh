@@ -1,0 +1,190 @@
+#!/bin/bash
+# Runs in the test VM as root. Arguments: folder with binaries, image with digest.
+# Every step prints PASS or FAIL. The exit code is the number of failed steps.
+set -uo pipefail
+BIN=$1 IMAGE=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=/srv/shop.git WORK=/root/shop LOG=/var/log/kerm-e2e
+CA=/var/lib/kermanich-node/edge-ca.pem
+MARKER="marker-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+FAILED=0
+mkdir -p $LOG
+export PATH=$PATH:/usr/local/bin
+
+say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
+pass() { say "PASS  $*"; }
+fail() { say "FAIL  $*"; FAILED=$((FAILED + 1)); }
+check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
+k() { kermanich "$@"; }
+web() { curl -sS --fail --max-time 5 --cacert $CA --resolve shop.test:443:127.0.0.1 "https://shop.test$1" "${@:2}"; }
+# until_ok SECONDS COMMAND…
+until_ok() {
+    local end=$((SECONDS + $1)); shift
+    until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done
+}
+commit() { git -C $WORK add -A && git -C $WORK commit -qm "$1" && git -C $WORK push -q origin main && k sync >/dev/null; }
+is() { [ "$($1)" = "$2" ]; }
+orders() { web /orders | cut -d' ' -f1; }
+settled() { k status --json | grep -q '"settled": *true'; }
+all_settled() { until_ok "${1:-180}" settled; }
+revision() { k status --json | grep -o '"revision": *[0-9]*' | grep -o '[0-9]*'; }
+
+# 20 requests a second. Every failed one is written down.
+load_start() {
+    : > $LOG/load.failed; rm -f $LOG/load.stop
+    for w in 1 2 3 4; do (
+        while [ ! -e $LOG/load.stop ]; do
+            web /ready >/dev/null 2>$LOG/load.err.$w || echo "$(date +%T.%N) $(cat $LOG/load.err.$w)" >> $LOG/load.failed
+            sleep 0.2
+        done ) & done
+}
+load_stop() { touch $LOG/load.stop; sleep 1; }
+load_check() { if [ -s $LOG/load.failed ]; then fail "$1: $(wc -l < $LOG/load.failed) failed requests, first: $(head -1 $LOG/load.failed)"; else pass "$1: no failed request"; fi; : > $LOG/load.failed; }
+
+step1() {
+    local t=$SECONDS
+    mkdir -p /etc/kermanich
+    echo 'plainHttpRegistries: ["host.lima.internal:5555"]' > /etc/kermanich/node.yaml
+    git init -q --bare -b main $REPO
+    "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" || { fail "1 setup"; exit 1; }
+    "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" || fail "1 setup a second time"
+    check "1 everything answers" until_ok 60 k status
+    check "1 setup in under 5 minutes ($((SECONDS - t)) s)" [ $((SECONDS - t)) -lt 300 ]
+}
+step2() {
+    git clone -q $REPO $WORK 2>/dev/null
+    git -C $WORK config user.email e2e@example.invalid; git -C $WORK config user.name e2e
+    git -C $WORK checkout -qb main 2>/dev/null
+    cp -r "$HERE/repo/." $WORK
+    sed -i "s|IMAGE|$IMAGE|" $WORK/packages/shop/*.yaml
+    local t=$SECONDS
+    commit "A web shop"
+    check "2 the shop answers over HTTPS" until_ok 300 web /ready
+    check "2 an order is stored" until_ok 120 web /orders -d first-order
+    check "2 a file is stored" until_ok 120 web /uploads -d kept
+    say "      a commit became a working shop in $((SECONDS - t)) s"
+    check "2 the secret arrived" is "web /secret" true
+    check "2 everything settles" all_settled
+}
+step4() {
+    sed -i 's/payByInvoice: false/payByInvoice: true/' $WORK/packages/shop/shop.yaml
+    commit "Switch on payment by invoice"
+    new() { for _ in 1 2 3 4 5 6; do web /config | grep -q 'payByInvoice: true' || return 1; done; }
+    check "4 new settings reach every copy" until_ok 180 new
+    all_settled; load_check "4 changing settings"
+}
+step5() {
+    cp $WORK/packages/shop/shop.yaml /root/good.yaml
+    sed -i '0,/args: \[serve\]/s//args: [broken]/' $WORK/packages/shop/shop.yaml
+    commit "A version that does not start"
+    stuck() { k why Service/shop -n /shop | grep -Eiq 'rollout|stopped'; }
+    check "5 the rollout stops and says why" until_ok 180 stuck
+    k why Service/shop -n /shop | tee $LOG/why.txt
+    check "5 old copies keep serving" web /ready -o /dev/null
+    cp /root/good.yaml $WORK/packages/shop/shop.yaml; commit "Back to the good version"
+    check "5 settles again" all_settled; load_check "5 a broken version"
+}
+step6() {
+    for i in $(seq 1 50); do
+        [ $((i % 5)) = 1 ] && { sed -i "s/firstCopyFor: .*, d/firstCopyFor: $((i % 4 + 1))s, d/; s/payByInvoice: .*/payByInvoice: $i}/" $WORK/packages/shop/shop.yaml
+            git -C $WORK commit -qam "Change $i"; git -C $WORK push -q origin main; timeout 5 kermanich sync >/dev/null 2>&1; }
+        sleep "0.$((RANDOM % 10))"; systemctl kill -s KILL kermanich-core; until_ok 30 k status
+    done
+    check "6 settles after 50 kills" all_settled 300
+    check "6 the last change is in force" until_ok 60 bash -c "curl -sS --cacert $CA --resolve shop.test:443:127.0.0.1 https://shop.test/config | grep -q 46"
+    check "6 exactly one server and volume" [ "$(k get Volume -n /shop --json | grep -c '"kind": *"Volume"')" = 2 ]
+    check "6 the order is still there" is orders 1
+    load_check "6 killing the core 50 times"
+}
+step7() {
+    systemctl stop kermanich-core kermanich-courier openbao kermanich-engine-postgres
+    sleep 2
+    local pid; pid=$(pgrep -f '^/shop serve' | head -1); kill -9 "$pid"
+    back() { [ "$(pgrep -fc '^/shop serve')" = 4 ]; }
+    check "7 a killed copy comes back without the core" until_ok 60 back
+    sleep "${E2E_PAUSE:-600}"
+    check "7 the shop works with everything else off" web /orders -d second-order -o /dev/null
+    systemctl start openbao kermanich-courier kermanich-engine-postgres kermanich-core
+    check "7 settles again" all_settled 300
+    : > $LOG/load.failed
+}
+step8_before() { systemctl disable kermanich-core kermanich-courier openbao kermanich-engine-postgres 2>/dev/null; sync; }
+step8_after() {
+    systemctl is-active --quiet kermanich-core && fail "8 the core should be off"
+    check "8 after a power cut the shop starts without the core" until_ok 180 web /ready
+    check "8 the orders are still there" until_ok 60 is orders 2
+    check "8 the file is still there" until_ok 60 is "web /uploads" kept
+    systemctl enable --now openbao kermanich-courier kermanich-engine-postgres kermanich-core 2>/dev/null
+    check "8 settles again" all_settled 300
+}
+step9() {
+    load_start
+    local id; id=$(k get Postgres/orders -n /shop --json | grep -m1 '"id"')
+    echo 'kind: [' > $WORK/targets/dev/bad.yaml; commit "Break a file"; sleep 5
+    check "9 a broken file is reported with its line" bash -c "kermanich status | grep -q 'bad.yaml:'"
+    rm -rf $WORK/targets/dev/*; touch $WORK/targets/dev/.keep; commit "Empty the folder"; sleep 5
+    check "9 still serving" is orders 2
+    rm -rf $WORK/targets/dev; commit "Remove the folder"; sleep 5
+    check "9 objects are detached" bash -c "kermanich get Postgres/orders -n /shop | grep -qi detached"
+    check "9 still serving" is orders 2
+    mkdir -p $WORK/targets/dev; cp "$HERE/repo/targets/dev/target.yaml" $WORK/targets/dev; commit "Bring it back"
+    check "9 settles" all_settled
+    check "9 the same database" [ "$(k get Postgres/orders -n /shop --json | grep -m1 '"id"')" = "$id" ]
+    load_stop; load_check "9 broken, empty, removed, returned"
+}
+step10() {
+    sed -i '/ref: Postgres/d' $WORK/packages/shop/shop.yaml
+    rm $WORK/packages/shop/database.yaml
+    # `migrate` had only this one in `uses`.
+    python3 - $WORK/packages/shop/shop.yaml <<'P'
+import sys
+p = sys.argv[1]; docs = open(p).read().split("---\n")
+open(p, "w").write("---\n".join(d for d in docs if "name: migrate" not in d))
+P
+    commit "Remove the database"
+    asks() { k status | grep -q 'kermanich allow'; }
+    check "10 removing a database waits for a person" until_ok 120 asks
+    sleep 20
+    check "10 it is still there" bash -c "kermanich get Postgres/orders -n /shop >/dev/null"
+    local op; op=$(k status | grep -o 'kermanich allow [a-z0-9-]*' | head -1 | cut -d' ' -f3)
+    k allow "$op" --yes
+    gone() { ! k get Postgres/orders -n /shop >/dev/null 2>&1; }
+    check "10 after the permission it goes" until_ok 180 gone
+}
+step11() {
+    local n; n=$(cat /root/marker)
+    sync
+    check "11 the planted secret is nowhere" bash -c "! grep -rqsF '$n' /var/lib/kermanich /var/lib/kermanich-node /var/log /var/lib/openbao /tmp && ! journalctl --no-pager | grep -qF '$n'"
+}
+plant() {
+    cat > $WORK/targets/dev/planted.yaml <<'Y'
+kind: Secret
+name: planted
+spec:
+  source: {import: {keys: [value]}}
+  access:
+    - {to: Service/shop}
+Y
+    commit "A secret that a person supplies"
+    echo "$MARKER" > /root/marker
+    sleep 3
+    printf %s "$MARKER" | k secret set Secret/planted -n /shop --key value
+    sed -i 's|    - {ref: Secret/session-key, as: SESSION}|&\n    - {ref: Secret/planted, at: /secrets/planted}|' $WORK/packages/shop/shop.yaml
+    commit "The shop uses it"
+    check "11 the planted secret is delivered" all_settled
+}
+step12() {
+    all_settled; sleep 15
+    local a b; a=$(revision); k sync >/dev/null; sleep 60; b=$(revision)
+    check "12 a minute without changes writes nothing ($a, $b)" [ "$a" = "$b" ]
+    k plan $WORK/targets/dev; check "12 the plan shows no changes" [ $? = 0 ]
+}
+memory() { systemctl show -p Id -p MemoryCurrent kermanich-core kermanich-courier openbao kermanich-engine-postgres kermanich-node | paste - - -; pgrep -fc kermanich-hold; }
+
+case ${3:-first} in
+    first) step1; step2; load_start; step4; step5; step6; step7; load_stop; plant; memory; step8_before ;;
+    second) step8_after; step9; step12; step10; step11; memory ;;
+    *) "$3" ;;
+esac
+say "$FAILED failed"
+exit $FAILED

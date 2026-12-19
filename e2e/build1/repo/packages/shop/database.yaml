@@ -1,0 +1,5 @@
+kind: Postgres
+name: orders
+spec:
+  access:
+    - {to: Job/migrate, role: owner}

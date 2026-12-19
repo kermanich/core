@@ -23,6 +23,7 @@ until_ok() {
     until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done
 }
 commit() { git -C $WORK add -A && git -C $WORK commit -qm "$1" && git -C $WORK push -q origin main && k sync >/dev/null; }
+console() { curl -sS --fail --max-time 5 -o /dev/null http://127.0.0.1:7600/; }
 is() { [ "$($1)" = "$2" ]; }
 orders() { web /orders | cut -d' ' -f1; }
 settled() { k status --json | grep -q '"settled": *true'; }
@@ -112,6 +113,7 @@ step7() {
     back() { [ "$(pgrep -fc '^/shop serve')" = 4 ]; }
     check "7 a killed copy comes back without the core" until_ok 60 back
     sleep "${E2E_PAUSE:-600}"
+    check "7 the web console answers without the core" console
     check "7 the shop works with everything else off" web /orders -d second-order -o /dev/null
     systemctl start openbao kermanich-courier kermanich-engine-postgres kermanich-core
     check "7 settles again" all_settled 300
@@ -121,6 +123,7 @@ step7() {
 }
 step8_before() { systemctl disable kermanich-core kermanich-courier openbao kermanich-engine-postgres 2>/dev/null; sync; }
 step8_after() {
+    check "8 the web console answers" until_ok 60 console
     systemctl is-active --quiet kermanich-core && fail "8 the core should be off"
     check "8 after a power cut the shop starts without the core" until_ok 180 web /ready
     check "8 the orders are still there" until_ok 60 is orders 2

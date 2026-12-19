@@ -161,6 +161,8 @@ pub struct OpRow {
     pub reason: String,
     pub kind: OpKind,
     pub created: u64,
+    /// A person asked for this operation of the definition. It starts with the permit.
+    pub operation: bool,
 }
 row!(OpRow, "operations", self => self.id.clone());
 /// The same question about the same object always has the same ID.

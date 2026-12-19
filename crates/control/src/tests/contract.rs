@@ -10,10 +10,11 @@ use crate::{
 };
 use kermanich_model::{Loss, Object, PlanLine, State};
 use kermanich_proto::engine::{
-    Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Step, Subject, TypeInfo,
+    Again, Effect, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Step, Subject, TypeInfo,
 };
+use kermanich_proto::wire;
 use kermanich_sim::{Cloud, Fate, Faults};
-use std::time::Duration;
+use std::{sync::atomic::AtomicU32, time::Duration};
 
 fn one(kind: &str) -> Tree {
     let target = format!("target: {TARGET}\ninstallation: e2e\nnamespace: /shop\n");
@@ -24,8 +25,8 @@ fn object(c: &Core, label: &str) -> Object {
     c.db.view().named(&target_id(), label).unwrap_or_else(|| panic!("no {label}"))
 }
 
-/// Counts in its own state how often it was told something.
-struct Asks;
+/// Counts in its own state how often it was told something, or makes the same call for ever.
+struct Asks(Option<Arc<AtomicU32>>);
 impl Engine for Asks {
     fn describe(&self) -> Manifest {
         let t = TypeInfo {
@@ -49,7 +50,17 @@ impl Engine for Asks {
         let count = |k: &str| s.object.engine_state.get(k).and_then(Value::as_int).unwrap_or(0);
         let answers = count("answers") + i64::from(s.answers.get("Q").is_some_and(|a| a == "yes"));
         let rotations = count("rotations") + i64::from(s.operation.as_deref() == Some("rotate"));
-        let step = if answers == 0 {
+        let step = if self.0.is_some() {
+            Step::Call(kermanich_proto::engine::Call {
+                step: "polish".into(),
+                effect: Effect::Change,
+                again: Again::Harmless,
+                loss: Loss::Nothing,
+                target: None,
+                longest_seconds: 5,
+                request: Value::Null,
+            })
+        } else if answers == 0 {
             Step::Ask {
                 code: "Q".into(),
                 question: "Shall I?".into(),
@@ -68,7 +79,8 @@ impl Engine for Asks {
         Box::pin(async { Ok(vec![]) })
     }
     fn perform<'a>(&'a self, _: &'a Perform) -> BoxFuture<'a, Outcome> {
-        Box::pin(async { unreachable!("it never calls") })
+        self.0.as_ref().expect("it never calls").fetch_add(1, Relaxed);
+        Box::pin(async { Outcome::Done { handle: None, reading: None } })
     }
     fn find<'a>(&'a self, _: &'a Perform) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
         Box::pin(async { Ok(vec![]) })
@@ -78,6 +90,117 @@ impl Engine for Asks {
     }
 }
 
+/// The engine in its own program, which can hang, die, say nonsense or not be there.
+fn serve(path: &std::path::Path, mood: Arc<Mutex<&'static str>>) -> tokio::task::JoinHandle<()> {
+    use kermanich_proto::engine::{Reply, Request};
+    let _ = std::fs::remove_file(path);
+    let l = tokio::net::UnixListener::bind(path).unwrap();
+    let answer = move |_, q: Request, _: wire::Early<Reply>| {
+        let mood = *mood.lock().unwrap();
+        async move {
+            let e = Asks(None);
+            Ok(match q {
+                Request::Describe => Reply::Manifest(e.describe()),
+                _ if mood == "dies" => panic!("this engine ends here, as the test wants"),
+                _ if mood == "nonsense" => Reply::Faults(vec![]),
+                Request::Check(o) => Reply::Faults(e.check(&o)),
+                Request::Next(s) if mood == "greedy" => {
+                    let mut n = e.next(&s);
+                    n.engine_state = Value::map([("x", "y".repeat(65 << 10).into())]);
+                    Reply::Next(Box::new(n))
+                }
+                Request::Next(s) => Reply::Next(Box::new(e.next(&s))),
+                Request::Read(s) => Reply::Reading(e.read(&s).await),
+                Request::Plan(p) => Reply::Plan(e.plan(&p).await?),
+                _ => Reply::Found(vec![]),
+            })
+        }
+    };
+    tokio::spawn(async move { drop(wire::serve(l, answer).await) })
+}
+
+/// An engine that did not decide has seen nothing, and what it cannot say is never "absent".
+#[test]
+fn an_engine_in_another_program_may_break_at_any_time() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let folder = std::env::temp_dir().join(format!("kermanich-control-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("postgres.sock");
+        let mood = Arc::new(Mutex::new(""));
+        let engine = serve(&path, mood.clone());
+        let mut m = Machine::new(1);
+        m.remote = Some(folder.clone());
+        let c = m.run();
+        c.apply(&one("Postgres"), "t").await.unwrap();
+        let until = async |what: &str, f: &dyn Fn() -> bool| {
+            for _ in 0..600 {
+                if f() {
+                    return;
+                }
+                sleep_ms(50).await;
+            }
+            panic!("{what} did not happen");
+        };
+        let questions = || c.db.view().rows::<OpRow>("");
+        until("the question", &|| !questions().is_empty()).await;
+        let question = questions()[0].id.clone();
+        let x = || object(&c, "Postgres/x");
+        for broken in ["dies", "nonsense", "greedy", "away"] {
+            *mood.lock().unwrap() = broken;
+            if broken == "away" {
+                engine.abort();
+                std::fs::remove_file(&path).unwrap();
+            }
+            if broken == "dies" {
+                c.ask(Request::Answer { question: question.clone(), choice: "yes".into() }).await.unwrap();
+            }
+            let code = match broken {
+                "dies" => "Interrupted",
+                "nonsense" => "BadAnswer",
+                "greedy" => "StateTooLarge",
+                _ => "Unreachable",
+            };
+            until(code, &|| x().condition("Ready").is_some_and(|r| r.reason == code)).await;
+            assert_eq!(x().engine_state.get("answers"), Some(&0.into()));
+        }
+        *mood.lock().unwrap() = "";
+        let engine = serve(&path, mood.clone());
+        until("the answer", &|| x().engine_state.get("answers") == Some(&1.into())).await;
+
+        // Five crashes on one object, then it is left alone. Others are still served.
+        let r = crate::remote::Remote::new(path.clone());
+        let s = crate::driver::subject(&c.db.view(), &x(), &c.db.view().work(&x().id), "e2e", None, 0);
+        *mood.lock().unwrap() = "dies";
+        for i in 0..7 {
+            let want = if i < 5 { "Interrupted" } else { "EngineCrashes" };
+            assert_eq!(r.decide(&s).await.unwrap_err().code, want);
+        }
+        assert!(matches!(r.read(&s).await, Reading::CannotTell { .. }));
+        *mood.lock().unwrap() = "";
+        let mut other = s.clone();
+        other.object.spec_version += 1;
+        assert!(r.decide(&other).await.is_ok());
+        engine.abort();
+        std::fs::remove_dir_all(&folder).unwrap();
+    });
+}
+
+/// An engine that never gets where it wants to go must not cost a fortune.
+#[test]
+fn a_call_that_repeats_for_ever_slows_down() {
+    paused(async {
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut m = Machine::new(1);
+        m.engines = vec![("postgres", Arc::new(Asks(Some(calls.clone()))))];
+        let c = m.run();
+        c.apply(&one("Postgres"), "t").await.unwrap();
+        sleep_ms(3_600_000).await;
+        let n = calls.load(Relaxed);
+        assert!((25..50).contains(&n), "{n} calls in an hour");
+    });
+}
+
 /// 1. Wherever the core dies, an answer and an operation reach one stored `Next`, and only one.
 #[test]
 fn answers_and_operations_are_seen_once() {
@@ -85,7 +208,7 @@ fn answers_and_operations_are_seen_once() {
         for after in [false, true] {
             paused(async move {
                 let mut m = Machine::new(fuse as u64);
-                m.engines = vec![("postgres", Arc::new(Asks))];
+                m.engines = vec![("postgres", Arc::new(Asks(None)))];
                 let c = m.run();
                 c.apply(&one("Postgres"), "t").await.unwrap();
                 sleep_ms(5_000).await;
@@ -252,6 +375,63 @@ fn secrets_know_how_many_copies_hold_them() {
         s.link = s.node.connect(s.core().links.clone());
         sleep_ms(30_000).await;
         assert_eq!(holders(&s), Some(0.into()));
+        s.fine();
+    });
+}
+
+/// An operation that loses something is a loss like any other.
+#[test]
+fn operations_that_lose_data_need_a_person() {
+    paused(async {
+        let mut s = Shop::new(11);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let operate = async |s: &Shop, label: &str, operation: &str| {
+            let (namespace, label, operation) = ("/shop".into(), label.into(), operation.into());
+            s.core().ask(Request::Operate { namespace, label, operation }).await
+        };
+        let f = operate(&s, "Postgres/orders", "zap").await.unwrap_err();
+        assert!(f.code == "UnknownOperation" && f.text.contains("adopt, drop, rotate"), "{f:?}");
+        assert_eq!(operate(&s, "Volume/uploads", "destroy").await.unwrap_err().code, "NotNow");
+
+        let operation = |s: &Shop| s.core().db.view().work(&object(s.core(), "Postgres/orders").id).operation;
+        let Ok(Reply::Done(t)) = operate(&s, "Postgres/orders", "drop").await else { panic!() };
+        assert!(t.contains("kermanich allow op-"));
+        // It waits as long as it takes, and nothing has started.
+        sleep_ms(2 * 3_600_000).await;
+        assert_eq!(operation(&s), None);
+        assert_eq!(s.core().db.view().rows::<OpRow>("").len(), 1);
+        let started = |s: &Shop| s.core().db.view().audit().iter().filter(|a| a.what == "permitted").count();
+        assert_eq!(started(&s), 0);
+        assert_eq!(s.allow().await, ["Postgres/orders drop"]);
+        assert_eq!(operation(&s).as_deref(), Some("drop"), "given to the engine next");
+        sleep_ms(5_000).await;
+        assert_eq!(operation(&s), None);
+        assert!(
+            matches!(operate(&s, "Postgres/orders", "rotate").await, Ok(Reply::Done(t)) if t.contains("started"))
+        );
+        sleep_ms(2 * 3_600_000).await;
+        assert!(s.core().db.view().rows::<OpRow>("").is_empty(), "an old permit is forgotten");
+
+        // A disk in the trash goes at once, with one permit for exactly that.
+        let text = String::from_utf8(s.files[SHOP].clone()).unwrap();
+        let out = |d: &&str| !d.contains("name: uploads") && !d.contains("kind: Route");
+        let rest: Vec<&str> = text.split("---\n").filter(out).collect();
+        s.files.insert(SHOP.into(), rest.join("---\n").into());
+        s.commit().await.unwrap();
+        // Three deletes are many for this target, so each of them asks, one after the other.
+        for _ in 0..3 {
+            sleep_ms(60_000).await;
+            s.allow().await;
+        }
+        sleep_ms(60_000).await;
+        let disk = |s: &Shop| object(s.core(), "Volume/uploads").status.get("state").cloned();
+        assert_eq!(disk(&s), Some("Trashed".into()));
+        operate(&s, "Volume/uploads", "destroy").await.unwrap();
+        sleep_ms(60_000).await;
+        assert_eq!(disk(&s), Some("Trashed".into()));
+        assert_eq!(s.allow().await, ["Volume/uploads destroy"]);
+        s.until(60, "the disk goes", async || s.state("Volume/uploads").is_none()).await;
         s.fine();
     });
 }

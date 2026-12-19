@@ -13,7 +13,7 @@ pub struct OnNode {
     since: u64,
     pub restarts: u32,
     exit: Option<i32>,
-    stop: bool,
+    pub stop: bool,
 }
 #[derive(Default)]
 pub struct State {
@@ -148,6 +148,9 @@ impl State {
             }
             ToNode::Session { session, order } => {
                 let event = |event| FromNode::Session { session: session.clone(), event };
+                if let SessionOrder::Input(bytes) = &order {
+                    self.out.push(event(SessionEvent::Output { error: false, bytes: bytes.clone() }));
+                }
                 if matches!(order, SessionOrder::Logs { .. } | SessionOrder::EndOfInput) {
                     self.out.push(event(SessionEvent::Output { error: false, bytes: b"a line\n".to_vec() }));
                     self.out.push(event(SessionEvent::Ended { exit_code: Some(0), why: String::new() }));
@@ -175,6 +178,12 @@ impl State {
                 there && (m.read_only || self.writers(&m.volume) == 0)
             });
             let job = matches!(c.a.restart, Restart::Never { .. });
+            // `[sleep, "90"]` works for so many seconds.
+            let args = c.a.containers.iter().flat_map(|x| x.args.iter().flatten()).collect::<Vec<_>>();
+            let lasts = match args[..] {
+                [a, n] if a == "sleep" => n.parse::<u64>().unwrap() * 1000,
+                _ => 2_000,
+            };
             let c = self.copies.get_mut(&id).unwrap();
             match c.phase {
                 _ if c.stop && age >= 300 => {
@@ -187,7 +196,7 @@ impl State {
                 }
                 _ if c.stop => continue,
                 Phase::Waiting if free => (c.phase, c.since) = (Phase::Running, now),
-                Phase::Running if job && age >= 2_000 => {
+                Phase::Running if job && age >= lasts => {
                     (c.phase, c.exit) = (Phase::Finished, Some(i32::from(bad)));
                 }
                 Phase::Running if bad && !job && age >= 5_000 => {

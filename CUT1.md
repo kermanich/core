@@ -1,4 +1,4 @@
-# What build 1 leaves out: store, Git sync, courier, setup, command line
+# What build 1 leaves out
 
 | Left out | Why, and what happens instead |
 |---|---|
@@ -11,5 +11,10 @@
 | Removing an installation | stop the units and delete the folders by hand. Nothing is ever deleted by `setup` |
 | Setup on anything but Debian 13 | refused |
 | Setup on amd64 | the checksums are in the source, but only arm64 was run |
-| Starting an operation of a definition, such as `rotate` of `Postgres` | section 9 has no command for it, `client::Request` has no request, and the core always sends `Subject.operation: None` |
 | Several keys of one `Secret` from standard input | one key only. The core wants all keys of a `Secret` at once, so a `Secret` with several needs the terminal |
+| Forgetting old versions of a `Secret` (`keepVersions`) | every version stays in OpenBao until its `Secret` is deleted |
+| Shortening the audit table in the store | it grows with every change |
+| `from` inside the files of a `Config` | refused in the plan |
+| References to objects of another namespace | refused in the plan |
+| Duplicates of objects that no longer exist | the sweep every 10 minutes looks only at objects that are there. Others need a person and the tool of the provider |
+| `drop` of `Postgres` | the request waits for `Allow` and reaches the engine, which does not act on it. Taking the object out of its files drops the database |

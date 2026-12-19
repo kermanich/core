@@ -63,8 +63,12 @@ impl Backend {
         let e = self.engine.clone();
         tokio::task::spawn_blocking(move || f(&*e)).await.expect("an engine call panicked")
     }
-    pub async fn next(&self, s: Subject) -> Next {
-        self.aside(move |e| e.next(&s)).await
+    /// An error is an engine that did not decide, so it has seen neither answers nor operations.
+    pub async fn next(&self, s: Subject) -> Result<Next, Fault> {
+        match &self.remote {
+            Some(r) => r.decide(&s).await,
+            None => Ok(self.engine.next(&s)),
+        }
     }
     pub async fn check(&self, o: Object) -> Vec<Fault> {
         self.aside(move |e| e.check(&o)).await

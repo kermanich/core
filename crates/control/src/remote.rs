@@ -11,20 +11,26 @@ use kermanich_proto::{
     wire,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
-use tokio::{net::UnixStream, runtime::Handle, time::timeout};
+use tokio::{
+    net::UnixStream,
+    runtime::Handle,
+    time::{Instant, timeout},
+};
 
 /// `Next` and `Check` have no network, so this is already generous.
 const THINK: Duration = Duration::from_secs(1);
 const PLAN: Duration = Duration::from_secs(30);
 const READ: Duration = Duration::from_secs(60);
-/// An object that ends its engine this often is left alone until its spec changes.
+/// An object that ends its engine this often is left alone until its spec changes, apart from one
+/// try in an hour: the engine may have been repaired.
 const CRASHES: u32 = 5;
+const PARKED: Duration = Duration::from_secs(3600);
 const MAX_STATE: usize = 64 << 10;
 
 pub struct Remote {
     path: PathBuf,
     handle: Handle,
-    crashes: Mutex<HashMap<(Id, u64), u32>>,
+    crashes: Mutex<HashMap<(Id, u64), (u32, Instant)>>,
 }
 impl Remote {
     /// Must be called inside a tokio runtime.
@@ -39,7 +45,13 @@ impl Remote {
     /// Asks about one object and counts how often the engine broke on it.
     async fn about(&self, o: &Object, r: Request, limit: Duration) -> Result<Reply, Fault> {
         let key = (o.id.clone(), o.spec_version);
-        if self.crashes.lock().unwrap().get(&key).is_some_and(|n| *n >= CRASHES) {
+        if self
+            .crashes
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|(n, at)| *n >= CRASHES && at.elapsed() < PARKED)
+        {
             let text = format!("the engine stopped {CRASHES} times while it worked on this object");
             return Err(
                 Fault::new("EngineCrashes", text).fix("look at the log of the engine, or change the object")
@@ -48,13 +60,23 @@ impl Remote {
         let got = self.ask(r, limit).await;
         let mut all = self.crashes.lock().unwrap();
         match &got {
-            Err(f) if f.code == "Interrupted" || f.code == "Timeout" => *all.entry(key).or_default() += 1,
+            Err(f) if f.code == "Interrupted" || f.code == "Timeout" => {
+                let n = all.get(&key).map_or(0, |x| x.0) + 1;
+                all.insert(key, (n, Instant::now()));
+            }
             Err(f) if f.code == "Unreachable" => {}
             _ => {
                 all.remove(&key);
             }
         }
         got
+    }
+    pub async fn decide(&self, s: &Subject) -> Result<Next, Fault> {
+        match self.about(&s.object, Request::Next(Box::new(s.clone())), THINK).await? {
+            Reply::Next(n) if wire::encode(&n.engine_state).is_ok_and(|b| b.len() <= MAX_STATE) => Ok(*n),
+            Reply::Next(_) => Err(Fault::new("StateTooLarge", "the engine wants to keep more than 64 KiB")),
+            _ => Err(strange()),
+        }
     }
     pub async fn manifest(&self) -> Result<Manifest, Fault> {
         match self.ask(Request::Describe, THINK).await? {
@@ -83,23 +105,14 @@ impl Engine for Remote {
             Err(f) => vec![f],
         }
     }
+    /// `Backend` uses `decide`, which can say that there was no decision.
     fn next(&self, s: &Subject) -> Next {
-        let got = self.handle.block_on(self.about(&s.object, Request::Next(Box::new(s.clone())), THINK));
-        let fault = match got {
-            Ok(Reply::Next(n)) if wire::encode(&n.engine_state).is_ok_and(|b| b.len() <= MAX_STATE) => {
-                return *n;
-            }
-            Ok(Reply::Next(_)) => Fault::new("StateTooLarge", "the engine wants to keep more than 64 KiB"),
-            Ok(_) => strange(),
-            Err(f) => f,
-        };
-        let step = if ["Unreachable", "Interrupted", "Timeout"].contains(&fault.code.as_str()) {
-            Step::Wait { seconds: 5, why: fault.text }
-        } else {
-            Step::Failed(fault)
-        };
-        let o = &s.object;
-        Next { step, engine_state: o.engine_state.clone(), status: o.status.clone(), connection: None }
+        self.handle.block_on(self.decide(s)).unwrap_or_else(|f| Next {
+            step: Step::Wait { seconds: 5, why: f.text },
+            engine_state: s.object.engine_state.clone(),
+            status: s.object.status.clone(),
+            connection: None,
+        })
     }
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
         Box::pin(async move {

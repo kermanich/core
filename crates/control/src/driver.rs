@@ -67,7 +67,12 @@ struct Memory {
     reading: Option<(u64, u64, Reading)>,
     missing_since: Option<u64>,
     failures: u32,
+    /// Calls that worked since it was last settled.
+    calls: u32,
 }
+/// An engine may need this many calls in a row. More look like a mistake that repeats itself, and
+/// cost money: from here on each one waits longer.
+const MANY_CALLS: u32 = 20;
 
 pub struct Driver {
     pub db: Db,
@@ -387,11 +392,14 @@ impl Driver {
         let gone = !b.local && s.reading == Some(Reading::NotFound) && r.o.state == State::Wanted;
         let reading = s.reading.clone();
         #[allow(unused_mut)]
-        let mut next = b.next(s.clone()).await;
+        let mut next = match b.next(s.clone()).await {
+            Ok(n) => n,
+            Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
+        };
         #[cfg(test)]
         if let (Step::Ask { code, answers, .. }, true) = (&next.step, self.off(Protection::AskForData)) {
             s.answers.insert(code.clone(), answers[0].clone());
-            next = b.next(s).await;
+            next = b.next(s).await.expect("it just answered");
         }
         // Both go with the next write, and stay if that fails.
         r.seen = answers(&r.v, id).into_iter().map(|a| a.0).collect();
@@ -474,7 +482,18 @@ impl Driver {
     /// The same, and no question about this object is open any more.
     async fn answered(&self, r: Round, p: Pause) -> Result<Pause, WriteError> {
         let mut tx = r.tx(&self.db);
-        drop_stale(&mut tx, &r.v, &r.o.id);
+        for op in r.v.operations(&r.o.id) {
+            // What a person asked for has nothing to do with whether everything matches now.
+            let now = tx.now;
+            let fresh = |at: Option<u64>| at.is_none_or(|at| now < at + crate::gate::PERMIT_MS);
+            let asked = op.operation && matches!(op.kind, OpKind::Permit { at } if fresh(at));
+            if !asked && !op.plan.starts_with("stray ") {
+                tx.drop_row(op);
+            }
+        }
+        if let Some(t) = r.v.row::<TimerRow>(r.o.id.as_str()) {
+            tx.drop_row(t);
+        }
         self.db.commit(tx).await?;
         Ok(p)
     }
@@ -604,9 +623,9 @@ impl Driver {
             if matches!(s.reading, Some(Reading::CannotTell { .. })) {
                 continue;
             }
-            let call = match b.next(s).await.step {
-                Step::Call(c) => c,
-                Step::Gone => {
+            let call = match b.next(s).await.map(|n| n.step) {
+                Ok(Step::Call(c)) => c,
+                Ok(Step::Gone) => {
                     let mut tx = self.db.tx("core");
                     tx.drop_row(row);
                     self.db.commit(tx).await?;
@@ -797,6 +816,10 @@ impl Driver {
                     }
                     self.with(&was.id, |m| {
                         (m.failures, m.missing_since) = (0, None);
+                        m.calls += u32::from(!b.local);
+                        if m.calls > MANY_CALLS {
+                            next = Pause::After(pause(&self.db.world, m.calls - MANY_CALLS));
+                        }
                         if let Some(x) = reading.as_ref().filter(|x| matches!(x, Reading::Found { .. })) {
                             m.reading = Some((stamp(was), now, x.clone()));
                         }
@@ -854,6 +877,10 @@ impl Driver {
                 t if fault.is_some() && clear => {
                     let rev = t.as_ref().map_or(0, |t| t.rev);
                     tx.put(TimerRow { rev, object: was.id.clone(), due, failures });
+                }
+                t if due > 0 && matches!(outcome, Outcome::Done { .. }) => {
+                    let rev = t.as_ref().map_or(0, |t| t.rev);
+                    tx.put(TimerRow { rev, object: was.id.clone(), due, failures: 0 });
                 }
                 Some(t) if matches!(outcome, Outcome::Done { .. }) => tx.drop_row(t.clone()),
                 _ => {}
@@ -1189,6 +1216,7 @@ fn add_op(
         reason: reason.into(),
         kind,
         created: tx.now,
+        operation: false,
     });
 }
 

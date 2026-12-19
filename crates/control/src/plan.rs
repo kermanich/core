@@ -605,9 +605,9 @@ impl Planner {
         work.done.clear();
         let mut s = subject(v, &o, &work, &self.installation, None, self.db.world.now());
         s.reading = Some(b.read(&s).await);
-        match b.next(s).await.step {
-            Step::Call(c) => (c.step, c.effect, c.loss),
-            Step::Gone => unknown(Loss::Nothing),
+        match b.next(s).await.map(|n| n.step) {
+            Ok(Step::Call(c)) => (c.step, c.effect, c.loss),
+            Ok(Step::Gone) => unknown(Loss::Nothing),
             _ => unknown(fallback),
         }
     }

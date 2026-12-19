@@ -2,22 +2,27 @@
 use crate::{
     builtin::{Context, job, secret, service, set},
     compile::compile,
+    db::op_id,
     db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunState, SourceRow, Tx, View, WriteError},
-    driver::drop_stale,
+    driver::{ask_gate, drop_stale, loses},
+    gate::Verdict,
     plan::{From, Planner},
     sync::Syncer,
     why::why,
     world::sleep_ms,
 };
-use kermanich_model::{Answer, Field, Id, Object, State, Type, Value};
+use kermanich_model::{Answer, Field, Id, Loss, Object, State, Type, Value};
 use kermanich_proto::{
     Fault,
     client::{Files, Listed, Operation, Reply, Request},
-    engine::Outcome,
+    engine::{Effect, Outcome},
     node::{Role, SessionEvent, SessionOrder},
     secrets::{self, Hidden},
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 
 pub struct Api {
@@ -167,30 +172,7 @@ impl Api {
                 .await
             }
             Request::Operate { namespace, label, operation } => {
-                self.change(who, |v, tx| {
-                    let o = self.find(v, &namespace, &label)?;
-                    let known = kermanich_types::get(&o.kind).and_then(|d| d.operations.get(&operation));
-                    if known.is_none_or(|k| k.since > kermanich_model::definition::BUILD) {
-                        return Err(Fault::new(
-                            "UnknownOperation",
-                            format!("{} has no operation `{operation}`", o.kind),
-                        ));
-                    }
-                    if o.state != State::Wanted {
-                        return Err(Fault::new("NotActive", format!("{label} is detached or being deleted")));
-                    }
-                    let mut w = v.work(&o.id);
-                    if let Some(old) = &w.operation {
-                        return Err(Fault::new("Busy", format!("`{old}` has not begun yet")));
-                    }
-                    w.operation = Some(operation.clone());
-                    tx.expect_object(&o);
-                    tx.put(w);
-                    tx.audit(Some(&o), &format!("`{operation}` started"), Value::Null);
-                    Ok(())
-                })
-                .await?;
-                Ok(Reply::Done(format!("`{operation}` of {label} has started")))
+                self.operate(who, &namespace, &label, &operation).await
             }
             Request::Undelete { namespace, label } => {
                 self.change(who, |v, tx| {
@@ -248,6 +230,11 @@ impl Api {
                         .fix(format!("look again: `kermanich allow {id}`")));
                 }
                 op.kind = OpKind::Permit { at: Some(tx.now) };
+                if op.operation {
+                    let mut w = v.work(&o.id);
+                    w.operation = Some(op.step.clone());
+                    tx.put(w);
+                }
                 let d = [("operation", id.into()), ("step", op.step.as_str().into()), ("plan", plan.into())];
                 tx.audit(Some(&o), "permitted", Value::map(d));
                 let label = format!("the step `{}` of {}", op.step, op.label);
@@ -256,6 +243,81 @@ impl Api {
             })
             .await?;
         Ok(Reply::Done(format!("{label} is permitted for one hour")))
+    }
+    /// Starts an operation of the definition. One that loses something first waits for `Allow`.
+    async fn operate(&self, who: &str, namespace: &str, label: &str, operation: &str) -> Answered {
+        let now = self.db().world.now();
+        let waits = self
+            .change(who, |v, tx| {
+                let o = self.find(v, namespace, label)?;
+                let all = kermanich_types::get(&o.kind).map(|d| &d.operations).into_iter().flatten();
+                let all: BTreeMap<&str, &Loss> = all
+                    .filter(|(_, x)| x.since <= kermanich_model::definition::BUILD)
+                    .map(|(k, x)| (k.as_str(), &x.loss))
+                    .collect();
+                let Some(loss) = all.get(operation) else {
+                    let valid = all.into_keys().collect::<Vec<_>>().join(", ");
+                    let valid =
+                        if valid.is_empty() { "there are none".into() } else { format!("valid are {valid}") };
+                    let text = format!("{} has no operation `{operation}`: {valid}", o.kind);
+                    return Err(Fault::new("UnknownOperation", text));
+                };
+                // `destroy` of our own kinds shortens a delete that was already ordered.
+                let deletes = operation == "destroy" && matches!(o.kind.as_str(), "Volume" | "Secret");
+                if o.state != if deletes { State::Retiring } else { State::Wanted } {
+                    let f = Fault::new(
+                        "NotNow",
+                        format!(
+                            "{label} is {}",
+                            match o.state {
+                                State::Wanted => "not being deleted",
+                                State::Detached => "detached",
+                                _ => "being deleted",
+                            }
+                        ),
+                    );
+                    return Err(if deletes { f.fix("take it out of its files first") } else { f });
+                }
+                let mut w = v.work(&o.id);
+                if let Some(old) = &w.operation {
+                    return Err(Fault::new("Busy", format!("`{old}` has not begun yet")));
+                }
+                tx.expect_object(&o);
+                let effect = if loss.is_loss() { Effect::Delete } else { Effect::Change };
+                match ask_gate(v, &o, &w, operation, effect, loss, now) {
+                    Verdict::Never(why) => Err(Fault::new("Refused", why)),
+                    Verdict::Go(_) => {
+                        w.operation = Some(operation.into());
+                        tx.put(w);
+                        tx.audit(Some(&o), &format!("`{operation}` started"), Value::Null);
+                        Ok(None)
+                    }
+                    Verdict::NeedsPerson(reason) => {
+                        let id = op_id(&o.id, operation, &w.plan);
+                        let old = v.row::<OpRow>(&id);
+                        tx.audit(Some(&o), &format!("`{operation}` was asked for"), Value::Null);
+                        tx.put(OpRow {
+                            rev: old.map_or(0, |x| x.rev),
+                            id: id.clone(),
+                            object: o.id.clone(),
+                            label: o.label(),
+                            step: operation.into(),
+                            plan: w.plan,
+                            loses: loses(loss, &o),
+                            reason,
+                            kind: OpKind::Permit { at: None },
+                            created: tx.now,
+                            operation: true,
+                        });
+                        Ok(Some(id))
+                    }
+                }
+            })
+            .await?;
+        Ok(Reply::Done(match waits {
+            None => format!("`{operation}` of {label} has started"),
+            Some(id) => format!("`{operation}` of {label} loses data and waits for: kermanich allow {id}"),
+        }))
     }
     async fn decide(&self, who: &str, id: &str, choice: &str) -> Answered {
         self.change(who, |v, tx| {

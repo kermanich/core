@@ -223,6 +223,10 @@ kermanich id                         a new permanent ID
 | same: `pkg/controller/garbagecollector/garbagecollector.go` | check the live owner by ID before deleting anything | no delete because an owner is *missing*: deleting needs an order |
 | same: `pkg/controller/namespace/deletion/namespaced_resources_deleter.go` | keep going until nothing is left, report what remains | a namespace with content is refused, unless `retire` was planned and shown |
 | same: `pkg/controller/deployment/rolling.go:85-135` | remove unhealthy old copies first, count unavailable new copies before removing old ones | first copy alone, and at least one extra copy always |
+| same: `pkg/controller/deployment/rolling.go:60-235`, read again for the code | what is missing counts against the limit before anything old stops | a copy that is gone for certain frees its place. One on a silent node does not |
+| same: `pkg/controller/cronjob/utils.go:60-190` | only the latest missed time runs, and counting missed times has an end | the time is part of the identity of a run, so a restart cannot start it twice |
+| same: `pkg/controller/garbagecollector/garbagecollector.go:440-560` | read the live object again before a delete, with its ID as condition | children go because their parent says so, or because the parent was deleted by an order |
+| OpenTofu `1e91994`: `internal/plans/objchange/compatible.go` | walk plan and result together, and let unknown values match anything | a difference in what was `Exact` is shown as a problem, and nothing is undone |
 | OpenTofu `1e91994`: `internal/tofu/node_resource_abstract_instance.go:3053`, `internal/plans/objchange/` | compare result and plan | mark and keep going instead of ending the run |
 | Our prototype: `core.rs`, `gitops.rs` | rules for intents, detach, copied targets | written new |
 | etcd `2288f747`: `server/storage/wal/decoder.go`, `repair.go` | only the tail of the last file may be torn. A copy is kept before cutting | the group number decides what is a tail, not zeroed sectors. Damage before it stops the start |

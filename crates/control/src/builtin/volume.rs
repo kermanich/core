@@ -90,6 +90,9 @@ impl Controller for Volumes {
                 },
             )
         };
+        // Kept, because an operation is told only once. A delete that is taken back forgets it.
+        let hurry =
+            o.engine_state.get("hurry") == Some(&true.into()) || s.operation.as_deref() == Some("destroy");
         let step = if retiring(s) {
             match (want, said) {
                 ("", _) => Step::Gone,
@@ -98,7 +101,7 @@ impl Controller for Volumes {
                 ("destroyed", _) => busy(),
                 ("trashed", Some("Trashed")) => {
                     let end = seen.trashed_at + keep_for(o);
-                    if s.now < end {
+                    if s.now < end && !hurry {
                         let days = (end - s.now).div_ceil(86_400_000);
                         let why = format!(
                             "the disk is kept for {days} more days: `kermanich undelete {}`",
@@ -146,6 +149,9 @@ impl Controller for Volumes {
         };
         let ready = matches!(step, Step::Settled { .. });
         let mut n = next(s, step);
+        if hurry || o.engine_state != Value::Null {
+            set(&mut n.engine_state, "hurry", (hurry && retiring(s)).into());
+        }
         if seen.known {
             set(&mut n.status, "node", seen.node.as_str().into());
             set(&mut n.status, "state", said.unwrap_or("Working").into());

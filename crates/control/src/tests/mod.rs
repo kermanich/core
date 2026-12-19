@@ -2,6 +2,7 @@
 //! around it that can be killed between any two writes.
 mod cloud;
 mod contract;
+mod jobs;
 mod node;
 mod shop;
 
@@ -123,6 +124,8 @@ pub struct Machine {
     pub store: MemoryStore,
     pub world: World,
     pub engines: Vec<(&'static str, Arc<dyn Engine>)>,
+    /// Folder with the sockets of others.
+    pub remote: Option<std::path::PathBuf>,
     pub courier: Arc<FakeCourier>,
     pub sources: Arc<FakeSources>,
     pub off: Vec<Protection>,
@@ -143,6 +146,7 @@ impl Machine {
             store: MemoryStore::default(),
             world: World::simulated(START, seed),
             engines: vec![],
+            remote: None,
             courier: Arc::default(),
             sources: Arc::default(),
             off: vec![],
@@ -170,6 +174,7 @@ impl Machine {
         let mut engines = Engines::default();
         builtin::install(&mut engines, &c);
         self.engines.iter().for_each(|(p, e)| engines.add(p, e.clone()));
+        self.remote.iter().for_each(|p| engines.remote(p));
         let engines = Arc::new(engines);
         let placements = Arc::new(PlacementFile::new(None));
         let planner = Arc::new(Planner::new(db.clone(), engines.clone(), "e2e"));

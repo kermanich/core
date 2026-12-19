@@ -7,6 +7,7 @@ use kermanich_proto::{
 };
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
@@ -106,6 +107,9 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
         }
     };
     let copy = assigned().await;
+    let mode = |p: &str| fs::metadata(root.join(p)).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode("run/client.sock"), mode("run/node.sock")), (0o660, 0o600));
+    assert_eq!(mode("data/placements.cbor") & 0o040, 0o040, "the courier reads it as a member of the group");
     let before = status(&root).await;
     assert_eq!(before.get("objects.total"), Some(&Value::Int(1)));
     assert!(fs::metadata(root.join("data/placements.cbor")).is_ok());

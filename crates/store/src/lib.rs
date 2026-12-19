@@ -1,8 +1,15 @@
 //! An ordered store of keys with one history. It knows nothing about what it holds.
 //!
 //! Every accepted batch gets the next revision. A batch succeeds or fails as a whole.
+mod disk;
+pub mod log;
 mod memory;
+mod saved;
+mod state;
+pub use disk::{DiskStore, OpenError, Options};
 pub use memory::MemoryStore;
+#[cfg(test)]
+mod tests;
 
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin, sync::Arc};

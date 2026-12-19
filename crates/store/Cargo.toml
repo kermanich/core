@@ -8,5 +8,11 @@ publish.workspace = true
 serde.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+redb.workspace = true
+crc32c.workspace = true
+sha2.workspace = true
+rustix.workspace = true
+[dev-dependencies]
+fastrand.workspace = true
 [lints]
 workspace = true

@@ -101,7 +101,10 @@ mod tests {
         let k = |x: &str| Key::new("t", x);
         let put = |x: &str| Write::Put(k(x), vec![1]);
         let b = |c, w| Batch { conditions: c, writes: w, urgent: false };
-        assert_eq!(s.commit(b(vec![Condition::Absent(k("a"))], vec![put("a"), put("ab"), put("b")])).await, Ok(1));
+        assert_eq!(
+            s.commit(b(vec![Condition::Absent(k("a"))], vec![put("a"), put("ab"), put("b")])).await,
+            Ok(1)
+        );
         let old = s.snapshot();
         let e = s.commit(b(vec![Condition::Absent(k("a"))], vec![Write::Delete(k("b"))])).await.unwrap_err();
         assert_eq!(e, CommitError::Conflict { key: k("a"), found: Some(1) });

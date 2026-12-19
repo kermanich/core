@@ -16,10 +16,19 @@ kermanich-proto = { path = "../sdk/crates/proto" }
 kermanich-types = { path = "../sdk/crates/types" }
 kermanich-sim = { path = "../sdk/crates/sim" }
 kermanich-store = { path = "crates/store" }
+kermanich-control = { path = "crates/control" }
+kermanich-gitsync = { path = "crates/gitsync" }
+kermanich-courier = { path = "crates/courier" }
+kermanich-setup = { path = "crates/setup" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 fastrand = "2"
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+redb = "5.0.1"
+crc32c = "0.6"
+sha2 = "0.10"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

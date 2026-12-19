@@ -1,0 +1,33 @@
+//! What `Request::Status` answers. The core builds this map, the command line prints it, and
+//! `status --json` passes it on unchanged. Unknown fields are ignored, missing ones count as empty.
+//!
+//! ```yaml
+//! installation: e2e
+//! revision: 4711          # Int: the store's revision. Must not move while nothing changes
+//! settled: true           # Bool: the last commit of every source is fetched and applied, and every
+//!                         # object is Ready, or parked with a reason that only a person can clear
+//! node: {name: a1-1, connected: true}
+//! objects: {total: 9, ready: 9, detached: 0}
+//! sources:                # one entry per target folder
+//!   - repository: file:///srv/shop.git
+//!     folder: targets/dev
+//!     state: Applied      # Applied | Held | Detached | HistoryChanged | Unreachable | Refused | New
+//!     commit: 3f2a…       # last applied, 40 characters, or empty
+//!     seen: 77ab…         # last fetched
+//!     text: ""            # one sentence, when the state is not Applied
+//!     fix: ""
+//!     errors:             # files that cannot be used; printed as `file:line: what`
+//!       - {file: targets/dev/bad.yaml, line: 1, what: …}
+//! waits:                  # one entry per operation that needs a person, printed with `kermanich allow <id>`
+//!   - {id: op-7f3a, object: Postgres/orders, namespace: /shop, step: delete, loses: ["all data of …"]}
+//! problems:               # objects that are not ready and do not only wait for another object
+//!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
+//! notes: []               # sentences such as "the disk is nearly full"
+//! ```
+//!
+//! Also expected from the core:
+//! - `Get`, `Why`, `History`, `Copies` of an object that does not exist: `Fault` with code `NotFound`.
+//!   A detached object still exists: `state: Detached`.
+//! - `Sync` answers `Done` after the fetch was applied or held, and a `Fault` when it was refused.
+//! - `Plan` without changes has empty `lines` (or only lines with `Action::None`).
+//! - `Allow` with a `plan_hash` that is no longer the current one: `Fault` with code `Outdated`.

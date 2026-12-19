@@ -204,3 +204,25 @@ fn a_change_of_copies_alone_is_no_wrong_plan() {
         }
     });
 }
+
+/// After `rotate` the old password must be able to go, although its database stays.
+#[test]
+fn an_owner_does_not_hold_what_it_gave_up() {
+    paused(async {
+        let mut s = Shop::new(13);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let db = &s.core().db;
+        let v = db.view();
+        let used = |v: &crate::db::View, id: &kermanich_model::Id| {
+            crate::courier::placements(v).uses.iter().any(|u| u.1.secret == *id)
+        };
+        let old = v.all_objects().into_iter().find(|o| o.label() == "Secret/orders-app").unwrap();
+        assert!(used(&v, &old.id));
+        let mut tx = db.tx("t");
+        let new = kermanich_model::Object { state: kermanich_model::State::Retiring, ..old.clone() };
+        tx.save(Some(&old), &new);
+        db.commit(tx).await.unwrap();
+        assert!(!used(&db.view(), &old.id));
+    });
+}

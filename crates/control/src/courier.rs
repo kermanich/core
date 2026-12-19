@@ -3,7 +3,7 @@ use crate::{
     db::{CopyRow, View},
     refs,
 };
-use kermanich_model::{Id, Value};
+use kermanich_model::{Id, State, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
     secrets::{PlacedCopy, Placements, Reply, Request, VersionRef},
@@ -31,7 +31,7 @@ pub fn version(secret: &kermanich_model::Object) -> u64 {
     secret.status.get("version").and_then(Value::as_int).unwrap_or(0) as u64
 }
 
-fn placements(v: &View) -> Placements {
+pub(crate) fn placements(v: &View) -> Placements {
     let mut copies: Vec<PlacedCopy> = v
         .rows::<CopyRow>("")
         .into_iter()
@@ -42,6 +42,11 @@ fn placements(v: &View) -> Placements {
     let mut uses: Vec<(Id, VersionRef)> = vec![];
     for s in v.of_kind("Secret") {
         let mut who = v.owners(&s);
+        if s.state == State::Retiring {
+            // An owner that stays has given this child up, as after a rotation. Its program is done with the
+            // value, and would otherwise hold it for ever. Copies that have it still count.
+            who.retain(|w| v.object(w).is_some_and(|o| o.state == State::Retiring));
+        }
         for (to, _) in refs::access(&s.spec) {
             who.extend(
                 v.named(&s.namespace, to).filter(|o| !crate::builtin::is_workload(&o.kind)).map(|o| o.id),

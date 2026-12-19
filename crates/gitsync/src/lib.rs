@@ -202,13 +202,13 @@ async fn target(m: &Mirror, head: &str, folder: &str, applied: Option<&Applied>)
     })
 }
 
-struct Package {
-    from: String,
-    commit: Option<String>,
-    line: u32,
+pub struct Package {
+    pub from: String,
+    pub commit: Option<String>,
+    pub line: u32,
 }
 /// Where a target takes packages from. Mistakes are skipped here: the loader names them.
-fn packages(file: &str, text: &[u8]) -> Vec<Package> {
+pub fn packages(file: &str, text: &[u8]) -> Vec<Package> {
     let Ok(docs) = parse(file, text) else { return vec![] };
     let Some(doc) = docs.first() else { return vec![] };
     let list = doc.value.get("packages").and_then(Value::as_list).unwrap_or(&[]);

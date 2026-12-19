@@ -1,0 +1,189 @@
+//! systemd units of all programs. Every unit restarts for ever: a program that gives up after some
+//! crashes is one that a person has to find at night.
+
+pub const LIB: &str = "/usr/local/lib/kermanich";
+pub const BAO: &str = "/usr/local/lib/kermanich/openbao/bao";
+
+pub struct Unit {
+    pub name: &'static str,
+    /// Program whose change means a restart.
+    pub program: &'static str,
+    pub text: String,
+}
+
+/// What every program except the node agent gives up.
+const CLOSED: &str = "\
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+LimitCORE=0
+";
+/// Values pass through these two, so their memory never goes to a disk.
+const NO_SWAP: &str = "MemorySwapMax=0\nMemoryZSwapMax=0\n";
+
+fn unit(name: &'static str, program: &'static str, about: &str, after: &str, service: &str) -> Unit {
+    let text = format!(
+        "# Written by `kermanich setup`. Put changes into `systemctl edit {name}`.
+[Unit]
+Description={about}
+After={after}
+Wants={after}
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=1
+{service}
+[Install]
+WantedBy=multi-user.target
+"
+    );
+    Unit { name, program, text }
+}
+
+pub fn all() -> Vec<Unit> {
+    let local = "systemd-tmpfiles-setup.service";
+    vec![
+        unit(
+            "openbao",
+            "openbao/bao",
+            "OpenBao, the store for secret values of kermanich",
+            local,
+            // A network of its own with nothing in it: the Unix socket is the only way in.
+            &format!(
+                "Type=notify
+User=openbao
+ExecStart={BAO} server -config=/etc/openbao/openbao.hcl
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGINT
+RuntimeDirectory=openbao
+RuntimeDirectoryMode=0750
+StateDirectory=openbao
+StateDirectoryMode=0700
+LogsDirectory=openbao
+LogsDirectoryMode=0700
+PrivateNetwork=yes
+LimitNOFILE=65536
+MemoryMax=512M
+{NO_SWAP}{CLOSED}"
+            ),
+        ),
+        unit(
+            "kermanich-courier",
+            "kermanich-courier",
+            "kermanich courier: hands secrets to the right node",
+            &format!("openbao.service {local}"),
+            &format!(
+                "User=kermanich-secrets
+SupplementaryGroups=kermanich-run openbao
+ExecStart={LIB}/kermanich-courier
+StateDirectory=kermanich-courier
+StateDirectoryMode=0700
+ReadWritePaths=/run/kermanich
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+MemoryMax=256M
+{NO_SWAP}{CLOSED}"
+            ),
+        ),
+        unit(
+            "kermanich-engine-postgres",
+            "kermanich-engine-postgres",
+            "kermanich engine for PostgreSQL",
+            &format!("network-online.target {local}"),
+            &format!(
+                "User=kermanich-postgres
+SupplementaryGroups=kermanich-engines
+ExecStart={LIB}/kermanich-engine-postgres
+ReadWritePaths=/run/kermanich/engines
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=256M
+{NO_SWAP}{CLOSED}"
+            ),
+        ),
+        unit(
+            "kermanich-core",
+            "kermanich-core",
+            "kermanich core: store, plans and controllers",
+            &format!("network-online.target {local}"),
+            // New files belong to the group of their folder, so the courier can read the placement table.
+            &format!(
+                "User=kermanich
+SupplementaryGroups=kermanich-run
+ExecStart={LIB}/kermanich-core
+ReadWritePaths=/var/lib/kermanich /run/kermanich
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0027
+LimitNOFILE=65536
+{CLOSED}"
+            ),
+        ),
+        unit(
+            "kermanich-node",
+            "kermanich-node",
+            "kermanich node agent: runs the containers of this machine",
+            &format!("network-online.target {local}"),
+            // Containers live in control groups of their own and outlive the agent.
+            &format!(
+                "ExecStart={LIB}/kermanich-node
+KillMode=process
+OOMScoreAdjust=-900
+LimitNOFILE=1048576
+LimitCORE=0
+TasksMax=infinity
+"
+            ),
+        ),
+    ]
+}
+
+/// Looks at the size of OpenBao's audit files every five minutes.
+pub fn timer() -> [(&'static str, String); 2] {
+    let service = "# Written by `kermanich setup`.
+[Unit]
+Description=Start new audit files for OpenBao when they are large
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kermanich/kermanich rotate-audit
+";
+    let timer = "# Written by `kermanich setup`.
+[Unit]
+Description=Start new audit files for OpenBao when they are large
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+";
+    [("kermanich-audit.service", service.into()), ("kermanich-audit.timer", timer.into())]
+}
+
+/// Sockets: each group may make its own, and nobody may remove those of others.
+pub const TMPFILES: &str = "\
+# Written by `kermanich setup`.
+d /run/kermanich 1775 root kermanich-run -
+d /run/kermanich/engines 1775 root kermanich-engines -
+";

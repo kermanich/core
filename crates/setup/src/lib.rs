@@ -1,0 +1,612 @@
+//! `kermanich setup`: from an empty Debian 13 machine to running services. Every step looks first
+//! and changes only what differs, so it can be repeated, and goes on after an interruption.
+//!
+//! A key or a value that exists is never made again: a new one would make the old data unreadable.
+mod files;
+pub mod units;
+
+use files::*;
+use kermanich_courier::bao::{Bao, Health};
+use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
+use kermanich_courier::login::{LoginKey, Session};
+use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
+use kermanich_model::{Id, Value};
+use kermanich_proto::Fault;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use units::{BAO, LIB};
+use zeroize::Zeroizing;
+
+pub const BAO_VERSION: &str = "2.7.4";
+/// SHA-256 of the archive for this CPU from github.com/openbao/openbao, and of the program in it.
+const BAO_SUMS: [(&str, &str, &str, &str); 2] = [
+    (
+        "aarch64",
+        "arm64",
+        "983ce6e4c9bc431d2f8767f72286bb4989859c3526ecc30c529d2c36a7c098b8",
+        "30f2fd577fdb9e90962761a2722e33d26f044963e16aaad790c2c63275412888",
+    ),
+    (
+        "x86_64",
+        "amd64",
+        "07da74902ea02b35acf06dd5e446e02fd8dd982f82ca06a0ae6c4e27a38d0cd4",
+        "5c89a3f9548bcde54f33f2c55b7eb378814d100c63a7ce8f332ba9330f9ec04a",
+    ),
+];
+const PROGRAMS: [&str; 6] = [
+    "kermanich",
+    "kermanich-core",
+    "kermanich-courier",
+    "kermanich-node",
+    "kermanich-hold",
+    "kermanich-engine-postgres",
+];
+const PACKAGES: [&str; 9] = [
+    "ca-certificates",
+    "crun",
+    "curl",
+    "e2fsprogs",
+    "git",
+    "iproute2",
+    "nftables",
+    "openssh-client",
+    "xfsprogs",
+];
+const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
+const USERS: [&str; 4] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "openbao"];
+pub const SOCKET: &str = "/run/openbao/bao.sock";
+const ETC: &str = "/etc/kermanich";
+const SEAL: &str = "/etc/openbao/seal.key";
+const LOGIN: &str = "/var/lib/kermanich-courier/login.key";
+const BIRTH: &str = "/etc/kermanich/recovery/unfinished.json";
+pub const RECOVERY: &str = "/etc/kermanich/recovery/recovery.txt";
+pub const AUDIT: [&str; 2] = ["/var/log/openbao/audit-1.log", "/var/log/openbao/audit-2.log"];
+/// Size at which a new audit file begins, and how many old ones stay.
+const AUDIT_BYTES: u64 = 64 << 20;
+const AUDIT_KEEP: u32 = 8;
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Folder with the programs. Not needed when they are installed already.
+    pub from: Option<PathBuf>,
+    pub installation: Option<String>,
+    /// Repositories to trust, with all of their `targets/`.
+    pub sources: Vec<String>,
+}
+
+fn fault(text: impl Into<String>) -> Fault {
+    Fault::new("Setup", text)
+}
+type Done = Result<(), Fault>;
+
+pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
+    let mut s = Setup { o, say, restart: vec![] };
+    s.machine()?;
+    let programs = s.programs_to_copy()?;
+    s.installation()?;
+    s.packages()?;
+    s.users()?;
+    s.folders()?;
+    s.programs(programs)?;
+    s.sources()?;
+    s.units()?;
+    s.openbao().await?;
+    s.start().await
+}
+
+struct Setup<'a> {
+    o: Options,
+    say: &'a mut (dyn FnMut(String) + Send),
+    /// Units whose program, unit file or settings changed.
+    restart: Vec<&'static str>,
+}
+
+impl Setup<'_> {
+    fn changed(&mut self, what: impl std::fmt::Display) {
+        (self.say)(format!("  {what}"));
+    }
+    fn restarts(&mut self, unit: &'static str) {
+        if !self.restart.contains(&unit) {
+            self.restart.push(unit);
+        }
+    }
+
+    fn machine(&mut self) -> Done {
+        (self.say)("Looking at this machine".into());
+        if !rustix::process::geteuid().is_root() {
+            return Err(fault("setup needs root").fix("sudo kermanich setup …"));
+        }
+        let os = fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let has = |l: &str| os.lines().any(|x| x.replace('"', "") == l);
+        if !has("ID=debian") || !has("VERSION_ID=13") {
+            return Err(fault("this is not Debian 13, the only system that build 1 supports"));
+        }
+        if !Path::new("/run/systemd/system").is_dir() {
+            return Err(fault("systemd does not run here"));
+        }
+        let f = rustix::fs::statvfs("/var/lib").map_err(|e| fault(format!("/var/lib: {e}")))?;
+        let free = f.f_bavail * f.f_frsize;
+        if free < 2 << 30 {
+            return Err(fault(format!(
+                "only {} MiB are free in /var/lib. At least 2048 are needed",
+                free >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// Looks for all programs before anything is changed.
+    fn programs_to_copy(&mut self) -> Result<Vec<(&'static str, PathBuf)>, Fault> {
+        let mut copy = vec![];
+        let mut missing = vec![];
+        for p in PROGRAMS {
+            match self.o.from.as_ref().map(|f| f.join(p)).filter(|f| f.is_file()) {
+                Some(f) => copy.push((p, f)),
+                None if Path::new(LIB).join(p).is_file() => {}
+                None => missing.push(p),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(copy);
+        }
+        let place = self
+            .o
+            .from
+            .as_ref()
+            .map_or("--from was not given".into(), |f| format!("looked in {}", f.display()));
+        Err(fault(format!("these programs are missing: {} ({place})", missing.join(", "))))
+    }
+
+    fn installation(&mut self) -> Done {
+        let path = Path::new(ETC).join("installation.yaml");
+        let wanted = self.o.installation.clone();
+        if let Some(text) = read_if_there(&path)? {
+            let name = path.display().to_string();
+            let docs = kermanich_file::parse(&name, &text).map_err(|e| fault(e.to_string()))?;
+            let v = docs.first().map(|d| &d.value);
+            let get = |p| v.and_then(|v| v.get(p)).and_then(Value::as_text).map(str::to_owned);
+            let (Some(is), Some(_)) = (get("installation"), get("node.id").and_then(|i| Id::parse(&i)))
+            else {
+                return Err(fault(format!("{name} has no `installation` or no `node.id`")));
+            };
+            return match wanted {
+                Some(w) if w != is => {
+                    Err(fault(format!("this machine belongs to the installation `{is}`, not `{w}`")))
+                }
+                _ => Ok(()),
+            };
+        }
+        // Without its file but with data, a new node ID would make this machine forget its own copies.
+        for d in ["/var/lib/kermanich/log", "/var/lib/kermanich-node", "/var/lib/openbao/raft"] {
+            if Path::new(d).exists() {
+                return Err(fault(format!("{d} exists, but {} is missing", path.display()))
+                    .fix("bring the file back from a backup"));
+            }
+        }
+        let name = wanted.ok_or_else(|| {
+            fault("a new machine needs a name for its installation").fix("--installation <name>")
+        })?;
+        if !kermanich_file::load::valid_name(&name) {
+            return Err(fault(
+                "the name of an installation has small letters, digits and dashes, at most 63",
+            ));
+        }
+        let host: String =
+            fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_lowercase();
+        let host = host
+            .split('.')
+            .next()
+            .filter(|h| kermanich_file::load::valid_name(h))
+            .unwrap_or("node-1")
+            .to_owned();
+        let text = format!("installation: {name}\ncell: a1\nnode:\n  id: {}\n  name: {host}\n", Id::fresh());
+        make_folder(Path::new(ETC), "root", "root", 0o755)?;
+        write(&path, text.as_bytes(), "root", "root", 0o644)?;
+        self.changed(format!("{} for `{name}`", path.display()));
+        Ok(())
+    }
+
+    fn packages(&mut self) -> Done {
+        let there = |p: &&str| {
+            let o = Command::new("dpkg-query").args(["-W", "-f=${Status}", p]).output();
+            !o.is_ok_and(|o| o.stdout == b"install ok installed")
+        };
+        let missing: Vec<&str> = PACKAGES.into_iter().filter(there).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        (self.say)(format!("Installing {}", missing.join(", ")));
+        let apt = |args: &[&str]| {
+            let mut c = Command::new("apt-get");
+            c.env("DEBIAN_FRONTEND", "noninteractive")
+                .args(["-q", "-y", "-o", "DPkg::Lock::Timeout=120"])
+                .args(args);
+            command(&mut c)
+        };
+        apt(&["update"])?;
+        apt(&[&["install", "--no-install-recommends"][..], &missing].concat())
+    }
+
+    fn users(&mut self) -> Done {
+        for g in GROUPS {
+            if id_of("/etc/group", g).is_none() {
+                command(Command::new("groupadd").args(["--system", g]))?;
+                self.changed(format!("group {g}"));
+            }
+        }
+        for u in USERS {
+            if id_of("/etc/passwd", u).is_none() {
+                let shell =
+                    ["--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell"];
+                command(Command::new("useradd").args(shell).args(["/usr/sbin/nologin", u]))?;
+                self.changed(format!("user {u}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn folders(&mut self) -> Done {
+        for (path, user, group, mode) in [
+            (LIB, "root", "root", 0o755),
+            ("/usr/local/lib/kermanich/openbao", "root", "root", 0o755),
+            (ETC, "root", "root", 0o755),
+            ("/etc/kermanich/git", "root", "kermanich", 0o750),
+            ("/etc/kermanich/recovery", "root", "root", 0o700),
+            ("/etc/openbao", "root", "openbao", 0o750),
+            ("/var/lib/openbao", "openbao", "openbao", 0o700),
+            ("/var/lib/openbao/raft", "openbao", "openbao", 0o700),
+            ("/var/log/openbao", "openbao", "openbao", 0o700),
+            // Files in here take the group, so that the courier can read the placement table.
+            ("/var/lib/kermanich", "kermanich", "kermanich-run", 0o2750),
+            ("/var/lib/kermanich-courier", "kermanich-secrets", "kermanich-secrets", 0o700),
+            ("/var/lib/kermanich-courier/nodes", "kermanich-secrets", "kermanich-secrets", 0o700),
+            ("/var/lib/kermanich-node", "root", "root", 0o700),
+        ] {
+            if make_folder(Path::new(path), user, group, mode)? {
+                self.changed(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn programs(&mut self, copy: Vec<(&'static str, PathBuf)>) -> Done {
+        for (name, from) in copy {
+            let new = fs::read(&from).map_err(|e| fault(format!("{}: {e}", from.display())))?;
+            if write(&Path::new(LIB).join(name), &new, "root", "root", 0o755)? {
+                self.changed(format!("{LIB}/{name}"));
+                // Copies keep the program that holds them. New ones take the new one.
+                if let Some(u) = units::all().iter().find(|u| u.program == name) {
+                    self.restarts(u.name);
+                }
+            }
+        }
+        for link in ["/usr/local/bin/kermanich", "/usr/local/bin/kerm"] {
+            let to = format!("{LIB}/kermanich");
+            if fs::read_link(link).ok().as_deref() != Some(Path::new(&to)) {
+                let _ = fs::remove_file(link);
+                std::os::unix::fs::symlink(&to, link).map_err(|e| fault(format!("{link}: {e}")))?;
+                self.changed(link);
+            }
+        }
+        self.openbao_program()
+    }
+
+    /// Takes the archive from `--from` if it lies there, for machines without internet.
+    fn openbao_program(&mut self) -> Done {
+        let cpu = std::env::consts::ARCH;
+        let Some((_, arch, archive, program)) = BAO_SUMS.into_iter().find(|s| s.0 == cpu) else {
+            return Err(fault(format!("there is no OpenBao for the processor type {cpu}")));
+        };
+        if read_if_there(Path::new(BAO))?.is_some_and(|b| sha256(&b) == program) {
+            return Ok(());
+        }
+        let file = format!("openbao_{BAO_VERSION}_linux_{arch}.tar.gz");
+        let work = Path::new(LIB).join("openbao/new");
+        let _ = fs::remove_dir_all(&work);
+        make_folder(&work, "root", "root", 0o700)?;
+        let given = self.o.from.as_ref().map(|f| f.join(&file)).filter(|f| f.is_file());
+        let got = match given {
+            Some(f) => f,
+            None => {
+                (self.say)(format!("Downloading OpenBao {BAO_VERSION}"));
+                let url =
+                    format!("https://github.com/openbao/openbao/releases/download/v{BAO_VERSION}/{file}");
+                let to = work.join(&file);
+                let args = [
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--retry",
+                    "3",
+                    "--connect-timeout",
+                    "20",
+                    "--max-time",
+                    "600",
+                    "-o",
+                ];
+                command(Command::new("curl").args(args).arg(&to).arg(url))?;
+                to
+            }
+        };
+        let bytes = fs::read(&got).map_err(|e| fault(format!("{}: {e}", got.display())))?;
+        if sha256(&bytes) != archive {
+            let _ = fs::remove_dir_all(&work);
+            return Err(fault(format!(
+                "{file} does not have the checksum that kermanich expects. Nothing was installed"
+            )));
+        }
+        // The checked bytes are unpacked, not whatever is in the file now.
+        let checked = work.join("checked.tar.gz");
+        fs::write(&checked, &bytes).map_err(|e| fault(format!("{}: {e}", checked.display())))?;
+        command(
+            Command::new("tar")
+                .args(["-xzf"])
+                .arg(&checked)
+                .arg("-C")
+                .arg(&work)
+                .args(["--no-same-owner", "bao"]),
+        )?;
+        let bao =
+            fs::read(work.join("bao")).map_err(|e| fault(format!("the archive has no program: {e}")))?;
+        if sha256(&bao) != program {
+            return Err(fault("the OpenBao program does not have the checksum that kermanich expects"));
+        }
+        write(Path::new(BAO), &bao, "root", "root", 0o755)?;
+        let _ = fs::remove_dir_all(&work);
+        self.restarts("openbao");
+        self.changed(format!("{BAO}, version {BAO_VERSION}, checksum verified"));
+        Ok(())
+    }
+
+    fn sources(&mut self) -> Done {
+        let path = Path::new(ETC).join("sources.yaml");
+        let name = path.display().to_string();
+        let old = read_if_there(&path)?;
+        let mut list = match &old {
+            Some(t) => read_sources(&name, t).map_err(fault)?,
+            None => vec![],
+        };
+        let before = list.len();
+        for s in &self.o.sources {
+            let protocol = protocol_of(s).map_err(fault)?;
+            if !list.iter().any(|x| x.repository == *s) {
+                let (repository, branch, folders) = (s.clone(), "main".into(), vec!["targets".into()]);
+                list.push(Source { repository, protocol, branch, folders, credentials: None, key: None });
+            }
+        }
+        if old.is_some() && list.len() == before {
+            return Ok(());
+        }
+        let mut text =
+            "# Repositories that may describe what runs here, and the folders they may use.\n".to_owned();
+        text += if list.is_empty() { "sources: []\n" } else { "sources:\n" };
+        for s in &list {
+            text += &format!(
+                "  - repository: {}\n    branch: {}\n    folders:\n",
+                quoted(&s.repository),
+                quoted(&s.branch)
+            );
+            s.folders.iter().for_each(|f| text += &format!("      - {}\n", quoted(f)));
+            for (k, v) in [("credentials", &s.credentials), ("key", &s.key)] {
+                if let Some(v) = v {
+                    text += &format!("    {k}: {}\n", quoted(v));
+                }
+            }
+        }
+        if read_sources(&name, text.as_bytes()).map_err(fault)? != list {
+            return Err(fault(format!("{name} cannot be written without changing its meaning")));
+        }
+        if let Some(t) = old {
+            write(&path.with_extension("yaml.old"), &t, "root", "root", 0o644)?;
+        }
+        write(&path, text.as_bytes(), "root", "root", 0o644)?;
+        self.changed(format!("{name}: {} trusted repositories", list.len()));
+        Ok(())
+    }
+
+    fn units(&mut self) -> Done {
+        let folder = Path::new("/etc/systemd/system");
+        let mut reload = false;
+        for u in units::all() {
+            let file = format!("{}.service", u.name);
+            if write(&folder.join(&file), u.text.as_bytes(), "root", "root", 0o644)? {
+                reload = true;
+                self.restarts(u.name);
+                self.changed(file);
+            }
+        }
+        for (file, text) in units::timer() {
+            reload |= write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
+        }
+        write(
+            Path::new("/etc/tmpfiles.d/kermanich.conf"),
+            units::TMPFILES.as_bytes(),
+            "root",
+            "root",
+            0o644,
+        )?;
+        command(Command::new("systemd-tmpfiles").args(["--create", "/etc/tmpfiles.d/kermanich.conf"]))?;
+        if reload {
+            command(Command::new("systemctl").arg("daemon-reload"))?;
+        }
+        Ok(())
+    }
+
+    async fn openbao(&mut self) -> Done {
+        let data = fs::read_dir("/var/lib/openbao/raft")
+            .map_err(|e| fault(format!("/var/lib/openbao/raft: {e}")))?;
+        let empty = data.count() == 0;
+        if !Path::new(SEAL).exists() {
+            if !empty {
+                return Err(fault(format!(
+                    "{SEAL} is missing, and without it the stored secrets cannot be read"
+                ))
+                .fix(format!("bring it back: the same key is in {RECOVERY}")));
+            }
+            let key = bootstrap::random_key().map_err(|e| fault(e.to_string()))?;
+            write(Path::new(SEAL), &*key, "openbao", "openbao", 0o400)?;
+            self.changed(format!("{SEAL}: the key that unlocks OpenBao"));
+        }
+        let config = Config {
+            folder: "/var/lib/openbao/raft",
+            seal_key: SEAL,
+            socket: SOCKET,
+            socket_mode: "0660",
+            port: 8200,
+            audit: AUDIT,
+        };
+        if write(Path::new("/etc/openbao/openbao.hcl"), config.text().as_bytes(), "root", "openbao", 0o640)? {
+            self.restarts("openbao");
+            self.changed("/etc/openbao/openbao.hcl");
+        }
+        self.enable("openbao")?;
+        let bao = Bao::new(SOCKET);
+        let health = wait_for(&bao, &[Health::NotInitialized, Health::Active], 60).await?;
+        if health == Health::NotInitialized {
+            if Path::new(RECOVERY).exists() {
+                return Err(fault(format!("OpenBao is empty, but {RECOVERY} shows that it was in use"))
+                    .fix("restore /var/lib/openbao from a backup"));
+            }
+            let birth = bootstrap::initialize(&bao).await?;
+            // Before anything else: these are given out only once.
+            let json = Zeroizing::new(serde_json::to_vec(&birth).map_err(|e| fault(e.to_string()))?);
+            write(Path::new(BIRTH), &json, "root", "root", 0o400)?;
+            self.changed("OpenBao is initialised");
+            wait_for(&bao, &[Health::Active], 60).await?;
+        }
+        let key = self.login_key()?;
+        let Some(birth) = read_if_there(Path::new(BIRTH))? else {
+            return Session::new(key).token(&bao).await.map(|_| ()).map_err(|e| {
+                fault(format!("OpenBao is in use but does not know this courier: {e}"))
+                    .fix(format!("three shares from {RECOVERY} make a new root token: openbao.org/docs/api/system/generate-root"))
+            });
+        };
+        let birth = Zeroizing::new(birth);
+        let birth: Birth =
+            serde_json::from_slice(&birth).map_err(|_| fault(format!("{BIRTH} is damaged")))?;
+        bootstrap::configure(&bao, &birth, &key.public_pem()).await?;
+        self.recovery_file(&birth)?;
+        bootstrap::revoke_root(&bao, &birth).await?;
+        Session::new(key).token(&bao).await?;
+        fs::remove_file(BIRTH).map_err(|e| fault(format!("{BIRTH}: {e}")))?;
+        self.changed("OpenBao is set up, and its root token is revoked");
+        (self.say)(format!("Write down {RECOVERY} and keep it outside this machine"));
+        Ok(())
+    }
+    fn login_key(&mut self) -> Result<LoginKey, Fault> {
+        let path = Path::new(LOGIN);
+        let at = |e: std::io::Error| fault(format!("{LOGIN}: {e}"));
+        if path.exists() {
+            return LoginKey::load(path).map_err(at);
+        }
+        if !Path::new(BIRTH).exists() {
+            return Err(fault(format!("{LOGIN} is missing, and OpenBao knows only that key"))
+                .fix("bring the file back from a backup"));
+        }
+        let k = LoginKey::create(path).map_err(at)?;
+        own(path, "kermanich-secrets", "kermanich-secrets", 0o400)?;
+        self.changed(LOGIN);
+        Ok(k)
+    }
+    fn recovery_file(&mut self, birth: &Birth) -> Done {
+        let seal = Zeroizing::new(fs::read(SEAL).map_err(|e| fault(format!("{SEAL}: {e}")))?);
+        let hex = Zeroizing::new(seal.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let mut t = Zeroizing::new(String::with_capacity(4096));
+        t.push_str(
+            "RECOVERY OF THE SECRETS OF THIS INSTALLATION\n\n\
+             Keep this outside of this machine, on paper or in a password manager, and then delete the file.\n\
+             Whoever has the seal key and a backup can read every secret.\n\n\
+             1. Seal key. It encrypts everything. If it is lost, all secrets are lost, backups included.\n   \
+             /etc/openbao/seal.key as 64 hex digits (restore with: xxd -r -p):\n\n   ",
+        );
+        t.push_str(&hex);
+        t.push_str(
+            "\n\n2. Recovery shares. Any three of the five allow to make a new root token. They cannot decrypt\n   \
+             anything. Give them to different people.\n\n",
+        );
+        for (i, s) in birth.shares.iter().enumerate() {
+            t.push_str(&format!("   {}: ", i + 1));
+            t.push_str(s);
+            t.push('\n');
+        }
+        write(Path::new(RECOVERY), t.as_bytes(), "root", "root", 0o400)?;
+        Ok(())
+    }
+
+    fn enable(&mut self, unit: &'static str) -> Done {
+        command(Command::new("systemctl").args(["enable", "--quiet", unit]))?;
+        let verb = match self.restart.iter().position(|u| *u == unit) {
+            Some(i) => {
+                self.restart.remove(i);
+                "restart"
+            }
+            None => "start",
+        };
+        command(Command::new("systemctl").args([verb, unit]))
+    }
+    async fn start(&mut self) -> Done {
+        (self.say)("Starting the services".into());
+        command(Command::new("systemctl").args(["enable", "--now", "--quiet", "kermanich-audit.timer"]))?;
+        for u in units::all().iter().filter(|u| u.name != "openbao") {
+            self.enable(u.name)?;
+        }
+        // A program that ends at once would look fine for a moment.
+        let end = Instant::now() + Duration::from_secs(60);
+        let sockets = ["client.sock", "courier.sock", "engines/postgres.sock"]
+            .map(|s| Path::new("/run/kermanich").join(s));
+        loop {
+            let off: Vec<&str> = units::all().iter().map(|u| u.name).filter(|u| !is_active(u)).collect();
+            let quiet: Vec<_> =
+                sockets.iter().filter(|s| std::os::unix::net::UnixStream::connect(s).is_err()).collect();
+            if off.is_empty() && quiet.is_empty() {
+                (self.say)("Ready".into());
+                return Ok(());
+            }
+            if Instant::now() > end {
+                let what = match off.first() {
+                    Some(u) => format!("{u} does not stay up"),
+                    None => format!("nobody answers at {}", quiet[0].display()),
+                };
+                let unit = off.first().copied().unwrap_or("'kermanich-*'");
+                return Err(fault(what).fix(format!("journalctl -u {unit} -n 50")));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+fn quoted(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+pub fn is_active(unit: &str) -> bool {
+    Command::new("systemctl").args(["is-active", "--quiet", unit]).status().is_ok_and(|s| s.success())
+}
+
+/// Begins new audit files when the present ones are large. OpenBao opens them again on SIGHUP.
+pub fn rotate_audit(force: bool) -> Result<bool, Fault> {
+    let mut moved = false;
+    for p in AUDIT {
+        let at = |e: std::io::Error| fault(format!("{p}: {e}"));
+        let Ok(m) = fs::metadata(p) else { continue };
+        if m.len() < AUDIT_BYTES && !force {
+            continue;
+        }
+        let old = |n: u32| format!("{p}.{n}");
+        for n in (1..AUDIT_KEEP).rev().filter(|n| Path::new(&old(*n)).exists()) {
+            fs::rename(old(n), old(n + 1)).map_err(at)?;
+        }
+        fs::rename(p, old(1)).map_err(at)?;
+        // OpenBao writes to the old file until the signal, so no line is lost.
+        fs::OpenOptions::new().write(true).create_new(true).open(p).map_err(at)?;
+        std::os::unix::fs::chown(p, Some(m.uid()), Some(m.gid())).map_err(at)?;
+        own_mode(Path::new(p), 0o600)?;
+        moved = true;
+    }
+    if moved {
+        command(Command::new("systemctl").args(["kill", "--signal=HUP", "--kill-whom=main", "openbao"]))?;
+    }
+    Ok(moved)
+}

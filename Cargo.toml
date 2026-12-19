@@ -26,6 +26,8 @@ thiserror = "2"
 fastrand = "2"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 redb = "5.0.1"
+rpassword = "7"
+clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
 hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
 http-body-util = "0.1"

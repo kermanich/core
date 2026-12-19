@@ -1,3 +1,581 @@
-//! The command line of kermanich.
+//! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
+mod doctor;
+mod local;
+mod show;
 mod status;
-fn main() {}
+
+use clap::{Args, Parser, Subcommand};
+use kermanich_model::{Id, Value};
+use kermanich_proto::client::{Listed, Operation, Plan, Reply, Request};
+use kermanich_proto::node::SessionEvent;
+use kermanich_proto::secrets::Hidden;
+use kermanich_proto::{Fault, wire};
+use show::{Paint, clean};
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "kermanich",
+    version,
+    about = "Describes what should run, and keeps it running",
+    max_term_width = 110
+)]
+struct Cli {
+    /// Print data instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    what: What,
+}
+#[derive(Args)]
+struct Named {
+    /// Such as Service/shop.
+    object: String,
+    /// Namespace, such as /shop. Not needed when the name is unique.
+    #[arg(short, long, env = "KERMANICH_NAMESPACE")]
+    namespace: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum What {
+    /// Install everything on this empty Debian 13 machine. Can be repeated.
+    Setup {
+        /// Folder with the programs of kermanich.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Name of a new installation.
+        #[arg(long)]
+        installation: Option<String>,
+        /// Repository to trust, with all of its `targets/`. Can be repeated.
+        #[arg(long = "source")]
+        sources: Vec<String>,
+    },
+    /// What is applied, what waits and what is broken.
+    Status,
+    /// Check this machine: services, disks, OpenBao.
+    Doctor,
+    /// Show what local files would change. Exit code: 0 nothing, 2 changes, 3 a person is needed.
+    Plan { folder: PathBuf },
+    /// Apply local files without Git.
+    Apply {
+        folder: PathBuf,
+        /// Hash of the plan that was looked at. Anything worse than it stops.
+        #[arg(long)]
+        expect: Option<String>,
+    },
+    /// Fetch now instead of within 30 seconds.
+    Sync { target: Option<String> },
+    /// List objects, or show one.
+    Get {
+        /// A kind such as Service, or Service/shop. Nothing lists everything.
+        what: Option<String>,
+        #[arg(short, long, env = "KERMANICH_NAMESPACE")]
+        namespace: Option<String>,
+        #[arg(short, long, value_parser = ["yaml", "json"])]
+        output: Option<String>,
+    },
+    /// Describe a kind or one of its fields, such as Service.rollout.
+    Explain { path: String },
+    /// Why an object is not ready, and what to do.
+    Why(Named),
+    /// Who changed an object, and when.
+    History {
+        #[command(flatten)]
+        object: Named,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Output of a program.
+    Logs {
+        #[command(flatten)]
+        object: Named,
+        #[arg(short, long)]
+        container: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        tail: u32,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Run a command in a copy: kermanich exec Service/shop -- ls /
+    Exec {
+        #[command(flatten)]
+        object: Named,
+        #[arg(short, long)]
+        container: Option<String>,
+        /// Send standard input to the command.
+        #[arg(short, long)]
+        input: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Start a job.
+    Run {
+        #[command(flatten)]
+        object: Named,
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+    },
+    /// Values that a person supplies.
+    #[command(subcommand)]
+    Secret(SecretCommand),
+    /// Permit an operation that loses data, after showing what is lost.
+    Allow {
+        operation: String,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Answer a question of the installation.
+    Answer { question: String, choice: String },
+    /// Bring back an object that was deleted and can still be undone.
+    Undelete(Named),
+    #[command(subcommand)]
+    Source(SourceCommand),
+    /// Write files in their canonical form.
+    Fmt {
+        folder: PathBuf,
+        /// Change nothing, and fail if a file differs.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Print a new permanent ID.
+    Id,
+    #[command(hide = true)]
+    RotateAudit {
+        #[arg(long)]
+        force: bool,
+    },
+}
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Store a new version. Values are typed at a hidden prompt, or one comes from standard input.
+    Set {
+        #[command(flatten)]
+        object: Named,
+        #[arg(long = "key", required = true)]
+        keys: Vec<String>,
+        /// Keep a line break at the end of the input.
+        #[arg(long)]
+        exact: bool,
+    },
+}
+/// Trusted repositories.
+#[derive(Subcommand)]
+enum SourceCommand {
+    /// Accept a history that was rewritten.
+    Accept {
+        commit: String,
+        /// Folder of the target, such as targets/dev.
+        #[arg(long)]
+        target: String,
+    },
+}
+
+/// Everything to print, and the exit code. It is written at once, so a reader such as `grep -q` that
+/// leaves early cannot change the code.
+type Out = Result<(String, u8), Fault>;
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            // 2 means "changes" for `plan`, so a wrong command must not use it.
+            return if e.use_stderr() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+        }
+    };
+    let paint = Paint(io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return fail(&Fault::new("Internal", e.to_string()), cli.json),
+    };
+    match rt.block_on(run(cli.what, cli.json, &paint)) {
+        Ok((text, code)) => {
+            let _ = io::stdout().write_all(text.as_bytes()).and_then(|()| io::stdout().flush());
+            ExitCode::from(code)
+        }
+        Err(f) => fail(&f, cli.json),
+    }
+}
+fn fail(f: &Fault, json: bool) -> ExitCode {
+    if json {
+        eprintln!("{}", serde_json::json!({"code": f.code, "text": f.text, "fix": f.fix}));
+    } else {
+        eprintln!("error: {}", clean(&f.text));
+        if !f.fix.is_empty() {
+            eprintln!("  next: {}", clean(&f.fix));
+        }
+    }
+    ExitCode::FAILURE
+}
+fn usage(text: impl Into<String>) -> Fault {
+    Fault::new("Usage", text)
+}
+
+fn sockets() -> PathBuf {
+    std::env::var_os("KERMANICH_RUN").map_or_else(|| "/run/kermanich".into(), PathBuf::from)
+}
+/// One question to the core. A core that is down is noticed at once, and one that hangs after `seconds`.
+async fn ask(q: Request, seconds: f32) -> Result<Reply, Fault> {
+    let path = sockets().join("client.sock");
+    let late = Fault::new("Timeout", format!("the core did not answer within {seconds} s"));
+    match tokio::time::timeout(Duration::from_secs_f32(seconds), wire::call(&path, &q)).await {
+        Ok(r) => r.map_err(advice),
+        Err(_) => Err(late.fix("journalctl -u kermanich-core -n 50")),
+    }
+}
+fn advice(f: Fault) -> Fault {
+    if f.code != "Unreachable" || !f.fix.is_empty() {
+        return f;
+    }
+    let fix = match f.text.contains("ermission denied") {
+        true => "use root, or a user of the group `kermanich`",
+        false => "systemctl status kermanich-core",
+    };
+    f.fix(fix)
+}
+const SHORT: f32 = 20.0;
+
+fn path(namespace: &str) -> String {
+    format!("/{}", namespace.trim_matches('/'))
+}
+/// Accepts `service/shop` for `Service/shop`.
+fn kind(k: &str) -> String {
+    let known = kermanich_types::all().keys().find(|x| x.eq_ignore_ascii_case(k));
+    known.cloned().unwrap_or_else(|| k.to_owned())
+}
+async fn list(kind: Option<String>, namespace: Option<String>) -> Result<(u64, Vec<Listed>), Fault> {
+    match ask(Request::List { kind, namespace }, SHORT).await? {
+        Reply::Objects { revision, objects } => Ok((revision, objects)),
+        _ => Err(unexpected()),
+    }
+}
+fn unexpected() -> Fault {
+    Fault::new("Protocol", "the core gave an answer of another kind")
+        .fix("use the same version of both programs")
+}
+
+impl Named {
+    /// Namespace and label. Without a namespace the name must be unique.
+    async fn find(&self) -> Result<(String, String), Fault> {
+        let (k, name) =
+            self.object.split_once('/').filter(|x| !x.0.is_empty() && !x.1.is_empty()).ok_or_else(|| {
+                usage(format!("`{}`: write kind and name, such as Service/shop", self.object))
+            })?;
+        let k = kind(k);
+        let label = format!("{k}/{name}");
+        if let Some(n) = &self.namespace {
+            return Ok((path(n), label));
+        }
+        let (_, all) = list(Some(k), None).await?;
+        let mut places: Vec<String> =
+            all.into_iter().filter(|l| l.object.name == name).map(|l| l.namespace).collect();
+        match places.len() {
+            0 => Err(Fault::new("NotFound", format!("there is no {label}"))),
+            1 => Ok((places.remove(0), label)),
+            _ => Err(usage(format!("{label} exists in {}", places.join(", "))).fix("add -n <namespace>")),
+        }
+    }
+}
+
+async fn run(what: What, json: bool, p: &Paint) -> Out {
+    let text = |t: String| Ok((t, 0));
+    let done = |r: Reply| match r {
+        Reply::Done(t) | Reply::Text(t) if json => Ok((format!("{:#}\n", serde_json::json!({"text": t})), 0)),
+        // A description may have several lines.
+        Reply::Done(t) | Reply::Text(t) => Ok((t.lines().map(|l| clean(l) + "\n").collect(), 0)),
+        _ => Err(unexpected()),
+    };
+    match what {
+        What::Setup { from, installation, sources } => {
+            let o = kermanich_setup::Options { from, installation, sources };
+            kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
+            text(String::new())
+        }
+        What::RotateAudit { force } => {
+            kermanich_setup::rotate_audit(force)?;
+            text(String::new())
+        }
+        What::Doctor => {
+            let (t, bad) = doctor::run(&sockets(), p, json).await;
+            Ok((t, bad as u8))
+        }
+        What::Id => text(format!("{}\n", Id::fresh())),
+        What::Fmt { folder, check } => {
+            let l = local::fmt(&folder, check)?;
+            Ok((l.iter().map(|f| format!("{f}\n")).collect(), (check && !l.is_empty()) as u8))
+        }
+        What::Status => match ask(Request::Status, 1.8).await? {
+            Reply::Status(v) if json => text(format!("{:#}\n", show::json_of(&v))),
+            Reply::Status(v) => text(status::print(&v, p)),
+            _ => Err(unexpected()),
+        },
+        What::Plan { folder } => {
+            let (target, files) = local::target(&folder)?;
+            match ask(Request::Plan { files, target }, 120.0).await? {
+                Reply::Plan(x) => Ok((plan(&x, json, p), show::plan_code(&x))),
+                _ => Err(unexpected()),
+            }
+        }
+        What::Apply { folder, expect } => {
+            let (target, files) = local::target(&folder)?;
+            match ask(Request::Apply { files, target, expect }, 120.0).await? {
+                Reply::Plan(x) => Ok((plan(&x, json, p), if x.waits_for.is_empty() { 0 } else { 3 })),
+                r => done(r),
+            }
+        }
+        What::Sync { target } => done(ask(Request::Sync { target }, 180.0).await?),
+        What::Get { what, namespace, output } => {
+            let output = output.as_deref().or(json.then_some("json"));
+            get(what, namespace, output, p).await
+        }
+        What::Explain { path } => {
+            let (k, rest) = path.split_once('.').map_or((path.as_str(), None), |(k, r)| (k, Some(r)));
+            let path = rest.map_or_else(|| kind(k), |r| format!("{}.{r}", kind(k)));
+            done(ask(Request::Explain { path }, SHORT).await?)
+        }
+        What::Why(o) => {
+            let (namespace, label) = o.find().await?;
+            match ask(Request::Why { namespace, label: label.clone() }, SHORT).await? {
+                Reply::Why(l) if json => text(format!("{:#}\n", serde_json::json!(l))),
+                Reply::Why(l) if l.is_empty() => text(format!("{label} is as described\n")),
+                Reply::Why(l) => {
+                    let one = |w: &kermanich_proto::client::WhyLine| {
+                        format!(
+                            "{}\n  why:  {}\n  next: {}\n",
+                            clean(&w.what),
+                            clean(&w.cause),
+                            clean(&w.next)
+                        )
+                    };
+                    text(l.iter().map(one).collect())
+                }
+                _ => Err(unexpected()),
+            }
+        }
+        What::History { object, limit } => {
+            let (namespace, label) = object.find().await?;
+            match ask(Request::History { namespace, label, limit }, SHORT).await? {
+                Reply::History(l) if json => {
+                    let one = |e: &kermanich_proto::client::AuditEntry| {
+                        serde_json::json!({"number": e.number, "at": e.at, "who": e.who, "object": e.object,
+                            "label": e.label, "what": e.what, "detail": show::json_of(&e.detail)})
+                    };
+                    text(format!("{:#}\n", l.iter().map(one).collect::<serde_json::Value>()))
+                }
+                Reply::History(l) => text(show::history(&l)),
+                _ => Err(unexpected()),
+            }
+        }
+        What::Logs { object, container, tail, follow } => {
+            let (namespace, label) = object.find().await?;
+            session(Request::Logs { namespace, label, container, tail, follow }).await
+        }
+        What::Exec { object, container, input, command } => {
+            let (namespace, label) = object.find().await?;
+            let mut bytes = vec![];
+            if input {
+                io::stdin().read_to_end(&mut bytes).map_err(|e| usage(format!("standard input: {e}")))?;
+            }
+            session(Request::Exec { namespace, label, container, command, input: bytes }).await
+        }
+        What::Run { object, set } => {
+            let (namespace, label) = object.find().await?;
+            let Some(job) = label.strip_prefix("Job/").map(str::to_owned) else {
+                return Err(usage(format!("{label} is no Job")));
+            };
+            let pair = |s: &String| {
+                let (k, v) = s.split_once('=').ok_or_else(|| usage(format!("--set {s}: write key=value")))?;
+                Ok((k.to_owned(), v.to_owned()))
+            };
+            let parameters = set.iter().map(pair).collect::<Result<_, Fault>>()?;
+            done(ask(Request::Run { namespace, job, parameters }, SHORT).await?)
+        }
+        What::Secret(SecretCommand::Set { object, keys, exact }) => {
+            let (namespace, label) = object.find().await?;
+            let Some(name) = label.strip_prefix("Secret/").map(str::to_owned) else {
+                return Err(usage(format!("{label} is no Secret")));
+            };
+            let keys = read_values(keys, exact)?;
+            done(ask(Request::SetSecret { namespace, name, keys }, 30.0).await?)
+        }
+        What::Allow { operation, yes } => allow(operation, yes, &done).await,
+        What::Answer { question, choice } => done(ask(Request::Answer { question, choice }, SHORT).await?),
+        What::Undelete(o) => {
+            let (namespace, label) = o.find().await?;
+            done(ask(Request::Undelete { namespace, label }, SHORT).await?)
+        }
+        What::Source(SourceCommand::Accept { commit, target }) => {
+            done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)
+        }
+    }
+}
+
+fn plan(x: &Plan, json: bool, p: &Paint) -> String {
+    if json { format!("{:#}\n", show::json_plan(x)) } else { show::plan(x, p) }
+}
+
+async fn get(what: Option<String>, namespace: Option<String>, output: Option<&str>, p: &Paint) -> Out {
+    let (objects, one) = match &what {
+        Some(w) if w.contains('/') => {
+            let (namespace, label) = Named { object: w.clone(), namespace }.find().await?;
+            let q = Request::Get { namespace: namespace.clone(), label: label.clone() };
+            let Reply::Objects { objects, .. } = ask(q, SHORT).await? else { return Err(unexpected()) };
+            if objects.is_empty() {
+                return Err(Fault::new("NotFound", format!("there is no {label} in {namespace}")));
+            }
+            (objects, Some((namespace, label)))
+        }
+        _ => (list(what.as_deref().map(kind), namespace.as_deref().map(path)).await?.1, None),
+    };
+    let json = || match one {
+        Some(_) => show::json_object(&objects[0]),
+        None => objects.iter().map(show::json_object).collect(),
+    };
+    Ok((
+        match output {
+            Some("json") => format!("{:#}\n", json()),
+            Some(_) => show::yaml(&Value::from_json(&json())),
+            None => match &one {
+                None => show::objects(&objects, p),
+                Some((namespace, label)) => {
+                    let q = Request::Copies { namespace: namespace.clone(), label: label.clone() };
+                    // Most kinds have no copies, and the rest is worth showing without them.
+                    let copies = match ask(q, SHORT).await {
+                        Ok(Reply::Copies(c)) => c,
+                        _ => vec![],
+                    };
+                    show::object(&objects[0], &copies, p)
+                }
+            },
+        },
+        0,
+    ))
+}
+
+/// Passes output on as it comes. The exit code is that of the program, if it ended.
+async fn session(q: Request) -> Out {
+    let mut a = wire::ask::<_, Reply>(&sockets().join("client.sock"), &q).await.map_err(advice)?;
+    let mut code = 0;
+    while let Some(r) = a.next().await? {
+        match r {
+            Reply::Session(SessionEvent::Output { error, bytes }) => {
+                let sent = match error {
+                    true => io::stderr().write_all(&bytes),
+                    false => io::stdout().write_all(&bytes).and_then(|()| io::stdout().flush()),
+                };
+                if sent.is_err() {
+                    break;
+                }
+            }
+            Reply::Session(SessionEvent::Ended { exit_code, why }) => {
+                code = exit_code.map_or(1, |c| c.clamp(0, 255) as u8);
+                if !why.is_empty() && code != 0 {
+                    eprintln!("{}", clean(&why));
+                }
+            }
+            Reply::Done(_) => {}
+            _ => return Err(unexpected()),
+        }
+    }
+    Ok((String::new(), code))
+}
+
+/// From a hidden prompt, or one value from standard input. Never from an argument: those are visible
+/// to every user of the machine and stay in the history of the shell.
+fn read_values(keys: Vec<String>, exact: bool) -> Result<Vec<(String, Hidden)>, Fault> {
+    if io::stdin().is_terminal() {
+        let one = |k: String| {
+            let v = rpassword::prompt_password(format!("Value of {k} (not shown): "));
+            let v = Hidden::new(
+                v.map_err(|e| usage(format!("cannot read from the terminal: {e}")))?.into_bytes(),
+            );
+            if v.reveal().is_empty() {
+                Err(usage(format!("no value for {k}. Nothing was stored")))
+            } else {
+                Ok((k, v))
+            }
+        };
+        return keys.into_iter().map(one).collect();
+    }
+    let [key] =
+        <[String; 1]>::try_from(keys).map_err(|_| usage("standard input holds the value of one key only"))?;
+    // Room from the start, so that growing leaves no copies behind.
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(128 << 10));
+    let limit = (64 << 10) + 2;
+    io::stdin().take(limit).read_to_end(&mut b).map_err(|e| usage(format!("standard input: {e}")))?;
+    if !exact && b.last() == Some(&b'\n') {
+        b.pop();
+    }
+    if b.is_empty() {
+        return Err(usage("standard input is empty. Nothing was stored"));
+    }
+    if b.len() > 64 << 10 {
+        return Err(usage("a value has at most 64 KiB"));
+    }
+    Ok(vec![(key, Hidden::new(std::mem::take(&mut *b)))])
+}
+
+async fn allow(id: String, yes: bool, done: &(dyn Fn(Reply) -> Out + Sync)) -> Out {
+    let Reply::Operation(o) = ask(Request::Operation { id: id.clone() }, SHORT).await? else {
+        return Err(unexpected());
+    };
+    eprint!("{}", losses(&o));
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return Err(usage("nobody is here to confirm").fix("use a terminal, or --yes"));
+        }
+        eprint!("Type `{}` to permit this: ", clean(&o.object));
+        let mut l = String::new();
+        io::stdin().read_line(&mut l).map_err(|e| usage(e.to_string()))?;
+        if l.trim() != o.object {
+            return Err(usage("not confirmed. Nothing was changed"));
+        }
+    }
+    // The hash of what was shown: if it is something else by now, the core refuses.
+    done(ask(Request::Allow { id, plan_hash: o.plan_hash }, SHORT).await?)
+}
+fn losses(o: &Operation) -> String {
+    let mut t = format!("{}: {} ({})\n", clean(&o.object), clean(&o.step), clean(&o.state));
+    if o.loses.is_empty() {
+        t += "  it does not say what is lost, so count on everything\n";
+    }
+    o.loses.iter().for_each(|l| t += &format!("  loses {}\n", clean(l)));
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    #[test]
+    fn commands_are_well_formed() {
+        Cli::command().debug_assert();
+        for ok in [
+            "kermanich setup --from /x --installation e2e --source file:///srv/shop.git --source https://h/x",
+            "kermanich status --json",
+            "kermanich get Postgres/orders -n /shop --json",
+            "kermanich get",
+            "kermanich exec Service/shop -n /shop -- ls -la /",
+            "kermanich secret set Secret/x -n /shop --key k",
+            "kermanich allow op-1 --yes",
+            "kermanich source accept abc --target targets/dev",
+        ] {
+            assert!(Cli::try_parse_from(ok.split(' ')).is_ok(), "{ok}");
+        }
+        // There is no way to give a value as an argument.
+        for bad in
+            ["kermanich secret set Secret/x --key k --value v", "kermanich secret set Secret/x --key k v"]
+        {
+            assert!(Cli::try_parse_from(bad.split(' ')).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn kinds_in_any_case() {
+        assert_eq!((kind("service"), kind("Other")), ("Service".into(), "Other".into()));
+        assert_eq!((path("shop"), path("/shop/")), ("/shop".into(), "/shop".into()));
+    }
+}

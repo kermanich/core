@@ -8,5 +8,18 @@ publish.workspace = true
 name = "kermanich"
 path = "src/main.rs"
 [dependencies]
+kermanich-courier.workspace = true
+kermanich-file.workspace = true
+kermanich-gitsync.workspace = true
+kermanich-model.workspace = true
+kermanich-proto.workspace = true
+kermanich-setup.workspace = true
+kermanich-types.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
 [lints]
 workspace = true

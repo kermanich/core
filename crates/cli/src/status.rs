@@ -31,3 +31,113 @@
 //! - `Sync` answers `Done` after the fetch was applied or held, and a `Fault` when it was refused.
 //! - `Plan` without changes has empty `lines` (or only lines with `Action::None`).
 //! - `Allow` with a `plan_hash` that is no longer the current one: `Fault` with code `Outdated`.
+use crate::show::{Paint, clean};
+use kermanich_model::Value;
+
+fn text<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_text).unwrap_or("")
+}
+fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v.get(k).and_then(Value::as_list).unwrap_or(&[])
+}
+fn number(v: &Value, k: &str) -> i64 {
+    v.get(k).and_then(Value::as_int).unwrap_or(0)
+}
+
+pub fn print(v: &Value, p: &Paint) -> String {
+    let mut o = Vec::new();
+    let settled = v.get("settled").and_then(Value::as_bool);
+    let word = match settled {
+        Some(true) => p.good("settled"),
+        Some(false) => p.warn("working"),
+        None => p.warn("not known"),
+    };
+    o.push(format!("{}: {word}, revision {}", clean(text(v, "installation")), number(v, "revision")));
+    if let Some(n) = v.get("node") {
+        let up = n.get("connected").and_then(Value::as_bool) == Some(true);
+        let up = if up { "connected".into() } else { p.bad("not connected") };
+        o.push(format!("node {}: {up}", clean(text(n, "name"))));
+    }
+    let (total, ready, detached) =
+        (number(v, "objects.total"), number(v, "objects.ready"), number(v, "objects.detached"));
+    let mut line = format!("objects: {ready} of {total} ready");
+    if detached > 0 {
+        line += &format!(", {detached} detached: they keep running and nothing manages them");
+    }
+    o.push(line);
+
+    let sources = list(v, "sources");
+    if sources.is_empty() {
+        o.push("no repository is applied yet".into());
+    }
+    for s in sources {
+        let state = match text(s, "state") {
+            "Applied" => p.good("Applied"),
+            "" => p.warn("New"),
+            other => p.warn(&clean(other)),
+        };
+        let commit = clean(text(s, "commit").get(..8).unwrap_or("no commit"));
+        let seen = clean(text(s, "seen").get(..8).unwrap_or(""));
+        let mut line =
+            format!("{} {}: {state} {commit}", clean(text(s, "repository")), clean(text(s, "folder")));
+        if !seen.is_empty() && seen != commit {
+            line += &format!(", newest is {seen}");
+        }
+        o.push(line);
+        for e in list(s, "errors") {
+            o.push(format!("  {}:{}: {}", clean(text(e, "file")), number(e, "line"), clean(text(e, "what"))));
+        }
+        explain(s, &mut o);
+    }
+    for w in list(v, "waits") {
+        let object = clean(text(w, "object"));
+        o.push(p.warn(&format!(
+            "{object} in {}: {} waits for a person",
+            clean(text(w, "namespace")),
+            clean(text(w, "step"))
+        )));
+        for l in list(w, "loses").iter().filter_map(Value::as_text) {
+            o.push(format!("  loses {}", clean(l)));
+        }
+        o.push(format!("  kermanich allow {}", clean(text(w, "id"))));
+    }
+    for x in list(v, "problems") {
+        o.push(p.bad(&format!("{} in {}", clean(text(x, "object")), clean(text(x, "namespace")))));
+        explain(x, &mut o);
+    }
+    o.extend(list(v, "notes").iter().filter_map(Value::as_text).map(|n| format!("note: {}", clean(n))));
+    o.join("\n") + "\n"
+}
+fn explain(v: &Value, o: &mut Vec<String>) {
+    if !text(v, "text").is_empty() {
+        o.push(format!("  {}", clean(text(v, "text"))));
+    }
+    if !text(v, "fix").is_empty() {
+        o.push(format!("  next: {}", clean(text(v, "fix"))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn says_what_the_end_to_end_test_looks_for() {
+        let j = serde_json::json!({
+            "installation": "e2e", "revision": 7, "settled": false, "node": {"name": "n", "connected": true},
+            "objects": {"total": 3, "ready": 1, "detached": 1},
+            "sources": [{"repository": "file:///srv/shop.git", "folder": "targets/dev", "state": "Held",
+                "commit": "1".repeat(40), "seen": "2".repeat(40), "text": "a file cannot be read",
+                "errors": [{"file": "targets/dev/bad.yaml", "line": 1, "what": "not \u{1b}[31mYAML"}]}],
+            "waits": [{"id": "op-7f3a", "object": "Postgres/orders", "namespace": "/shop", "step": "delete",
+                "loses": ["all data"]}],
+        });
+        let t = print(&Value::from_json(&j), &Paint(false));
+        for want in
+            ["targets/dev/bad.yaml:1: ", "kermanich allow op-7f3a\n", "1 detached", "newest is 22222222"]
+        {
+            assert!(t.contains(want), "{want} not in {t}");
+        }
+        assert!(!t.contains('\u{1b}'), "text from a repository must not control the terminal");
+        print(&Value::Null, &Paint(true));
+    }
+}

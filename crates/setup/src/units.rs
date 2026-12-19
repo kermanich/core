@@ -163,7 +163,9 @@ TasksMax=infinity
             "kermanich-ui",
             "kermanich-ui",
             "kermanich web console, on this machine only",
-            &format!("kermanich-core.service {local}"),
+            // Not the core: the unit would start it, also when a person has switched it off. The console
+            // says that the core is away, and connects again by itself.
+            local,
             // Its group may talk to the core. Files that this group could read otherwise stay out of
             // sight: the console has credentials of its own, or none.
             &format!(

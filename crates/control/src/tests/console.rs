@@ -1,5 +1,8 @@
 //! What the web console asks for.
-use super::{shop::Shop, *};
+use super::{
+    shop::{SHOP, Shop, edit},
+    *,
+};
 use crate::world::sleep_ms;
 use kermanich_proto::{
     client::{Changes, Input},
@@ -178,5 +181,26 @@ fn the_audit_log_backwards() {
             all = [names(&l), all].concat();
         }
         assert_eq!(all, (0..2_500).collect::<Vec<_>>());
+    });
+}
+
+#[test]
+fn a_change_of_copies_alone_is_no_wrong_plan() {
+    paused(async {
+        let mut s = Shop::new(12);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        edit(&mut s.files, SHOP, "copies: 3", "copies: 4");
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        sleep_ms(5_000).await;
+        for o in s.core().db.view().all_objects() {
+            assert!(
+                o.conditions.iter().all(|c| c.name != "PlanWasWrong"),
+                "{}: {:?}",
+                o.label(),
+                o.conditions
+            );
+        }
     });
 }

@@ -1012,10 +1012,15 @@ impl Driver {
         let expected = std::mem::take(&mut r.work.expected);
         let Some(Reading::Found { values, .. }) = reading else { return };
         let real = |path: &str| values.get(path.strip_prefix("spec.").unwrap_or(path));
+        // A reading may use the name of a field for something else: `copies` of a `Service` is a list of
+        // copies there, and a number in the spec. Such a pair says nothing about the plan.
+        let nested = |v: &Value| matches!(v, Value::List(_) | Value::Map(_));
         let wrong = expected.iter().find(|l| {
             l.certainty == Certainty::Exact
                 && !l.path.is_empty()
-                && real(&l.path).is_some_and(|x| x.is_known() && *x != Value::Null && !same(x, &l.after))
+                && real(&l.path).is_some_and(|x| {
+                    x.is_known() && *x != Value::Null && nested(x) == nested(&l.after) && !same(x, &l.after)
+                })
         });
         if let Some(l) = wrong {
             let text = format!(

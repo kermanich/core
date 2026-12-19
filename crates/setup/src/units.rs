@@ -34,6 +34,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 LimitCORE=0
 ";
 /// Values pass through these two, so their memory never goes to a disk.
@@ -83,7 +84,9 @@ LogsDirectoryMode=0700
 PrivateNetwork=yes
 LimitNOFILE=65536
 MemoryMax=512M
-{NO_SWAP}{CLOSED}"
+{NO_SWAP}{CLOSED}# For the owner of its socket. Without a capability it can only give what it may give anyway.
+SystemCallFilter=@chown
+"
             ),
         ),
         unit(
@@ -148,6 +151,8 @@ LimitNOFILE=65536
                 "ExecStart={LIB}/kermanich-node
 KillMode=process
 OOMScoreAdjust=-900
+MemoryMin=64M
+CPUWeight=1000
 LimitNOFILE=1048576
 LimitCORE=0
 TasksMax=infinity

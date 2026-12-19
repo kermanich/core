@@ -11,7 +11,7 @@ use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
 use kermanich_courier::login::{LoginKey, Session};
 use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
 use kermanich_model::{Id, Value};
-use kermanich_proto::Fault;
+use kermanich_proto::{Fault, secrets, wire};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -62,6 +62,8 @@ const ETC: &str = "/etc/kermanich";
 const SEAL: &str = "/etc/openbao/seal.key";
 const LOGIN: &str = "/var/lib/kermanich-courier/login.key";
 const BIRTH: &str = "/etc/kermanich/recovery/unfinished.json";
+/// Exists only between the question to OpenBao for its first keys and their arrival in `BIRTH`.
+const ASKED: &str = "/etc/kermanich/recovery/asked";
 pub const RECOVERY: &str = "/etc/kermanich/recovery/recovery.txt";
 pub const AUDIT: [&str; 2] = ["/var/log/openbao/audit-1.log", "/var/log/openbao/audit-2.log"];
 /// Size at which a new audit file begins, and how many old ones stay.
@@ -455,6 +457,7 @@ impl Setup<'_> {
             seal_key: SEAL,
             socket: SOCKET,
             socket_mode: "0660",
+            socket_owner: ("openbao", "openbao"),
             port: 8200,
             audit: AUDIT,
         };
@@ -464,12 +467,24 @@ impl Setup<'_> {
         }
         self.enable("openbao")?;
         let bao = Bao::new(SOCKET);
-        let health = wait_for(&bao, &[Health::NotInitialized, Health::Active], 60).await?;
+        let mut health = wait_for(&bao, &[Health::NotInitialized, Health::Active], 60).await?;
+        if health == Health::Active && Path::new(ASKED).exists() && !Path::new(BIRTH).exists() {
+            // Interrupted before the keys were written down. Nobody has ever had access to this
+            // OpenBao, so nothing can be in it. It is moved away and not deleted all the same.
+            let aside = format!("/var/lib/openbao/without-keys-{}", Id::fresh());
+            command(Command::new("systemctl").args(["stop", "openbao"]))?;
+            fs::rename("/var/lib/openbao/raft", &aside).map_err(|e| fault(format!("{aside}: {e}")))?;
+            make_folder(Path::new("/var/lib/openbao/raft"), "openbao", "openbao", 0o700)?;
+            self.changed(format!("an unfinished OpenBao was moved to {aside}"));
+            self.enable("openbao")?;
+            health = wait_for(&bao, &[Health::NotInitialized], 60).await?;
+        }
         if health == Health::NotInitialized {
             if Path::new(RECOVERY).exists() {
                 return Err(fault(format!("OpenBao is empty, but {RECOVERY} shows that it was in use"))
                     .fix("restore /var/lib/openbao from a backup"));
             }
+            write(Path::new(ASKED), b"", "root", "root", 0o400)?;
             let birth = bootstrap::initialize(&bao).await?;
             // Before anything else: these are given out only once.
             let json = Zeroizing::new(serde_json::to_vec(&birth).map_err(|e| fault(e.to_string()))?);
@@ -479,6 +494,7 @@ impl Setup<'_> {
         }
         let key = self.login_key()?;
         let Some(birth) = read_if_there(Path::new(BIRTH))? else {
+            gone(ASKED)?;
             return Session::new(key).token(&bao).await.map(|_| ()).map_err(|e| {
                 fault(format!("OpenBao is in use but does not know this courier: {e}"))
                     .fix(format!("three shares from {RECOVERY} make a new root token: openbao.org/docs/api/system/generate-root"))
@@ -491,7 +507,9 @@ impl Setup<'_> {
         self.recovery_file(&birth)?;
         bootstrap::revoke_root(&bao, &birth).await?;
         Session::new(key).token(&bao).await?;
-        fs::remove_file(BIRTH).map_err(|e| fault(format!("{BIRTH}: {e}")))?;
+        // In this order: without `BIRTH`, `ASKED` would mean that the keys never arrived.
+        gone(ASKED)?;
+        gone(BIRTH)?;
         self.changed("OpenBao is set up, and its root token is revoked");
         (self.say)(format!("Write down {RECOVERY} and keep it outside this machine"));
         Ok(())
@@ -499,10 +517,16 @@ impl Setup<'_> {
     fn login_key(&mut self) -> Result<LoginKey, Fault> {
         let path = Path::new(LOGIN);
         let at = |e: std::io::Error| fault(format!("{LOGIN}: {e}"));
+        let unfinished = Path::new(BIRTH).exists();
         if path.exists() {
-            return LoginKey::load(path).map_err(at);
+            own(path, "kermanich-secrets", "kermanich-secrets", 0o400)?;
+            match LoginKey::load(path) {
+                // Cut off while it was written. OpenBao learns the new one below.
+                Err(_) if unfinished => fs::remove_file(path).map_err(at)?,
+                r => return r.map_err(at),
+            }
         }
-        if !Path::new(BIRTH).exists() {
+        if !unfinished {
             return Err(fault(format!("{LOGIN} is missing, and OpenBao knows only that key"))
                 .fix("bring the file back from a backup"));
         }
@@ -561,14 +585,17 @@ impl Setup<'_> {
             let off: Vec<&str> = units::all().iter().map(|u| u.name).filter(|u| !is_active(u)).collect();
             let quiet: Vec<_> =
                 sockets.iter().filter(|s| std::os::unix::net::UnixStream::connect(s).is_err()).collect();
-            if off.is_empty() && quiet.is_empty() {
+            let courier = if quiet.is_empty() { courier_health(&sockets[1]).await } else { Ok(()) };
+            if off.is_empty() && quiet.is_empty() && courier.is_ok() {
                 (self.say)("Ready".into());
                 return Ok(());
             }
             if Instant::now() > end {
-                let what = match off.first() {
-                    Some(u) => format!("{u} does not stay up"),
-                    None => format!("nobody answers at {}", quiet[0].display()),
+                let what = match (off.first(), quiet.first(), courier) {
+                    (Some(u), ..) => format!("{u} does not stay up"),
+                    (_, Some(s), _) => format!("nobody answers at {}", s.display()),
+                    (.., Err(f)) => format!("the courier is not ready: {}", f.text),
+                    _ => continue,
                 };
                 let unit = off.first().copied().unwrap_or("'kermanich-*'");
                 return Err(fault(what).fix(format!("journalctl -u {unit} -n 50")));
@@ -578,6 +605,24 @@ impl Setup<'_> {
     }
 }
 
+fn gone(p: &str) -> Done {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fault(format!("{p}: {e}"))),
+        _ => fs::File::open("/etc/kermanich/recovery")
+            .and_then(|f| f.sync_all())
+            .map_err(|e| fault(e.to_string())),
+    }
+}
+/// Whether the courier itself can use OpenBao: our own look at it is as root.
+async fn courier_health(socket: &Path) -> Done {
+    let ask = wire::call::<_, secrets::Reply>(socket, &secrets::Request::Health);
+    match tokio::time::timeout(Duration::from_secs(5), ask).await {
+        Ok(Ok(secrets::Reply::Health(r))) => r.map(|_| ()),
+        Ok(Ok(_)) => Err(fault("an answer of another kind")),
+        Ok(Err(f)) => Err(f),
+        Err(_) => Err(fault("no answer")),
+    }
+}
 fn quoted(s: &str) -> String {
     serde_json::Value::from(s).to_string()
 }

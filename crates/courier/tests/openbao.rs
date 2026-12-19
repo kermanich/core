@@ -5,6 +5,7 @@ use kermanich_courier::bootstrap::*;
 use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
 use kermanich_model::Id;
 use kermanich_proto::{Fault, secrets::*, wire};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -49,11 +50,14 @@ impl World {
         std::fs::create_dir_all(dir.join("nodes")).unwrap();
         std::fs::write(dir.join("seal.key"), *random_key().unwrap()).unwrap();
         let p = |n: &str| dir.join(n).display().to_string();
+        let me = std::fs::metadata(&dir).unwrap();
+        let (user, group) = (me.uid().to_string(), me.gid().to_string());
         let text = Config {
             folder: &p("data"),
             seal_key: &p("seal.key"),
             socket: &p("bao.sock"),
-            socket_mode: "0600",
+            socket_mode: "0660",
+            socket_owner: (&user, &group),
             port,
             audit: [&p("audit1.log"), &p("audit2.log")],
         };
@@ -61,6 +65,7 @@ impl World {
         let child = start(&dir);
         let bao = Bao::new(dir.join("bao.sock"));
         wait_for(&bao, &[Health::NotInitialized], 20).await.unwrap();
+        assert_eq!(std::fs::metadata(dir.join("bao.sock")).unwrap().mode() & 0o777, 0o660);
         let key = LoginKey::create(&dir.join("login.key")).unwrap();
         assert!(LoginKey::create(&dir.join("login.key")).is_err(), "a key is never replaced");
         let birth = initialize(&bao).await.unwrap();

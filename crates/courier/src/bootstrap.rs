@@ -105,19 +105,28 @@ pub struct Config<'a> {
     pub seal_key: &'a str,
     pub socket: &'a str,
     pub socket_mode: &'a str,
+    /// User and group. OpenBao ignores the mode without a word unless all three are set.
+    pub socket_owner: (&'a str, &'a str),
     pub port: u16,
     pub audit: [&'a str; 2],
 }
 impl Config<'_> {
     pub fn text(&self) -> String {
-        let Config { folder, seal_key, socket, socket_mode, port, audit: [one, two] } = self;
+        let Config {
+            folder,
+            seal_key,
+            socket,
+            socket_mode,
+            socket_owner: (user, group),
+            port,
+            audit: [one, two],
+        } = self;
         let cluster = port + 1;
         format!(
             r#"# Written by `kermanich setup`.
 cluster_name = "kermanich"
 cluster_addr = "https://127.0.0.1:{cluster}"
 api_addr = "http://127.0.0.1:{port}"
-disable_mlock = true
 ui = false
 raw_storage_endpoint = false
 seal "static" {{
@@ -131,6 +140,8 @@ storage "raft" {{
 listener "unix" {{
   address = "{socket}"
   socket_mode = "{socket_mode}"
+  socket_user = "{user}"
+  socket_group = "{group}"
 }}
 listener "tcp" {{
   address = "127.0.0.1:{port}"

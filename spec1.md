@@ -192,7 +192,10 @@ kermanich run Job/<name> [--set key=value]
 kermanich secret set Secret/<name> --key <key>
 kermanich allow <operation>          after showing exactly what will be lost
 kermanich answer <question> <choice>
-kermanich fmt <folder>
+kermanich fmt <folder> [--check]
+kermanich undelete <kind>/<name>     while it can be undone
+kermanich source accept <commit> --target <folder>    after a history was rewritten
+kermanich id                         a new permanent ID
 ```
 
 - Short form: `kerm`, a link to the same program.
@@ -221,6 +224,11 @@ kermanich fmt <folder>
 | same: `pkg/controller/deployment/rolling.go:85-135` | remove unhealthy old copies first, count unavailable new copies before removing old ones | first copy alone, and at least one extra copy always |
 | OpenTofu `1e91994`: `internal/tofu/node_resource_abstract_instance.go:3053`, `internal/plans/objchange/` | compare result and plan | mark and keep going instead of ending the run |
 | Our prototype: `core.rs`, `gitops.rs` | rules for intents, detach, copied targets | written new |
+| etcd `2288f747`: `server/storage/wal/decoder.go`, `repair.go` | only the tail of the last file may be torn. A copy is kept before cutting | the group number decides what is a tail, not zeroed sectors. Damage before it stops the start |
+| OpenBao `v2.7.4` (`d4c90227`): documentation of the static seal, audit and listeners, `internal/command/server.go:760-822`, `internal/command/server/listener_unix.go` | audit stanzas in the file, SIGHUP opens audit files again | Raft storage does not start without a TCP listener, so OpenBao gets an empty network of its own. The mode of the socket is ignored silently unless user and group are set too, so setup asks the courier itself before it says "Ready" |
+| Kubernetes `1218fe6f`: `cmd/kubeadm/app/preflight/checks.go`, `phases/certs/certs.go` | look at the machine before changing it, keep keys that exist | a second run is normal and not an error: `kubeadm init` refuses files that exist |
+| same: `cli-runtime/pkg/printers/terminal.go` | text from objects must not control the terminal; `NO_COLOR` and `TERM=dumb` | every control character, not only ESC and CR |
+| same: `kubectl/pkg/cmd/diff/diff.go` | exit code tells whether something would change | 2 and 3 for changes, 1 stays for errors as in every other command |
 
 ## 12. The end-to-end test of build 1
 

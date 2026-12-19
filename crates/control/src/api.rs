@@ -166,6 +166,32 @@ impl Api {
                 })
                 .await
             }
+            Request::Operate { namespace, label, operation } => {
+                self.change(who, |v, tx| {
+                    let o = self.find(v, &namespace, &label)?;
+                    let known = kermanich_types::get(&o.kind).and_then(|d| d.operations.get(&operation));
+                    if known.is_none_or(|k| k.since > kermanich_model::definition::BUILD) {
+                        return Err(Fault::new(
+                            "UnknownOperation",
+                            format!("{} has no operation `{operation}`", o.kind),
+                        ));
+                    }
+                    if o.state != State::Wanted {
+                        return Err(Fault::new("NotActive", format!("{label} is detached or being deleted")));
+                    }
+                    let mut w = v.work(&o.id);
+                    if let Some(old) = &w.operation {
+                        return Err(Fault::new("Busy", format!("`{old}` has not begun yet")));
+                    }
+                    w.operation = Some(operation.clone());
+                    tx.expect_object(&o);
+                    tx.put(w);
+                    tx.audit(Some(&o), &format!("`{operation}` started"), Value::Null);
+                    Ok(())
+                })
+                .await?;
+                Ok(Reply::Done(format!("`{operation}` of {label} has started")))
+            }
             Request::Undelete { namespace, label } => {
                 self.change(who, |v, tx| {
                     let old = self.find(v, &namespace, &label)?;
@@ -523,6 +549,9 @@ impl Api {
         }
         if o.state == State::Detached || parked(o) {
             return true;
+        }
+        if v.work(&o.id).operation.is_some() {
+            return false;
         }
         if o.is_ready() {
             // A change of something it uses may not have reached it yet.

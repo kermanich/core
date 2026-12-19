@@ -106,6 +106,8 @@ impl State {
                         self.tell(&copy, now);
                     }
                     Some(_) => {}
+                    // It went while the order was on its way.
+                    None if self.ended.iter().any(|e| e.0 == copy) => {}
                     None => self.wrong.push(format!("{copy} was stopped, and it was never here")),
                 }
             }

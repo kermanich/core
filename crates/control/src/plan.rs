@@ -829,10 +829,8 @@ fn check(d: &Desired, bad: &mut Mistakes) -> Option<Value> {
                 }
             }
         }
-        "Volume" => {
-            if text("size").and_then(units::size).is_some_and(|s| s < 16 << 20) {
-                bad.at(d, "spec.size", "must be at least 16Mi");
-            }
+        "Volume" if text("size").and_then(units::size).is_some_and(|s| s < 16 << 20) => {
+            bad.at(d, "spec.size", "must be at least 16Mi");
         }
         _ => {}
     }

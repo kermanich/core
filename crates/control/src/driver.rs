@@ -150,7 +150,7 @@ pub fn subject(
         used,
         done: work.done.clone(),
         answers: answers(v, &o.id).into_iter().map(|(_, code, a)| (code, a)).collect(),
-        operation: None,
+        operation: work.operation.clone(),
         now,
         object: o.clone(),
     }
@@ -393,7 +393,9 @@ impl Driver {
             s.answers.insert(code.clone(), answers[0].clone());
             next = b.next(s).await;
         }
+        // Both go with the next write, and stay if that fails.
         r.seen = answers(&r.v, id).into_iter().map(|a| a.0).collect();
+        r.work.operation = None;
         r.o.engine_state = next.engine_state;
         r.o.status = next.status;
         if next.connection.is_some() && r.o.state == State::Wanted {
@@ -596,6 +598,7 @@ impl Driver {
             let o = Object { state: State::Retiring, engine_state: Value::Null, ..r.o.clone() };
             let mut s = subject(&r.v, &o, &work, &self.installation, None, self.now());
             s.answers.clear();
+            s.operation = None;
             s.children.clear();
             s.reading = Some(b.read(&s).await);
             if matches!(s.reading, Some(Reading::CannotTell { .. })) {
@@ -1012,8 +1015,7 @@ impl Driver {
             Ok(m) => m.child_kinds.clone(),
             Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
         };
-        let mut tx = self.db.tx("core");
-        tx.urgent = true;
+        let mut tx = r.tx(&self.db);
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         let mut waiting = None;
         for c in list {
@@ -1081,7 +1083,6 @@ impl Driver {
             self.let_go(&mut tx, &r, c);
         }
         if !tx.is_empty() {
-            tx.expect_object(&r.old);
             self.db.commit(tx).await?;
             return Ok(Pause::Now);
         }

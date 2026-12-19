@@ -74,6 +74,8 @@ pub struct Work {
     pub handle: Option<String>,
     /// The handle that vanished with its data, and that a person agreed to replace by an empty one.
     pub given_up: Option<String>,
+    /// Started by a person, and not yet seen by a controller.
+    pub operation: Option<String>,
     /// Steps finished since the spec last changed.
     pub done: Vec<DoneStep>,
     pub connection: Option<Connection>,
@@ -92,6 +94,7 @@ impl Work {
             surprise: false,
             handle: None,
             given_up: None,
+            operation: None,
             done: vec![],
             connection: None,
             expected: vec![],
@@ -804,7 +807,15 @@ pub fn touched(view: &View, w: &Write) -> Vec<Id> {
             }
             out
         }
-        "copies" | "runs" | "volumes" | "strays" => first(),
+        // Secrets count the copies that hold them.
+        "copies" => {
+            let mut out = first();
+            if let Some(c) = view.row::<CopyRow>(&k.key).filter(|c| c.is_over() || c.phase.is_none()) {
+                out.extend(c.secrets.into_iter().map(|s| s.secret));
+            }
+            out
+        }
+        "runs" | "volumes" | "strays" => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
         "nodes" => {
             let waiting = view.all_objects().into_iter().filter(|o| !o.is_ready());

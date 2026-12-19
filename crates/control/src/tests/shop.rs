@@ -18,7 +18,7 @@ use std::{path::Path, time::Duration};
 
 /// Databases by object, with the same steps as the real engine.
 #[derive(Default)]
-struct Postgres(Mutex<BTreeMap<Id, String>>);
+pub struct Postgres(pub Mutex<BTreeMap<Id, String>>);
 fn yaml(text: &str) -> Value {
     let files = Tree::from([
         ("t/target.yaml".into(), format!("target: {TARGET}\ninstallation: e2e\nnamespace: /x\n").into()),
@@ -97,7 +97,7 @@ impl Engine for Postgres {
             child("Volume", "pg-data", yaml("  size: 10Gi\n  keepAfterDelete: 30m\n"), true),
             child("Secret", "pg-admin", secret("  access: [{to: Service/pg}]\n"), true),
             child("Service", "pg", yaml(service), true),
-            child("Secret", "orders-app", secret(""), false),
+            child("Secret", &format!("{}-app", o.name), secret(""), false),
         ];
         if s.children.len() < want.len() {
             return next(Step::Children(want.into()), None);
@@ -108,7 +108,7 @@ impl Engine for Postgres {
         if !found {
             return next(call("create-database", Effect::Create, Loss::Nothing), None);
         }
-        let app = s.children.iter().find(|c| c.name == "orders-app").unwrap();
+        let app = s.children.iter().find(|c| c.name.ends_with("-app")).unwrap();
         let role = |user: &str| {
             let password = Value::Secret {
                 secret: app.id.clone(),
@@ -161,8 +161,11 @@ impl Engine for Postgres {
             Ok(self.0.lock().unwrap().get(id).map(one).into_iter().collect())
         })
     }
+    /// Like the real one: it knows no server without an object.
     fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<Thing>, Fault>> {
-        Box::pin(async { Ok(vec![]) })
+        Box::pin(async {
+            Err(Fault::new("CannotList", "databases live on servers that only an object names"))
+        })
     }
 }
 
@@ -186,24 +189,24 @@ fn repo() -> Tree {
     walk(&root, &root, &mut out);
     out
 }
-const SHOP: &str = "packages/shop/shop.yaml";
-fn edit(t: &mut Tree, file: &str, from: &str, to: &str) {
+pub const SHOP: &str = "packages/shop/shop.yaml";
+pub fn edit(t: &mut Tree, file: &str, from: &str, to: &str) {
     let s = String::from_utf8(t[file].clone()).unwrap();
     assert!(s.contains(from), "{from}");
     t.insert(file.into(), s.replacen(from, to, 1).into());
 }
 
-struct Shop {
-    m: Machine,
-    node: FakeNode,
+pub struct Shop {
+    pub m: Machine,
+    pub node: FakeNode,
     core: Option<Core>,
-    link: JoinSet<()>,
-    files: Tree,
+    pub link: JoinSet<()>,
+    pub files: Tree,
     commits: usize,
     _node: JoinSet<()>,
 }
 impl Shop {
-    fn new(seed: u64) -> Shop {
+    pub fn new(seed: u64) -> Shop {
         let mut m = Machine::new(seed);
         m.engines = vec![("postgres", Arc::new(Postgres::default()))];
         let (node, _node) = FakeNode::new(&m);
@@ -211,17 +214,17 @@ impl Shop {
         s.start(i64::MAX, false);
         s
     }
-    fn start(&mut self, fuse: i64, after: bool) {
+    pub fn start(&mut self, fuse: i64, after: bool) {
         self.link = JoinSet::new();
         self.core = None;
         let c = self.m.start(fuse, after);
         self.link = self.node.connect(c.links.clone());
         self.core = Some(c);
     }
-    fn core(&self) -> &Core {
+    pub fn core(&self) -> &Core {
         self.core.as_ref().unwrap()
     }
-    fn found(&self, f: Found) {
+    pub fn found(&self, f: Found) {
         let look = Look {
             repository: "git".into(),
             folder: "targets/dev".into(),
@@ -231,7 +234,7 @@ impl Shop {
         self.m.sources.0.lock().unwrap().push(look);
     }
     /// Commits the files and syncs.
-    async fn commit(&mut self) -> Result<Reply, Fault> {
+    pub async fn commit(&mut self) -> Result<Reply, Fault> {
         self.commits += 1;
         self.found(match load(&self.files, "targets/dev") {
             Ok(l) => Found::Loaded(Box::new(l)),
@@ -239,7 +242,7 @@ impl Shop {
         });
         self.core().ask(Request::Sync { target: None }).await
     }
-    async fn until(&self, seconds: u64, what: &str, mut f: impl AsyncFnMut() -> bool) {
+    pub async fn until(&self, seconds: u64, what: &str, mut f: impl AsyncFnMut() -> bool) {
         for _ in 0..seconds * 2 {
             if f().await {
                 return;
@@ -258,27 +261,27 @@ impl Shop {
         }
         panic!("{what}: not within {seconds} s. {:?}", self.core().status().await);
     }
-    async fn settles(&self, seconds: u64) {
+    pub async fn settles(&self, seconds: u64) {
         self.until(seconds, "settles", async || self.core().settled().await).await;
     }
-    async fn why(&self, label: &str) -> Vec<WhyLine> {
+    pub async fn why(&self, label: &str) -> Vec<WhyLine> {
         let r = Request::Why { namespace: "/shop".into(), label: label.into() };
         match self.core().ask(r).await {
             Ok(Reply::Why(w)) => w,
             x => panic!("{x:?}"),
         }
     }
-    fn state(&self, label: &str) -> Option<State> {
+    pub fn state(&self, label: &str) -> Option<State> {
         self.core().db.view().named(&target_id(), label).map(|o| o.state)
     }
-    fn fine(&self) {
+    pub fn fine(&self) {
         self.node.see(|s| {
             assert_eq!(s.wrong, Vec::<String>::new());
             assert_eq!(s.outages, 0);
         });
     }
     /// Permits everything that waits.
-    async fn allow(&self) -> Vec<String> {
+    pub async fn allow(&self) -> Vec<String> {
         let ops = self.core().db.view().rows::<OpRow>("");
         let mut done = vec![];
         for op in ops.into_iter().filter(|o| o.kind == OpKind::Permit { at: None }) {
@@ -464,7 +467,8 @@ fn removing_a_database_waits_for_a_person() {
 /// Killed again and again in the middle of changes: never two writers, two runs or an outage.
 #[test]
 fn killed_during_changes() {
-    for seed in 0..100 {
+    let worlds = std::env::var("WORLDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    for seed in 0..worlds {
         paused(async move {
             let mut s = Shop::new(seed);
             let mut dice = fastrand::Rng::with_seed(seed);

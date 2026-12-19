@@ -53,7 +53,7 @@ fn plain(v: &Value) -> Option<String> {
 pub fn base64(s: &str) -> Option<Vec<u8>> {
     let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let body = s.strip_suffix(b"==").or_else(|| s.strip_suffix(b"=")).unwrap_or(&s);
-    if s.len() % 4 != 0 || body.len() % 4 == 1 {
+    if !s.len().is_multiple_of(4) || body.len() % 4 == 1 {
         return None;
     }
     let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
@@ -190,7 +190,8 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
     let (mut mounts, mut writes) = (Vec::new(), Vec::new());
     let mut secrets: BTreeSet<VersionRef> = BTreeSet::new();
     let mut stamps = vec![o.spec.get("pod").cloned().unwrap_or_default()];
-    let mut extra: BTreeMap<String, (Vec<(String, EnvValue)>, Vec<node::File>)> = BTreeMap::new();
+    type Extra = (Vec<(String, EnvValue)>, Vec<node::File>);
+    let mut extra: BTreeMap<String, Extra> = BTreeMap::new();
     let ns_of = |id: &Id| v.object(id).map(|s| s.namespace);
     let mut secret_ref = |secret: &Id, version: u64| -> Result<VersionRef, Blocked> {
         let Some(namespace) = ns_of(secret) else { return wait("a secret it needs does not exist") };

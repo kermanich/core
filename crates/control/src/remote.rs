@@ -1,0 +1,149 @@
+//! An engine in another program. Every way in which it can fail becomes "not known", never "absent".
+//!
+//! The trait has calls without `async`; they block on the socket. `Backend` runs them on a thread
+//! for that, so use an engine only through `Backend`.
+use kermanich_model::{Id, Object, PlanLine};
+use kermanich_proto::{
+    BoxFuture, Fault,
+    engine::{Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject},
+    wire,
+};
+use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
+use tokio::{net::UnixStream, runtime::Handle, time::timeout};
+
+/// `Next` and `Check` have no network, so this is already generous.
+const THINK: Duration = Duration::from_secs(1);
+const PLAN: Duration = Duration::from_secs(30);
+const READ: Duration = Duration::from_secs(60);
+/// An object that ends its engine this often is left alone until its spec changes.
+const CRASHES: u32 = 5;
+const MAX_STATE: usize = 64 << 10;
+
+pub struct Remote {
+    path: PathBuf,
+    handle: Handle,
+    crashes: Mutex<HashMap<(Id, u64), u32>>,
+}
+impl Remote {
+    /// Must be called inside a tokio runtime.
+    pub fn new(path: PathBuf) -> Remote {
+        Remote { path, handle: Handle::current(), crashes: Mutex::default() }
+    }
+    async fn ask(&self, r: Request, limit: Duration) -> Result<Reply, Fault> {
+        timeout(limit, wire::call(&self.path, &r)).await.unwrap_or_else(|_| {
+            Err(Fault::new("Timeout", format!("the engine did not answer within {} s", limit.as_secs())))
+        })
+    }
+    /// Asks about one object and counts how often the engine broke on it.
+    async fn about(&self, o: &Object, r: Request, limit: Duration) -> Result<Reply, Fault> {
+        let key = (o.id.clone(), o.spec_version);
+        if self.crashes.lock().unwrap().get(&key).is_some_and(|n| *n >= CRASHES) {
+            let text = format!("the engine stopped {CRASHES} times while it worked on this object");
+            return Err(Fault::new("EngineCrashes", text)
+                .fix("look at the log of the engine, or change the object"));
+        }
+        let got = self.ask(r, limit).await;
+        let mut all = self.crashes.lock().unwrap();
+        match &got {
+            Err(f) if f.code == "Interrupted" || f.code == "Timeout" => *all.entry(key).or_default() += 1,
+            Err(f) if f.code == "Unreachable" => {}
+            _ => {
+                all.remove(&key);
+            }
+        }
+        got
+    }
+    pub async fn manifest(&self) -> Result<Manifest, Fault> {
+        match self.ask(Request::Describe, THINK).await? {
+            Reply::Manifest(m) => Ok(m),
+            _ => Err(strange()),
+        }
+    }
+}
+fn strange() -> Fault {
+    Fault::new("BadAnswer", "the engine gave an answer that does not fit the question")
+}
+impl Engine for Remote {
+    fn describe(&self) -> Manifest {
+        self.handle.block_on(self.manifest()).unwrap_or(Manifest {
+            name: "unreachable".into(),
+            version: String::new(),
+            types: vec![],
+            child_kinds: vec![],
+            needs_network: false,
+        })
+    }
+    fn check(&self, o: &Object) -> Vec<Fault> {
+        match self.handle.block_on(self.about(o, Request::Check(Box::new(o.clone())), THINK)) {
+            Ok(Reply::Faults(f)) => f,
+            Ok(_) => vec![strange()],
+            Err(f) => vec![f],
+        }
+    }
+    fn next(&self, s: &Subject) -> Next {
+        let got = self.handle.block_on(self.about(&s.object, Request::Next(Box::new(s.clone())), THINK));
+        let fault = match got {
+            Ok(Reply::Next(n)) if wire::encode(&n.engine_state).is_ok_and(|b| b.len() <= MAX_STATE) => {
+                return *n;
+            }
+            Ok(Reply::Next(_)) => Fault::new("StateTooLarge", "the engine wants to keep more than 64 KiB"),
+            Ok(_) => strange(),
+            Err(f) => f,
+        };
+        let step = if ["Unreachable", "Interrupted", "Timeout"].contains(&fault.code.as_str()) {
+            Step::Wait { seconds: 5, why: fault.text }
+        } else {
+            Step::Failed(fault)
+        };
+        let o = &s.object;
+        Next { step, engine_state: o.engine_state.clone(), status: o.status.clone(), connection: None }
+    }
+    fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
+        Box::pin(async move {
+            match self.about(&s.object, Request::Read(Box::new(s.clone())), READ).await {
+                Ok(Reply::Reading(r)) => r,
+                Ok(_) => Reading::CannotTell { why: strange().text },
+                Err(f) => Reading::CannotTell { why: f.text },
+            }
+        })
+    }
+    fn plan<'a>(&'a self, i: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Plan(Box::new(i.clone())), PLAN).await? {
+                Reply::Plan(p) => Ok(p),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn perform<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            // Nobody listens: then nothing was sent, and that is certain.
+            if let Err(e) = UnixStream::connect(&self.path).await {
+                let text = format!("cannot reach the engine at {}: {e}", self.path.display());
+                return Outcome::Refused { fault: Fault::new("Unreachable", text), permanent: false };
+            }
+            let limit = Duration::from_secs(u64::from(p.call.longest_seconds) + 5);
+            match self.about(&p.subject.object, Request::Perform(Box::new(p.clone())), limit).await {
+                Ok(Reply::Outcome(o)) => o,
+                Ok(_) => Outcome::Unclear { why: strange().text },
+                Err(f) => Outcome::Unclear { why: f.text },
+            }
+        })
+    }
+    fn find<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Find(Box::new(p.clone())), READ).await? {
+                Reply::Found(f) => Ok(f),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn list<'a>(&'a self, installation: &'a str) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::List(installation.into()), READ).await? {
+                Reply::Found(f) => Ok(f),
+                _ => Err(strange()),
+            }
+        })
+    }
+}

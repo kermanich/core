@@ -1,0 +1,97 @@
+//! The way to the courier, and the table from which it decides who may have a secret.
+use crate::{
+    db::{CopyRow, View},
+    refs,
+};
+use kermanich_model::{Id, Value};
+use kermanich_proto::{
+    BoxFuture, Fault,
+    secrets::{Placements, PlacedCopy, Reply, Request, VersionRef},
+    wire,
+};
+use std::{
+    io::Write as _,
+    path::PathBuf,
+    sync::Mutex,
+};
+
+pub trait Courier: Send + Sync {
+    fn ask(&self, r: Request) -> BoxFuture<'_, Result<Reply, Fault>>;
+}
+pub struct Socket(pub PathBuf);
+impl Courier for Socket {
+    fn ask(&self, r: Request) -> BoxFuture<'_, Result<Reply, Fault>> {
+        Box::pin(async move {
+            let limit = std::time::Duration::from_secs(30);
+            tokio::time::timeout(limit, wire::call(&self.0, &r))
+                .await
+                .unwrap_or_else(|_| Err(Fault::new("Timeout", "the courier did not answer within 30 s")))
+        })
+    }
+}
+
+/// Version of a `Secret` object that users get now. 0: none yet.
+pub fn version(secret: &kermanich_model::Object) -> u64 {
+    secret.status.get("version").and_then(Value::as_int).unwrap_or(0) as u64
+}
+
+fn placements(v: &View) -> Placements {
+    let mut copies: Vec<PlacedCopy> = v
+        .rows::<CopyRow>("")
+        .into_iter()
+        .filter(|c| !c.is_over() && !c.secrets.is_empty())
+        .map(|c| PlacedCopy { copy: c.id, node: c.node, secrets: c.secrets })
+        .collect();
+    copies.sort_by(|a, b| a.copy.cmp(&b.copy));
+    let mut uses: Vec<(Id, VersionRef)> = vec![];
+    for s in v.of_kind("Secret") {
+        let mut who = v.owners(&s);
+        for (to, _) in refs::access(&s.spec) {
+            who.extend(v.named(&s.namespace, to).filter(|o| !crate::builtin::is_workload(&o.kind)).map(|o| o.id));
+        }
+        for version in 1..=version(&s) {
+            let what = VersionRef { namespace: s.namespace.clone(), secret: s.id.clone(), version };
+            uses.extend(who.iter().map(|w| (w.clone(), what.clone())));
+        }
+    }
+    uses.sort();
+    uses.dedup();
+    Placements { revision: v.revision(), copies, uses }
+}
+
+/// Keeps `placements.cbor` up to date. Nothing that needs a secret is sent before it returns.
+pub struct PlacementFile {
+    path: Option<PathBuf>,
+    last: Mutex<Placements>,
+}
+impl PlacementFile {
+    /// Without a path it only remembers, for tests.
+    pub fn new(path: Option<PathBuf>) -> PlacementFile {
+        PlacementFile { path, last: Mutex::default() }
+    }
+    pub fn now(&self) -> Placements {
+        self.last.lock().unwrap().clone()
+    }
+    /// An older picture never replaces a newer one.
+    pub fn update(&self, v: &View) -> std::io::Result<()> {
+        let mut last = self.last.lock().unwrap();
+        if last.revision >= v.revision() && last.revision != 0 {
+            return Ok(());
+        }
+        let new = placements(v);
+        let same = new.copies == last.copies && new.uses == last.uses && last.revision != 0;
+        if let Some(p) = self.path.as_ref().filter(|_| !same) {
+            let dir = p.parent().unwrap_or(std::path::Path::new("."));
+            let temporary = p.with_extension("new");
+            let mut f = std::fs::File::create(&temporary)?;
+            f.write_all(&wire::encode(&new)?)?;
+            f.sync_all()?;
+            #[cfg(unix)]
+            std::fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+            std::fs::rename(&temporary, p)?;
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        *last = new;
+        Ok(())
+    }
+}

@@ -1,0 +1,799 @@
+//! Typed rows over the generic store. Only this file knows table names, and only `Tx` writes.
+//!
+//! Every row remembers the revision it was read at. Writing it back succeeds only if nobody else
+//! wrote it meanwhile, so no caller can forget the check.
+use crate::{
+    gate::{DeleteCounts, PERMIT_MS, Pass, Permit},
+    refs,
+    world::World,
+};
+use kermanich_model::{Id, Object, PlanLine, State, Value};
+use kermanich_proto::{
+    Fault,
+    client::AuditEntry,
+    engine::{Call, Connection, DoneStep},
+    node::{Assignment, Hello, Phase, VolumeIs, VolumeWant},
+    secrets::VersionRef,
+    wire,
+};
+use kermanich_store::{Batch, CommitError, Condition, Key, Snapshot, Store, Table, Write};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+const OBJECTS: Table = "objects";
+const BY_NAME: Table = "by_name";
+const BY_OWNER: Table = "by_owner";
+const BY_KIND: Table = "by_kind";
+const BY_TARGET: Table = "by_target";
+const USED_BY: Table = "used_by";
+const COPY_OF: Table = "copy_of";
+const BLOBS: Table = "blobs";
+const AUDIT: Table = "audit";
+const AUDIT_OF: Table = "audit_of";
+const RUN_KEYS: Table = "run_keys";
+const ADDRESSES: Table = "addresses";
+const ROOM: Table = "room";
+const ALL: usize = usize::MAX;
+
+pub trait Row: Serialize + DeserializeOwned {
+    const TABLE: Table;
+    fn key(&self) -> String;
+    fn rev(&mut self) -> &mut u64;
+}
+macro_rules! row {
+    ($t:ty, $table:expr, $s:ident => $key:expr) => {
+        impl Row for $t {
+            const TABLE: Table = $table;
+            fn key(&$s) -> String {
+                $key
+            }
+            fn rev(&mut self) -> &mut u64 {
+                &mut self.rev
+            }
+        }
+    };
+}
+
+/// What the core itself remembers about driving one object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Work {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: Id,
+    /// Hash of the plan that last ordered something for this object.
+    pub plan: String,
+    pub surprise: bool,
+    /// Outside identity.
+    pub handle: Option<String>,
+    /// Steps finished since the spec last changed.
+    pub done: Vec<DoneStep>,
+    pub connection: Option<Connection>,
+    /// `Exact` lines that must be true once the object has settled.
+    pub expected: Vec<PlanLine>,
+    /// This version of the spec cannot work.
+    pub failed: Option<(u64, Fault)>,
+}
+row!(Work, "work", self => self.object.to_string());
+impl Work {
+    pub fn new(object: Id) -> Work {
+        Work {
+            rev: 0,
+            object,
+            plan: String::new(),
+            surprise: false,
+            handle: None,
+            done: vec![],
+            connection: None,
+            expected: vec![],
+            failed: None,
+        }
+    }
+    /// A new spec or a delete starts a new operation.
+    pub fn restart(&mut self, plan: &str, surprise: bool) {
+        (self.plan, self.surprise) = (plan.into(), surprise);
+        self.done.clear();
+        self.expected.clear();
+        self.failed = None;
+    }
+    pub fn finish(&mut self, step: &str, at: u64) {
+        self.done.retain(|d| d.step != step);
+        self.done.push(DoneStep { step: step.into(), at });
+    }
+}
+
+/// Written before an outside call and removed together with its result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Intent {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: Id,
+    pub call: Call,
+    pub token: String,
+    pub fresh_name: String,
+    /// First attempt.
+    pub at: u64,
+    pub attempt: u32,
+    /// The spec and handle of the first attempt: a repeat must be the same call.
+    pub spec: Value,
+    pub handle: Option<String>,
+    pub why: String,
+    /// Not to be tried again before.
+    pub after: u64,
+}
+row!(Intent, "intents", self => self.object.to_string());
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OpKind {
+    /// The gate wants a person. `at` is when they permitted it.
+    Permit { at: Option<u64> },
+    Question { code: String, question: String, answers: Vec<String>, answer: Option<String> },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub id: String,
+    pub object: Id,
+    pub label: String,
+    pub step: String,
+    pub plan: String,
+    pub loses: Vec<String>,
+    pub reason: String,
+    pub kind: OpKind,
+    pub created: u64,
+}
+row!(OpRow, "operations", self => self.id.clone());
+/// The same question about the same object always has the same ID.
+pub fn op_id(object: &Id, step: &str, plan: &str) -> String {
+    format!("op-{}", &Value::List(vec![object.as_str().into(), step.into(), plan.into()]).digest()[..8])
+}
+
+/// Failures in a row and the next try. Objects without a row have none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimerRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: Id,
+    pub due: u64,
+    pub failures: u32,
+}
+row!(TimerRow, "timers", self => self.object.to_string());
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub id: Id,
+    pub path: String,
+    pub target: Id,
+}
+row!(NamespaceRow, "namespaces", self => self.id.to_string());
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub target: Id,
+    pub repository: String,
+    pub folder: String,
+    pub commit: String,
+    pub detached: bool,
+    pub accept: Option<String>,
+    pub at: u64,
+}
+row!(SourceRow, "sources", self => self.target.to_string());
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DetachedRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: Id,
+    pub since: u64,
+    pub commit: String,
+}
+row!(DetachedRow, "detached", self => self.object.to_string());
+
+/// One ordered delete, kept for an hour to count them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeleteRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub target: String,
+    pub object: Id,
+    pub at: u64,
+}
+row!(DeleteRow, "deletes", self => format!("{}/{}", self.target, self.object));
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub hello: Hello,
+}
+row!(NodeRow, "nodes", self => self.hello.node.to_string());
+
+/// One copy of a program. Its template lies in `blobs` under workload and version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CopyRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub id: Id,
+    pub workload: Id,
+    pub version: String,
+    pub node: Id,
+    pub revision: u64,
+    pub created: u64,
+    /// Why it has to stop. Never set means: keep it.
+    pub stop: Option<String>,
+    /// What the node said last. `None`: nothing yet.
+    pub phase: Option<Phase>,
+    pub ready: bool,
+    pub ready_since: u64,
+    pub address: Option<Ipv4Addr>,
+    pub restarts: u32,
+    pub exit_code: Option<i32>,
+    pub reason: String,
+    pub text: String,
+    pub last_output: String,
+    pub cpu_milli: u64,
+    pub memory: u64,
+    pub volumes: Vec<Id>,
+    pub secrets: Vec<VersionRef>,
+    /// Jobs: the run and the attempt.
+    pub run: Option<(Id, u32)>,
+    pub env: Vec<(String, String)>,
+    pub deadline_seconds: Option<u32>,
+    /// The node had it and has it no more.
+    pub lost: bool,
+}
+row!(CopyRow, "copies", self => format!("{}/{}", self.workload, self.id));
+impl CopyRow {
+    pub fn is_over(&self) -> bool {
+        self.phase == Some(Phase::Gone) || self.lost
+    }
+    pub fn serves(&self) -> bool {
+        self.stop.is_none() && self.phase == Some(Phase::Running) && self.ready && self.address.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VolumeRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub volume: Id,
+    pub node: Id,
+    /// Rises with every new order.
+    pub order: u64,
+    pub want: VolumeWant,
+    pub state: Option<(u64, VolumeIs)>,
+    pub text: String,
+    pub trashed_at: u64,
+    /// The copy that may write.
+    pub holder: Option<Id>,
+}
+row!(VolumeRow, "volumes", self => self.volume.to_string());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    Active,
+    Succeeded,
+    Failed,
+    /// We cannot know how it ended, and it must not run twice.
+    Unknown,
+    Skipped,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub id: Id,
+    pub job: Id,
+    /// `once:…`, `at:<time>` or `by:<id>`. Unique for the job.
+    pub cause: String,
+    pub state: RunState,
+    pub attempt: u32,
+    pub started: u64,
+    pub ended: u64,
+    pub retry_after: u64,
+    pub parameters: Vec<(String, String)>,
+    pub text: String,
+    pub exit_code: Option<i32>,
+    pub cancel: Option<String>,
+}
+row!(RunRow, "runs", self => format!("{}/{}", self.job, self.id));
+
+// ---- reading ----
+
+/// A row that exists but cannot be read must never look like a missing one, so this ends the program.
+fn decode<T: DeserializeOwned>(table: &str, key: &str, b: &[u8]) -> T {
+    wire::decode(b).unwrap_or_else(|e| panic!("the row {key} in {table} cannot be read: {e}"))
+}
+fn encode<T: Serialize>(t: &T) -> Vec<u8> {
+    wire::encode(t).expect("a row can always be written")
+}
+
+/// A consistent picture of one revision.
+#[derive(Clone)]
+pub struct View(Arc<dyn Snapshot>);
+impl View {
+    pub fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+    pub fn row<T: Row>(&self, key: &str) -> Option<T> {
+        self.0.get(T::TABLE, key).map(|e| {
+            let mut t: T = decode(T::TABLE, key, &e.value);
+            *t.rev() = e.revision;
+            t
+        })
+    }
+    pub fn rows<T: Row>(&self, prefix: &str) -> Vec<T> {
+        let read = |(k, e): (String, kermanich_store::Entry)| {
+            let mut t: T = decode(T::TABLE, &k, &e.value);
+            *t.rev() = e.revision;
+            t
+        };
+        self.0.scan(T::TABLE, prefix, None, ALL).into_iter().map(read).collect()
+    }
+    fn plain<T: DeserializeOwned>(&self, table: Table, key: &str) -> Option<T> {
+        self.0.get(table, key).map(|e| decode(table, key, &e.value))
+    }
+    /// The last part of all keys with this prefix.
+    fn tails(&self, table: Table, prefix: &str) -> Vec<String> {
+        self.0.scan(table, prefix, None, ALL).into_iter().map(|(k, _)| k[prefix.len()..].to_owned()).collect()
+    }
+    fn ids(&self, table: Table, prefix: &str) -> Vec<Id> {
+        self.tails(table, prefix).iter().filter_map(|s| Id::parse(s)).collect()
+    }
+
+    pub fn object(&self, id: &Id) -> Option<Object> {
+        self.0.get(OBJECTS, id.as_str()).map(|e| {
+            let mut o: Object = decode(OBJECTS, id.as_str(), &e.value);
+            o.revision = e.revision;
+            o
+        })
+    }
+    pub fn all_objects(&self) -> Vec<Object> {
+        self.ids(OBJECTS, "").iter().filter_map(|i| self.object(i)).collect()
+    }
+    pub fn named(&self, namespace: &Id, label: &str) -> Option<Object> {
+        let id: Id = self.plain(BY_NAME, &format!("{namespace}/{label}"))?;
+        self.object(&id)
+    }
+    pub fn in_namespace(&self, namespace: &Id) -> Vec<Object> {
+        self.0
+            .scan(BY_NAME, &format!("{namespace}/"), None, ALL)
+            .iter()
+            .filter_map(|(k, e)| self.object(&decode(BY_NAME, k, &e.value)))
+            .collect()
+    }
+    pub fn of_kind(&self, kind: &str) -> Vec<Object> {
+        self.ids(BY_KIND, &format!("{kind}/")).iter().filter_map(|i| self.object(i)).collect()
+    }
+    pub fn of_target(&self, target: &Id) -> Vec<Object> {
+        self.ids(BY_TARGET, &format!("{target}/")).iter().filter_map(|i| self.object(i)).collect()
+    }
+    /// Children, also those that several parents share.
+    pub fn children(&self, owner: &Id) -> Vec<Object> {
+        self.ids(BY_OWNER, &format!("{owner}/")).iter().filter_map(|i| self.object(i)).collect()
+    }
+    pub fn owners(&self, child: &Object) -> Vec<Id> {
+        let mut out: Vec<Id> = child.owner.iter().cloned().collect();
+        for o in self.in_namespace(&child.namespace) {
+            if Some(&o.id) != child.owner.as_ref()
+                && self.0.get(BY_OWNER, &format!("{}/{}", o.id, child.id)).is_some()
+            {
+                out.push(o.id);
+            }
+        }
+        out
+    }
+    pub fn users(&self, o: &Object) -> Vec<Object> {
+        let p = format!("{}/{}/", o.namespace, o.label());
+        self.ids(USED_BY, &p).iter().filter_map(|i| self.object(i)).collect()
+    }
+    pub fn work(&self, o: &Id) -> Work {
+        self.row(o.as_str()).unwrap_or_else(|| Work::new(o.clone()))
+    }
+    pub fn copies(&self, workload: &Id) -> Vec<CopyRow> {
+        self.rows(&format!("{workload}/"))
+    }
+    pub fn copy(&self, id: &Id) -> Option<CopyRow> {
+        let w: Id = self.plain(COPY_OF, id.as_str())?;
+        self.row(&format!("{w}/{id}"))
+    }
+    pub fn runs(&self, job: &Id) -> Vec<RunRow> {
+        self.rows(&format!("{job}/"))
+    }
+    pub fn run_of(&self, job: &Id, cause: &str) -> Option<Id> {
+        self.plain(RUN_KEYS, &format!("{job}/{cause}"))
+    }
+    pub fn template(&self, workload: &Id, version: &str) -> Option<Assignment> {
+        self.plain(BLOBS, &format!("{workload}/{version}"))
+    }
+    pub fn templates(&self, workload: &Id) -> Vec<String> {
+        self.tails(BLOBS, &format!("{workload}/"))
+    }
+    pub fn address_taken(&self, a: Ipv4Addr) -> bool {
+        self.0.get(ADDRESSES, &a.to_string()).is_some()
+    }
+    pub fn namespace(&self, id: &Id) -> Option<NamespaceRow> {
+        self.row(id.as_str())
+    }
+    pub fn path(&self, namespace: &Id) -> String {
+        self.namespace(namespace).map_or_else(|| "?".into(), |n| n.path)
+    }
+    pub fn namespace_at(&self, path: &str) -> Option<NamespaceRow> {
+        self.rows::<NamespaceRow>("").into_iter().find(|n| n.path == path)
+    }
+    pub fn operations(&self, object: &Id) -> Vec<OpRow> {
+        self.rows::<OpRow>("").into_iter().filter(|o| o.object == *object).collect()
+    }
+    pub fn permits(&self, object: &Id) -> Vec<Permit> {
+        let permit = |o: OpRow| match o.kind {
+            OpKind::Permit { at: Some(at) } => Some(Permit { object: o.object, step: o.step, plan: o.plan, at }),
+            _ => None,
+        };
+        self.operations(object).into_iter().filter_map(permit).collect()
+    }
+    pub fn delete_counts(&self, target: &str, now: u64) -> DeleteCounts {
+        let rows: Vec<DeleteRow> = self.rows(&format!("{target}/"));
+        let recent = rows.iter().filter(|r| r.at + PERMIT_MS > now);
+        let (mut deletes, mut gone) = (0, 0);
+        for r in recent {
+            deletes += 1;
+            gone += u64::from(self.0.get(OBJECTS, r.object.as_str()).is_none());
+        }
+        let left = self.0.scan(BY_TARGET, &format!("{target}/"), None, ALL).len() as u64;
+        DeleteCounts { deletes, objects: left + gone }
+    }
+    /// The last `limit` entries, oldest first.
+    pub fn history(&self, object: &Id, limit: usize) -> Vec<AuditEntry> {
+        let keys = self.tails(AUDIT_OF, &format!("{object}/"));
+        let last = keys.iter().skip(keys.len().saturating_sub(limit));
+        last.filter_map(|k| {
+            let e = self.0.get(AUDIT, k)?;
+            Some(AuditEntry { number: e.revision, ..decode(AUDIT, k, &e.value) })
+        })
+        .collect()
+    }
+    pub fn audit(&self) -> Vec<AuditEntry> {
+        self.0.scan(AUDIT, "", None, ALL).iter().map(|(k, e)| decode(AUDIT, k, &e.value)).collect()
+    }
+}
+/// Key under which the deletes of an object are counted.
+pub fn target_key(o: &Object) -> String {
+    o.origin.target.as_ref().map_or_else(|| "-".into(), Id::to_string)
+}
+
+// ---- writing ----
+
+#[derive(Clone)]
+pub struct Db {
+    store: Arc<dyn Store>,
+    pub world: World,
+    counter: Arc<AtomicU64>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// Somebody else was faster. Read again.
+    Conflict(String),
+    Full,
+    /// The store has stopped, and so must the program.
+    Stopped(String),
+}
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteError::Conflict(what) => write!(f, "{what} was changed by someone else"),
+            WriteError::Full => f.write_str("the disk is nearly full"),
+            WriteError::Stopped(why) => write!(f, "the store has stopped: {why}"),
+        }
+    }
+}
+impl From<WriteError> for Fault {
+    fn from(e: WriteError) -> Fault {
+        let code = match e {
+            WriteError::Conflict(_) => "Conflict",
+            WriteError::Full => "DiskFull",
+            WriteError::Stopped(_) => "StoreStopped",
+        };
+        Fault::new(code, e.to_string())
+    }
+}
+
+impl Db {
+    pub fn new(store: Arc<dyn Store>, world: World) -> Db {
+        Db { store, world, counter: Arc::default() }
+    }
+    pub fn view(&self) -> View {
+        View(self.store.snapshot())
+    }
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+    pub fn tx(&self, who: &str) -> Tx {
+        Tx {
+            conditions: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            now: self.world.now(),
+            who: who.into(),
+            counter: self.counter.clone(),
+            urgent: false,
+        }
+    }
+    /// Writes everything or nothing. A batch without writes costs nothing.
+    pub async fn commit(&self, tx: Tx) -> Result<u64, WriteError> {
+        if tx.writes.is_empty() {
+            return Ok(self.store.snapshot().revision());
+        }
+        let is = |(k, r): (Key, u64)| if r == 0 { Condition::Absent(k) } else { Condition::Is(k, r) };
+        let b = Batch {
+            conditions: tx.conditions.into_iter().map(is).collect(),
+            writes: tx.writes.into_iter().map(|(k, v)| v.map_or(Write::Delete(k.clone()), |v| Write::Put(k, v))).collect(),
+            urgent: tx.urgent,
+        };
+        self.store.commit(b).await.map_err(|e| match e {
+            CommitError::Conflict { key, .. } => WriteError::Conflict(format!("{}/{}", key.table, key.key)),
+            CommitError::Full => WriteError::Full,
+            CommitError::Stopped(why) => WriteError::Stopped(why),
+        })
+    }
+}
+
+/// A change with its audit entries and timers. It is written as a whole.
+pub struct Tx {
+    /// 0 means: must not exist.
+    conditions: BTreeMap<Key, u64>,
+    writes: BTreeMap<Key, Option<Vec<u8>>>,
+    pub now: u64,
+    who: String,
+    counter: Arc<AtomicU64>,
+    /// Allowed even when the disk is nearly full.
+    pub urgent: bool,
+}
+impl Tx {
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+    fn require(&mut self, table: Table, key: &str, rev: u64) {
+        self.conditions.entry(Key::new(table, key)).or_insert(rev);
+    }
+    fn write<T: Serialize>(&mut self, table: Table, key: &str, t: &T) {
+        self.writes.insert(Key::new(table, key), Some(encode(t)));
+    }
+    fn erase(&mut self, table: Table, key: &str) {
+        self.writes.insert(Key::new(table, key), None);
+    }
+    /// The row must not have changed since it was read.
+    pub fn expect<T: Row>(&mut self, t: &mut T) {
+        let rev = *t.rev();
+        self.require(T::TABLE, &t.key(), rev);
+    }
+    pub fn expect_object(&mut self, o: &Object) {
+        self.require(OBJECTS, o.id.as_str(), o.revision);
+    }
+    pub fn put<T: Row>(&mut self, mut t: T) {
+        self.expect(&mut t);
+        self.write(T::TABLE, &t.key(), &t);
+    }
+    pub fn drop_row<T: Row>(&mut self, mut t: T) {
+        self.expect(&mut t);
+        self.erase(T::TABLE, &t.key());
+    }
+
+    pub fn audit(&mut self, o: Option<&Object>, what: &str, detail: Value) {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        let e = AuditEntry {
+            number: 0,
+            at: self.now,
+            who: self.who.clone(),
+            object: o.map(|o| o.id.clone()),
+            label: o.map_or_else(String::new, Object::label),
+            what: what.into(),
+            detail,
+        };
+        // The store refuses a second entry with the same key, so a restart cannot overwrite one.
+        let key = format!("{:015}-{n:010}", self.now);
+        self.require(AUDIT, &key, 0);
+        self.write(AUDIT, &key, &e);
+        if let Some(o) = o {
+            self.write(AUDIT_OF, &format!("{}/{key}", o.id), &());
+        }
+    }
+
+    /// Writes an object and every index that follows from it.
+    pub fn save(&mut self, old: Option<&Object>, new: &Object) {
+        self.require(OBJECTS, new.id.as_str(), old.map_or(0, |o| o.revision));
+        self.write(OBJECTS, new.id.as_str(), new);
+        let (a, b) = (old.map(index).unwrap_or_default(), index(new));
+        for (table, key) in a.difference(&b) {
+            self.erase(table, key);
+        }
+        for (table, key) in b.difference(&a) {
+            if *table == BY_NAME {
+                self.require(table, key, 0);
+            }
+            if *table == BY_NAME { self.write(table, key, &new.id) } else { self.write(table, key, &()) }
+        }
+    }
+    /// The only way to remove an object. It needs the gate's consent.
+    pub fn remove_object(&mut self, view: &View, o: &Object, _: &Pass) {
+        self.require(OBJECTS, o.id.as_str(), o.revision);
+        self.erase(OBJECTS, o.id.as_str());
+        for (table, key) in index(o) {
+            self.erase(table, &key);
+        }
+        let id = &o.id;
+        for (table, prefix) in [(BY_OWNER, format!("{id}/")), (BLOBS, format!("{id}/")), (RUN_KEYS, format!("{id}/"))] {
+            for t in view.tails(table, &prefix) {
+                self.erase(table, &format!("{prefix}{t}"));
+            }
+        }
+        for r in view.runs(id) {
+            self.erase(RunRow::TABLE, &r.key());
+        }
+        for op in view.operations(id) {
+            self.erase(OpRow::TABLE, &op.id);
+        }
+        for table in [Work::TABLE, TimerRow::TABLE, DetachedRow::TABLE] {
+            if view.0.get(table, id.as_str()).is_some() {
+                self.erase(table, id.as_str());
+            }
+        }
+        if let Some(a) = o.status.get("address").and_then(Value::as_text) {
+            self.erase(ADDRESSES, a);
+        }
+        self.audit(Some(o), "removed", Value::Null);
+    }
+    /// Forgets a volume whose disk the node has really removed.
+    pub fn remove_volume(&mut self, v: VolumeRow, _: &Pass) {
+        self.drop_row(v);
+    }
+
+    pub fn link_child(&mut self, owner: &Id, child: &Id) {
+        self.write(BY_OWNER, &format!("{owner}/{child}"), &());
+    }
+    pub fn unlink_child(&mut self, owner: &Id, child: &Id) {
+        self.erase(BY_OWNER, &format!("{owner}/{child}"));
+    }
+    pub fn add_copy(&mut self, c: CopyRow) {
+        self.require(COPY_OF, c.id.as_str(), 0);
+        self.write(COPY_OF, c.id.as_str(), &c.workload);
+        self.put(c);
+    }
+    /// Only for a copy that is proven to be over.
+    pub fn drop_copy(&mut self, c: CopyRow) {
+        assert!(c.is_over(), "a copy that may still run is never forgotten");
+        self.erase(COPY_OF, c.id.as_str());
+        self.drop_row(c);
+    }
+    pub fn add_run(&mut self, r: RunRow) {
+        let key = format!("{}/{}", r.job, r.cause);
+        self.require(RUN_KEYS, &key, 0);
+        self.write(RUN_KEYS, &key, &r.id);
+        self.put(r);
+    }
+    /// The key stays for `once:`, so that it never starts a second run.
+    pub fn drop_run(&mut self, r: RunRow) {
+        if !r.cause.starts_with("once:") {
+            self.erase(RUN_KEYS, &format!("{}/{}", r.job, r.cause));
+        }
+        self.drop_row(r);
+    }
+    pub fn put_template(&mut self, workload: &Id, version: &str, a: &Assignment) {
+        self.write(BLOBS, &format!("{workload}/{version}"), a);
+    }
+    pub fn drop_template(&mut self, workload: &Id, version: &str) {
+        self.erase(BLOBS, &format!("{workload}/{version}"));
+    }
+    pub fn take_address(&mut self, a: Ipv4Addr, service: &Id) {
+        let key = a.to_string();
+        self.require(ADDRESSES, &key, 0);
+        self.write(ADDRESSES, &key, service);
+    }
+    /// Two batches that place copies on one node cannot both succeed without seeing each other.
+    pub fn claim_room(&mut self, view: &View, node: &Id) {
+        let rev = view.0.get(ROOM, node.as_str()).map_or(0, |e| e.revision);
+        self.require(ROOM, node.as_str(), rev);
+        self.write(ROOM, node.as_str(), &());
+    }
+    /// Remembers an ordered delete and forgets those that no longer count.
+    pub fn count_delete(&mut self, view: &View, o: &Object) {
+        let target = target_key(o);
+        for old in view.rows::<DeleteRow>(&format!("{target}/")) {
+            if old.at + PERMIT_MS <= self.now {
+                self.erase(DeleteRow::TABLE, &old.key());
+            }
+        }
+        let r = DeleteRow { rev: 0, target, object: o.id.clone(), at: self.now };
+        self.write(DeleteRow::TABLE, &r.key(), &r);
+    }
+    pub fn forget_delete(&mut self, o: &Object) {
+        self.erase(DeleteRow::TABLE, &format!("{}/{}", target_key(o), o.id));
+    }
+}
+
+fn index(o: &Object) -> BTreeSet<(Table, String)> {
+    let mut out = BTreeSet::from([
+        (BY_NAME, format!("{}/{}", o.namespace, o.label())),
+        (BY_KIND, format!("{}/{}", o.kind, o.id)),
+        (BY_TARGET, format!("{}/{}", target_key(o), o.id)),
+    ]);
+    if let Some(p) = &o.owner {
+        out.insert((BY_OWNER, format!("{p}/{}", o.id)));
+    }
+    for (_, r) in refs::uses(&o.kind, &o.spec) {
+        out.insert((USED_BY, format!("{}/{r}/{}", o.namespace, o.id)));
+    }
+    out
+}
+
+/// Objects that a write may concern, for waking them.
+pub fn touched(view: &View, w: &Write) -> Vec<Id> {
+    let k = w.key();
+    let first = || Id::parse(k.key.split('/').next().unwrap_or_default()).into_iter().collect::<Vec<_>>();
+    match k.table.as_str() {
+        OBJECTS => {
+            let mut out = first();
+            if let Some(o) = out.first().and_then(|i| view.object(i)) {
+                out.extend(o.owner.clone());
+                out.extend(view.users(&o).into_iter().map(|u| u.id));
+                // What it uses may be waiting for it to go.
+                let used = refs::uses(&o.kind, &o.spec);
+                out.extend(used.iter().filter_map(|(_, r)| view.named(&o.namespace, r)).map(|u| u.id));
+            }
+            out
+        }
+        // An object has gone: whatever it used may go now.
+        USED_BY if matches!(w, Write::Delete(_)) => {
+            let mut p = k.key.splitn(3, '/');
+            let (Some(ns), Some(kind), Some(rest)) = (p.next(), p.next(), p.next()) else { return vec![] };
+            let name = rest.split('/').next().unwrap_or_default();
+            let Some(ns) = Id::parse(ns) else { return vec![] };
+            view.named(&ns, &format!("{kind}/{name}")).map(|o| o.id).into_iter().collect()
+        }
+        // The connection of an object reaches its users.
+        "work" => {
+            let mut out = first();
+            if let Some(o) = out.first().and_then(|i| view.object(i)) {
+                out.extend(view.users(&o).into_iter().map(|u| u.id));
+            }
+            out
+        }
+        "copies" | "runs" | "volumes" => first(),
+        "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
+        "nodes" => {
+            let waiting = view.all_objects().into_iter().filter(|o| !o.is_ready());
+            waiting.map(|o| o.id).collect()
+        }
+        _ => vec![],
+    }
+}
+/// Objects in an order that a new object gets by default.
+pub fn new_object(id: Id, kind: &str, namespace: Id, name: &str, spec: Value, now: u64) -> Object {
+    let definition = kermanich_types::get(kind).map_or_else(String::new, |d| format!("{}@{}", d.name, d.version));
+    Object {
+        id,
+        kind: kind.into(),
+        definition,
+        namespace,
+        name: name.into(),
+        owner: None,
+        origin: Default::default(),
+        spec,
+        spec_version: 1,
+        status: Value::Null,
+        engine_state: Value::Null,
+        state: State::Wanted,
+        conditions: vec![],
+        revision: 0,
+        created: now,
+    }
+}

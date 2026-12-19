@@ -1,0 +1,16 @@
+[package]
+name = "kermanich-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[dependencies]
+kermanich-control.workspace = true
+kermanich-store.workspace = true
+kermanich-gitsync.workspace = true
+kermanich-proto.workspace = true
+kermanich-file.workspace = true
+kermanich-model.workspace = true
+tokio.workspace = true
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+//! Which objects a spec refers to. An entry in `access` gives a right and is not a dependency.
+use kermanich_model::{Field, Type, Value};
+
+/// Path in the spec and reference text such as `Postgres/orders`, in a fixed order.
+pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(d) = kermanich_types::get(kind) {
+        walk(&d.spec, spec, "spec", &mut out);
+    }
+    for (i, u) in spec.get("uses").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
+        if let Some(r) = u.get("ref").and_then(Value::as_text) {
+            out.push((format!("spec.uses.{i}.ref"), r.into()));
+        }
+    }
+    for (c, x) in spec.get("pod.containers").and_then(Value::as_map).into_iter().flatten() {
+        for (k, e) in x.get("env").and_then(Value::as_map).into_iter().flatten() {
+            if let Some(r) = e.get("from").and_then(Value::as_text) {
+                out.push((format!("spec.pod.containers.{c}.env.{k}.from"), r.into()));
+            }
+        }
+    }
+    out
+}
+fn walk(f: &Field, v: &Value, at: &str, out: &mut Vec<(String, String)>) {
+    match (&f.ty, v) {
+        (Type::Ref(_), Value::Text(r)) => out.push((at.into(), r.clone())),
+        (Type::List(f), Value::List(l)) => {
+            l.iter().enumerate().for_each(|(i, x)| walk(f, x, &format!("{at}.{i}"), out));
+        }
+        (Type::Map(f), Value::Map(m)) => m.iter().for_each(|(k, x)| walk(f, x, &format!("{at}.{k}"), out)),
+        (Type::Object(fields), Value::Map(m)) => {
+            for (k, x) in m.iter().filter(|(k, _)| *k != "access") {
+                if let Some(f) = fields.get(k) {
+                    walk(f, x, &format!("{at}.{k}"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+/// `access` entries: who, and as what.
+pub fn access(spec: &Value) -> impl Iterator<Item = (&str, &str)> {
+    spec.get("access").and_then(Value::as_list).unwrap_or_default().iter().filter_map(|a| {
+        Some((a.get("to")?.as_text()?, a.get("role").and_then(Value::as_text).unwrap_or("read")))
+    })
+}

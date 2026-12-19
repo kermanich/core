@@ -36,6 +36,8 @@ fn operation() -> Operation {
         plan_hash: "what was shown".into(),
         loses: vec!["the database \u{1b}[2J`orders`, 3 tables".into()],
         state: "waits".into(),
+        question: String::new(),
+        answers: vec![],
     }
 }
 fn object(kind: &str, name: &str, namespace: &str, state: State) -> Listed {

@@ -14,7 +14,8 @@ use kermanich_control::{
 };
 use kermanich_gitsync::GitSources;
 use kermanich_proto::{
-    client::{Reply, Request},
+    Fault,
+    client::{Input, Reply, Request},
     wire::{self, Link},
 };
 use kermanich_store::DiskStore;
@@ -57,6 +58,18 @@ fn name_of(uid: u32) -> String {
         (w.nth(1)?.parse() == Ok(uid)).then(|| name.to_owned())
     });
     user.unwrap_or_else(|| format!("user {uid}"))
+}
+
+/// The web console speaks for the people who signed in there. Nobody else may give another name.
+fn on_behalf(caller: String, q: Request) -> Result<(String, Request), Fault> {
+    let Request::As { person, request } = q else { return Ok((caller, q)) };
+    let plain = !person.is_empty()
+        && person.len() <= 64
+        && person.chars().all(|c| c.is_alphanumeric() || "._-@ ".contains(c));
+    if caller != "kermanich-ui" || !plain || matches!(*request, Request::As { .. }) {
+        return Err(Fault::new("NotAllowed", "only the web console asks for somebody else"));
+    }
+    Ok((format!("{person} (ui)"), *request))
 }
 
 async fn run() -> Result<(), String> {
@@ -114,12 +127,15 @@ async fn run() -> Result<(), String> {
             });
         }
     });
-    let answer = move |who: tokio::net::unix::UCred, q: Request, early: wire::Early<Reply>| {
+    let answer = move |who: tokio::net::unix::UCred,
+                       q: Request,
+                       early: wire::Early<Reply>,
+                       more: mpsc::Receiver<Input>| {
         let api = api.clone();
         async move {
             let (tx, mut rx) = mpsc::channel(16);
-            let name = name_of(who.uid());
-            let work = api.answer(&name, q, &tx);
+            let (name, q) = on_behalf(name_of(who.uid()), q)?;
+            let work = api.talk(&name, q, &tx, more);
             tokio::pin!(work);
             let last = loop {
                 tokio::select! {
@@ -131,12 +147,12 @@ async fn run() -> Result<(), String> {
             while let Ok(r) = rx.try_recv() {
                 early.send(r).await;
             }
-            last.unwrap_or_else(|| Err(kermanich_proto::Fault::new("Interrupted", "nobody listens any more")))
+            last.unwrap_or_else(|| Err(Fault::new("Interrupted", "nobody listens any more")))
         }
     };
     tokio::select! {
         why = driver.run(wakes) => Err(WriteError::Stopped(why).to_string()),
-        r = wire::serve(client, answer) => Err(r.err().map_or_else(|| "the socket closed".into(), |e| e.to_string())),
+        r = wire::serve_talk(client, answer) => Err(r.err().map_or_else(|| "the socket closed".into(), |e| e.to_string())),
         () = stop_signal() => {
             eprintln!("core: stopping");
             Ok(())
@@ -185,5 +201,22 @@ fn main() -> ExitCode {
             eprintln!("core: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_web_console_gives_another_name() {
+        let ask = |person: &str| Request::As { person: person.into(), request: Box::new(Request::Status) };
+        let (who, q) = on_behalf("kermanich-ui".into(), ask("alice")).unwrap();
+        assert!(who == "alice (ui)" && matches!(q, Request::Status));
+        assert_eq!(on_behalf("bob".into(), Request::Status).unwrap().0, "bob");
+        assert!(on_behalf("bob".into(), ask("alice")).is_err());
+        assert!(on_behalf("root".into(), ask("alice")).is_err());
+        assert!(on_behalf("kermanich-ui".into(), ask("a\nroot")).is_err());
+        let twice = Request::As { person: "alice".into(), request: Box::new(ask("bob")) };
+        assert!(on_behalf("kermanich-ui".into(), twice).is_err());
     }
 }

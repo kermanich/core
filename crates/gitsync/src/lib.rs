@@ -5,15 +5,18 @@
 pub mod git;
 pub mod trust;
 
-use git::{Entry, Failed, Mirror, is_commit};
-use kermanich_control::sources::{Applied, Found, Look, Sources};
+use git::{Entry, Failed, HEAD, Mirror, SEEN, is_commit};
+use kermanich_control::sources::{Applied, Found, Look, Sources, Wanted};
 use kermanich_file::{FileError, Files, Read, parse};
 use kermanich_model::Value;
-use kermanich_proto::BoxFuture;
+use kermanich_proto::{
+    BoxFuture, Fault,
+    client::{Commit, Source as Shown, SourceTarget},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use tokio::sync::Mutex;
-use trust::{Source, read_sources};
+use trust::{Source, branch_name, read_sources};
 
 /// Most files that one target may read.
 const MAX_FILES: usize = 10_000;
@@ -82,6 +85,112 @@ impl GitSources {
 impl Sources for GitSources {
     fn look<'a>(&'a self, applied: &'a [Applied]) -> BoxFuture<'a, Vec<Look>> {
         Box::pin(self.all(applied))
+    }
+    fn source<'a>(&'a self, w: &'a Wanted) -> BoxFuture<'a, Result<Shown, Fault>> {
+        Box::pin(self.show(w))
+    }
+    fn commits<'a>(&'a self, w: &'a Wanted, limit: usize) -> BoxFuture<'a, Result<Vec<Commit>, Fault>> {
+        Box::pin(async move {
+            let (_, m) = self.trusted(w)?;
+            let head = m.newest(HEAD).await.map_err(unreadable)?;
+            let file = format!("{}/target.yaml", w.folder);
+            let here = m.list(&head, &w.folder, true).await.map_err(unreadable)?;
+            let mut paths = vec![w.folder.clone()];
+            if let Some(e) = here.iter().find(|e| e.path == file && is_file(e)) {
+                let text = m.read(&[e]).await.map_err(unreadable)?.remove(0);
+                paths.extend(packages(&file, &text).into_iter().map(|p| p.from));
+            }
+            m.log(&head, &paths, limit).await.map_err(unreadable)
+        })
+    }
+}
+fn unreadable(e: Failed) -> Fault {
+    Fault::new("Unreachable", format!("the repository cannot be read: {}", e.text))
+        .fix("check the address and the network")
+}
+
+/// For people who look at files and want to change them. Reads the mirror only.
+impl GitSources {
+    fn trusted(&self, w: &Wanted) -> Result<(Source, Mirror), Fault> {
+        let name = self.list.display().to_string();
+        let bad = |e: String| Fault::new("Unreadable", e);
+        let text = std::fs::read(&self.list).map_err(|e| bad(format!("cannot read {name}: {e}")))?;
+        let s = read_sources(&name, &text)
+            .map_err(bad)?
+            .into_iter()
+            .find(|s| s.repository == w.repository && s.folders.iter().any(|f| inside(&w.folder, f)));
+        let s = s.ok_or_else(|| Fault::new("NotTrusted", format!("{name} does not name this folder")))?;
+        if w.folder.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return Err(Fault::new("NotTrusted", "this is not the path of a folder"));
+        }
+        let m = Mirror::new(&self.mirrors, &s, self.max_repository);
+        Ok((s, m))
+    }
+    async fn show(&self, w: &Wanted) -> Result<Shown, Fault> {
+        let (s, m) = self.trusted(w)?;
+        let other = w.branch.as_ref().filter(|b| **b != s.branch);
+        if let Some(b) = other
+            && !branch_name(b)
+        {
+            return Err(Fault::new("BadBranch", "this is not the name of a branch"));
+        }
+        let head = match other {
+            Some(b) => {
+                let _guard = self.one_at_a_time.lock().await;
+                m.fetch_branch(b, SEEN).await
+            }
+            None if w.fresh => {
+                let _guard = self.one_at_a_time.lock().await;
+                m.fetch().await
+            }
+            None => m.newest(HEAD).await,
+        };
+        let head = head.map_err(unreadable)?;
+        let mut all = vec![];
+        for f in &s.folders {
+            let l = m.list(&head, f, true).await.map_err(unreadable)?;
+            all.extend(l.into_iter().filter(|e| e.path.ends_with("/target.yaml") && is_file(e)));
+        }
+        all.retain(|e| e.size <= kermanich_file::load::MAX_TARGET as u64 / 10);
+        all.truncate(1000);
+        let texts = m.read(&all.iter().collect::<Vec<_>>()).await.map_err(unreadable)?;
+        let one = |(e, text): (&Entry, Vec<u8>)| {
+            let doc = parse(&e.path, &text).ok().and_then(|d| d.into_iter().next());
+            let of = |k: &str| {
+                let v = doc.as_ref().and_then(|d| d.value.get(k)).and_then(Value::as_text);
+                v.unwrap_or_default().to_owned()
+            };
+            SourceTarget {
+                folder: e.path.trim_end_matches("/target.yaml").into(),
+                installation: of("installation"),
+                namespace: of("namespace"),
+                packages: packages(&e.path, &text).into_iter().map(|p| (p.from, p.commit)).collect(),
+            }
+        };
+        let targets: Vec<SourceTarget> = all.iter().zip(texts).map(one).collect();
+        let mut r = Reader { m: &m, errors: vec![], count: 0, size: 0 };
+        let mut files = r.files(m.list(&head, &w.folder, true).await.map_err(unreadable)?).await;
+        for (from, commit) in targets.iter().filter(|t| t.folder == w.folder).flat_map(|t| &t.packages) {
+            // A pinned package has other content than the same folder at the head.
+            if commit.is_none()
+                && let Ok(files) = &mut files
+            {
+                let l = m.list(&head, from, true).await.map_err(unreadable)?;
+                files.extend(r.files(l).await.map_err(unreadable)?);
+            }
+        }
+        let files = files.map_err(unreadable)?;
+        if let Some(e) = r.errors.first() {
+            return Err(Fault::new("Broken", e.to_string()));
+        }
+        Ok(Shown {
+            repository: s.repository.clone(),
+            folder: w.folder.clone(),
+            branch: w.branch.clone().unwrap_or(s.branch),
+            commit: head,
+            files: files.into_iter().collect(),
+            targets,
+        })
     }
 }
 

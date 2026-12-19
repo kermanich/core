@@ -16,5 +16,7 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 pub mod traffic;
+pub mod usage;
+pub mod watch;
 pub mod why;
 pub mod world;

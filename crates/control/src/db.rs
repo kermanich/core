@@ -414,6 +414,9 @@ impl View {
     pub fn children(&self, owner: &Id) -> Vec<Object> {
         self.ids(BY_OWNER, &format!("{owner}/")).iter().filter_map(|i| self.object(i)).collect()
     }
+    pub fn child_ids(&self, owner: &Id) -> Vec<Id> {
+        self.ids(BY_OWNER, &format!("{owner}/"))
+    }
     pub fn owners(&self, child: &Object) -> Vec<Id> {
         let mut out: Vec<Id> = child.owner.iter().cloned().collect();
         for o in self.in_namespace(&child.namespace) {
@@ -495,6 +498,42 @@ impl View {
             Some(AuditEntry { number: e.revision, ..decode(AUDIT, k, &e.value) })
         })
         .collect()
+    }
+    /// The last `limit` entries before this time, oldest first. Looks back in growing steps, because
+    /// the log can be long and the store only reads forwards.
+    pub fn activity(&self, before: u64, limit: usize) -> Vec<AuditEntry> {
+        let Some(oldest) = self.0.scan(AUDIT, "", None, 1).pop().map(|(k, _)| k) else { return vec![] };
+        let end = format!("{before:015}");
+        let mut step = 600_000;
+        loop {
+            let start = format!("{:015}", before.saturating_sub(step));
+            let mut last = std::collections::VecDeque::new();
+            let mut after = start.clone();
+            'read: loop {
+                let part = self.0.scan(AUDIT, "", Some(&after), 1000);
+                for (k, e) in &part {
+                    if *k >= end {
+                        break 'read;
+                    }
+                    last.push_back((k.clone(), e.clone()));
+                    if last.len() > limit {
+                        last.pop_front();
+                    }
+                }
+                match part.last() {
+                    Some((k, _)) if part.len() == 1000 => after = k.clone(),
+                    _ => break,
+                }
+            }
+            if last.len() >= limit || start <= oldest {
+                let read = |(k, e): &(String, kermanich_store::Entry)| AuditEntry {
+                    number: e.revision,
+                    ..decode(AUDIT, k, &e.value)
+                };
+                return last.iter().map(read).collect();
+            }
+            step *= 6;
+        }
     }
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.scan(AUDIT, "", None, ALL).iter().map(|(k, e)| decode(AUDIT, k, &e.value)).collect()

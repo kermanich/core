@@ -9,6 +9,7 @@ use crate::{
     courier::PlacementFile,
     db::{CopyRow, Db, NodeRow, View, VolumeRow, WriteError},
     traffic::{self, Routes},
+    usage::History,
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
@@ -34,6 +35,7 @@ pub struct Nodes {
     live: Mutex<BTreeMap<Id, Live>>,
     /// Objects that a driver should look at again.
     wake: mpsc::UnboundedSender<Id>,
+    pub usage: Mutex<History>,
 }
 pub struct Live {
     connection: u64,
@@ -50,7 +52,7 @@ pub struct Live {
 impl Nodes {
     pub fn new() -> (Arc<Nodes>, mpsc::UnboundedReceiver<Id>) {
         let (wake, wakes) = mpsc::unbounded_channel();
-        (Arc::new(Nodes { live: Mutex::default(), wake }), wakes)
+        (Arc::new(Nodes { live: Mutex::default(), wake, usage: Mutex::default() }), wakes)
     }
     pub fn each<T>(&self, mut f: impl FnMut(&Id, &Live) -> T) -> Vec<T> {
         self.live.lock().unwrap().iter().map(|(i, l)| f(i, l)).collect()
@@ -72,7 +74,8 @@ impl Nodes {
         session: &Id,
         order: SessionOrder,
     ) -> Option<mpsc::Receiver<SessionEvent>> {
-        let (tx, rx) = mpsc::channel(256);
+        // Room for a full window, what confirms input, and the end.
+        let (tx, rx) = mpsc::channel(600);
         let out = {
             let mut live = self.live.lock().unwrap();
             let l = live.get_mut(node)?;
@@ -92,7 +95,12 @@ impl Nodes {
         let mut live = self.live.lock().unwrap();
         let Some(l) = live.get_mut(node) else { return };
         if l.sessions.remove(session).is_some() {
-            let _ = l.out.try_send(ToNode::Session { session: session.clone(), order: SessionOrder::Close });
+            let end = ToNode::Session { session: session.clone(), order: SessionOrder::Close };
+            if let Err(mpsc::error::TrySendError::Full(end)) = l.out.try_send(end) {
+                // A program that somebody started must not go on because the line was busy.
+                let out = l.out.clone();
+                tokio::spawn(async move { out.send(end).await });
+            }
         }
     }
 }
@@ -363,6 +371,8 @@ impl Conversation {
             FromNode::Copy(s) => self.copy(s).await.map(|_| false),
             FromNode::Volume(s) => self.volume(s).await.map(|_| false),
             FromNode::Pulse(p) => {
+                let now = self.links.db.world.now();
+                nodes.usage.lock().unwrap().add(&self.node, &p, now);
                 nodes.with(&self.node, self.connection, |l| l.pulse = p);
                 Ok(false)
             }

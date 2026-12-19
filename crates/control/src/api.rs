@@ -3,25 +3,30 @@ use crate::{
     builtin::{Context, job, secret, service, set},
     compile::compile,
     db::op_id,
-    db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunState, SourceRow, Tx, View, WriteError},
+    db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunRow, RunState, SourceRow, Tx, View, WriteError},
     driver::{ask_gate, drop_stale, loses},
     gate::Verdict,
     plan::{From, Planner},
+    sources::Wanted,
     sync::Syncer,
+    watch::watch,
     why::why,
     world::sleep_ms,
 };
 use kermanich_model::{Answer, Field, Id, Loss, Object, State, Type, Value};
 use kermanich_proto::{
     Fault,
-    client::{Files, Listed, Operation, Reply, Request},
+    client::{CopyUsage, Files, Input, Listed, NodeUsage, Operation, Point, Reply, Request, Usage},
     engine::{Effect, Outcome},
-    node::{Role, SessionEvent, SessionOrder},
+    node::{Role, SessionEvent, SessionOrder, WINDOW, cost},
     secrets::{self, Hidden},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 use tokio::sync::mpsc;
 
@@ -43,6 +48,10 @@ pub fn operation(o: &OpRow) -> Operation {
             format!("Question: {question} Answers: {}", answers.join(", "))
         }
     };
+    let (question, answers) = match &o.kind {
+        OpKind::Question { question, answers, .. } => (question.clone(), answers.clone()),
+        OpKind::Permit { .. } => Default::default(),
+    };
     Operation {
         id: o.id.clone(),
         object: o.label.clone(),
@@ -50,6 +59,8 @@ pub fn operation(o: &OpRow) -> Operation {
         plan_hash: o.plan.clone(),
         loses: if o.loses.is_empty() { vec![o.reason.clone()] } else { o.loses.clone() },
         state,
+        question,
+        answers,
     }
 }
 
@@ -82,6 +93,16 @@ impl Api {
 
     /// `early` takes answers that come before the last one.
     pub async fn answer(&self, who: &str, r: Request, early: &mpsc::Sender<Reply>) -> Answered {
+        self.talk(who, r, early, mpsc::channel(1).1).await
+    }
+    /// `more` is what the caller says after the question.
+    pub async fn talk(
+        &self,
+        who: &str,
+        r: Request,
+        early: &mpsc::Sender<Reply>,
+        more: mpsc::Receiver<Input>,
+    ) -> Answered {
         let v = self.db().view();
         match r {
             Request::Status => Ok(Reply::Status(self.status(&v))),
@@ -145,31 +166,54 @@ impl Api {
             }
             Request::Allow { id, plan_hash } => self.allow(who, &id, &plan_hash).await,
             Request::Answer { question, choice } => self.decide(who, &question, &choice).await,
-            Request::Logs { namespace, label, container, tail, follow } => {
+            Request::Logs { namespace, label, container, copy, tail, follow } => {
                 let o = self.find(&v, &namespace, &label)?;
-                self.session(&v, &o, container, None, early, |copy, container| SessionOrder::Logs {
-                    copy,
-                    container,
-                    tail,
-                    follow,
-                })
-                .await
+                let order =
+                    |copy, container| SessionOrder::Logs { copy, container, tail: tail.min(100_000), follow };
+                self.session(&v, &o, container, copy, None, early, order).await
             }
-            Request::Exec { namespace, label, container, command, input } => {
+            Request::Exec { namespace, label, container, command, input, copy, terminal, more: talks } => {
                 let o = self.find(&v, &namespace, &label)?;
                 let said = Value::List(command.iter().map(|c| c.as_str().into()).collect());
+                let what = if terminal.is_some() { "terminal opened" } else { "command run inside" };
                 self.change(who, |_, tx| {
-                    tx.audit(Some(&o), "command run inside", said.clone());
+                    tx.audit(Some(&o), what, said.clone());
                     Ok(())
                 })
                 .await?;
-                self.session(&v, &o, container, Some(input), early, |copy, container| SessionOrder::Exec {
+                let talk = Talk { input, more: talks.then_some(more) };
+                let order = |copy, container| SessionOrder::Exec {
                     copy,
                     container,
                     command,
-                    terminal: false,
-                })
-                .await
+                    terminal: terminal.is_some(),
+                    size: terminal,
+                };
+                self.session(&v, &o, container, copy, Some(talk), early, order).await
+            }
+            Request::As { .. } => {
+                Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
+            }
+            Request::Watch => watch(self.db(), early).await,
+            Request::Activity { before, limit } => {
+                let before = if before == 0 { self.db().world.now() + 1 } else { before };
+                Ok(Reply::History(v.activity(before, limit.clamp(1, 1000) as usize)))
+            }
+            Request::Runs { namespace, label } => {
+                let o = self.find(&v, &namespace, &label)?;
+                Ok(Reply::Runs(v.runs(&o.id).iter().map(describe_run).collect()))
+            }
+            Request::Usage { of } => {
+                let o = of.map(|(n, l)| self.find(&v, &n, &l)).transpose()?;
+                Ok(Reply::Usage(self.usage(&v, o.as_ref())))
+            }
+            Request::Source { repository, folder, branch, fresh } => {
+                let w = Wanted { repository, folder, branch, fresh };
+                self.syncer.sources.source(&w).await.map(|s| Reply::Source(Box::new(s)))
+            }
+            Request::Commits { repository, folder, limit } => {
+                let w = Wanted { repository, folder, ..Wanted::default() };
+                self.syncer.sources.commits(&w, limit.clamp(1, 200) as usize).await.map(Reply::Commits)
             }
             Request::Operate { namespace, label, operation } => {
                 self.operate(who, &namespace, &label, &operation).await
@@ -432,19 +476,28 @@ impl Api {
         Ok(Reply::Done(format!("{label} has version {version}")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn session(
         &self,
         v: &View,
         o: &Object,
         container: Option<String>,
-        input: Option<Vec<u8>>,
+        copy: Option<String>,
+        talk: Option<Talk>,
         early: &mpsc::Sender<Reply>,
         order: impl FnOnce(Id, String) -> SessionOrder,
     ) -> Answered {
         let mut copies = v.copies(&o.id);
-        copies.retain(|c| !c.is_over() && c.phase.is_some());
+        if let Some(id) = &copy {
+            // Also one that has ended: the node keeps its output for a while.
+            copies.retain(|c| c.id.as_str() == id);
+            if copies.is_empty() {
+                return Err(not_found(format!("{} has no copy {id} any more", o.label())));
+            }
+        }
+        copies.retain(|c| copy.is_some() || !c.is_over() && c.phase.is_some());
         // For logs the copy in trouble is the interesting one, for a command one that works.
-        copies.sort_by_key(|c| (c.serves() == input.is_none(), std::cmp::Reverse(c.created)));
+        copies.sort_by_key(|c| (c.serves() == talk.is_none(), std::cmp::Reverse(c.created)));
         let c = copies.first().ok_or_else(|| not_found(format!("{} has no running copy", o.label())))?;
         let main = || {
             let t = v.template(&c.workload, &c.version)?;
@@ -459,21 +512,105 @@ impl Api {
         let mut events =
             self.c.nodes.open(&c.node, &id, order(c.id.clone(), container)).await.ok_or_else(offline)?;
         let _close = Close { api: self, node: c.node.clone(), id: id.clone() };
-        if let Some(i) = input {
-            for part in i.chunks(1 << 20) {
-                self.c.nodes.order(&c.node, &id, SessionOrder::Input(part.to_vec())).await;
+        let say = |o: SessionOrder| self.c.nodes.order(&c.node, &id, o);
+
+        // Input that the program has not taken yet stays within the window.
+        let (given, taken) = (AtomicU64::new(0), AtomicU64::new(0));
+        let room = tokio::sync::Notify::new();
+        let give = async |bytes: &[u8]| {
+            for part in bytes.chunks(64 << 10) {
+                let c = cost(part.len());
+                while given.load(Relaxed) - taken.load(Relaxed) + c > WINDOW {
+                    room.notified().await;
+                }
+                given.fetch_add(c, Relaxed);
+                say(SessionOrder::Input(part.to_vec())).await;
             }
-            self.c.nodes.order(&c.node, &id, SessionOrder::EndOfInput).await;
+        };
+        let feed = async {
+            if let Some(t) = talk {
+                give(&t.input).await;
+                if let Some(mut more) = t.more {
+                    while let Some(i) = more.recv().await {
+                        match i {
+                            Input::Bytes(b) => give(&b).await,
+                            Input::Size(s) => say(SessionOrder::Size(s)).await,
+                            Input::End => break,
+                        }
+                    }
+                }
+                say(SessionOrder::EndOfInput).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let show = async {
+            let mut passed = 0;
+            while let Some(e) = events.recv().await {
+                match e {
+                    SessionEvent::Ended { .. } => return Ok(Reply::Session(e)),
+                    SessionEvent::Taken(n) => {
+                        taken.fetch_add(n.min(given.load(Relaxed) - taken.load(Relaxed)), Relaxed);
+                        room.notify_one();
+                        continue;
+                    }
+                    SessionEvent::Output { ref bytes, .. } => passed += cost(bytes.len()),
+                }
+                if early.send(Reply::Session(e)).await.is_err() {
+                    break;
+                }
+                if passed >= WINDOW / 4 || events.is_empty() {
+                    say(SessionOrder::Taken(std::mem::take(&mut passed))).await;
+                }
+            }
+            Err(Fault::new("Interrupted", "the node closed the session"))
+        };
+        tokio::select! {
+            r = show => r,
+            () = feed => unreachable!("it waits for the end"),
         }
-        while let Some(e) = events.recv().await {
-            if matches!(e, SessionEvent::Ended { .. }) {
-                return Ok(Reply::Session(e));
-            }
-            if early.send(Reply::Session(e)).await.is_err() {
-                break;
+    }
+
+    fn usage(&self, v: &View, of: Option<&Object>) -> Usage {
+        let h = self.c.nodes.usage.lock().unwrap();
+        let points = |l: &crate::usage::Line| -> Vec<Point> {
+            let skip = if of.is_some() { 0 } else { l.points.len().saturating_sub(1) };
+            l.points.iter().skip(skip).copied().collect()
+        };
+        let mut out = Usage { every: crate::usage::EVERY_MS, ..Usage::default() };
+        let disks: BTreeMap<Id, u64> =
+            self.c.nodes.each(|id, l| (id.clone(), l.pulse.disk_size)).into_iter().collect();
+        if of.is_none() {
+            for n in v.rows::<NodeRow>("") {
+                let l = h.nodes.get(&n.hello.node);
+                let used = |mut p: Point| {
+                    p.memory_kib = ((n.hello.memory_bytes >> 10) as u32).saturating_sub(p.memory_kib);
+                    p
+                };
+                out.nodes.push(NodeUsage {
+                    name: n.hello.name.clone(),
+                    cpu_milli: n.hello.cpu_milli,
+                    memory: n.hello.memory_bytes,
+                    disk: disks.get(&n.hello.node).copied().unwrap_or(0),
+                    // All of them: there are few machines, and this is the only page about them.
+                    points: l.map(|l| l.points.iter().copied().map(used).collect()).unwrap_or_default(),
+                });
             }
         }
-        Err(Fault::new("Interrupted", "the node closed the session"))
+        for (id, l) in &h.copies {
+            let Some(c) = v.copy(id) else { continue };
+            if of.is_some_and(|o| o.id != c.workload) || l.points.is_empty() {
+                continue;
+            }
+            out.copies.push(CopyUsage {
+                copy: id.clone(),
+                object: c.workload.clone(),
+                cpu_max_milli: None,
+                memory_max: (c.memory > 0).then_some(c.memory),
+                out_of_memory: l.out_of_memory,
+                points: points(l),
+            });
+        }
+        out
     }
 
     fn status(&self, v: &View) -> Value {
@@ -529,6 +666,8 @@ impl Api {
                     ("step", text(&o.step)),
                     ("loses", Value::List(loses)),
                     ("question", question.into()),
+                    ("text", text(if question { &o.reason } else { "" })),
+                    ("since", Value::Int(o.created as i64)),
                 ])
             })
             .collect();
@@ -645,6 +784,26 @@ fn parked(o: &Object) -> bool {
     let c = o.condition("Ready");
     o.state != State::Detached
         && c.is_some_and(|c| c.answer == Answer::No && !c.fix.starts_with("nothing to do"))
+}
+
+/// Input of a command: what came with the question, and what may follow.
+struct Talk {
+    input: Vec<u8>,
+    more: Option<mpsc::Receiver<Input>>,
+}
+fn describe_run(r: &RunRow) -> Value {
+    let text = |s: &str| Value::text(s);
+    Value::map([
+        ("id", text(r.id.as_str())),
+        ("cause", text(&r.cause)),
+        ("state", text(&format!("{:?}", r.state))),
+        ("attempt", Value::Int(r.attempt.into())),
+        ("started", Value::Int(r.started as i64)),
+        ("ended", Value::Int(r.ended as i64)),
+        ("text", text(&r.text)),
+        ("exitCode", r.exit_code.map_or(Value::Null, |e| Value::Int(e.into()))),
+        ("parameters", Value::Map(r.parameters.iter().map(|(k, v)| (k.clone(), text(v))).collect())),
+    ])
 }
 
 struct Close<'a> {

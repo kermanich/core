@@ -1,7 +1,10 @@
 //! What the core needs from Git sync. Git sync reads repositories and never writes to the store;
 //! the core decides what a finding means.
 use kermanich_file::{FileError, Loaded};
-use kermanich_proto::BoxFuture;
+use kermanich_proto::{
+    BoxFuture, Fault,
+    client::{Commit, Source},
+};
 
 /// What the core knows about a target folder. Git sync gets it with every question and needs no
 /// memory of its own.
@@ -42,4 +45,20 @@ pub enum Found {
 pub trait Sources: Send + Sync {
     /// Fetches, then reports every trusted target folder and every folder in `applied`.
     fn look<'a>(&'a self, applied: &'a [Applied]) -> BoxFuture<'a, Vec<Look>>;
+    /// Files of a trusted target folder, for a person who wants to look at them or plan a change.
+    fn source<'a>(&'a self, _: &'a Wanted) -> BoxFuture<'a, Result<Source, Fault>> {
+        Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })
+    }
+    /// Newest first.
+    fn commits<'a>(&'a self, _: &'a Wanted, _limit: usize) -> BoxFuture<'a, Result<Vec<Commit>, Fault>> {
+        Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Wanted {
+    pub repository: String,
+    pub folder: String,
+    pub branch: Option<String>,
+    /// Fetch first.
+    pub fresh: bool,
 }

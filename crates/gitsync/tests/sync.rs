@@ -291,3 +291,57 @@ fn nothing_of_the_users_settings_is_used() {
     assert_eq!(text.matches("Command::new").count(), 1, "git is started in one place only");
     assert!(text.contains("env_clear()"));
 }
+
+#[tokio::test]
+async fn files_and_commits_for_a_person() {
+    use kermanich_control::sources::Wanted;
+    let w = World::new("person");
+    w.write("targets/dev/target.yaml", TARGET);
+    w.write("targets/other/target.yaml", TARGET);
+    w.write("packages/shop/a.yaml", SHOP);
+    w.write("packages/shop/notes.txt", "x");
+    w.write("secret/x.yaml", "a: 1\n");
+    let first = w.commit();
+    let ask = |folder: &str, branch: Option<&str>, fresh| Wanted {
+        repository: w.url(),
+        folder: folder.into(),
+        branch: branch.map(str::to_owned),
+        fresh,
+    };
+    let s = w.git.source(&ask("targets/dev", None, true)).await.unwrap();
+    assert_eq!((s.commit.as_str(), s.branch.as_str()), (first.as_str(), "main"));
+    let names: Vec<&str> = s.files.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(names, ["packages/shop/a.yaml", "packages/shop/notes.txt", "targets/dev/target.yaml"]);
+    assert!(s.files[1].1.is_empty(), "only YAML has its content");
+    assert_eq!(s.targets.len(), 2);
+    assert_eq!(s.targets[0].packages, [("packages/shop".to_owned(), None)]);
+
+    // Another branch is only looked at, and the head of the trusted one stays.
+    w.run(&["checkout", "-q", "-b", "idea"]);
+    w.write("packages/shop/a.yaml", &SHOP.replace('1', "2"));
+    let idea = w.commit();
+    assert_eq!(w.git.source(&ask("targets/dev", Some("idea"), false)).await.unwrap().commit, idea);
+    assert_eq!(w.git.source(&ask("targets/dev", None, false)).await.unwrap().commit, first);
+
+    w.run(&["checkout", "-q", "main"]);
+    w.write("secret/x.yaml", "a: 2\n");
+    w.commit();
+    w.write("packages/shop/a.yaml", &SHOP.replace('1', "3"));
+    w.write("targets/dev/b.yaml", "");
+    w.run(&["add", "-A"]);
+    w.run(&["commit", "-qm", "two files\n\nand a body"]);
+    w.git.source(&ask("targets/dev", None, true)).await.unwrap();
+    let l = w.git.commits(&ask("targets/dev", None, false), 10).await.unwrap();
+    let short: Vec<_> = l.iter().map(|c| (c.subject.as_str(), c.files.len(), c.author.as_str())).collect();
+    assert_eq!(short, [("two files", 2, "t"), ("x", 3, "t")]);
+    assert_eq!(l[0].files, ["packages/shop/a.yaml", "targets/dev/b.yaml"]);
+    assert!(l[0].at > 1_700_000_000_000);
+
+    for bad in ["secret", "targets/../secret", "targets/", "", "targets/dev/../../secret"] {
+        assert!(w.git.source(&ask(bad, None, false)).await.is_err(), "{bad}");
+        assert!(w.git.commits(&ask(bad, None, false), 5).await.is_err(), "{bad}");
+    }
+    for bad in ["--upload-pack=x", "a..b", "", "a b", "x.lock"] {
+        assert!(w.git.source(&ask("targets/dev", Some(bad), false)).await.is_err(), "{bad}");
+    }
+}

@@ -393,6 +393,8 @@ mod tests {
             plan_hash: "h".into(),
             loses: vec![],
             state: "waits".into(),
+            question: String::new(),
+            answers: vec![],
         }];
         assert_eq!(plan_code(&x), 3);
         let t = plan(&x, &Paint(false));

@@ -1,6 +1,7 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
 mod cloud;
+mod console;
 mod contract;
 mod jobs;
 mod node;

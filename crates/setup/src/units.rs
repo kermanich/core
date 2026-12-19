@@ -159,6 +159,29 @@ TasksMax=infinity
 "
             ),
         ),
+        unit(
+            "kermanich-ui",
+            "kermanich-ui",
+            "kermanich web console, on this machine only",
+            &format!("kermanich-core.service {local}"),
+            // Its group may talk to the core. Files that this group could read otherwise stay out of
+            // sight: the console has credentials of its own, or none.
+            &format!(
+                "User=kermanich-ui
+Group=kermanich
+SupplementaryGroups=kermanich-ui
+ExecStart={LIB}/kermanich-ui
+RuntimeDirectory=kermanich-ui
+RuntimeDirectoryMode=0750
+StateDirectory=kermanich-ui
+StateDirectoryMode=0700
+InaccessiblePaths=-/var/lib/kermanich -/etc/kermanich/git -/etc/kermanich/recovery -/etc/openbao
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=512M
+{CLOSED}"
+            ),
+        ),
     ]
 }
 

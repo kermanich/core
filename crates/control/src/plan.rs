@@ -338,6 +338,8 @@ impl Planner {
                     plan_hash: hash.clone(),
                     loses: if l.is_empty() { vec![why] } else { l },
                     state: "Planned".into(),
+                    question: String::new(),
+                    answers: vec![],
                 });
             }
             acts.push(Act::Delete(old));

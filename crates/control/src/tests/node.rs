@@ -29,7 +29,15 @@ pub struct State {
     pub outages: u64,
     pub started: usize,
     next_address: u32,
+    pub talks: BTreeMap<Id, Talk>,
     out: Vec<FromNode>,
+}
+/// A command that somebody runs.
+pub struct Talk {
+    pub deaf: bool,
+    pub lines: u32,
+    room: u64,
+    pub input: u64,
 }
 #[derive(Clone)]
 pub struct FakeNode {
@@ -148,12 +156,47 @@ impl State {
             }
             ToNode::Session { session, order } => {
                 let event = |event| FromNode::Session { session: session.clone(), event };
-                if let SessionOrder::Input(bytes) = &order {
-                    self.out.push(event(SessionEvent::Output { error: false, bytes: bytes.clone() }));
+                let out = |text: &str| SessionEvent::Output { error: false, bytes: text.into(), at: 7 };
+                let end = || SessionEvent::Ended { exit_code: Some(0), why: String::new() };
+                match order {
+                    // `flood 1000` writes so many lines, as fast as it may.
+                    SessionOrder::Exec { command, .. } => {
+                        let lines = match &command[..] {
+                            [c, n] if c == "flood" => n.parse().unwrap(),
+                            _ => 0,
+                        };
+                        let t = Talk { deaf: command[0] == "deaf", lines, room: WINDOW, input: 0 };
+                        self.talks.insert(session.clone(), t);
+                    }
+                    SessionOrder::Input(bytes) => {
+                        let t = self.talks.get_mut(&session).unwrap();
+                        t.input += cost(bytes.len());
+                        if !t.deaf {
+                            let c = cost(bytes.len());
+                            self.out.push(event(SessionEvent::Output { error: false, bytes, at: 0 }));
+                            self.out.push(event(SessionEvent::Taken(c)));
+                        }
+                    }
+                    SessionOrder::Size(s) => self.out.push(event(out(&format!("{}x{}", s.cols, s.rows)))),
+                    SessionOrder::Taken(n) => {
+                        if let Some(t) = self.talks.get_mut(&session) {
+                            t.room += n;
+                        }
+                    }
+                    SessionOrder::Logs { .. } | SessionOrder::EndOfInput => {
+                        self.out.push(event(out("a line\n")));
+                        self.out.push(event(end()));
+                    }
+                    SessionOrder::Close => drop(self.talks.remove(&session)),
                 }
-                if matches!(order, SessionOrder::Logs { .. } | SessionOrder::EndOfInput) {
-                    self.out.push(event(SessionEvent::Output { error: false, bytes: b"a line\n".to_vec() }));
-                    self.out.push(event(SessionEvent::Ended { exit_code: Some(0), why: String::new() }));
+                if let Some(t) = self.talks.get_mut(&session).filter(|t| t.lines > 0) {
+                    while t.lines > 0 && t.room >= cost(7) {
+                        (t.room, t.lines) = (t.room - cost(7), t.lines - 1);
+                        self.out.push(event(out("a line\n")));
+                    }
+                    if t.lines == 0 {
+                        self.out.push(event(end()));
+                    }
                 }
             }
             ToNode::Refused { why } => self.wrong.push(why),

@@ -76,6 +76,9 @@ fn plain(s: &str, more: &str) -> bool {
         && !s.split('/').any(|p| p.is_empty() || p == ".." || p == ".")
         && s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c))
 }
+pub fn branch_name(s: &str) -> bool {
+    plain(s, "._-/+") && !s.contains("..") && !s.ends_with(".lock") && s.len() <= 200
+}
 fn file_path(s: &str) -> bool {
     s.strip_prefix('/').is_some_and(|p| plain(p, "._-/"))
 }
@@ -109,7 +112,7 @@ pub fn read_sources(name: &str, text: &[u8]) -> Result<Vec<Source>, String> {
         let repository = text("repository")?.ok_or_else(|| bad("`repository` is missing"))?;
         let protocol = protocol_of(&repository).map_err(|e| bad(&e))?;
         let branch = text("branch")?.unwrap_or_else(|| "main".into());
-        if !plain(&branch, "._-/+") || branch.contains("..") {
+        if !branch_name(&branch) {
             return Err(bad("`branch` is not the name of a branch"));
         }
         let folders = match s.get("folders").and_then(Value::as_list) {

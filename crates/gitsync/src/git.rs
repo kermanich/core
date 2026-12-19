@@ -1,5 +1,6 @@
 //! Careful calls of the `git` program on one bare mirror.
 use crate::trust::{Protocol, Source};
+use kermanich_proto::client::Commit;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,6 +11,8 @@ use tokio::process::Command;
 const FETCH: Duration = Duration::from_secs(120);
 const LOCAL: Duration = Duration::from_secs(60);
 pub const HEAD: &str = "refs/kermanich/head";
+/// The branch that a person looked at last. Nothing is ever applied from it.
+pub const SEEN: &str = "refs/kermanich/seen";
 
 #[derive(Debug)]
 pub struct Failed {
@@ -25,6 +28,8 @@ pub struct Mirror {
     config: PathBuf,
     source: Source,
     max_bytes: u64,
+    /// A push to a local repository must run its hooks: they protect its branches.
+    hooks: bool,
 }
 
 /// One entry of a tree: kind of file, object, size, path.
@@ -45,7 +50,12 @@ impl Mirror {
         let h = Sha256::digest(source.repository.as_bytes());
         let name: String = h[..12].iter().map(|b| format!("{b:02x}")).collect();
         let (dir, config) = (root.join(format!("{name}.git")), root.join(format!("{name}.config")));
-        Mirror { dir, config, source: source.clone(), max_bytes }
+        Mirror { dir, config, source: source.clone(), max_bytes, hooks: false }
+    }
+
+    /// For a mirror that commits are pushed from.
+    pub fn with_hooks(self) -> Mirror {
+        Mirror { hooks: true, ..self }
     }
 
     /// Nothing from the environment, the user or the system has a say. Settings are in a file of
@@ -80,8 +90,9 @@ impl Mirror {
         c
     }
     fn config(&self) -> String {
-        let mut t = String::from(
-            "[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n[http]\n\tfollowRedirects = false\n\tlowSpeedLimit = 1000\n\tlowSpeedTime = 30\n\
+        let mut t = String::from(if self.hooks { "" } else { "[core]\n\thooksPath = /dev/null\n" });
+        t.push_str(
+            "[core]\n\tfsmonitor = false\n[http]\n\tfollowRedirects = false\n\tlowSpeedLimit = 1000\n\tlowSpeedTime = 30\n\
              [submodule]\n\trecurse = false\n[fetch]\n\trecurseSubmodules = false\n[gc]\n\tautoDetach = false\n[credential]\n\thelper =\n",
         );
         if let Some(f) = &self.source.credentials {
@@ -96,8 +107,23 @@ impl Mirror {
         t
     }
 
-    async fn run(&self, args: &[&str], input: Option<String>, limit: Duration) -> Result<Vec<u8>, Failed> {
+    pub async fn run(
+        &self,
+        args: &[&str],
+        input: Option<String>,
+        limit: Duration,
+    ) -> Result<Vec<u8>, Failed> {
+        self.run_with(args, input, limit, &[]).await
+    }
+    pub async fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<String>,
+        limit: Duration,
+        more: &[(&str, &str)],
+    ) -> Result<Vec<u8>, Failed> {
         let mut c = self.command();
+        c.envs(more.iter().copied());
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if input.is_some() {
             c.stdin(Stdio::piped());
@@ -118,20 +144,28 @@ impl Mirror {
             false => Err(Failed { code: out.status.code(), text: first_error(&out.stderr) }),
         }
     }
-    async fn text(&self, args: &[&str]) -> Result<String, Failed> {
+    pub async fn text(&self, args: &[&str]) -> Result<String, Failed> {
         let o = self.run(args, None, LOCAL).await?;
         String::from_utf8(o).map(|s| s.trim().to_owned()).map_err(|_| failed("git printed something odd"))
     }
 
     /// Brings the mirror up to date and returns the newest commit of the branch.
     pub async fn fetch(&self) -> Result<String, Failed> {
+        self.fetch_branch(&self.source.branch, HEAD).await
+    }
+    /// The newest commit that the last fetch brought.
+    pub async fn newest(&self, reference: &str) -> Result<String, Failed> {
+        let c = self.text(&["rev-parse", "--verify", "-q", &format!("{reference}^{{commit}}")]).await?;
+        if is_commit(&c) { Ok(c) } else { Err(failed("only repositories with SHA-1 commits work for now")) }
+    }
+    pub async fn fetch_branch(&self, branch: &str, reference: &str) -> Result<String, Failed> {
         let io = |e: std::io::Error| failed(format!("cannot use {}: {e}", self.dir.display()));
         std::fs::create_dir_all(self.dir.parent().unwrap_or(Path::new("/"))).map_err(io)?;
         std::fs::write(&self.config, self.config()).map_err(io)?;
         if !self.dir.join("HEAD").exists() {
             self.run(&["init", "-q", "--bare", "--template="], None, LOCAL).await?;
         }
-        let want = format!("+refs/heads/{}:{HEAD}", self.source.branch);
+        let want = format!("+refs/heads/{branch}:{reference}");
         let args = [
             "fetch",
             "-q",
@@ -153,12 +187,34 @@ impl Mirror {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
             if e.text.contains("couldn't find remote ref") {
-                return Err(failed(format!("it has no branch `{}`", self.source.branch)));
+                return Err(failed(format!("it has no branch `{branch}`")));
             }
             return Err(e);
         }
-        let c = self.text(&["rev-parse", "--verify", "-q", &format!("{HEAD}^{{commit}}")]).await?;
-        if is_commit(&c) { Ok(c) } else { Err(failed("only repositories with SHA-1 commits work for now")) }
+        self.newest(reference).await
+    }
+    /// Newest commits below `from` that touched one of these paths: what `git log` shows.
+    pub async fn log(&self, from: &str, paths: &[String], limit: usize) -> Result<Vec<Commit>, Failed> {
+        let n = format!("-n{limit}");
+        let mut args = vec!["log", "-z", "--name-only", &n, "--format=%H%x00%an%x00%cn%x00%ct%x00%s%x00"];
+        args.extend([from, "--"]);
+        args.extend(paths.iter().map(String::as_str));
+        let out = self.run(&args, None, LOCAL).await?;
+        // Five fields, an empty one, the names, and an empty one before the next commit.
+        let text = String::from_utf8_lossy(&out);
+        let mut w = text.split('\0').map(|s| s.trim_start_matches('\n')).peekable();
+        let mut all = vec![];
+        while let Some(id) = w.next().filter(|c| is_commit(c)) {
+            let mut next = || w.next().unwrap_or_default().to_owned();
+            let (author, committer, at, subject) = (next(), next(), next(), next());
+            let mut files = vec![];
+            while let Some(f) = w.next_if(|f| !is_commit(f)) {
+                files.extend((!f.is_empty()).then(|| f.to_owned()));
+            }
+            let at = at.parse::<u64>().unwrap_or(0) * 1000;
+            all.push(Commit { id: id.into(), author, committer, at, subject, files });
+        }
+        Ok(all)
     }
     /// Returns only when the mirror has grown too large.
     async fn too_large(&self) -> u64 {

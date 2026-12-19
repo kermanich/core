@@ -34,7 +34,7 @@ type Folder = (String, String);
 pub struct Syncer {
     pub db: Db,
     pub planner: Arc<Planner>,
-    sources: Arc<dyn Sources>,
+    pub sources: Arc<dyn Sources>,
     now: Mutex<BTreeMap<Folder, SourceNow>>,
     one: tokio::sync::Mutex<()>,
 }

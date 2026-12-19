@@ -168,6 +168,7 @@ fn logs_and_commands() {
             namespace: namespace.clone(),
             label: label.clone(),
             container: None,
+            copy: None,
             tail: 10,
             follow: false,
         };
@@ -178,6 +179,9 @@ fn logs_and_commands() {
             container: None,
             command: vec!["cat".into()],
             input: input.clone(),
+            copy: None,
+            terminal: None,
+            more: false,
         };
         for (r, want) in [(logs, b"a line\n".to_vec()), (exec, [input, b"a line\n".to_vec()].concat())] {
             let (tx, mut rx) = mpsc::channel(100);

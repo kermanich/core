@@ -36,13 +36,14 @@ const BAO_SUMS: [(&str, &str, &str, &str); 2] = [
         "5c89a3f9548bcde54f33f2c55b7eb378814d100c63a7ce8f332ba9330f9ec04a",
     ),
 ];
-const PROGRAMS: [&str; 6] = [
+const PROGRAMS: [&str; 7] = [
     "kermanich",
     "kermanich-core",
     "kermanich-courier",
     "kermanich-node",
     "kermanich-hold",
     "kermanich-engine-postgres",
+    "kermanich-ui",
 ];
 const PACKAGES: [&str; 12] = [
     "ca-certificates",
@@ -59,7 +60,7 @@ const PACKAGES: [&str; 12] = [
     "xfsprogs",
 ];
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
-const USERS: [&str; 4] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "openbao"];
+const USERS: [&str; 5] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "kermanich-ui", "openbao"];
 pub const SOCKET: &str = "/run/openbao/bao.sock";
 const ETC: &str = "/etc/kermanich";
 const SEAL: &str = "/etc/openbao/seal.key";
@@ -270,6 +271,8 @@ impl Setup<'_> {
             ("/usr/local/lib/kermanich/openbao", "root", "root", 0o755),
             (ETC, "root", "root", 0o755),
             ("/etc/kermanich/git", "root", "kermanich", 0o750),
+            // `ui.yaml` may name credentials for writing to a repository. They lie here, and not in `git`.
+            ("/etc/kermanich/ui", "root", "kermanich-ui", 0o750),
             ("/etc/kermanich/recovery", "root", "root", 0o700),
             ("/etc/openbao", "root", "openbao", 0o750),
             ("/var/lib/openbao", "openbao", "openbao", 0o700),

@@ -3,13 +3,14 @@ mod doctor;
 mod local;
 mod show;
 mod status;
+mod terminal;
 
 use clap::{Args, Parser, Subcommand};
 use kermanich_model::{Id, Value};
 use kermanich_proto::client::{Listed, Operation, Plan, Reply, Request};
 use kermanich_proto::node::SessionEvent;
 use kermanich_proto::secrets::Hidden;
-use kermanich_proto::{Fault, wire};
+use kermanich_proto::{Fault, web, wire};
 use show::{Paint, clean};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -98,6 +99,9 @@ enum What {
         tail: u32,
         #[arg(short, long)]
         follow: bool,
+        /// ID of one copy, from `kermanich get`. Without it: the copy that has a problem, or the newest.
+        #[arg(long)]
+        copy: Option<String>,
     },
     /// Run a command in a copy: kermanich exec Service/shop -- ls /
     Exec {
@@ -105,6 +109,11 @@ enum What {
         object: Named,
         #[arg(short, long)]
         container: Option<String>,
+        #[arg(long)]
+        copy: Option<String>,
+        /// Run it on a terminal, as in `exec -it Service/shop -- sh`.
+        #[arg(short, long)]
+        terminal: bool,
         /// Send standard input to the command.
         #[arg(short, long)]
         input: bool,
@@ -140,6 +149,12 @@ enum What {
     },
     #[command(subcommand)]
     Source(SourceCommand),
+    /// Sign in to the web console: prints a link that works once.
+    Ui {
+        /// End your sessions instead. As root: those of everybody.
+        #[arg(long)]
+        end: bool,
+    },
     /// Write files in their canonical form.
     Fmt {
         folder: PathBuf,
@@ -378,17 +393,69 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                 _ => Err(unexpected()),
             }
         }
-        What::Logs { object, container, tail, follow } => {
+        What::Logs { object, container, tail, follow, copy } => {
             let (namespace, label) = object.find().await?;
-            session(Request::Logs { namespace, label, container, tail, follow }).await
+            session(Request::Logs { namespace, label, container, copy, tail, follow }).await
         }
-        What::Exec { object, container, input, command } => {
+        What::Exec { object, container, copy, terminal: true, input, command } => {
+            let (namespace, label) = object.find().await?;
+            if !input {
+                return Err(usage("a terminal needs input").fix("write `exec -it`"));
+            }
+            let exec = |size| Request::Exec {
+                namespace,
+                label,
+                container,
+                command,
+                input: vec![],
+                copy,
+                terminal: Some(size),
+                more: true,
+            };
+            terminal::talk(&sockets().join("client.sock"), exec).await
+        }
+        What::Ui { end } => {
+            let q = if end { web::Request::SignOut } else { web::Request::Login };
+            let p = std::env::var_os("KERMANICH_UI_RUN")
+                .map_or_else(|| "/run/kermanich-ui".into(), PathBuf::from)
+                .join("login.sock");
+            match wire::call(&p, &q).await.map_err(|f| match f.code.as_str() {
+                "Unreachable" if f.text.contains("ermission denied") => {
+                    f.fix("use root, or a user of the group `kermanich`")
+                }
+                "Unreachable" => f.fix("systemctl status kermanich-ui"),
+                _ => f,
+            })? {
+                web::Reply::Open { address, code, seconds } if json => {
+                    let j = serde_json::json!({"address": address, "code": code, "seconds": seconds});
+                    text(format!("{j:#}\n"))
+                }
+                web::Reply::Open { address, code, seconds } => text(format!(
+                    "{address}/#login={code}\n\nOpen this in a browser within {} minutes. It works once.\n\
+                     From another machine: ssh -L 7600:127.0.0.1:7600 <this machine>\n",
+                    seconds / 60
+                )),
+                web::Reply::Done(t) => text(t + "\n"),
+            }
+        }
+        What::Exec { object, container, copy, terminal: false, input, command } => {
             let (namespace, label) = object.find().await?;
             let mut bytes = vec![];
             if input {
                 io::stdin().read_to_end(&mut bytes).map_err(|e| usage(format!("standard input: {e}")))?;
             }
-            session(Request::Exec { namespace, label, container, command, input: bytes }).await
+            let (terminal, more) = (None, false);
+            session(Request::Exec {
+                namespace,
+                label,
+                container,
+                command,
+                input: bytes,
+                copy,
+                terminal,
+                more,
+            })
+            .await
         }
         What::Run { object, set } => {
             let (namespace, label) = object.find().await?;
@@ -487,7 +554,7 @@ async fn session(q: Request) -> Out {
     let mut code = 0;
     while let Some(r) = a.next().await? {
         match r {
-            Reply::Session(SessionEvent::Output { error, bytes }) => {
+            Reply::Session(SessionEvent::Output { error, bytes, .. }) => {
                 let sent = match error {
                     true => io::stderr().write_all(&bytes),
                     false => io::stdout().write_all(&bytes).and_then(|()| io::stdout().flush()),
@@ -588,6 +655,8 @@ mod tests {
             "kermanich get Postgres/orders -n /shop --json",
             "kermanich get",
             "kermanich exec Service/shop -n /shop -- ls -la /",
+            "kermanich exec -it Service/shop -n /shop -- sh",
+            "kermanich ui --end",
             "kermanich secret set Secret/x -n /shop --key k",
             "kermanich allow op-1 --yes",
             "kermanich source accept abc --target targets/dev",

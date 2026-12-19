@@ -15,8 +15,9 @@ docker run --rm -v "$ROOT:/src:ro" -v "$OUT:/out" -v kerm-e2e-target:/target -v 
     build core kermanich-core kermanich-courier kermanich-cli
     build node kermanich-node kermanich-hold
     build postgres kermanich-engine-postgres
+    build ui kermanich-ui
     cd /target/release
-    for p in kermanich kermanich-core kermanich-courier kermanich-node kermanich-hold kermanich-engine-postgres; do
+    for p in kermanich kermanich-core kermanich-courier kermanich-node kermanich-hold kermanich-engine-postgres kermanich-ui; do
         install -m 755 "$p" "/out/$p.new" && mv "/out/$p.new" "/out/$p"
     done'
 ls -l "$OUT"

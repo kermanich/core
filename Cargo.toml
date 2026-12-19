@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# The sdk is checked out next to this repository.
+kermanich-model = { path = "../sdk/crates/model" }
+kermanich-file = { path = "../sdk/crates/file" }
+kermanich-proto = { path = "../sdk/crates/proto" }
+kermanich-types = { path = "../sdk/crates/types" }
+kermanich-sim = { path = "../sdk/crates/sim" }
+kermanich-store = { path = "crates/store" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+fastrand = "2"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,303 @@
+//! Against a real OpenBao 2.7.4. Set `KERMANICH_TEST_BAO` to its program; without it the tests
+//! say so and pass.
+use kermanich_courier::bao::{Bao, Health};
+use kermanich_courier::bootstrap::*;
+use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
+use kermanich_model::Id;
+use kermanich_proto::{Fault, secrets::*, wire};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+
+struct World {
+    dir: PathBuf,
+    bao: Child,
+    c: Arc<Courier>,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.bao.kill();
+        let _ = self.bao.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn start(dir: &Path) -> Child {
+    let file = |n: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(n)).unwrap();
+    Command::new(std::env::var_os("KERMANICH_TEST_BAO").unwrap())
+        .args(["server", "-log-level=trace"])
+        .arg(format!("-config={}/bao.hcl", dir.display()))
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(file("bao.out"))
+        .stderr(file("bao.err"))
+        .spawn()
+        .unwrap()
+}
+impl World {
+    async fn new(name: &str) -> Option<World> {
+        if std::env::var_os("KERMANICH_TEST_BAO").is_none() {
+            println!("skipped: set KERMANICH_TEST_BAO to the OpenBao program");
+            return None;
+        }
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let port = 20_000 + (std::process::id() % 9_000) as u16 * 4 + PORT.fetch_add(2, Ordering::SeqCst);
+        // A socket path has at most 104 bytes on a Mac.
+        let dir = std::env::temp_dir().join(format!("kc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("nodes")).unwrap();
+        std::fs::write(dir.join("seal.key"), *random_key().unwrap()).unwrap();
+        let p = |n: &str| dir.join(n).display().to_string();
+        let text = Config {
+            folder: &p("data"),
+            seal_key: &p("seal.key"),
+            socket: &p("bao.sock"),
+            socket_mode: "0600",
+            port,
+            audit: [&p("audit1.log"), &p("audit2.log")],
+        };
+        std::fs::write(dir.join("bao.hcl"), text.text()).unwrap();
+        let child = start(&dir);
+        let bao = Bao::new(dir.join("bao.sock"));
+        wait_for(&bao, &[Health::NotInitialized], 20).await.unwrap();
+        let key = LoginKey::create(&dir.join("login.key")).unwrap();
+        assert!(LoginKey::create(&dir.join("login.key")).is_err(), "a key is never replaced");
+        let birth = initialize(&bao).await.unwrap();
+        wait_for(&bao, &[Health::Active], 20).await.unwrap();
+        // An interrupted setup does it again.
+        configure(&bao, &birth, &key.public_pem()).await.unwrap();
+        configure(&bao, &birth, &key.public_pem()).await.unwrap();
+        revoke_root(&bao, &birth).await.unwrap();
+        revoke_root(&bao, &birth).await.unwrap();
+        assert!(configure(&bao, &birth, &key.public_pem()).await.is_err());
+        let c = Arc::new(Courier {
+            installation: "laptop".into(),
+            bao,
+            session: Session::new(LoginKey::load(&dir.join("login.key")).unwrap()),
+            audit: Audit::open(&dir.join("audit.log"), 1 << 20).unwrap(),
+            placements: dir.join("placements.cbor"),
+            nodes: dir.join("nodes"),
+        });
+        Some(World { dir, bao: child, c })
+    }
+    fn place(&self, p: &Placements) {
+        std::fs::write(self.dir.join("placements.cbor"), wire::encode(p).unwrap()).unwrap();
+    }
+    async fn core(&self, q: Request) -> Result<Reply, Fault> {
+        self.c.answer(Caller::Core, 501, q).await
+    }
+}
+fn id(n: u128) -> Id {
+    Id::from_parts(7, n)
+}
+fn version(n: u64) -> VersionRef {
+    VersionRef { namespace: id(1), secret: id(2), version: n }
+}
+fn code<T: std::fmt::Debug>(r: Result<T, Fault>) -> String {
+    r.unwrap_err().code
+}
+fn values(r: Result<Reply, Fault>) -> Vec<(String, Hidden)> {
+    match r.unwrap() {
+        Reply::Values(v) => v,
+        r => panic!("{r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn versions_never_change_and_go_only_where_they_may() {
+    let Some(mut w) = World::new("a").await else { return };
+    let (c, root) = (w.c.clone(), Caller::Root);
+    let hidden = |s: &str| Hidden::new(s.as_bytes().to_vec());
+    let marker = "marker-7f3a91c4e2";
+    let typed =
+        vec![("token".to_owned(), hidden(marker)), ("bytes".to_owned(), Hidden::new(vec![0, 255, 10]))];
+
+    // Generate: the second call changes nothing, also when many come at once.
+    let generate =
+        |n| Request::Generate { what: version(n), keys: vec![("password".into(), Recipe::Password(40))] };
+    w.place(&Placements { uses: vec![(id(9), version(1)), (id(9), version(5))], ..Placements::default() });
+    let use_it = |n| Request::Use { what: version(n), for_object: id(9) };
+    w.core(generate(1)).await.unwrap();
+    let first = values(c.answer(Caller::Engine, 502, use_it(1)).await);
+    assert_eq!(first[0].1.reveal().len(), 40);
+    let mut many = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (c, q) = (c.clone(), generate(5));
+        many.spawn(async move { c.answer(Caller::Core, 501, q).await });
+    }
+    while let Some(m) = many.join_next().await {
+        m.unwrap().unwrap();
+    }
+    w.core(generate(1)).await.unwrap();
+    assert!(values(c.answer(Caller::Engine, 502, use_it(1)).await) == first, "the value changed");
+    assert!(values(c.answer(Caller::Engine, 502, use_it(5)).await) != first);
+
+    // Store: the same again is fine, something else is refused.
+    let store = |keys: &[(String, Hidden)]| Request::Store { what: version(2), keys: keys.to_vec() };
+    w.core(store(&typed)).await.unwrap();
+    w.core(store(&[typed[1].clone(), typed[0].clone()])).await.unwrap();
+    assert_eq!(code(w.core(store(&typed[..1])).await), "Exists");
+    let big = [("k".to_owned(), Hidden::new(vec![7; 65_536]))];
+    w.core(Request::Store { what: version(3), keys: big.to_vec() }).await.unwrap();
+    let more = [("k".to_owned(), Hidden::new(vec![7; 65_537]))];
+    assert_eq!(code(w.core(Request::Store { what: version(4), keys: more.to_vec() }).await), "TooLarge");
+    assert!(matches!(w.core(Request::Exists { what: version(2) }).await, Ok(Reply::Exists(true))));
+    assert!(matches!(w.core(Request::Exists { what: version(4) }).await, Ok(Reply::Exists(false))));
+
+    // Who may ask what.
+    let (node, copy) = (id(20), id(30));
+    let envelope = || Request::Envelope { copy: copy.clone(), node: node.clone() };
+    for who in [Caller::Core, Caller::Engine, Caller::Nobody] {
+        assert_eq!(code(c.answer(who, 600, envelope()).await), "NotAllowed");
+    }
+    for q in [
+        generate(7),
+        store(&typed),
+        Request::Exists { what: version(1) },
+        Request::Forget { what: vec![], permit: "p".into() },
+    ] {
+        assert_eq!(code(c.answer(Caller::Engine, 600, q.clone()).await), "NotAllowed");
+        assert_eq!(code(c.answer(root, 0, q).await), "NotAllowed");
+    }
+    assert_eq!(code(w.core(use_it(1)).await), "NotAllowed");
+    assert_eq!(code(c.answer(Caller::Engine, 502, use_it(2)).await), "NotAllowed");
+
+    // Envelopes follow the table, and nothing else.
+    let (secret, public) = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::gen_keypair();
+    let public = hpke::Serializable::to_bytes(&public).to_vec();
+    assert_eq!(code(c.answer(root, 0, envelope()).await), "NotAllowed");
+    let placed = PlacedCopy { copy: copy.clone(), node: node.clone(), secrets: vec![version(1), version(2)] };
+    let table = Placements { copies: vec![placed], uses: vec![(id(9), version(1))], ..Placements::default() };
+    w.place(&table);
+    assert_eq!(code(c.answer(root, 0, envelope()).await), "NoNodeKey");
+    let key = |public: Vec<u8>| Request::NodeKey { node: node.clone(), public };
+    assert!(c.answer(root, 0, key(vec![1; 31])).await.is_err());
+    c.answer(root, 0, key(public.clone())).await.unwrap();
+    c.answer(root, 0, key(public.clone())).await.unwrap();
+    assert_eq!(code(c.answer(root, 0, key(vec![9; 32])).await), "NotAllowed");
+    let Reply::Envelope(sealed) = c.answer(root, 0, envelope()).await.unwrap() else { panic!() };
+    let bound: (String, Id, Id) = wire::decode(&sealed.bound_to).unwrap();
+    assert_eq!(bound, ("laptop".to_owned(), copy.clone(), node.clone()));
+    let open = |aad: &[u8]| {
+        hpke::single_shot_open::<
+            hpke::aead::ChaCha20Poly1305,
+            hpke::kdf::HkdfSha256,
+            hpke::kem::X25519HkdfSha256,
+        >(
+            &hpke::OpModeR::Base,
+            &secret,
+            &hpke::Deserializable::from_bytes(&sealed.encapsulated).unwrap(),
+            b"kermanich envelope 1",
+            &sealed.ciphertext,
+            aad,
+        )
+    };
+    assert!(open(b"something else").is_err());
+    let opened: Opened = wire::decode(&open(&sealed.bound_to).unwrap()).unwrap();
+    assert_eq!(opened.values.len(), 2);
+    assert_eq!(opened.values[0].1, first);
+    assert!(opened.values[1].1.contains(&typed[0]) && opened.values[1].1.contains(&typed[1]));
+    assert_eq!(
+        code(c.answer(root, 0, Request::Envelope { copy: copy.clone(), node: id(21) }).await),
+        "NotAllowed"
+    );
+
+    // Delete: never what is in use, never without a permit, and a missing table means no.
+    let forget = |n, permit: &str| Request::Forget { what: vec![version(n)], permit: permit.into() };
+    assert_eq!(code(w.core(forget(1, "op-1")).await), "InUse");
+    assert_eq!(code(w.core(forget(3, "")).await), "NotAllowed");
+    std::fs::write(w.dir.join("placements.cbor"), b"").unwrap();
+    assert_eq!(code(w.core(forget(3, "op-1")).await), "NoPlacements");
+    assert_eq!(code(c.answer(root, 0, envelope()).await), "NoPlacements");
+    w.place(&table);
+    w.core(forget(3, "op-1")).await.unwrap();
+    assert!(matches!(w.core(Request::Exists { what: version(3) }).await, Ok(Reply::Exists(false))));
+    assert!(matches!(w.core(Request::Exists { what: version(2) }).await, Ok(Reply::Exists(true))));
+
+    // OpenBao restarts: it unlocks itself, and the session goes on.
+    assert!(matches!(w.core(Request::Health).await, Ok(Reply::Health(Ok(_)))));
+    w.bao.kill().unwrap();
+    w.bao.wait().unwrap();
+    assert!(matches!(w.core(Request::Health).await, Ok(Reply::Health(Err(_)))));
+    assert_eq!(code(c.answer(root, 0, envelope()).await), "OpenBaoDown");
+    w.bao = start(&w.dir);
+    wait_for(&c.bao, &[Health::Active], 30).await.unwrap();
+    c.answer(root, 0, envelope()).await.unwrap();
+    c.session.forget().await;
+    c.answer(root, 0, envelope()).await.unwrap();
+
+    // No value anywhere, in any usual spelling.
+    let log = std::fs::read_to_string(w.dir.join("audit.log")).unwrap();
+    assert!(log.lines().filter(|l| l.contains("\"Envelope\"")).count() >= 2, "{log}");
+    let generated = String::from_utf8(first[0].1.reveal().to_vec()).unwrap();
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for s in [marker.to_owned(), STANDARD.encode(marker), generated.clone(), STANDARD.encode(generated)] {
+        search(&w.dir, s.as_bytes());
+    }
+    let e = format!("{:?}", w.core(store(&typed[..1])).await);
+    assert!(!e.contains(marker), "{e}");
+}
+fn search(dir: &Path, what: &[u8]) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            search(&p, what);
+        } else if p.is_file() {
+            let b = std::fs::read(&p).unwrap();
+            assert!(!b.windows(what.len()).any(|x| x == what), "a value is in {}", p.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_delivered_without_an_audit_line() {
+    let Some(w) = World::new("b").await else { return };
+    w.core(Request::Generate { what: version(1), keys: vec![("k".into(), Recipe::Bytes(32))] })
+        .await
+        .unwrap();
+    w.place(&Placements { uses: vec![(id(9), version(1))], ..Placements::default() });
+    let c = Courier {
+        installation: "laptop".into(),
+        bao: w.c.bao.clone(),
+        session: Session::new(LoginKey::load(&w.dir.join("login.key")).unwrap()),
+        // Each line rotates, and the folder of the old file is gone.
+        audit: Audit::open(&w.dir.join("nodes/audit.log"), 0).unwrap(),
+        placements: w.dir.join("placements.cbor"),
+        nodes: w.dir.join("nodes"),
+    };
+    let ask = || c.answer(Caller::Engine, 502, Request::Use { what: version(1), for_object: id(9) });
+    for _ in 0..12 {
+        ask().await.unwrap();
+    }
+    let kept = std::fs::read_dir(w.dir.join("nodes")).unwrap().count();
+    assert_eq!(kept, 9, "eight old files and the present one");
+    std::fs::remove_dir_all(w.dir.join("nodes")).unwrap();
+    assert_eq!(code(ask().await), "NoAudit");
+}
+
+#[tokio::test]
+async fn another_key_cannot_log_in() {
+    let Some(w) = World::new("c").await else { return };
+    let other = LoginKey::create(&w.dir.join("other.key")).unwrap();
+    assert!(other.log_in(&w.c.bao, "courier").await.is_err());
+    let key = LoginKey::load(&w.dir.join("login.key")).unwrap();
+    let token = key.log_in(&w.c.bao, "courier").await.unwrap();
+    w.core(Request::Generate { what: version(1), keys: vec![("k".into(), Recipe::Bytes(32))] })
+        .await
+        .unwrap();
+    // The courier's own token can neither change, nor delete, nor list.
+    let path = format!("{}/{}/1", id(1), id(2));
+    let body = || Hidden::new(br#"{"options":{"cas":1},"data":{"k":"eA=="}}"#.to_vec());
+    for (method, path) in [
+        ("POST", format!("secrets/data/{path}")),
+        ("DELETE", format!("secrets/data/{path}")),
+        ("DELETE", format!("secrets/metadata/{path}")),
+        ("LIST", format!("secrets/metadata/{}", id(1))),
+        ("POST", "secrets/config".to_owned()),
+        ("GET", "sys/policies/acl/courier".to_owned()),
+    ] {
+        let a = w.c.bao.call(method, &path, Some(&token), body()).await.unwrap();
+        assert_eq!(a.status, 403, "{method} {path}: {}", a.complaint());
+    }
+}

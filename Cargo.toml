@@ -26,6 +26,15 @@ thiserror = "2"
 fastrand = "2"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 redb = "5.0.1"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize", "alloc"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive", "serde"] }
+getrandom = "0.3"
+serde_json = "1"
 crc32c = "0.6"
 sha2 = "0.10"
 rustix = { version = "1", features = ["fs", "process"] }

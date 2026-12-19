@@ -1,0 +1,388 @@
+//! The courier: the only client of OpenBao. It decides who may have which version of a secret, from
+//! the placement table and from nothing that a request says, and encrypts values for one node.
+pub mod audit;
+pub mod bao;
+pub mod bootstrap;
+pub mod login;
+
+use audit::Audit;
+use bao::{Bao, Health, Values, body_of, odd, values_of};
+use hpke::{
+    Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256,
+};
+use kermanich_model::Id;
+use kermanich_proto::{Fault, secrets::*, wire};
+use login::Session;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+
+type Kem = X25519HkdfSha256;
+const INFO: &[u8] = b"kermanich envelope 1";
+/// All values of one version together.
+const MAX_VALUES: usize = 64 << 10;
+
+/// Who a user ID of the kernel is for us.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// The node agent.
+    Root,
+    Core,
+    Engine,
+    Nobody,
+}
+
+pub struct Courier {
+    pub installation: String,
+    pub bao: Bao,
+    pub session: Session,
+    pub audit: Audit,
+    /// Written by the core before it needs a delivery.
+    pub placements: PathBuf,
+    /// One file per node with its public key.
+    pub nodes: PathBuf,
+}
+
+fn refused(what: &str) -> Fault {
+    Fault::new("NotAllowed", what)
+}
+fn path_of(v: &VersionRef) -> String {
+    format!("{}/{}/{}", v.namespace, v.secret, v.version)
+}
+fn fields(v: &VersionRef) -> Vec<(&'static str, String)> {
+    vec![
+        ("namespace", v.namespace.to_string()),
+        ("secret", v.secret.to_string()),
+        ("version", v.version.to_string()),
+    ]
+}
+
+enum Found {
+    Values(Values),
+    /// The active member says that this version does not exist.
+    Nothing,
+    /// It existed once and was deleted. Its name is never used again.
+    Deleted,
+}
+
+impl Courier {
+    pub async fn answer(&self, who: Caller, uid: u32, q: Request) -> Result<Reply, Fault> {
+        let allowed = match q {
+            Request::NodeKey { .. } | Request::Envelope { .. } => who == Caller::Root,
+            Request::Use { .. } => who == Caller::Engine,
+            Request::Health => matches!(who, Caller::Core | Caller::Root),
+            _ => who == Caller::Core,
+        };
+        if !allowed {
+            return Err(refused(&format!("the user with ID {uid} may not ask this")));
+        }
+        match q {
+            Request::Generate { what, keys } => self.generate(uid, &what, &keys).await,
+            Request::Store { what, keys } => self.store(uid, &what, keys).await,
+            Request::Use { what, for_object } => self.use_by(uid, &what, &for_object).await,
+            Request::Envelope { copy, node } => self.envelope(uid, &copy, &node).await,
+            Request::NodeKey { node, public } => self.node_key(uid, &node, &public),
+            Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,
+            Request::Exists { what } => {
+                Ok(Reply::Exists(matches!(self.read(&what).await?, Found::Values(_))))
+            }
+            Request::Health => Ok(Reply::Health(self.health().await)),
+        }
+    }
+
+    fn log(&self, what: &str, uid: u32, f: &[(&str, String)]) -> Result<(), Fault> {
+        self.audit.write(what, uid, f).map_err(|e| {
+            Fault::new(
+                "NoAudit",
+                format!("the audit file cannot be written: {e}. Nothing is delivered without it"),
+            )
+            .fix("kermanich doctor")
+        })
+    }
+
+    /// One call with the day token, and once more with a fresh one if it is refused.
+    async fn with_token(&self, method: &str, path: &str, body: &Hidden) -> Result<bao::Answer, Fault> {
+        let token = self.session.token(&self.bao).await?;
+        let a = self.bao.call(method, path, Some(&token), body.clone()).await?;
+        if a.status != 403 {
+            return Ok(a);
+        }
+        self.session.forget().await;
+        let token = self.session.token(&self.bao).await?;
+        self.bao.call(method, path, Some(&token), body.clone()).await
+    }
+
+    async fn read(&self, v: &VersionRef) -> Result<Found, Fault> {
+        let path = format!("secrets/data/{}", path_of(v));
+        for round in 0..2 {
+            let a = self.with_token("GET", &path, &Hidden::new(vec![])).await?;
+            match a.status {
+                200 => {
+                    let values =
+                        values_of(&a)?.ok_or_else(|| odd("OpenBao gave a version without content"))?;
+                    return Ok(Found::Values(values));
+                }
+                // A deleted version still has its metadata.
+                404 if a.read::<serde_json::Value>()?["data"]["metadata"].is_object() => {
+                    return Ok(Found::Deleted);
+                }
+                404 => {}
+                _ => return Err(odd(format!("OpenBao cannot read this version ({})", a.status))),
+            }
+            // A standby may be late. "Not found" counts when the active member says it, so it must
+            // be active both before and after the second question.
+            if self.bao.health().await? != Health::Active {
+                return Err(Fault::new("NotSure", "a standby of OpenBao does not know this version"));
+            }
+            if round == 1 {
+                return Ok(Found::Nothing);
+            }
+        }
+        unreachable!("the second round always returns")
+    }
+    async fn must_read(&self, v: &VersionRef) -> Result<Values, Fault> {
+        match self.read(v).await? {
+            Found::Values(x) => Ok(x),
+            _ => Err(Fault::new(
+                "NotStored",
+                format!("version {} of the secret {} has no value", v.version, v.secret),
+            )
+            .fix("kermanich secret set Secret/<name> --key <key>")),
+        }
+    }
+    /// True if this call made the version. The policy allows to create and not to change, so a
+    /// version that exists can never be replaced, whatever happens here.
+    async fn create(&self, v: &VersionRef, values: &Values) -> Result<bool, Fault> {
+        let a = self.with_token("POST", &format!("secrets/data/{}", path_of(v)), &body_of(values)).await?;
+        match a.status {
+            200 | 204 => Ok(true),
+            // "Exists" is one of both: no right to change it, or the wrong version.
+            400 | 403 => Ok(false),
+            s => Err(odd(format!("OpenBao did not store the version ({s})"))),
+        }
+    }
+
+    async fn generate(&self, uid: u32, v: &VersionRef, keys: &[(String, Recipe)]) -> Result<Reply, Fault> {
+        check_names(keys.iter().map(|k| &k.0))?;
+        let exists = |f: Found| match f {
+            Found::Values(_) => Ok(true),
+            Found::Nothing => Ok(false),
+            Found::Deleted => Err(refused("this version was deleted. Make a new version")),
+        };
+        if exists(self.read(v).await?)? {
+            return Ok(Reply::Ok);
+        }
+        let values =
+            keys.iter().map(|(k, r)| Ok((k.clone(), make(r)?))).collect::<Result<Values, Fault>>()?;
+        check_size(&values)?;
+        self.log("Generate", uid, &fields(v))?;
+        if self.create(v, &values).await? || exists(self.read(v).await?)? {
+            return Ok(Reply::Ok);
+        }
+        Err(odd("OpenBao refused to create this version").fix("kermanich doctor"))
+    }
+    async fn store(&self, uid: u32, v: &VersionRef, mut keys: Values) -> Result<Reply, Fault> {
+        check_names(keys.iter().map(|k| &k.0))?;
+        check_size(&keys)?;
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        self.log("Store", uid, &fields(v))?;
+        if self.create(v, &keys).await? {
+            return Ok(Reply::Ok);
+        }
+        match self.read(v).await? {
+            Found::Values(old) if equal(&old, &keys) => Ok(Reply::Ok),
+            Found::Nothing => Err(odd("OpenBao refused to create this version").fix("kermanich doctor")),
+            _ => Err(Fault::new("Exists", "this version exists with other content. Versions never change")),
+        }
+    }
+    async fn forget(&self, uid: u32, what: &[VersionRef], permit: &str) -> Result<Reply, Fault> {
+        if permit.is_empty() {
+            return Err(refused("deleting a version needs a permit"));
+        }
+        let p = self.placements()?;
+        let used: BTreeSet<&VersionRef> =
+            p.copies.iter().flat_map(|c| &c.secrets).chain(p.uses.iter().map(|u| &u.1)).collect();
+        if let Some(v) = what.iter().find(|v| used.contains(v)) {
+            return Err(Fault::new(
+                "InUse",
+                format!("version {} of {} is still in use", v.version, v.secret),
+            ));
+        }
+        let token = self.session.key.log_in(&self.bao, "destroy").await?;
+        for v in what {
+            let mut f = fields(v);
+            f.push(("permit", permit.chars().take(200).collect()));
+            self.log("Forget", uid, &f)?;
+            let path = format!("secrets/metadata/{}", path_of(v));
+            let a = self.bao.call("DELETE", &path, Some(&token), Hidden::new(vec![])).await?;
+            if !a.ok() {
+                return Err(odd(format!("OpenBao did not delete the version ({})", a.status)));
+            }
+        }
+        Ok(Reply::Ok)
+    }
+
+    /// Read afresh each time. Without it nothing is delivered.
+    fn placements(&self) -> Result<Placements, Fault> {
+        let no =
+            |e: String| Fault::new("NoPlacements", format!("cannot read {}: {e}", self.placements.display()));
+        let b = std::fs::read(&self.placements).map_err(|e| no(e.to_string()))?;
+        wire::decode(&b).map_err(|e| no(e.to_string()))
+    }
+    async fn use_by(&self, uid: u32, v: &VersionRef, object: &Id) -> Result<Reply, Fault> {
+        if !self.placements()?.uses.iter().any(|(o, w)| o == object && w == v) {
+            return Err(refused("this object may not use this version"));
+        }
+        let mut f = fields(v);
+        f.push(("object", object.to_string()));
+        self.log("Use", uid, &f)?;
+        Ok(Reply::Values(self.must_read(v).await?))
+    }
+    async fn envelope(&self, uid: u32, copy: &Id, node: &Id) -> Result<Reply, Fault> {
+        let p = self.placements()?;
+        let placed = p.copies.iter().find(|c| c.copy == *copy && c.node == *node);
+        let placed = placed.ok_or_else(|| refused("this copy is not placed on this node"))?;
+        let public = self.known_key(node)?.ok_or_else(|| {
+            Fault::new("NoNodeKey", "the key of this node is not known")
+                .fix("systemctl restart kermanich-node")
+        })?;
+        let mut values = Vec::with_capacity(placed.secrets.len());
+        for v in &placed.secrets {
+            let mut f = fields(v);
+            f.extend([("copy", copy.to_string()), ("node", node.to_string())]);
+            self.log("Envelope", uid, &f)?;
+            values.push((v.clone(), self.must_read(v).await?));
+        }
+        let failed = |_| Fault::new("Internal", "the envelope cannot be made");
+        let bound_to = wire::encode(&(&self.installation, copy, node)).map_err(failed)?;
+        let plain = Hidden::new(wire::encode(&Opened { values }).map_err(failed)?);
+        let key = <Kem as hpke::Kem>::PublicKey::from_bytes(&public)
+            .map_err(|_| Fault::new("NoNodeKey", "the key of this node is damaged"))?;
+        let (part, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
+            &OpModeS::Base,
+            &key,
+            INFO,
+            plain.reveal(),
+            &bound_to,
+        )
+        .map_err(|_| Fault::new("Internal", "the envelope cannot be sealed"))?;
+        Ok(Reply::Envelope(Sealed { encapsulated: part.to_bytes().to_vec(), ciphertext, bound_to }))
+    }
+
+    fn known_key(&self, node: &Id) -> Result<Option<Vec<u8>>, Fault> {
+        match std::fs::read(self.nodes.join(node.as_str())) {
+            Ok(b) if b.len() == 32 => Ok(Some(b)),
+            Ok(_) => Err(Fault::new("NoNodeKey", "the stored key of this node is damaged")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                Err(Fault::new("NoNodeKey", format!("the stored key of this node cannot be read: {e}")))
+            }
+        }
+    }
+    fn node_key(&self, uid: u32, node: &Id, public: &[u8]) -> Result<Reply, Fault> {
+        if <Kem as hpke::Kem>::PublicKey::from_bytes(public).is_err() {
+            return Err(Fault::new("BadRequest", "a node key is an X25519 public key of 32 bytes"));
+        }
+        match self.known_key(node)? {
+            Some(k) if k == public => return Ok(Reply::Ok),
+            Some(_) => return Err(refused("this node is known with another key")),
+            None => {}
+        }
+        self.log("NodeKey", uid, &[("node", node.to_string())])?;
+        let path = self.nodes.join(node.as_str());
+        let tmp = path.with_extension("new");
+        let save = || {
+            let _ = std::fs::remove_file(&tmp);
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(public)?;
+            f.sync_all()?;
+            // A link never replaces a key that another request stored meanwhile.
+            std::fs::hard_link(&tmp, &path)?;
+            std::fs::remove_file(&tmp)?;
+            std::fs::File::open(&self.nodes)?.sync_all()
+        };
+        save().map_err(|e| Fault::new("Internal", format!("the node key cannot be stored: {e}")))?;
+        Ok(Reply::Ok)
+    }
+
+    async fn health(&self) -> Result<String, Fault> {
+        match self.bao.health().await? {
+            Health::Active | Health::Standby => {}
+            Health::Sealed => return Err(odd("OpenBao is locked").fix("journalctl -u openbao")),
+            Health::NotInitialized => return Err(odd("OpenBao was never set up").fix("kermanich setup")),
+        }
+        self.session.token(&self.bao).await?;
+        Ok("OpenBao is unlocked and accepts the courier".into())
+    }
+}
+
+fn check_names<'a>(keys: impl Iterator<Item = &'a String>) -> Result<(), Fault> {
+    let mut seen = BTreeSet::new();
+    for k in keys {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        if k.is_empty() || k.len() > 253 || !k.bytes().all(plain) || !seen.insert(k) {
+            return Err(Fault::new(
+                "BadRequest",
+                "a key has letters, digits, `.`, `_` and `-`, and appears once",
+            ));
+        }
+    }
+    if seen.is_empty() { Err(Fault::new("BadRequest", "a version needs at least one key")) } else { Ok(()) }
+}
+fn check_size(v: &Values) -> Result<(), Fault> {
+    match v.iter().map(|x| x.1.reveal().len()).sum::<usize>() {
+        0..=MAX_VALUES => Ok(()),
+        _ => Err(Fault::new("TooLarge", "the values of one version are at most 64 KiB together")),
+    }
+}
+/// Compares everything, whatever differs first.
+fn equal(a: &Values, b: &Values) -> bool {
+    let one = |x: &Hidden, y: &Hidden| {
+        let (x, y) = (x.reveal(), y.reveal());
+        x.len() == y.len() && x.iter().zip(y).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+    };
+    a.len() == b.len() && a.iter().zip(b).fold(true, |ok, (x, y)| ok & (x.0 == y.0) & one(&x.1, &y.1))
+}
+fn make(r: &Recipe) -> Result<Hidden, Fault> {
+    let (n, letters) = match *r {
+        Recipe::Bytes(n) => (n as usize, false),
+        Recipe::Password(n) => (n as usize, true),
+    };
+    if !(1..=MAX_VALUES).contains(&n) {
+        return Err(Fault::new("BadRequest", "a generated value has 1 to 65536 bytes"));
+    }
+    const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(n));
+    let mut b = zeroize::Zeroizing::new([0u8; 256]);
+    while out.len() < n {
+        getrandom::fill(&mut *b).map_err(|_| Fault::new("Internal", "the system has no random numbers"))?;
+        let room = n - out.len();
+        match letters {
+            false => out.extend(b.iter().take(room)),
+            // 248 is four times 62: larger bytes would prefer some letters.
+            true => out.extend(b.iter().filter(|x| **x < 248).map(|x| ALPHABET[*x as usize % 62]).take(room)),
+        }
+    }
+    Ok(Hidden::new(std::mem::take(&mut *out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recipes() {
+        let p = make(&Recipe::Password(1000)).unwrap();
+        assert!(p.reveal().len() == 1000 && p.reveal().iter().all(u8::is_ascii_alphanumeric));
+        assert_ne!(make(&Recipe::Bytes(32)).unwrap().reveal(), make(&Recipe::Bytes(32)).unwrap().reveal());
+        assert!(make(&Recipe::Bytes(0)).is_err() && make(&Recipe::Bytes(u32::MAX)).is_err());
+    }
+    #[test]
+    fn names() {
+        for bad in ["", "a/b", "a b", "../x", "a\"b"] {
+            assert!(check_names([bad.to_owned()].iter()).is_err(), "{bad}");
+        }
+        assert!(check_names(["a".to_owned(), "a".to_owned()].iter()).is_err());
+        assert!(check_names(["api-key".to_owned(), "x.y_z".to_owned()].iter()).is_ok());
+    }
+}

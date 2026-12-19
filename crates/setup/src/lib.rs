@@ -44,15 +44,18 @@ const PROGRAMS: [&str; 6] = [
     "kermanich-hold",
     "kermanich-engine-postgres",
 ];
-const PACKAGES: [&str; 9] = [
+const PACKAGES: [&str; 12] = [
     "ca-certificates",
+    "conntrack",
     "crun",
     "curl",
     "e2fsprogs",
     "git",
     "iproute2",
+    "lvm2",
     "nftables",
     "openssh-client",
+    "thin-provisioning-tools",
     "xfsprogs",
 ];
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
@@ -431,7 +434,7 @@ impl Setup<'_> {
                 self.changed(file);
             }
         }
-        for (file, text) in units::timer() {
+        for (file, text) in units::timer().into_iter().chain([units::copies()]) {
             reload |= write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
         }
         write(
@@ -587,7 +590,13 @@ impl Setup<'_> {
     }
     async fn start(&mut self) -> Done {
         (self.say)("Starting the services".into());
-        command(Command::new("systemctl").args(["enable", "--now", "--quiet", "kermanich-audit.timer"]))?;
+        command(Command::new("systemctl").args([
+            "enable",
+            "--now",
+            "--quiet",
+            "kermanich-audit.timer",
+            units::copies().0,
+        ]))?;
         for u in units::all().iter().filter(|u| u.name != "openbao") {
             self.enable(u.name)?;
         }

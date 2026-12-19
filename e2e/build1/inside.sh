@@ -31,20 +31,29 @@ revision() { k status --json | grep -o '"revision": *[0-9]*' | grep -o '[0-9]*';
 
 # 20 requests a second. Every failed one is written down.
 load_start() {
-    : > $LOG/load.failed; rm -f $LOG/load.stop
+    : > $LOG/load.failed; : > $LOG/load.good; rm -f $LOG/load.stop
     for w in 1 2 3 4; do (
         while [ ! -e $LOG/load.stop ]; do
-            web /ready >/dev/null 2>$LOG/load.err.$w || echo "$(date +%T.%N) $(cat $LOG/load.err.$w)" >> $LOG/load.failed
+            web /ready >/dev/null 2>$LOG/load.err.$w && echo >> $LOG/load.good || echo "$(date +%T.%N) $(cat $LOG/load.err.$w)" >> $LOG/load.failed
             sleep 0.2
         done ) & done
 }
 load_stop() { touch $LOG/load.stop; sleep 1; }
-load_check() { if [ -s $LOG/load.failed ]; then fail "$1: $(wc -l < $LOG/load.failed) failed requests, first: $(head -1 $LOG/load.failed)"; else pass "$1: no failed request"; fi; : > $LOG/load.failed; }
+# A check without requests proves nothing, so it fails.
+load_check() {
+    local good bad; good=$(wc -l < $LOG/load.good) bad=$(wc -l < $LOG/load.failed)
+    if [ "$bad" -gt 0 ]; then fail "$1: $bad of $((good + bad)) requests failed, first: $(head -1 $LOG/load.failed)"
+    elif [ "$good" -lt 10 ]; then fail "$1: only $good requests were sent"
+    else pass "$1: none of $good requests failed"; fi
+    : > $LOG/load.failed; : > $LOG/load.good
+}
 
 step1() {
     local t=$SECONDS
     mkdir -p /etc/kermanich
     echo 'plainHttpRegistries: ["host.lima.internal:5555"]' > /etc/kermanich/node.yaml
+    # Only for this test: setup brings everything that it needs itself.
+    command -v git >/dev/null || { apt-get -qq update; apt-get -qqy install git; } >/dev/null 2>&1
     git init -q --bare -b main $REPO
     "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" || { fail "1 setup"; exit 1; }
     "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" || fail "1 setup a second time"

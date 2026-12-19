@@ -162,6 +162,33 @@ TasksMax=infinity
     ]
 }
 
+/// Stops all copies in order when the machine goes down, as the agent itself leaves them alone. Not in
+/// `all`, because it must never be restarted: its end is the end of every copy.
+/// The text is that of `dist/kermanich-copies.service` in the node repository.
+pub fn copies() -> (&'static str, String) {
+    let text = format!(
+        "# Written by `kermanich setup`.
+[Unit]
+Description=Orderly end of all kermanich copies when the machine goes down
+Before=kermanich-node.service
+After=network-online.target local-fs.target
+Wants=network-online.target
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop={LIB}/kermanich-node halt
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target
+"
+    );
+    ("kermanich-copies.service", text)
+}
+
 /// Looks at the size of OpenBao's audit files every five minutes.
 pub fn timer() -> [(&'static str, String); 2] {
     let service = "# Written by `kermanich setup`.

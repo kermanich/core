@@ -65,12 +65,17 @@ impl Syncer {
                 accept: s.accept.clone(),
             })
             .collect();
+        let mut seen = vec![];
         for l in self.sources.look(&applied).await {
             let key = (l.repository.clone(), l.folder.clone());
             let old = self.now.lock().unwrap().get(&key).cloned().unwrap_or_default();
             let new = self.act(&l, &old).await;
-            self.now.lock().unwrap().insert(key, new);
+            self.now.lock().unwrap().insert(key.clone(), new);
+            seen.push(key);
         }
+        // Every look tells about everything. What it leaves out is over, such as "cannot be read" of
+        // a repository that had no commit yet.
+        self.now.lock().unwrap().retain(|k, _| seen.contains(k));
     }
     async fn act(&self, l: &Look, old: &SourceNow) -> SourceNow {
         let row = || {

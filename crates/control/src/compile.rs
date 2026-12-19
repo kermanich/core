@@ -330,7 +330,7 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
                 .iter()
                 .map(|(p, s)| node::Scratch {
                     path: p.clone(),
-                    name: s.name.clone().unwrap_or_else(|| format!("{name}{p}")),
+                    name: s.name.clone().unwrap_or_else(|| scratch_name(name, p)),
                     bytes: s.size.as_deref().and_then(units::size).unwrap_or(1 << 30),
                     memory: s.memory,
                 })
@@ -424,4 +424,25 @@ mod tests {
         assert_eq!(base64("aGk="), Some(b"hi".to_vec()));
         assert_eq!((base64("a"), base64("a*=="), base64("")), (None, None, Some(vec![])));
     }
+}
+
+/// Scratch space without a name belongs to one path of one container. Different paths never share
+/// a name, and every name is one that the node takes as a file name.
+fn scratch_name(container: &str, path: &str) -> String {
+    let mut s = container.to_owned();
+    for b in path.bytes() {
+        match b {
+            b'/' => s.push('.'),
+            b'-' => s.push('-'),
+            b if b.is_ascii_alphanumeric() => s.push(b.into()),
+            b => s.push_str(&format!("_{b:02x}")),
+        }
+    }
+    s
+}
+
+#[test]
+fn scratch_names() {
+    assert_eq!(scratch_name("main", "/var/run"), "main.var.run");
+    assert_eq!(scratch_name("main", "/a.b _"), "main.a_2eb_20_5f");
 }

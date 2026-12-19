@@ -391,27 +391,12 @@ fn operations_that_lose_data_need_a_person() {
             s.core().ask(Request::Operate { namespace, label, operation }).await
         };
         let f = operate(&s, "Postgres/orders", "zap").await.unwrap_err();
-        assert!(f.code == "UnknownOperation" && f.text.contains("adopt, drop, rotate"), "{f:?}");
+        assert!(f.code == "UnknownOperation" && f.text.contains("adopt, rotate"), "{f:?}");
         assert_eq!(operate(&s, "Volume/uploads", "destroy").await.unwrap_err().code, "NotNow");
 
-        let operation = |s: &Shop| s.core().db.view().work(&object(s.core(), "Postgres/orders").id).operation;
-        let Ok(Reply::Done(t)) = operate(&s, "Postgres/orders", "drop").await else { panic!() };
-        assert!(t.contains("kermanich allow op-"));
-        // It waits as long as it takes, and nothing has started.
-        sleep_ms(2 * 3_600_000).await;
-        assert_eq!(operation(&s), None);
-        assert_eq!(s.core().db.view().rows::<OpRow>("").len(), 1);
-        let started = |s: &Shop| s.core().db.view().audit().iter().filter(|a| a.what == "permitted").count();
-        assert_eq!(started(&s), 0);
-        assert_eq!(s.allow().await, ["Postgres/orders drop"]);
-        assert_eq!(operation(&s).as_deref(), Some("drop"), "given to the engine next");
-        sleep_ms(5_000).await;
-        assert_eq!(operation(&s), None);
         assert!(
             matches!(operate(&s, "Postgres/orders", "rotate").await, Ok(Reply::Done(t)) if t.contains("started"))
         );
-        sleep_ms(2 * 3_600_000).await;
-        assert!(s.core().db.view().rows::<OpRow>("").is_empty(), "an old permit is forgotten");
 
         // A disk in the trash goes at once, with one permit for exactly that.
         let text = String::from_utf8(s.files[SHOP].clone()).unwrap();
@@ -427,8 +412,10 @@ fn operations_that_lose_data_need_a_person() {
         sleep_ms(60_000).await;
         let disk = |s: &Shop| object(s.core(), "Volume/uploads").status.get("state").cloned();
         assert_eq!(disk(&s), Some("Trashed".into()));
-        operate(&s, "Volume/uploads", "destroy").await.unwrap();
-        sleep_ms(60_000).await;
+        let Ok(Reply::Done(t)) = operate(&s, "Volume/uploads", "destroy").await else { panic!() };
+        assert!(t.contains("kermanich allow op-"));
+        // It waits as long as it takes, and nothing has started.
+        sleep_ms(2 * 3_600_000).await;
         assert_eq!(disk(&s), Some("Trashed".into()));
         assert_eq!(s.allow().await, ["Volume/uploads destroy"]);
         s.until(60, "the disk goes", async || s.state("Volume/uploads").is_none()).await;

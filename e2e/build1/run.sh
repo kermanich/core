@@ -9,7 +9,7 @@ docker build -q -t localhost:5555/shop:1 shop >/dev/null
 docker push -q localhost:5555/shop:1 >/dev/null
 DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' localhost:5555/shop:1 | sed 's/.*@//')
 IMAGE="host.lima.internal:5555/shop@$DIGEST"
-in_vm() { limactl shell --workdir / "$VM" -- sudo "$@"; }
+in_vm() { limactl shell --workdir / "$VM" -- sudo E2E_PAUSE="${E2E_PAUSE:-600}" "$@"; }
 limactl delete -f "$VM" 2>/dev/null || true
 limactl create --name="$VM" --tty=false --vm-type=vz --cpus=6 --memory=8 --disk=60 --mount-type=virtiofs \
     --set ".mounts=[{\"location\":\"$ROOT\",\"writable\":false}]" template:debian-13

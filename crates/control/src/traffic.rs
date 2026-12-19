@@ -76,7 +76,9 @@ pub fn services(v: &View, installation: &str) -> Services {
             no_targets_because,
         });
     }
-    Services { revision: v.revision(), on_purpose_empty: objects.is_empty(), services: out }
+    // A service without an address is too new to be called by anyone.
+    let on_purpose_empty = objects.iter().all(|o| address(o).is_none());
+    Services { revision: v.revision(), on_purpose_empty, services: out }
 }
 
 /// Rules of a route in the order they were written.

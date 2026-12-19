@@ -1,1 +1,298 @@
+//! A small node: it keeps the rules of the protocol, outlives the core, and writes down whatever
+//! the core should never have asked.
+use super::*;
+use crate::world::sleep_ms;
+use kermanich_proto::{node::*, wire::Link};
+use std::net::Ipv4Addr;
 
+pub struct OnNode {
+    pub a: Assignment,
+    pub phase: Phase,
+    pub ready: bool,
+    pub address: Ipv4Addr,
+    since: u64,
+    pub restarts: u32,
+    exit: Option<i32>,
+    stop: bool,
+}
+#[derive(Default)]
+pub struct State {
+    pub copies: BTreeMap<Id, OnNode>,
+    pub volumes: BTreeMap<Id, (u64, VolumeIs)>,
+    pub services: Option<Services>,
+    pub edge: Option<Edge>,
+    /// Everything that must never happen.
+    pub wrong: Vec<String>,
+    /// Copies that ended, with what they were.
+    pub ended: Vec<(Id, String)>,
+    /// Times at which a served name had nobody behind it.
+    pub outages: u64,
+    pub started: usize,
+    next_address: u32,
+    out: Vec<FromNode>,
+}
+#[derive(Clone)]
+pub struct FakeNode {
+    pub id: Id,
+    pub state: Arc<Mutex<State>>,
+    world: World,
+    /// Programs with this first argument never get ready.
+    broken: &'static str,
+}
+impl State {
+    fn tell(&mut self, id: &Id, now: u64) {
+        let c = &self.copies[id];
+        let reason = if c.restarts > 0 && !c.ready { "CheckFailed" } else { "" };
+        let s = CopyState {
+            copy: id.clone(),
+            revision: c.a.revision,
+            phase: c.phase,
+            ready: c.ready,
+            address: Some(c.address),
+            restarts: c.restarts,
+            exit_code: c.exit,
+            reason: reason.into(),
+            text: String::new(),
+            last_output: if reason.is_empty() { String::new() } else { "no such command: broken".into() },
+            at: now,
+        };
+        self.out.push(FromNode::Copy(s));
+    }
+    fn writers(&self, v: &Id) -> usize {
+        let holds = |c: &&OnNode| {
+            !matches!(c.phase, Phase::Gone | Phase::Waiting)
+                && c.a.volumes.iter().any(|m| m.volume == *v && !m.read_only)
+        };
+        self.copies.values().filter(holds).count()
+    }
+    fn hear(&mut self, m: ToNode, now: u64, links: &Links) {
+        match m {
+            ToNode::Assign(a) => {
+                if self.copies.contains_key(&a.copy) {
+                    return self.wrong.push(format!("{} was assigned twice", a.workload));
+                }
+                let placed = links.placements.now();
+                for s in &a.secrets {
+                    if !placed.copies.iter().any(|c| c.copy == a.copy && c.secrets.contains(s)) {
+                        self.wrong.push(format!("{} has no right to its secret yet", a.workload));
+                    }
+                }
+                self.next_address += 1;
+                let address = Ipv4Addr::from(0x6460_0000 + self.next_address);
+                let id = a.copy.clone();
+                let c = OnNode {
+                    a: *a,
+                    phase: Phase::Waiting,
+                    ready: false,
+                    address,
+                    since: now,
+                    restarts: 0,
+                    exit: None,
+                    stop: false,
+                };
+                self.copies.insert(id.clone(), c);
+                self.started += 1;
+                self.tell(&id, now);
+            }
+            ToNode::Stop { copy, .. } => {
+                let serves = self.services.iter().flat_map(|s| &s.services).flat_map(|s| &s.ports);
+                if serves.flat_map(|p| &p.targets).any(|t| t.copy == copy) {
+                    self.wrong.push(format!("{copy} was stopped while it was in the traffic"));
+                }
+                match self.copies.get_mut(&copy) {
+                    Some(c) if !c.stop => {
+                        (c.stop, c.since, c.ready) = (true, now, false);
+                        c.phase = Phase::Leaving;
+                        self.tell(&copy, now);
+                    }
+                    Some(_) => {}
+                    None => self.wrong.push(format!("{copy} was stopped, and it was never here")),
+                }
+            }
+            ToNode::Volume(o) => {
+                let old = self.volumes.get(&o.volume).copied();
+                if old.is_some_and(|x| x.0 > o.revision) {
+                    return;
+                }
+                let is = match (&o.want, old.map(|x| x.1)) {
+                    (VolumeWant::Exists { .. }, Some(VolumeIs::Ready | VolumeIs::Trashed)) => VolumeIs::Ready,
+                    (VolumeWant::Exists { first: true, .. }, _) => VolumeIs::Ready,
+                    (VolumeWant::Exists { .. }, _) => VolumeIs::Missing,
+                    (_, None | Some(VolumeIs::Missing)) => VolumeIs::Missing,
+                    (VolumeWant::Trashed, _) => VolumeIs::Trashed,
+                    (VolumeWant::Destroyed, _) => VolumeIs::Destroyed,
+                };
+                if is != VolumeIs::Ready && self.writers(&o.volume) > 0 {
+                    self.wrong.push("a volume was taken from a running program".into());
+                }
+                self.volumes.insert(o.volume.clone(), (o.revision, is));
+                self.out.push(FromNode::Volume(VolumeState {
+                    volume: o.volume,
+                    revision: o.revision,
+                    state: is,
+                    text: String::new(),
+                }));
+            }
+            ToNode::Services(s) => {
+                if s.services.is_empty() && !s.on_purpose_empty {
+                    self.wrong.push("an empty list of services without a reason".into());
+                }
+                self.services = Some(s);
+                self.applied();
+            }
+            ToNode::Edge(e) => {
+                self.edge = Some(e);
+                self.applied();
+            }
+            ToNode::Session { session, order } => {
+                let event = |event| FromNode::Session { session: session.clone(), event };
+                if matches!(order, SessionOrder::Logs { .. } | SessionOrder::EndOfInput) {
+                    self.out.push(event(SessionEvent::Output { error: false, bytes: b"a line\n".to_vec() }));
+                    self.out.push(event(SessionEvent::Ended { exit_code: Some(0), why: String::new() }));
+                }
+            }
+            ToNode::Refused { why } => self.wrong.push(why),
+            ToNode::Welcome { .. } | ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
+        }
+    }
+    fn applied(&mut self) {
+        let services = self.services.as_ref().map_or(0, |s| s.revision);
+        let edge = self.edge.as_ref().map_or(0, |e| e.revision);
+        self.out.push(FromNode::Applied { services, edge });
+    }
+    /// What programs do by themselves, with the core or without it.
+    fn live(&mut self, now: u64, broken: &str) {
+        let ids: Vec<Id> = self.copies.keys().cloned().collect();
+        for id in ids {
+            let c = &self.copies[&id];
+            let age = now - c.since;
+            let bad =
+                c.a.containers.iter().any(|x| x.args.iter().flatten().next().is_some_and(|a| a == broken));
+            let free = c.a.volumes.iter().all(|m| {
+                let there = self.volumes.get(&m.volume).is_some_and(|v| v.1 == VolumeIs::Ready);
+                there && (m.read_only || self.writers(&m.volume) == 0)
+            });
+            let job = matches!(c.a.restart, Restart::Never { .. });
+            let c = self.copies.get_mut(&id).unwrap();
+            match c.phase {
+                _ if c.stop && age >= 300 => {
+                    let label = c.a.workload.clone();
+                    c.phase = Phase::Gone;
+                    self.tell(&id, now);
+                    self.copies.remove(&id);
+                    self.ended.push((id, label));
+                    continue;
+                }
+                _ if c.stop => continue,
+                Phase::Waiting if free => (c.phase, c.since) = (Phase::Running, now),
+                Phase::Running if job && age >= 2_000 => {
+                    (c.phase, c.exit) = (Phase::Finished, Some(i32::from(bad)));
+                }
+                Phase::Running if bad && !job && age >= 5_000 => {
+                    (c.restarts, c.since, c.exit) = (c.restarts + 1, now, Some(2));
+                }
+                Phase::Running if !bad && !job && !c.ready && age >= 500 => c.ready = true,
+                _ => continue,
+            }
+            self.tell(&id, now);
+        }
+        for v in self.volumes.keys() {
+            if self.writers(v) > 1 {
+                self.wrong.push(format!("two programs write to the volume {v}"));
+            }
+        }
+        // Whoever calls a service finds a copy that runs.
+        for s in self.services.iter().flat_map(|s| &s.services) {
+            for p in &s.ports {
+                for t in &p.targets {
+                    if !self.copies.get(&t.copy).is_some_and(|c| c.ready && c.address == t.address) {
+                        self.outages += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+impl FakeNode {
+    pub fn new(m: &Machine) -> (FakeNode, JoinSet<()>) {
+        let id = Id::from_parts(START, 77);
+        let n = FakeNode { id, state: Arc::default(), world: m.world.clone(), broken: "broken" };
+        let mut t = JoinSet::new();
+        let me = n.clone();
+        t.spawn(async move {
+            loop {
+                sleep_ms(100).await;
+                me.state.lock().unwrap().live(me.world.now(), me.broken);
+            }
+        });
+        (n, t)
+    }
+    /// Dials a core again and again, like the real one.
+    pub fn connect(&self, links: Links) -> JoinSet<()> {
+        let mut t = JoinSet::new();
+        let me = self.clone();
+        t.spawn(async move {
+            loop {
+                let (a, b) = tokio::io::duplex(1 << 20);
+                let core = links.clone().serve(Link::new(a));
+                tokio::select! {
+                    why = core => drop(why),
+                    () = me.talk(Link::new(b), &links) => {}
+                }
+                sleep_ms(1000).await;
+            }
+        });
+        t
+    }
+    async fn talk(&self, mut l: Link<FromNode, ToNode>, links: &Links) {
+        let hello = Hello {
+            node: self.id.clone(),
+            name: "vm".into(),
+            boot: "b".into(),
+            agent_version: "0".into(),
+            protocol_min: PROTOCOL,
+            protocol_max: PROTOCOL,
+            platform: "linux/arm64".into(),
+            kernel: "7".into(),
+            cpu_milli: 4000,
+            memory_bytes: 8 << 30,
+            slots: 252,
+            address: Ipv4Addr::new(100, 96, 0, 1),
+        };
+        let now = self.world.now();
+        let _ = l.out.send(FromNode::Hello(hello)).await;
+        let held = {
+            let mut s = self.state.lock().unwrap();
+            s.out.clear();
+            let ids: Vec<Id> = s.copies.keys().cloned().collect();
+            ids.iter().for_each(|i| s.tell(i, now));
+            s.copies.values().map(|c| Held { copy: c.a.copy.clone(), revision: c.a.revision }).collect()
+        };
+        let _ = l.out.send(FromNode::Holding(held)).await;
+        loop {
+            let out = std::mem::take(&mut self.state.lock().unwrap().out);
+            for m in out {
+                if l.out.send(m).await.is_err() {
+                    return;
+                }
+            }
+            let m = tokio::time::timeout(Duration::from_millis(20), l.inn.recv()).await;
+            match m {
+                Ok(Some(m)) => self.state.lock().unwrap().hear(m, self.world.now(), links),
+                Ok(None) => return,
+                Err(_) => {}
+            }
+        }
+    }
+    pub fn see<T>(&self, f: impl FnOnce(&State) -> T) -> T {
+        f(&self.state.lock().unwrap())
+    }
+    /// Copies of a workload that run and are ready.
+    pub fn ready(&self, label: &str) -> Vec<Id> {
+        self.see(|s| {
+            let mine = s.copies.values().filter(|c| c.a.workload == label && c.ready);
+            mine.map(|c| c.a.copy.clone()).collect()
+        })
+    }
+}
+use std::time::Duration;

@@ -1,1 +1,502 @@
+//! The web shop of the end-to-end test, with a small node and a small database engine.
+use super::{node::FakeNode, *};
+use crate::{
+    db::{OpKind, OpRow},
+    sources::Found,
+    world::sleep_ms,
+};
+use kermanich_model::{Loss, PlanLine, State};
+use kermanich_proto::{
+    client::WhyLine,
+    engine::{
+        Again, Call, Child, Connection, Effect, Found as Thing, Manifest, Next, Outcome, Perform, PlanInput,
+        Reading, Step, Subject, TypeInfo,
+    },
+    secrets::Hidden,
+};
+use std::{path::Path, time::Duration};
 
+/// Databases by object, with the same steps as the real engine.
+#[derive(Default)]
+struct Postgres(Mutex<BTreeMap<Id, String>>);
+fn yaml(text: &str) -> Value {
+    let files = Tree::from([
+        ("t/target.yaml".into(), format!("target: {TARGET}\ninstallation: e2e\nnamespace: /x\n").into()),
+        ("t/x.yaml".into(), format!("kind: Service\nname: x\nspec:\n{text}").into()),
+    ]);
+    load(&files, "t").unwrap().objects[0].spec.clone()
+}
+impl Engine for Postgres {
+    fn describe(&self) -> Manifest {
+        let t = TypeInfo {
+            kind: "Postgres".into(),
+            classes: vec![],
+            longest_call_seconds: 60,
+            listing_delay_seconds: 0,
+        };
+        Manifest {
+            name: "postgres".into(),
+            version: "0".into(),
+            types: vec![t],
+            child_kinds: ["Service", "Volume", "Secret"].map(Into::into).into(),
+            needs_network: false,
+        }
+    }
+    fn check(&self, _: &kermanich_model::Object) -> Vec<Fault> {
+        vec![]
+    }
+    fn next(&self, s: &Subject) -> Next {
+        let o = &s.object;
+        let next =
+            |step, connection| Next { step, engine_state: Value::Null, status: Value::Null, connection };
+        let call = |step: &str, effect, loss| {
+            Step::Call(Call {
+                step: step.into(),
+                effect,
+                again: Again::Name,
+                target: s.handle.clone(),
+                loss,
+                longest_seconds: 60,
+                request: Value::Null,
+            })
+        };
+        let found = matches!(s.reading, Some(Reading::Found { .. }));
+        if o.state == State::Retiring {
+            let step = match () {
+                () if found => {
+                    call("drop-database", Effect::Delete, Loss::Named("the whole database".into()))
+                }
+                () if s.children.iter().any(|c| c.state == State::Wanted) => Step::Children(vec![]),
+                () => Step::Gone,
+            };
+            return next(step, None);
+        }
+        let child = |kind: &str, name: &str, spec, shared| Child {
+            kind: kind.into(),
+            name: name.into(),
+            spec,
+            shared,
+        };
+        let service = "  copies: 1
+  oneVersionOnly: true
+  ports: [{name: postgres, port: 5432, to: postgres}]
+  pod:
+    containers:
+      postgres:
+        image: r.example/pg@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        ports: {postgres: 5432}
+        resources: {cpu: 100m, memory: 512Mi}
+  uses: [{ref: Volume/pg-data, at: /var/lib/postgresql}, {ref: Secret/pg-admin, at: /secrets/admin}]
+";
+        let secret = |access: &str| {
+            yaml(&format!(
+                "  source: {{generate: {{keys: {{password: {{password: 32}}}}}}}}\n  onLoss: reissue\n{access}"
+            ))
+        };
+        let want = [
+            child("Volume", "pg-data", yaml("  size: 10Gi\n  keepAfterDelete: 30m\n"), true),
+            child("Secret", "pg-admin", secret("  access: [{to: Service/pg}]\n"), true),
+            child("Service", "pg", yaml(service), true),
+            child("Secret", "orders-app", secret(""), false),
+        ];
+        if s.children.len() < want.len() {
+            return next(Step::Children(want.into()), None);
+        }
+        if let Some(c) = s.children.iter().find(|c| !c.is_ready()) {
+            return next(Step::Wait { seconds: 2, why: format!("{} is not ready", c.label()) }, None);
+        }
+        if !found {
+            return next(call("create-database", Effect::Create, Loss::Nothing), None);
+        }
+        let app = s.children.iter().find(|c| c.name == "orders-app").unwrap();
+        let role = |user: &str| {
+            let password = Value::Secret {
+                secret: app.id.clone(),
+                version: crate::courier::version(app),
+                key: "password".into(),
+            };
+            BTreeMap::from([
+                ("username".to_owned(), user.into()),
+                ("password".into(), password),
+                ("port".into(), 5432.into()),
+            ])
+        };
+        let roles = [("app".to_owned(), role("a")), ("owner".into(), role("o"))].into();
+        next(Step::Settled { recheck_seconds: 300 }, Some(Connection { roles, default_role: "app".into() }))
+    }
+    fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
+        Box::pin(async {
+            match self.0.lock().unwrap().get(&s.object.id) {
+                Some(h) => Reading::Found { handle: h.clone(), values: Value::map::<&str>([]) },
+                None => Reading::NotFound,
+            }
+        })
+    }
+    fn plan<'a>(&'a self, _: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn perform<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async {
+            sleep_ms(50).await;
+            let (mut all, id) = (self.0.lock().unwrap(), p.subject.object.id.clone());
+            let handle = match p.call.effect {
+                Effect::Create => Some(all.entry(id.clone()).or_insert(format!("db-{id}")).clone()),
+                _ => {
+                    all.remove(&id);
+                    None
+                }
+            };
+            Outcome::Done { handle, reading: None }
+        })
+    }
+    fn find<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Result<Vec<Thing>, Fault>> {
+        Box::pin(async {
+            let id = &p.subject.object.id;
+            let one = |h: &String| Thing {
+                handle: h.clone(),
+                object: Some(id.clone()),
+                installation: None,
+                summary: String::new(),
+            };
+            Ok(self.0.lock().unwrap().get(id).map(one).into_iter().collect())
+        })
+    }
+    fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<Thing>, Fault>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+}
+
+/// The repository of the end-to-end test itself.
+fn repo() -> Tree {
+    fn walk(root: &Path, at: &Path, out: &mut Tree) {
+        for e in std::fs::read_dir(at).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let text = std::fs::read_to_string(&p).unwrap();
+                let image = format!("r.example/shop@sha256:{}", "b".repeat(64));
+                let name = p.strip_prefix(root).unwrap().to_str().unwrap().to_owned();
+                out.insert(name, text.replace("IMAGE", &image).into());
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/build1/repo");
+    let mut out = Tree::new();
+    walk(&root, &root, &mut out);
+    out
+}
+const SHOP: &str = "packages/shop/shop.yaml";
+fn edit(t: &mut Tree, file: &str, from: &str, to: &str) {
+    let s = String::from_utf8(t[file].clone()).unwrap();
+    assert!(s.contains(from), "{from}");
+    t.insert(file.into(), s.replacen(from, to, 1).into());
+}
+
+struct Shop {
+    m: Machine,
+    node: FakeNode,
+    core: Option<Core>,
+    link: JoinSet<()>,
+    files: Tree,
+    commits: usize,
+    _node: JoinSet<()>,
+}
+impl Shop {
+    fn new(seed: u64) -> Shop {
+        let mut m = Machine::new(seed);
+        m.engines = vec![("postgres", Arc::new(Postgres::default()))];
+        let (node, _node) = FakeNode::new(&m);
+        let mut s = Shop { m, node, core: None, link: JoinSet::new(), files: repo(), commits: 0, _node };
+        s.start(i64::MAX, false);
+        s
+    }
+    fn start(&mut self, fuse: i64, after: bool) {
+        self.link = JoinSet::new();
+        self.core = None;
+        let c = self.m.start(fuse, after);
+        self.link = self.node.connect(c.links.clone());
+        self.core = Some(c);
+    }
+    fn core(&self) -> &Core {
+        self.core.as_ref().unwrap()
+    }
+    fn found(&self, f: Found) {
+        let look = Look {
+            repository: "git".into(),
+            folder: "targets/dev".into(),
+            seen: format!("{:040}", self.commits),
+            found: f,
+        };
+        self.m.sources.0.lock().unwrap().push(look);
+    }
+    /// Commits the files and syncs.
+    async fn commit(&mut self) -> Result<Reply, Fault> {
+        self.commits += 1;
+        self.found(match load(&self.files, "targets/dev") {
+            Ok(l) => Found::Loaded(Box::new(l)),
+            Err(e) => panic!("{e}"),
+        });
+        self.core().ask(Request::Sync { target: None }).await
+    }
+    async fn until(&self, seconds: u64, what: &str, mut f: impl AsyncFnMut() -> bool) {
+        for _ in 0..seconds * 2 {
+            if f().await {
+                return;
+            }
+            sleep_ms(500).await;
+        }
+        let v = self.core().db.view();
+        for o in v.all_objects() {
+            println!(
+                "{} {:?} {:?} {:?}",
+                o.label(),
+                o.state,
+                o.conditions.iter().map(|c| &c.text).collect::<Vec<_>>(),
+                o.engine_state
+            );
+        }
+        panic!("{what}: not within {seconds} s. {:?}", self.core().status().await);
+    }
+    async fn settles(&self, seconds: u64) {
+        self.until(seconds, "settles", async || self.core().settled().await).await;
+    }
+    async fn why(&self, label: &str) -> Vec<WhyLine> {
+        let r = Request::Why { namespace: "/shop".into(), label: label.into() };
+        match self.core().ask(r).await {
+            Ok(Reply::Why(w)) => w,
+            x => panic!("{x:?}"),
+        }
+    }
+    fn state(&self, label: &str) -> Option<State> {
+        self.core().db.view().named(&target_id(), label).map(|o| o.state)
+    }
+    fn fine(&self) {
+        self.node.see(|s| {
+            assert_eq!(s.wrong, Vec::<String>::new());
+            assert_eq!(s.outages, 0);
+        });
+    }
+    /// Permits everything that waits.
+    async fn allow(&self) -> Vec<String> {
+        let ops = self.core().db.view().rows::<OpRow>("");
+        let mut done = vec![];
+        for op in ops.into_iter().filter(|o| o.kind == OpKind::Permit { at: None }) {
+            self.core().ask(Request::Allow { id: op.id, plan_hash: op.plan }).await.unwrap();
+            done.push(format!("{} {}", op.label, op.step));
+        }
+        done
+    }
+}
+
+/// The steps of `e2e/build1/inside.sh` that need no real machine.
+#[test]
+fn the_shop_from_a_commit() {
+    paused(async {
+        let mut s = Shop::new(1);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        assert_eq!(s.node.ready("Service/shop").len(), 3);
+        assert_eq!(s.node.ready("Service/uploads").len(), 1);
+        let migrated = || s.node.see(|n| n.ended.iter().filter(|e| e.1 == "Job/migrate").count());
+        sleep_ms(5_000).await;
+        assert_eq!(migrated(), 1);
+        s.fine();
+        let v = s.core().db.view();
+        let edge = s.node.see(|n| n.edge.clone().unwrap());
+        let paths: Vec<&str> = edge.hosts[0].rules.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!((edge.hosts[0].hosts[0].as_str(), &paths[..]), ("shop.test", &["/uploads", "/"][..]));
+        let shop = v.named(&target_id(), "Service/shop").unwrap();
+        let names = shop.status.get("names").unwrap().clone();
+        assert_eq!(names, Value::List(vec!["shop.shop.e2e.internal".into()]));
+        for (label, limit) in [("Service/shop", 10_000), ("Postgres/orders", 1)] {
+            let r = Request::History { namespace: "/shop".into(), label: label.into(), limit };
+            let Ok(Reply::History(h)) = s.core().ask(r).await else { panic!() };
+            assert!(h.len() <= limit as usize && !h.is_empty());
+        }
+
+        // Twelve: a quiet time writes nothing, and the same commit again has no plan.
+        sleep_ms(15_000).await;
+        let quiet = s.core().db.view().revision();
+        s.commits -= 1;
+        s.commit().await.unwrap();
+        sleep_ms(600_000).await;
+        assert_eq!(s.core().db.view().revision(), quiet);
+
+        // Four: new settings reach every copy, one copy first, and nobody notices.
+        let old = s.node.ready("Service/shop");
+        edit(&mut s.files, SHOP, "payByInvoice: false", "payByInvoice: true");
+        s.commit().await.unwrap();
+        sleep_ms(4_000).await;
+        assert!(old.iter().all(|c| s.node.ready("Service/shop").contains(c)), "the first copy comes alone");
+        s.settles(120).await;
+        let new = s.node.ready("Service/shop");
+        assert!(new.len() == 3 && old.iter().all(|c| !new.contains(c)));
+        s.fine();
+
+        // Five: a version that does not start leaves the old copies alone and says why.
+        edit(&mut s.files, SHOP, "args: [serve]", "args: [broken]");
+        s.commit().await.unwrap();
+        s.settles(180).await;
+        let why = s.why("Service/shop").await;
+        println!("{why:#?}");
+        assert!(why[0].cause.contains("the rollout has stopped") && why[0].next.contains("commit"));
+        assert!(why.iter().any(|w| w.cause.contains("no such command: broken")));
+        assert_eq!(s.node.ready("Service/shop"), new);
+        edit(&mut s.files, SHOP, "args: [broken]", "args: [serve]");
+        s.commit().await.unwrap();
+        s.settles(180).await;
+        assert_eq!(s.node.ready("Service/shop"), new, "going back needs no new copies");
+        s.fine();
+
+        // Eleven: a secret that a person supplies is nowhere in the store.
+        edit(&mut s.files, "targets/dev/target.yaml", "target:", "# planted\ntarget:");
+        let planted = "kind: Secret\nname: planted\nspec:\n  source: {import: {keys: [value]}}\n  access: [{to: Service/shop}]\n";
+        s.files.insert("targets/dev/planted.yaml".into(), planted.into());
+        edit(
+            &mut s.files,
+            SHOP,
+            "as: SESSION}",
+            "as: SESSION}\n    - {ref: Secret/planted, at: /secrets/planted}",
+        );
+        s.commit().await.unwrap();
+        s.until(60, "asks for the value", async || {
+            s.why("Service/shop").await.iter().any(|w| w.next.contains("kermanich secret set Secret/planted"))
+        })
+        .await;
+        assert_eq!(s.node.ready("Service/shop").len(), 3);
+        let keys = vec![("value".to_owned(), Hidden::new(b"marker-1234".to_vec()))];
+        s.core()
+            .ask(Request::SetSecret { namespace: "/shop".into(), name: "planted".into(), keys })
+            .await
+            .unwrap();
+        s.settles(120).await;
+        assert_eq!(*s.m.courier.values.lock().unwrap(), [b"marker-1234".to_vec()]);
+        let v = s.core().db.view();
+        let all = format!("{:?} {:?} {:?}", v.all_objects(), v.audit(), s.core().status().await);
+        assert!(!all.contains("marker-1234") && all.contains("planted"));
+        s.fine();
+    });
+}
+
+#[test]
+fn broken_empty_removed_returned() {
+    paused(async {
+        let mut s = Shop::new(2);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let ids = |s: &Shop| s.core().db.view().all_objects().into_iter().map(|o| o.id).collect::<Vec<_>>();
+        let (before, copies) = (ids(&s), s.node.see(|n| n.started));
+
+        s.commits += 1;
+        let e = kermanich_file::FileError {
+            file: "targets/dev/bad.yaml".into(),
+            line: 1,
+            what: "not closed".into(),
+        };
+        s.found(Found::Broken(vec![e]));
+        s.core().ask(Request::Sync { target: Some("dev".into()) }).await.unwrap();
+        let status = format!("{:?}", s.core().status().await);
+        assert!(status.contains("bad.yaml") && status.contains("Held"));
+        assert!(!s.core().settled().await);
+
+        for (f, state) in [
+            (Found::Unreachable("no route".into()), State::Wanted),
+            (Found::HistoryChanged, State::Wanted),
+            (Found::Removed, State::Detached),
+            (Found::Unchanged, State::Detached),
+        ] {
+            s.commits += 1;
+            s.found(f);
+            s.core().ask(Request::Sync { target: None }).await.unwrap();
+            sleep_ms(120_000).await;
+            assert!(s.core().db.view().all_objects().iter().all(|o| o.state == state));
+            assert_eq!(s.node.ready("Service/shop").len(), 3);
+        }
+        assert!(s.why("Postgres/orders").await[0].cause.contains("detached"));
+        // Also after a restart nothing touches what is detached.
+        s.start(i64::MAX, false);
+        sleep_ms(120_000).await;
+        s.commit().await.unwrap();
+        s.settles(180).await;
+        assert_eq!(ids(&s), before);
+        assert_eq!(s.node.see(|n| n.started), copies, "nothing was started again");
+        s.fine();
+    });
+}
+
+#[test]
+fn removing_a_database_waits_for_a_person() {
+    paused(async {
+        let mut s = Shop::new(3);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        s.files.remove("packages/shop/database.yaml");
+        edit(&mut s.files, SHOP, "    - {ref: Postgres/orders, as: DB}\n", "");
+        let text = String::from_utf8(s.files[SHOP].clone()).unwrap();
+        let rest: Vec<&str> = text.split("---\n").filter(|d| !d.contains("name: migrate")).collect();
+        s.files.insert(SHOP.into(), rest.join("---\n").into());
+        s.commit().await.unwrap();
+        sleep_ms(600_000).await;
+        assert_eq!(s.state("Postgres/orders"), Some(State::Retiring));
+        assert!(s.node.ready("Service/pg").len() == 1, "the server runs until a person agrees");
+        assert_eq!(s.allow().await, ["Postgres/orders drop-database"]);
+        s.until(180, "it goes", async || s.state("Postgres/orders").is_none()).await;
+        s.settles(180).await;
+        assert!(s.node.ready("Service/pg").is_empty());
+        // Its disk has a permit of its own, and even then it can be brought back for a while.
+        assert_eq!(s.allow().await, ["Volume/pg-data trash"]);
+        s.settles(180).await;
+        sleep_ms(20 * 60_000).await;
+        let at =
+            |s: &Shop| s.node.see(|n| n.volumes.values().map(|v| format!("{:?}", v.1)).collect::<Vec<_>>());
+        assert!(at(&s).contains(&"Trashed".to_owned()));
+        sleep_ms(20 * 60_000).await;
+        assert!(at(&s).contains(&"Trashed".to_owned()), "destroying asks once more");
+        assert_eq!(s.allow().await, ["Volume/pg-data destroy"]);
+        s.until(180, "the disk goes", async || s.state("Volume/pg-data").is_none()).await;
+        assert!(at(&s).contains(&"Destroyed".to_owned()));
+        s.settles(60).await;
+        s.fine();
+    });
+}
+
+/// Killed again and again in the middle of changes: never two writers, two runs or an outage.
+#[test]
+fn killed_during_changes() {
+    for seed in 0..100 {
+        paused(async move {
+            let mut s = Shop::new(seed);
+            let mut dice = fastrand::Rng::with_seed(seed);
+            let mut pending = true;
+            for i in 0..60 {
+                if i % 6 == 5 {
+                    let from = if i % 12 == 5 { "false" } else { "true" };
+                    let to = if i % 12 == 5 { "true" } else { "false" };
+                    edit(
+                        &mut s.files,
+                        SHOP,
+                        &format!("payByInvoice: {from}"),
+                        &format!("payByInvoice: {to}"),
+                    );
+                    pending = true;
+                }
+                if pending {
+                    pending = tokio::time::timeout(Duration::from_secs(5), s.commit()).await.is_err();
+                }
+                sleep_ms(dice.u64(10..8_000)).await;
+                s.start(dice.i64(1..40), dice.bool());
+            }
+            s.start(i64::MAX, false);
+            s.commit().await.unwrap();
+            s.settles(400).await;
+            sleep_ms(20_000).await; // The last old copies leave.
+            s.fine();
+            assert_eq!(s.node.ready("Service/shop").len(), 3, "seed {seed}");
+            assert_eq!(s.node.ready("Service/uploads").len(), 1);
+            let runs = s.node.see(|n| n.ended.iter().filter(|e| e.1 == "Job/migrate").count());
+            assert_eq!(runs, 1, "seed {seed}");
+            assert_eq!(s.node.see(|n| n.copies.len()), 5, "nothing is left over");
+        });
+    }
+}

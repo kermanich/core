@@ -72,6 +72,8 @@ pub struct Work {
     pub surprise: bool,
     /// Outside identity.
     pub handle: Option<String>,
+    /// The handle that vanished with its data, and that a person agreed to replace by an empty one.
+    pub given_up: Option<String>,
     /// Steps finished since the spec last changed.
     pub done: Vec<DoneStep>,
     pub connection: Option<Connection>,
@@ -89,6 +91,7 @@ impl Work {
             plan: String::new(),
             surprise: false,
             handle: None,
+            given_up: None,
             done: vec![],
             connection: None,
             expected: vec![],
@@ -132,8 +135,15 @@ row!(Intent, "intents", self => self.object.to_string());
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OpKind {
     /// The gate wants a person. `at` is when they permitted it.
-    Permit { at: Option<u64> },
-    Question { code: String, question: String, answers: Vec<String>, answer: Option<String> },
+    Permit {
+        at: Option<u64>,
+    },
+    Question {
+        code: String,
+        question: String,
+        answers: Vec<String>,
+        answer: Option<String>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpRow {
@@ -155,6 +165,20 @@ pub fn op_id(object: &Id, step: &str, plan: &str) -> String {
     format!("op-{}", &Value::List(vec![object.as_str().into(), step.into(), plan.into()]).digest()[..8])
 }
 
+/// Something outside with our mark that its object does not know. It goes through the gate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrayRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: Id,
+    pub handle: String,
+}
+row!(StrayRow, "strays", self => format!("{}/{}", self.object, self.handle));
+/// Plan of the delete of a stray. No plan from files ever has this form.
+pub fn stray_plan(handle: &str) -> String {
+    format!("stray {handle}")
+}
+
 /// Failures in a row and the next try. Objects without a row have none.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimerRow {
@@ -173,6 +197,8 @@ pub struct NamespaceRow {
     pub id: Id,
     pub path: String,
     pub target: Id,
+    /// No longer in the files. It goes with its last object.
+    pub leaving: bool,
 }
 row!(NamespaceRow, "namespaces", self => self.id.to_string());
 
@@ -437,7 +463,9 @@ impl View {
     }
     pub fn permits(&self, object: &Id) -> Vec<Permit> {
         let permit = |o: OpRow| match o.kind {
-            OpKind::Permit { at: Some(at) } => Some(Permit { object: o.object, step: o.step, plan: o.plan, at }),
+            OpKind::Permit { at: Some(at) } => {
+                Some(Permit { object: o.object, step: o.step, plan: o.plan, at })
+            }
             _ => None,
         };
         self.operations(object).into_iter().filter_map(permit).collect()
@@ -536,7 +564,11 @@ impl Db {
         let is = |(k, r): (Key, u64)| if r == 0 { Condition::Absent(k) } else { Condition::Is(k, r) };
         let b = Batch {
             conditions: tx.conditions.into_iter().map(is).collect(),
-            writes: tx.writes.into_iter().map(|(k, v)| v.map_or(Write::Delete(k.clone()), |v| Write::Put(k, v))).collect(),
+            writes: tx
+                .writes
+                .into_iter()
+                .map(|(k, v)| v.map_or(Write::Delete(k.clone()), |v| Write::Put(k, v)))
+                .collect(),
             urgent: tx.urgent,
         };
         self.store.commit(b).await.map_err(|e| match e {
@@ -631,7 +663,9 @@ impl Tx {
             self.erase(table, &key);
         }
         let id = &o.id;
-        for (table, prefix) in [(BY_OWNER, format!("{id}/")), (BLOBS, format!("{id}/")), (RUN_KEYS, format!("{id}/"))] {
+        for (table, prefix) in
+            [(BY_OWNER, format!("{id}/")), (BLOBS, format!("{id}/")), (RUN_KEYS, format!("{id}/"))]
+        {
             for t in view.tails(table, &prefix) {
                 self.erase(table, &format!("{prefix}{t}"));
             }
@@ -641,6 +675,9 @@ impl Tx {
         }
         for op in view.operations(id) {
             self.erase(OpRow::TABLE, &op.id);
+        }
+        for s in view.rows::<StrayRow>(&format!("{id}/")) {
+            self.erase(StrayRow::TABLE, &s.key());
         }
         for table in [Work::TABLE, TimerRow::TABLE, DetachedRow::TABLE] {
             if view.0.get(table, id.as_str()).is_some() {
@@ -767,7 +804,7 @@ pub fn touched(view: &View, w: &Write) -> Vec<Id> {
             }
             out
         }
-        "copies" | "runs" | "volumes" => first(),
+        "copies" | "runs" | "volumes" | "strays" => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
         "nodes" => {
             let waiting = view.all_objects().into_iter().filter(|o| !o.is_ready());
@@ -778,7 +815,8 @@ pub fn touched(view: &View, w: &Write) -> Vec<Id> {
 }
 /// Objects in an order that a new object gets by default.
 pub fn new_object(id: Id, kind: &str, namespace: Id, name: &str, spec: Value, now: u64) -> Object {
-    let definition = kermanich_types::get(kind).map_or_else(String::new, |d| format!("{}@{}", d.name, d.version));
+    let definition =
+        kermanich_types::get(kind).map_or_else(String::new, |d| format!("{}@{}", d.name, d.version));
     Object {
         id,
         kind: kind.into(),

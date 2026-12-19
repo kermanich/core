@@ -14,5 +14,8 @@ serde.workspace = true
 tokio.workspace = true
 fastrand.workspace = true
 jiff.workspace = true
+[dev-dependencies]
+kermanich-sim.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

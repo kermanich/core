@@ -6,14 +6,10 @@ use crate::{
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
-    secrets::{Placements, PlacedCopy, Reply, Request, VersionRef},
+    secrets::{PlacedCopy, Placements, Reply, Request, VersionRef},
     wire,
 };
-use std::{
-    io::Write as _,
-    path::PathBuf,
-    sync::Mutex,
-};
+use std::{io::Write as _, path::PathBuf, sync::Mutex};
 
 pub trait Courier: Send + Sync {
     fn ask(&self, r: Request) -> BoxFuture<'_, Result<Reply, Fault>>;
@@ -47,7 +43,9 @@ fn placements(v: &View) -> Placements {
     for s in v.of_kind("Secret") {
         let mut who = v.owners(&s);
         for (to, _) in refs::access(&s.spec) {
-            who.extend(v.named(&s.namespace, to).filter(|o| !crate::builtin::is_workload(&o.kind)).map(|o| o.id));
+            who.extend(
+                v.named(&s.namespace, to).filter(|o| !crate::builtin::is_workload(&o.kind)).map(|o| o.id),
+            );
         }
         for version in 1..=version(&s) {
             let what = VersionRef { namespace: s.namespace.clone(), secret: s.id.clone(), version };

@@ -116,7 +116,8 @@ mod tests {
             (vec![permit(&a, "drop", "q", now)], false, false),
             (vec![permit(&b, "drop", "p", now), permit(&a, "drop", "p", now)], true, true),
         ];
-        let counts = [(0, 0, false), (1, 5, false), (1, 4, true), (10, 50, false), (11, 1000, true), (1, 0, true)];
+        let counts =
+            [(0, 0, false), (1, 5, false), (1, 4, true), (10, 50, false), (11, 1000, true), (1, 0, true)];
         let mut seen = 0;
         for state in [State::Wanted, State::Retiring, State::Detached, State::Gone] {
             for effect in [Effect::Create, Effect::Change, Effect::Delete, Effect::Run] {
@@ -125,7 +126,15 @@ mod tests {
                         for surprise in [false, true] {
                             for (p, step_ok, plan_ok) in &permits {
                                 for (deletes, objects, many) in counts {
-                                    let d = Declared { object: &a, state, step: "drop", effect, loss: &loss, plan, surprise };
+                                    let d = Declared {
+                                        object: &a,
+                                        state,
+                                        step: "drop",
+                                        effect,
+                                        loss: &loss,
+                                        plan,
+                                        surprise,
+                                    };
                                     let got = gate(&d, p, DeleteCounts { deletes, objects }, now);
                                     let del = effect == Effect::Delete;
                                     let risky = del || loss != Loss::Nothing;
@@ -174,7 +183,11 @@ mod tests {
         fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();
-                if p.is_dir() { walk(&p, out) } else if p.extension().is_some_and(|x| x == "rs") { out.push(p) }
+                if p.is_dir() {
+                    walk(&p, out)
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p)
+                }
             }
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();

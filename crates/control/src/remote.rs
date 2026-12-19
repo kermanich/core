@@ -5,7 +5,9 @@
 use kermanich_model::{Id, Object, PlanLine};
 use kermanich_proto::{
     BoxFuture, Fault,
-    engine::{Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject},
+    engine::{
+        Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject,
+    },
     wire,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -39,8 +41,9 @@ impl Remote {
         let key = (o.id.clone(), o.spec_version);
         if self.crashes.lock().unwrap().get(&key).is_some_and(|n| *n >= CRASHES) {
             let text = format!("the engine stopped {CRASHES} times while it worked on this object");
-            return Err(Fault::new("EngineCrashes", text)
-                .fix("look at the log of the engine, or change the object"));
+            return Err(
+                Fault::new("EngineCrashes", text).fix("look at the log of the engine, or change the object")
+            );
         }
         let got = self.ask(r, limit).await;
         let mut all = self.crashes.lock().unwrap();

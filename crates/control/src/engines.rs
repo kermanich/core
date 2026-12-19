@@ -104,10 +104,13 @@ impl Engines {
             let Some((publisher, _)) = d.name.split_once('/').filter(|(p, _)| *p != "core") else { continue };
             if !self.by_publisher.contains_key(publisher) {
                 let r = Arc::new(Remote::new(folder.join(format!("{publisher}.sock"))));
-                self.by_publisher
-                    .insert(publisher.into(), Arc::new(Backend::new(r.clone(), Some(r), false)));
+                self.by_publisher.insert(publisher.into(), Arc::new(Backend::new(r.clone(), Some(r), false)));
             }
         }
+    }
+    /// Engines that act outside.
+    pub fn outside(&self) -> impl Iterator<Item = &Arc<Backend>> {
+        self.by_publisher.values()
     }
     pub fn of(&self, kind: &str) -> Result<&Arc<Backend>, Fault> {
         let publisher = kermanich_types::get(kind).and_then(|d| d.name.split_once('/')).map(|x| x.0);

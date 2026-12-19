@@ -38,7 +38,8 @@ pub fn domain(path: &str, installation: &str) -> String {
     format!("{}.internal", parts.join("."))
 }
 pub fn variable(prefix: &str, key: &str) -> String {
-    let key: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    let key: String =
+        key.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
     format!("{prefix}_{key}")
 }
 fn plain(v: &Value) -> Option<String> {
@@ -105,7 +106,8 @@ struct Given {
 fn secret_keys(o: &Object) -> BTreeMap<String, Value> {
     let version = courier::version(o);
     let src = o.spec.get("source");
-    let generated = src.and_then(|s| s.get("generate.keys")).and_then(Value::as_map).into_iter().flat_map(|m| m.keys());
+    let generated =
+        src.and_then(|s| s.get("generate.keys")).and_then(Value::as_map).into_iter().flat_map(|m| m.keys());
     let imported = src.and_then(|s| s.get("import.keys")).and_then(Value::as_list).unwrap_or_default();
     generated
         .cloned()
@@ -126,7 +128,10 @@ fn connection_of<'a>(
 ) -> Result<&'a BTreeMap<String, Value>, Blocked> {
     let role = role.unwrap_or(&c.default_role);
     if !may(used, who, role) {
-        return wrong(format!("{} does not give {who} access as `{role}`. Add it to its `access`", used.label()));
+        return wrong(format!(
+            "{} does not give {who} access as `{role}`. Add it to its `access`",
+            used.label()
+        ));
     }
     match c.roles.get(role) {
         Some(r) => Ok(r),
@@ -228,7 +233,12 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
             }
             let Some(at) = &u.at else { continue };
             if let Some(volume) = &g.volume {
-                let m = Mount { volume: volume.clone(), container: c.clone(), path: at.clone(), read_only: u.read_only };
+                let m = Mount {
+                    volume: volume.clone(),
+                    container: c.clone(),
+                    path: at.clone(),
+                    read_only: u.read_only,
+                };
                 mounts.push(m);
                 if !u.read_only && !writes.contains(volume) {
                     writes.push(volume.clone());
@@ -294,7 +304,9 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         let (cpu, mem) = (r.cpu.cpu_milli().unwrap_or(100), r.memory.bytes().unwrap_or(128 << 20));
         cpu_milli += cpu;
         memory += mem;
-        if let Some(g) = c.stop.grace.as_deref().and_then(units::duration).filter(|_| c.role == pod::Role::Main) {
+        if let Some(g) =
+            c.stop.grace.as_deref().and_then(units::duration).filter(|_| c.role == pod::Role::Main)
+        {
             grace = g;
         }
         containers.push(node::Container {
@@ -336,7 +348,10 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
     }
     // The mapping of ports is part of the version, the number that callers use is not.
     for p in o.spec.get("ports").and_then(Value::as_list).unwrap_or_default() {
-        stamps.push(Value::List(vec![p.get("to").cloned().unwrap_or_default(), p.get("protocol").cloned().unwrap_or_default()]));
+        stamps.push(Value::List(vec![
+            p.get("to").cloned().unwrap_or_default(),
+            p.get("protocol").cloned().unwrap_or_default(),
+        ]));
     }
     stamps.push(o.spec.get("uses").cloned().unwrap_or_default());
     let version = Value::List(stamps).digest()[..16].to_owned();
@@ -362,7 +377,9 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
 }
 
 fn check(k: &pod::Check, ports: &[node::Port]) -> node::Check {
-    let ms = |t: &Option<String>, d: u64| t.as_deref().and_then(units::duration).unwrap_or(d).min(u32::MAX.into()) as u32;
+    let ms = |t: &Option<String>, d: u64| {
+        t.as_deref().and_then(units::duration).unwrap_or(d).min(u32::MAX.into()) as u32
+    };
     let port = match &k.port {
         Some(n) => ports.iter().find(|p| p.name == *n),
         None => ports.first(),

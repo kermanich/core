@@ -1,0 +1,632 @@
+//! Answers to the command line.
+use crate::{
+    builtin::{Context, job, secret, service, set},
+    compile::compile,
+    db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunState, SourceRow, Tx, View, WriteError},
+    driver::drop_stale,
+    plan::{From, Planner},
+    sync::Syncer,
+    why::why,
+    world::sleep_ms,
+};
+use kermanich_model::{Answer, Field, Id, Object, State, Type, Value};
+use kermanich_proto::{
+    Fault,
+    client::{Files, Listed, Operation, Reply, Request},
+    engine::Outcome,
+    node::{Role, SessionEvent, SessionOrder},
+    secrets::{self, Hidden},
+};
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::mpsc;
+
+pub struct Api {
+    pub c: Context,
+    pub planner: Arc<Planner>,
+    pub syncer: Arc<Syncer>,
+}
+type Answered = Result<Reply, Fault>;
+
+fn not_found(text: String) -> Fault {
+    Fault::new("NotFound", text).fix("`kermanich status` and `kermanich get <kind>` show what exists")
+}
+pub fn operation(o: &OpRow) -> Operation {
+    let state = match &o.kind {
+        OpKind::Permit { at: None } => "Waiting".into(),
+        OpKind::Permit { .. } => "Permitted".into(),
+        OpKind::Question { question, answers, .. } => {
+            format!("Question: {question} Answers: {}", answers.join(", "))
+        }
+    };
+    Operation {
+        id: o.id.clone(),
+        object: o.label.clone(),
+        step: o.step.clone(),
+        plan_hash: o.plan.clone(),
+        loses: if o.loses.is_empty() { vec![o.reason.clone()] } else { o.loses.clone() },
+        state,
+    }
+}
+
+impl Api {
+    fn db(&self) -> &Db {
+        &self.c.db
+    }
+    fn find(&self, v: &View, namespace: &str, label: &str) -> Result<Object, Fault> {
+        let ns = v
+            .namespace_at(namespace)
+            .ok_or_else(|| not_found(format!("there is no namespace {namespace}")))?;
+        v.named(&ns.id, label).ok_or_else(|| not_found(format!("there is no {label} in {namespace}")))
+    }
+    /// Repeats a change until nobody interferes.
+    async fn change<T>(
+        &self,
+        who: &str,
+        mut f: impl FnMut(&View, &mut Tx) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        loop {
+            let mut tx = self.db().tx(who);
+            let out = f(&self.db().view(), &mut tx)?;
+            match self.db().commit(tx).await {
+                Ok(_) => return Ok(out),
+                Err(WriteError::Conflict(_)) => sleep_ms(5).await,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// `early` takes answers that come before the last one.
+    pub async fn answer(&self, who: &str, r: Request, early: &mpsc::Sender<Reply>) -> Answered {
+        let v = self.db().view();
+        match r {
+            Request::Status => Ok(Reply::Status(self.status(&v))),
+            Request::Plan { files, target } => {
+                let (l, from) = self.load(files, &target, who)?;
+                Ok(Reply::Plan(self.planner.plan(&l, &from).await?))
+            }
+            Request::Apply { files, target, expect } => {
+                let (l, from) = self.load(files, &target, who)?;
+                if v.row::<SourceRow>(l.target.id.as_str()).is_some_and(|s| !s.repository.is_empty()) {
+                    return Err(Fault::new("ManagedByGit", "this target is applied from its Git repository")
+                        .fix("commit the change, then `kermanich sync`"));
+                }
+                Ok(Reply::Plan(self.planner.apply(&l, &from, expect.as_deref()).await?))
+            }
+            Request::Sync { target } => self.syncer.sync(target.as_deref()).await.map(Reply::Done),
+            Request::AcceptHistory { target, commit } => {
+                self.syncer.accept(who, &target, &commit).await.map(Reply::Done)
+            }
+            Request::List { kind, namespace } => {
+                let all = match &kind {
+                    Some(k) => v.of_kind(k),
+                    None => v.all_objects(),
+                };
+                let mut objects: Vec<Listed> = all
+                    .into_iter()
+                    .map(|object| Listed { namespace: v.path(&object.namespace), object })
+                    .filter(|l| namespace.as_ref().is_none_or(|n| l.namespace == *n))
+                    .collect();
+                objects
+                    .sort_by(|a, b| (&a.namespace, a.object.label()).cmp(&(&b.namespace, b.object.label())));
+                Ok(Reply::Objects { revision: v.revision(), objects })
+            }
+            Request::Get { namespace, label } => {
+                let object = self.find(&v, &namespace, &label)?;
+                Ok(Reply::Objects { revision: v.revision(), objects: vec![Listed { namespace, object }] })
+            }
+            Request::Copies { namespace, label } => {
+                let o = self.find(&v, &namespace, &label)?;
+                let name = |c: &CopyRow| {
+                    v.row::<NodeRow>(c.node.as_str()).map_or_else(|| c.node.to_string(), |n| n.hello.name)
+                };
+                Ok(Reply::Copies(v.copies(&o.id).iter().map(|c| service::describe(c, &name(c))).collect()))
+            }
+            Request::Why { namespace, label } => {
+                Ok(Reply::Why(why(&v, &self.find(&v, &namespace, &label)?, self.db().world.now())))
+            }
+            Request::History { namespace, label, limit } => {
+                let o = self.find(&v, &namespace, &label)?;
+                Ok(Reply::History(v.history(&o.id, limit.clamp(1, 10_000) as usize)))
+            }
+            Request::Explain { path } => explain(&path).map(Reply::Text),
+            Request::Run { namespace, job, parameters } => self.run(who, &namespace, &job, parameters).await,
+            Request::SetSecret { namespace, name, keys } => {
+                self.set_secret(who, &namespace, &name, keys).await
+            }
+            Request::Operation { id } => {
+                let op =
+                    v.row::<OpRow>(&id).ok_or_else(|| not_found(format!("there is no operation {id}")))?;
+                Ok(Reply::Operation(operation(&op)))
+            }
+            Request::Allow { id, plan_hash } => self.allow(who, &id, &plan_hash).await,
+            Request::Answer { question, choice } => self.decide(who, &question, &choice).await,
+            Request::Logs { namespace, label, container, tail, follow } => {
+                let o = self.find(&v, &namespace, &label)?;
+                self.session(&v, &o, container, None, early, |copy, container| SessionOrder::Logs {
+                    copy,
+                    container,
+                    tail,
+                    follow,
+                })
+                .await
+            }
+            Request::Exec { namespace, label, container, command, input } => {
+                let o = self.find(&v, &namespace, &label)?;
+                let said = Value::List(command.iter().map(|c| c.as_str().into()).collect());
+                self.change(who, |_, tx| {
+                    tx.audit(Some(&o), "command run inside", said.clone());
+                    Ok(())
+                })
+                .await?;
+                self.session(&v, &o, container, Some(input), early, |copy, container| SessionOrder::Exec {
+                    copy,
+                    container,
+                    command,
+                    terminal: false,
+                })
+                .await
+            }
+            Request::Undelete { namespace, label } => {
+                self.change(who, |v, tx| {
+                    let old = self.find(v, &namespace, &label)?;
+                    if old.state != State::Retiring {
+                        return Err(Fault::new("NotDeleted", format!("{label} is not being deleted")));
+                    }
+                    let new = Object { state: State::Wanted, ..old.clone() };
+                    tx.save(Some(&old), &new);
+                    let mut w = v.work(&old.id);
+                    w.restart(&w.plan.clone(), false);
+                    tx.put(w);
+                    drop_stale(tx, v, &old.id);
+                    tx.forget_delete(&old);
+                    tx.audit(Some(&new), "its delete was taken back", Value::Null);
+                    Ok(())
+                })
+                .await?;
+                Ok(Reply::Done(format!(
+                    "{label} stays. Put it back into its files, or the next change deletes it again"
+                )))
+            }
+        }
+    }
+
+    fn load(&self, files: Files, target: &str, who: &str) -> Result<(kermanich_file::Loaded, From), Fault> {
+        let files: kermanich_file::Files = files.into_iter().collect();
+        let mut get = |commit: Option<&str>| match commit {
+            None => Ok(files.clone()),
+            Some(c) => {
+                Err(format!("the package is pinned to {c}, and local files do not contain other commits"))
+            }
+        };
+        match kermanich_file::load(target, &mut get) {
+            kermanich_file::Read::Complete(l) => {
+                Ok((l, From { folder: target.trim_matches('/').into(), by: who.into(), ..From::default() }))
+            }
+            kermanich_file::Read::Broken(e) => Err(crate::plan::Refusal::Files(e).into()),
+            kermanich_file::Read::Unreadable(why) => Err(Fault::new("Unreadable", why)),
+        }
+    }
+
+    async fn allow(&self, who: &str, id: &str, plan: &str) -> Answered {
+        let label = self
+            .change(who, |v, tx| {
+                let mut op =
+                    v.row::<OpRow>(id).ok_or_else(|| not_found(format!("there is no operation {id}")))?;
+                let o = v.object(&op.object).ok_or_else(|| not_found(format!("{} is gone", op.label)))?;
+                if matches!(op.kind, OpKind::Question { .. }) {
+                    return Err(Fault::new("NotAPermit", "this is a question").fix("use `kermanich answer`"));
+                }
+                let current = op.plan.starts_with("stray ") || v.work(&o.id).plan == op.plan;
+                if op.plan != plan || !current {
+                    return Err(Fault::new("Outdated", "the plan has changed since you saw it")
+                        .fix(format!("look again: `kermanich allow {id}`")));
+                }
+                op.kind = OpKind::Permit { at: Some(tx.now) };
+                let d = [("operation", id.into()), ("step", op.step.as_str().into()), ("plan", plan.into())];
+                tx.audit(Some(&o), "permitted", Value::map(d));
+                let label = format!("the step `{}` of {}", op.step, op.label);
+                tx.put(op);
+                Ok(label)
+            })
+            .await?;
+        Ok(Reply::Done(format!("{label} is permitted for one hour")))
+    }
+    async fn decide(&self, who: &str, id: &str, choice: &str) -> Answered {
+        self.change(who, |v, tx| {
+            let mut op = v.row::<OpRow>(id).ok_or_else(|| not_found(format!("there is no question {id}")))?;
+            let OpKind::Question { answers, answer, .. } = &mut op.kind else {
+                return Err(
+                    Fault::new("NotAQuestion", "this needs a permit").fix(format!("kermanich allow {id}"))
+                );
+            };
+            if !answers.iter().any(|a| a == choice) {
+                return Err(Fault::new("BadAnswer", format!("possible answers are {}", answers.join(", "))));
+            }
+            *answer = Some(choice.into());
+            tx.audit(
+                v.object(&op.object).as_ref(),
+                "answered",
+                Value::map([("question", op.step.as_str().into()), ("answer", choice.into())]),
+            );
+            tx.put(op);
+            Ok(())
+        })
+        .await?;
+        Ok(Reply::Done("the answer is noted".into()))
+    }
+
+    async fn run(
+        &self,
+        who: &str,
+        namespace: &str,
+        job: &str,
+        parameters: Vec<(String, String)>,
+    ) -> Answered {
+        let label = if job.starts_with("Job/") { job.to_owned() } else { format!("Job/{job}") };
+        let id = self.db().world.id();
+        self.change(who, |v, tx| {
+            let o = self.find(v, namespace, &label)?;
+            if o.state != State::Wanted {
+                return Err(Fault::new("NotActive", format!("{label} is detached or being deleted")));
+            }
+            let known = o.spec.get("parameters").and_then(Value::as_map);
+            for (k, x) in &parameters {
+                if !known.is_some_and(|m| m.contains_key(k)) {
+                    return Err(Fault::new(
+                        "UnknownParameter",
+                        format!("{label} declares no parameter `{k}`"),
+                    ));
+                }
+                if x.is_empty() {
+                    return Err(Fault::new("EmptyParameter", format!("the parameter `{k}` is empty")));
+                }
+            }
+            match job::begin(v, tx, &o, &id, &format!("by:{id}"), parameters.clone()) {
+                Ok(RunState::Active) => Ok(()),
+                Ok(_) => Err(Fault::new("Skipped", "the run was skipped")),
+                Err(Outcome::Refused { fault, .. }) => Err(fault),
+                Err(_) => Err(Fault::new("Bug", "the run could not be recorded")),
+            }
+        })
+        .await?;
+        Ok(Reply::Done(format!("{label} started as run {}", id.short())))
+    }
+
+    /// The value goes straight to the courier. Only its version is written here.
+    async fn set_secret(
+        &self,
+        who: &str,
+        namespace: &str,
+        name: &str,
+        keys: Vec<(String, Hidden)>,
+    ) -> Answered {
+        let label = format!("Secret/{}", name.trim_start_matches("Secret/"));
+        let o = self.find(&self.db().view(), namespace, &label)?;
+        if o.state != State::Wanted {
+            return Err(Fault::new("NotActive", format!("{label} is detached or being deleted")));
+        }
+        let declared: BTreeSet<&str> = o
+            .spec
+            .get("source.import.keys")
+            .and_then(Value::as_list)
+            .ok_or_else(|| {
+                Fault::new("NotImported", format!("the value of {label} is generated, nobody supplies it"))
+            })?
+            .iter()
+            .filter_map(Value::as_text)
+            .collect();
+        let given: BTreeSet<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        if given != declared || keys.len() != given.len() {
+            let all = declared.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(Fault::new(
+                "WrongKeys",
+                format!("{label} needs a value for each of these keys: {all}"),
+            ));
+        }
+        if keys.iter().any(|k| k.1.reveal().is_empty()) {
+            return Err(Fault::new("EmptyValue", "a value is empty"));
+        }
+        let version = secret::highest(&o) + 1;
+        match secret::reserve(&self.c, &o.id, version).await {
+            Outcome::Done { .. } => {}
+            _ => return Err(Fault::new("Busy", "the new version could not be noted down. Try again")),
+        }
+        self.c.courier.ask(secrets::Request::Store { what: secret::what(&o, version), keys }).await?;
+        self.change(who, |v, tx| {
+            let old = v.object(&o.id).ok_or_else(|| not_found(format!("{label} is gone")))?;
+            let mut new = old.clone();
+            set(&mut new.engine_state, "supplied", (version as i64).into());
+            tx.save(Some(&old), &new);
+            tx.audit(Some(&new), "value supplied", Value::map([("version", (version as i64).into())]));
+            Ok(())
+        })
+        .await?;
+        Ok(Reply::Done(format!("{label} has version {version}")))
+    }
+
+    async fn session(
+        &self,
+        v: &View,
+        o: &Object,
+        container: Option<String>,
+        input: Option<Vec<u8>>,
+        early: &mpsc::Sender<Reply>,
+        order: impl FnOnce(Id, String) -> SessionOrder,
+    ) -> Answered {
+        let mut copies = v.copies(&o.id);
+        copies.retain(|c| !c.is_over() && c.phase.is_some());
+        // For logs the copy in trouble is the interesting one, for a command one that works.
+        copies.sort_by_key(|c| (c.serves() == input.is_none(), std::cmp::Reverse(c.created)));
+        let c = copies.first().ok_or_else(|| not_found(format!("{} has no running copy", o.label())))?;
+        let main = || {
+            let t = v.template(&c.workload, &c.version)?;
+            t.containers.into_iter().find(|x| x.role == Role::Main).map(|x| x.name)
+        };
+        let container = container.or_else(main).unwrap_or_else(|| "main".into());
+        let id = self.db().world.id();
+        let offline = || {
+            Fault::new("NodeOffline", "the node of this copy is not connected")
+                .fix("look at `kermanich status`")
+        };
+        let mut events =
+            self.c.nodes.open(&c.node, &id, order(c.id.clone(), container)).await.ok_or_else(offline)?;
+        let _close = Close { api: self, node: c.node.clone(), id: id.clone() };
+        if let Some(i) = input {
+            for part in i.chunks(1 << 20) {
+                self.c.nodes.order(&c.node, &id, SessionOrder::Input(part.to_vec())).await;
+            }
+            self.c.nodes.order(&c.node, &id, SessionOrder::EndOfInput).await;
+        }
+        while let Some(e) = events.recv().await {
+            if matches!(e, SessionEvent::Ended { .. }) {
+                return Ok(Reply::Session(e));
+            }
+            if early.send(Reply::Session(e)).await.is_err() {
+                break;
+            }
+        }
+        Err(Fault::new("Interrupted", "the node closed the session"))
+    }
+
+    fn status(&self, v: &View) -> Value {
+        let objects = v.all_objects();
+        let ops: Vec<OpRow> = v.rows("");
+        let text = |s: &str| Value::text(s);
+        let count = |n: usize| Value::Int(n as i64);
+        let moving: Vec<&Object> =
+            objects.iter().filter(|o| !self.rests(v, o, &mut BTreeSet::new())).collect();
+
+        let now = self.syncer.state();
+        let rows: Vec<SourceRow> =
+            v.rows::<SourceRow>("").into_iter().filter(|s| !s.repository.is_empty()).collect();
+        let mut folders: BTreeSet<(String, String)> = now.keys().cloned().collect();
+        folders.extend(rows.iter().map(|s| (s.repository.clone(), s.folder.clone())));
+        let mut applied = true;
+        let mut sources = Vec::new();
+        for k in folders {
+            let row = rows.iter().find(|s| (&s.repository, &s.folder) == (&k.0, &k.1));
+            let s = now.get(&k).cloned().unwrap_or_default();
+            let state = if s.state.is_empty() { "New" } else { &s.state };
+            applied &= matches!(state, "Applied" | "Detached");
+            let error = |e: &kermanich_file::FileError| {
+                Value::map([
+                    ("file", text(&e.file)),
+                    ("line", Value::Int(e.line.into())),
+                    ("what", text(&e.what)),
+                ])
+            };
+            sources.push(Value::map([
+                ("repository", text(&k.0)),
+                ("folder", text(&k.1)),
+                ("target", row.map_or(Value::Null, |r| text(r.target.as_str()))),
+                ("state", text(state)),
+                ("commit", text(row.map_or("", |r| &r.commit))),
+                ("seen", text(&s.seen)),
+                ("text", text(&s.text)),
+                ("fix", text(&s.fix)),
+                ("errors", Value::List(s.errors.iter().map(error).collect())),
+            ]));
+        }
+        let waits: Vec<Value> = ops
+            .iter()
+            .filter(|o| matches!(o.kind, OpKind::Permit { at: None } | OpKind::Question { answer: None, .. }))
+            .map(|o| {
+                let path = v.object(&o.object).map_or_else(String::new, |x| v.path(&x.namespace));
+                let question = matches!(o.kind, OpKind::Question { .. });
+                let loses = operation(o).loses.iter().map(|l| text(l)).collect();
+                Value::map([
+                    ("id", text(&o.id)),
+                    ("object", text(&o.label)),
+                    ("namespace", path.into()),
+                    ("step", text(&o.step)),
+                    ("loses", Value::List(loses)),
+                    ("question", question.into()),
+                ])
+            })
+            .collect();
+        let problems: Vec<Value> = objects
+            .iter()
+            .filter(|o| o.state != State::Detached)
+            .flat_map(|o| o.conditions.iter().map(move |c| (o, c)))
+            .filter(|(_, c)| {
+                if c.name == "Ready" {
+                    c.answer != Answer::Yes && c.reason != "Waiting"
+                } else {
+                    c.answer == Answer::Yes
+                }
+            })
+            .map(|(o, c)| {
+                Value::map([
+                    ("object", o.label().into()),
+                    ("namespace", v.path(&o.namespace).into()),
+                    ("text", text(&c.text)),
+                    ("fix", text(&c.fix)),
+                ])
+            })
+            .collect();
+        let live = self.c.nodes.each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len()));
+        let mut notes = Vec::new();
+        let nodes: Vec<Value> = v
+            .rows::<NodeRow>("")
+            .iter()
+            .map(|n| {
+                let l = live.iter().find(|l| l.0 == n.hello.node);
+                if let Some((_, p, strays)) = l {
+                    if *strays > 0 {
+                        notes.push(format!(
+                            "{} runs {strays} copies that the core does not know. They are left alone",
+                            n.hello.name
+                        ));
+                    }
+                    if p.disk_size > 0 && p.disk_free < p.disk_size / 10 {
+                        notes.push(format!("the disk of {} is nearly full", n.hello.name));
+                    }
+                }
+                Value::map([
+                    ("name", text(&n.hello.name)),
+                    ("connected", l.is_some().into()),
+                    ("platform", text(&n.hello.platform)),
+                ])
+            })
+            .collect();
+        let intents = v.rows::<crate::db::Intent>("").len();
+        let settled = applied && intents == 0 && moving.is_empty();
+        let ready = objects.iter().filter(|o| o.is_ready()).count();
+        let detached = objects.iter().filter(|o| o.state == State::Detached).count();
+        let failed = objects.iter().filter(|o| parked(o)).count();
+        let counts = [
+            ("total", count(objects.len())),
+            ("ready", count(ready)),
+            ("detached", count(detached)),
+            ("failed", count(failed)),
+            ("waiting", count(objects.len() - ready - detached - failed)),
+        ];
+        Value::map([
+            ("installation", text(&self.c.installation)),
+            ("revision", Value::Int(v.revision() as i64)),
+            ("settled", settled.into()),
+            ("node", nodes.first().cloned().unwrap_or(Value::Null)),
+            ("nodes", Value::List(nodes)),
+            ("objects", Value::map(counts)),
+            ("sources", Value::List(sources)),
+            ("waits", Value::List(waits.clone())),
+            ("waiting", Value::List(waits)),
+            ("problems", Value::List(problems)),
+            ("notes", Value::List(notes.into_iter().map(Value::Text).collect())),
+        ])
+    }
+
+    /// Ready, or stopped in a way that only a person can change.
+    fn rests(&self, v: &View, o: &Object, seen: &mut BTreeSet<Id>) -> bool {
+        if !seen.insert(o.id.clone()) {
+            return false;
+        }
+        if o.state == State::Detached || parked(o) {
+            return true;
+        }
+        if o.is_ready() {
+            // A change of something it uses may not have reached it yet.
+            let current = || compile(v, o, &self.c.installation).map(|c| c.template.version).ok();
+            return o.kind != "Service"
+                || o.status.get("version").and_then(Value::as_text) == current().as_deref();
+        }
+        // The disk is only kept for a while.
+        if o.state == State::Retiring && o.status.get("state").and_then(Value::as_text) == Some("Trashed") {
+            return true;
+        }
+        let Some(c) =
+            o.condition("Ready").filter(|c| c.reason == "Waiting" || c.text.starts_with("waits for"))
+        else {
+            return false;
+        };
+        let near: Vec<Object> = if o.state == State::Retiring {
+            v.users(o)
+        } else {
+            let used = crate::refs::uses(&o.kind, &o.spec)
+                .into_iter()
+                .filter_map(|(_, r)| v.named(&o.namespace, &r));
+            used.chain(v.children(&o.id)).collect()
+        };
+        near.iter().any(|u| c.text.contains(&u.label()) && !u.is_ready() && self.rests(v, u, seen))
+    }
+}
+fn parked(o: &Object) -> bool {
+    let c = o.condition("Ready");
+    o.state != State::Detached
+        && c.is_some_and(|c| c.answer == Answer::No && !c.fix.starts_with("nothing to do"))
+}
+
+struct Close<'a> {
+    api: &'a Api,
+    node: Id,
+    id: Id,
+}
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.api.c.nodes.close(&self.node, &self.id);
+    }
+}
+
+/// `Service.rollout.deadline`: what a field means, from the definition itself.
+fn explain(path: &str) -> Result<String, Fault> {
+    let mut parts = path.split('.').filter(|p| *p != "spec");
+    let kind = parts.next().unwrap_or_default();
+    let Some(d) = kermanich_types::get(kind) else {
+        let all: Vec<&str> = kermanich_types::all().keys().map(String::as_str).collect();
+        return Err(not_found(format!("there is no kind {kind}. Known are {}", all.join(", "))));
+    };
+    let mut f = &d.spec;
+    for p in parts {
+        while let Type::List(inner) | Type::Map(inner) = &f.ty {
+            f = inner;
+        }
+        let next = if let Type::Object(m) = &f.ty { m.get(p) } else { None };
+        f = next.ok_or_else(|| not_found(format!("{kind} has no field `{p}` there")))?;
+    }
+    let about = if std::ptr::eq(f, &d.spec) { &d.about } else { &f.about };
+    let mut out = format!("{path}  {}\n", type_name(f));
+    if !about.is_empty() {
+        out += &format!("{about}\n");
+    }
+    while let Type::List(inner) | Type::Map(inner) = &f.ty {
+        f = inner;
+    }
+    if let Type::Object(m) = &f.ty {
+        let mut fields: Vec<_> = m.iter().collect();
+        fields.sort_by_key(|(_, f)| f.order);
+        for (k, f) in fields {
+            let mut notes = vec![];
+            if f.required {
+                notes.push("required".to_owned());
+            }
+            if let Some(j) = f.default.as_ref().and_then(|d| d.to_json().ok()) {
+                notes.push(format!("default {j}"));
+            }
+            if f.since > kermanich_model::definition::BUILD {
+                notes.push(format!("comes with build {}", f.since));
+            }
+            let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+            out += &format!("  {k}: {}{notes}  {}\n", type_name(f), f.about);
+        }
+    }
+    Ok(out)
+}
+fn type_name(f: &Field) -> String {
+    match &f.ty {
+        Type::Any => "any data".into(),
+        Type::Bool => "true or false".into(),
+        Type::Int { min, max } if *max == i64::MAX => format!("number from {min}"),
+        Type::Int { min, max } => format!("number from {min} to {max}"),
+        Type::Text { .. } => "text".into(),
+        Type::Enum(v) => v.join(" | "),
+        Type::Size => "size, such as 512Mi".into(),
+        Type::Cpu => "CPUs, such as 500m".into(),
+        Type::Duration => "time, such as 30s".into(),
+        Type::Count => "number or share, such as 25%".into(),
+        Type::Ref(k) if k.is_empty() => "reference".into(),
+        Type::Ref(k) => format!("reference to {}", k.join(" or ")),
+        Type::List(f) => format!("list of {}", type_name(f)),
+        Type::Map(f) => format!("map of {}", type_name(f)),
+        Type::Object(_) => "map".into(),
+    }
+}

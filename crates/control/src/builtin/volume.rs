@@ -1,0 +1,231 @@
+//! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
+use super::{Context, Controller, call, change, next, one_role, place, refused, retiring, set, wait, write};
+use crate::db::{View, VolumeRow};
+use kermanich_model::{Id, Loss, Object, Value, units};
+use kermanich_proto::{
+    BoxFuture,
+    engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
+    node::{VolumeIs, VolumeWant},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub struct Volumes;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Seen {
+    /// Bytes that were ordered last.
+    bytes: u64,
+    want: String,
+    /// What the node said about the last order.
+    state: Option<String>,
+    text: String,
+    node: String,
+    trashed_at: u64,
+    /// `false` until the disk has been ordered.
+    known: bool,
+}
+fn bytes(o: &Object) -> u64 {
+    let text = match o.spec.get("size") {
+        Some(Value::Text(t)) => t.clone(),
+        Some(Value::Int(i)) => i.to_string(),
+        _ => String::new(),
+    };
+    units::size(&text).unwrap_or(0)
+}
+fn filesystem(o: &Object) -> String {
+    o.spec.get("filesystem").and_then(Value::as_text).unwrap_or("ext4").into()
+}
+pub fn keep_for(o: &Object) -> u64 {
+    o.spec.get("keepAfterDelete").and_then(Value::as_text).and_then(units::duration).unwrap_or(7 * 86_400_000)
+}
+
+impl Controller for Volumes {
+    const KIND: &'static str = "Volume";
+    type Seen = Seen;
+    fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
+        Box::pin(async move {
+            let v = c.db.view();
+            let Some(r) = v.row::<VolumeRow>(s.object.id.as_str()) else {
+                return Ok(Seen {
+                    bytes: 0,
+                    want: String::new(),
+                    state: None,
+                    text: String::new(),
+                    node: String::new(),
+                    trashed_at: 0,
+                    known: false,
+                });
+            };
+            // Only an answer to the last order counts.
+            let state = r.state.filter(|(order, _)| *order == r.order).map(|(_, s)| format!("{s:?}"));
+            let (bytes, want) = match &r.want {
+                VolumeWant::Exists { bytes, .. } => (*bytes, "exists"),
+                VolumeWant::Trashed => (0, "trashed"),
+                VolumeWant::Destroyed => (0, "destroyed"),
+            };
+            let node = r.node.to_string();
+            Ok(Seen {
+                bytes,
+                want: want.into(),
+                state,
+                text: r.text,
+                node,
+                trashed_at: r.trashed_at,
+                known: true,
+            })
+        })
+    }
+    fn next(&self, s: &Subject, seen: Seen) -> Next {
+        let o = &s.object;
+        let want = seen.want.as_str();
+        let said = seen.state.as_deref();
+        let busy = || {
+            wait(
+                60,
+                if seen.text.is_empty() {
+                    "the node is working on the disk".into()
+                } else {
+                    seen.text.clone()
+                },
+            )
+        };
+        let step = if retiring(s) {
+            match (want, said) {
+                ("", _) => Step::Gone,
+                ("destroyed", Some("Destroyed" | "Missing")) => Step::Gone,
+                ("trashed", Some("Missing")) => Step::Gone,
+                ("destroyed", _) => busy(),
+                ("trashed", Some("Trashed")) => {
+                    let end = seen.trashed_at + keep_for(o);
+                    if s.now < end {
+                        let days = (end - s.now).div_ceil(86_400_000);
+                        let why = format!(
+                            "the disk is kept for {days} more days: `kermanich undelete {}`",
+                            o.label()
+                        );
+                        wait(((end - s.now) / 1000).min(3600), why)
+                    } else {
+                        call(
+                            "destroy",
+                            Effect::Delete,
+                            Loss::Named("everything on the disk, for good".into()),
+                            Value::Null,
+                        )
+                    }
+                }
+                ("trashed", _) => busy(),
+                _ => {
+                    let undo = o.spec.get("keepAfterDelete").and_then(Value::as_text).unwrap_or("7d");
+                    let what = format!("everything on the disk. It can be undone for {undo}");
+                    call("trash", Effect::Delete, Loss::Named(what), Value::Null)
+                }
+            }
+        } else {
+            match (want, said) {
+                ("", _) => call("create", Effect::Create, Loss::Nothing, Value::Null),
+                ("trashed" | "destroyed", _) => change("undelete", Value::Null),
+                (_, Some("Missing")) => Step::Ask {
+                    code: "DataMissing".into(),
+                    question: format!(
+                        "the disk of {} cannot be found on its node. Create a new, empty one?",
+                        o.label()
+                    ),
+                    answers: vec!["look-again".into(), "create-empty".into()],
+                },
+                _ if bytes(o) > seen.bytes => change("grow", Value::Null),
+                (_, Some("Ready")) => Step::Settled { recheck_seconds: 3600 },
+                _ => busy(),
+            }
+        };
+        let answer = s.answers.get("DataMissing").map(String::as_str);
+        let step = match (step, answer) {
+            (Step::Ask { .. }, Some("create-empty")) => change("create-empty", Value::Null),
+            (Step::Ask { .. }, Some(_)) => change("look-again", Value::Null),
+            (s, _) => s,
+        };
+        let ready = matches!(step, Step::Settled { .. });
+        let mut n = next(s, step);
+        if seen.known {
+            set(&mut n.status, "node", seen.node.as_str().into());
+            set(&mut n.status, "state", said.unwrap_or("Working").into());
+        }
+        if ready {
+            n.connection = Some(one_role(BTreeMap::new()));
+        }
+        n
+    }
+    fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let o = &p.subject.object;
+            let exists = |first| VolumeWant::Exists { bytes: bytes(o), filesystem: filesystem(o), first };
+            let step = p.call.step.as_str();
+            if step == "create" {
+                return write(c, |v, tx| {
+                    if v.row::<VolumeRow>(o.id.as_str()).is_some() {
+                        return Ok(());
+                    }
+                    let need = place::Need { cpu_milli: 0, memory: 0, node: None };
+                    let node = place::choose(v, &need).map_err(|why| refused("NoNode", why))?;
+                    tx.put(VolumeRow {
+                        rev: 0,
+                        volume: o.id.clone(),
+                        node,
+                        order: 1,
+                        want: exists(true),
+                        state: None,
+                        text: String::new(),
+                        trashed_at: 0,
+                        holder: None,
+                    });
+                    Ok(())
+                })
+                .await;
+            }
+            let want = match step {
+                "grow" | "undelete" | "look-again" => None,
+                "create-empty" => Some(exists(true)),
+                "trash" => Some(VolumeWant::Trashed),
+                "destroy" => Some(VolumeWant::Destroyed),
+                s => return refused("Bug", format!("unknown step {s}")),
+            };
+            write(c, |v, tx| {
+                // `first` stays true until the node has once had the disk.
+                let order = want.clone().unwrap_or_else(|| exists(first(v, &o.id)));
+                let row = v.row::<VolumeRow>(o.id.as_str());
+                let Some(mut r) = row.filter(|r| r.want != order || step == "look-again") else {
+                    return Ok(());
+                };
+                if matches!(order, VolumeWant::Trashed | VolumeWant::Destroyed)
+                    && let Some(h) = r.holder.as_ref().and_then(|h| v.copy(h)).filter(|h| !h.is_over())
+                {
+                    return Err(refused(
+                        "VolumeInUse",
+                        format!("the copy {} still writes to it", h.id.short()),
+                    ));
+                }
+                r.order += 1;
+                if order == VolumeWant::Trashed {
+                    r.trashed_at = tx.now;
+                }
+                r.want = order;
+                tx.put(r);
+                Ok(())
+            })
+            .await
+        })
+    }
+}
+fn first(v: &View, id: &Id) -> bool {
+    let r = v.row::<VolumeRow>(id.as_str());
+    r.is_none_or(|r| matches!(r.want, VolumeWant::Exists { first: true, .. }) && r.state.is_none())
+}
+/// After the node has reported a disk, it is never created again by itself.
+pub fn reported(r: &mut VolumeRow, order: u64, state: VolumeIs, text: &str) {
+    if state == VolumeIs::Ready
+        && let VolumeWant::Exists { first, .. } = &mut r.want
+    {
+        *first = false;
+    }
+    (r.state, r.text) = (Some((order, state)), text.into());
+}

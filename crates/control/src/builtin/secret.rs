@@ -1,0 +1,163 @@
+//! `Secret`: versions and who may have them. The values stay with the courier.
+use super::{Context, Controller, call, next, refused, retiring, set};
+use crate::courier::version;
+use kermanich_model::{Id, Loss, Object, Value};
+use kermanich_proto::{
+    BoxFuture, Fault,
+    engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
+    secrets::{Recipe, Reply, Request, VersionRef},
+};
+use serde::{Deserialize, Serialize};
+
+pub struct Secrets;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Seen {
+    /// `None`: there is no version yet. `Some(false)`: the value is gone.
+    exists: Option<bool>,
+}
+
+pub fn recipes(o: &Object) -> Vec<(String, Recipe)> {
+    let keys = o.spec.get("source.generate.keys").and_then(Value::as_map).into_iter().flatten();
+    keys.map(|(k, r)| {
+        let n = |f: &str| r.get(f).and_then(Value::as_int).map(|n| n as u32);
+        (
+            k.clone(),
+            n("bytes").map(Recipe::Bytes).unwrap_or_else(|| Recipe::Password(n("password").unwrap_or(32))),
+        )
+    })
+    .collect()
+}
+pub fn what(o: &Object, version: u64) -> VersionRef {
+    VersionRef { namespace: o.namespace.clone(), secret: o.id.clone(), version }
+}
+/// Highest version that may have been written, also one whose answer was lost.
+pub fn highest(o: &Object) -> u64 {
+    version(o).max(o.engine_state.get("reserved").and_then(Value::as_int).unwrap_or(0) as u64)
+}
+/// Version that a person supplied.
+fn supplied(o: &Object) -> u64 {
+    o.engine_state.get("supplied").and_then(Value::as_int).unwrap_or(0) as u64
+}
+
+impl Controller for Secrets {
+    const KIND: &'static str = "Secret";
+    type Seen = Seen;
+    fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
+        Box::pin(async move {
+            let v = version(&s.object);
+            if v == 0 || retiring(s) {
+                return Ok(Seen { exists: None });
+            }
+            match c.courier.ask(Request::Exists { what: what(&s.object, v) }).await {
+                Ok(Reply::Exists(e)) => Ok(Seen { exists: Some(e) }),
+                Ok(_) => Err(Reading::CannotTell { why: "the courier gave a strange answer".into() }),
+                Err(f) => Err(Reading::CannotTell { why: format!("secrets cannot be checked: {}", f.text) }),
+            }
+        })
+    }
+    fn next(&self, s: &Subject, seen: Seen) -> Next {
+        let o = &s.object;
+        let (now, top) = (version(o), highest(o));
+        let generated = o.spec.get("source.generate").is_some();
+        let step = match () {
+            () if retiring(s) && (top == 0 || s.done.iter().any(|d| d.step == "destroy")) => Step::Gone,
+            () if retiring(s) => {
+                // A value that may simply be made again is no loss.
+                let again = o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue") && generated;
+                let loss = if again { Loss::Nothing } else { Loss::Named("the secret value".into()) };
+                call("destroy", Effect::Delete, loss, Value::Null)
+            }
+            () if supplied(o) > now => {
+                let mut n = next(s, Step::Settled { recheck_seconds: 300 });
+                set(&mut n.status, "version", (supplied(o) as i64).into());
+                return n;
+            }
+            () if now == 0 && generated => match s.done.iter().any(|d| d.step == "generate") {
+                true => {
+                    let mut n = next(s, Step::Settled { recheck_seconds: 300 });
+                    set(&mut n.status, "version", 1.into());
+                    return n;
+                }
+                false => call("generate", Effect::Create, Loss::Nothing, Value::map([("version", 1.into())])),
+            },
+            () if now == 0 => {
+                let keys = o.spec.get("source.import.keys").and_then(Value::as_list).unwrap_or_default();
+                let keys: Vec<&str> = keys.iter().filter_map(Value::as_text).collect();
+                Step::Failed(Fault::new("ValueMissing", "nobody has supplied the value yet").fix(format!(
+                    "kermanich secret set {} --key {}",
+                    o.label(),
+                    keys.join(" --key ")
+                )))
+            }
+            () if seen.exists == Some(false) => {
+                let last = s.done.last().map_or("", |d| d.step.as_str());
+                if last == "reissue" && top > now {
+                    let mut n = next(s, Step::Settled { recheck_seconds: 300 });
+                    set(&mut n.status, "version", (top as i64).into());
+                    return n;
+                }
+                let always = o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue") && generated;
+                if always || s.answers.get("SecretLost").is_some_and(|a| a == "reissue") {
+                    call(
+                        "reissue",
+                        Effect::Create,
+                        Loss::Nothing,
+                        Value::map([("version", (top as i64 + 1).into())]),
+                    )
+                } else {
+                    Step::Ask {
+                        code: "SecretLost".into(),
+                        question: format!(
+                            "the value of {} version {now} is gone. Restore the secret store, or make a new value?",
+                            o.label()
+                        ),
+                        answers: if generated {
+                            vec!["reissue".into(), "restored".into()]
+                        } else {
+                            vec!["restored".into()]
+                        },
+                    }
+                }
+            }
+            () => Step::Settled { recheck_seconds: 300 },
+        };
+        next(s, step)
+    }
+    fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let o = &p.subject.object;
+            let v = p.call.request.get("version").and_then(Value::as_int).unwrap_or(1) as u64;
+            let ask = match p.call.step.as_str() {
+                "generate" | "reissue" => {
+                    if p.call.step == "reissue" && !matches!(reserve(c, &o.id, v).await, Outcome::Done { .. })
+                    {
+                        return refused("Busy", "the new version could not be noted down");
+                    }
+                    Request::Generate { what: what(o, v), keys: recipes(o) }
+                }
+                "destroy" => {
+                    let all = (1..=highest(o)).map(|v| what(o, v)).collect();
+                    Request::Forget { what: all, permit: p.token.clone() }
+                }
+                s => return refused("Bug", format!("unknown step {s}")),
+            };
+            match c.courier.ask(ask).await {
+                Ok(_) => super::done(),
+                Err(fault) => Outcome::Refused { fault, permanent: false },
+            }
+        })
+    }
+}
+/// Notes down that a version may exist from now on, before anything is written under it.
+pub async fn reserve(c: &Context, id: &Id, version: u64) -> Outcome {
+    super::write(c, |v, tx| {
+        if let Some(o) = v.object(id).filter(|o| highest(o) < version) {
+            let mut new = o.clone();
+            set(&mut new.engine_state, "reserved", (version as i64).into());
+            tx.save(Some(&o), &new);
+        }
+        Ok(())
+    })
+    .await
+}

@@ -1,0 +1,83 @@
+//! `Route` and `Entry`: what the proxy of a node serves to the outside.
+use super::{Context, Controller, next, one_role, refused, retiring, set, wait};
+use crate::traffic;
+use kermanich_model::Value;
+use kermanich_proto::{
+    BoxFuture, Fault,
+    engine::{Next, Outcome, Perform, Reading, Step, Subject},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub struct Routes;
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Seen {
+    /// Hash of what the proxy has to serve, or why that is not known yet.
+    digest: Result<String, String>,
+    /// Hash of what it serves now. `None`: no node is connected, so nobody knows.
+    served: Option<String>,
+    refused: Option<String>,
+}
+impl Controller for Routes {
+    const KIND: &'static str = "Route";
+    type Seen = Seen;
+    fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
+        Box::pin(async move {
+            let v = c.db.view();
+            let digest = traffic::edge_host(&v, &s.object).map(|h| traffic::digest(&h));
+            let (served, refused) = c.nodes.route(s.object.id.as_str());
+            Ok(Seen { digest, served, refused })
+        })
+    }
+    fn next(&self, s: &Subject, seen: Seen) -> Next {
+        if retiring(s) {
+            // Once the object is gone the next picture for the proxy no longer has it.
+            return next(s, Step::Gone);
+        }
+        let before = s.object.status.get("served").and_then(Value::as_text);
+        let digest = match seen.digest {
+            Ok(d) => d,
+            Err(why) => return next(s, wait(60, why)),
+        };
+        // What was served before a restart is believed until a node says something else.
+        let served = seen.served.as_deref().or(before);
+        let step = match seen.refused {
+            Some(why) if served != Some(digest.as_str()) => Step::Failed(
+                Fault::new(
+                    "EdgeRefused",
+                    format!("the proxy refused the new configuration and keeps the old one: {why}"),
+                )
+                .fix("correct the route and commit"),
+            ),
+            _ if served == Some(digest.as_str()) => Step::Settled { recheck_seconds: 600 },
+            _ => wait(60, "waits until the proxy serves it"),
+        };
+        let settled = matches!(step, Step::Settled { .. });
+        let mut n = next(s, step);
+        if settled {
+            set(&mut n.status, "served", digest.into());
+        }
+        n
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "a Route has no steps") })
+    }
+}
+
+pub struct Entries;
+impl Controller for Entries {
+    const KIND: &'static str = "Entry";
+    type Seen = ();
+    fn look<'a>(&'a self, _: &'a Context, _: &'a Subject) -> BoxFuture<'a, Result<(), Reading>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn next(&self, s: &Subject, (): ()) -> Next {
+        let step = if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } };
+        let mut n = next(s, step);
+        n.connection = Some(one_role(BTreeMap::new()));
+        n
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "an Entry has no steps") })
+    }
+}

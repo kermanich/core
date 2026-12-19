@@ -6,8 +6,8 @@
 use crate::{
     courier::PlacementFile,
     db::{
-        Db, DetachedRow, Intent, OpKind, OpRow, TimerRow, Tx, View, VolumeRow, Work, WriteError, new_object,
-        op_id, target_key, touched,
+        Db, DetachedRow, Intent, OpKind, OpRow, Row as _, StrayRow, TimerRow, Tx, View, VolumeRow, Work,
+        WriteError, new_object, op_id, stray_plan, target_key, touched,
     },
     engines::{Backend, Engines},
     gate::{Declared, Pass, Verdict, gate},
@@ -17,9 +17,7 @@ use crate::{
 use kermanich_model::{Answer, Certainty, Condition, Id, Loss, Object, OnChange, State, Value, units};
 use kermanich_proto::{
     Fault,
-    engine::{
-        Again, Call, Child, Effect, Engine, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo,
-    },
+    engine::{Again, Call, Child, Effect, Engine, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -35,8 +33,10 @@ use tokio::{
 const FRESH_MS: u64 = 30_000;
 /// After this time a token may have been forgotten on the other side.
 const TOKEN_MS: u64 = 12 * 3_600_000;
+/// Pause between two looks at everything that exists outside.
+const SWEEP_MS: u64 = 600_000;
 const MAX_CALLS: usize = 64;
-const BY_ITSELF: &str = "nothing to do: it goes on by itself";
+pub const BY_ITSELF: &str = "nothing to do: it goes on by itself";
 
 /// One protection switched off, to prove that the tests notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub enum Protection {
     SettleTime,
     ConfirmMissing,
     AskForData,
+    Sweep,
+    AskUnknown,
     Gate,
 }
 
@@ -69,13 +71,13 @@ struct Memory {
 
 pub struct Driver {
     pub db: Db,
-    pub engines: Engines,
+    pub engines: Arc<Engines>,
     pub installation: String,
     pub placements: Arc<PlacementFile>,
     memory: Mutex<HashMap<Id, Memory>>,
     calls: Semaphore,
     #[cfg(test)]
-    pub off: Option<Protection>,
+    pub off: Vec<Protection>,
 }
 
 /// One object with everything that a turn may change about it.
@@ -86,13 +88,15 @@ struct Round {
     old_work: Work,
     work: Work,
     timer: Option<TimerRow>,
+    /// Answers that the controller has seen in this turn. They go with the next write.
+    seen: Vec<OpRow>,
 }
 impl Round {
     fn load(v: View, id: &Id) -> Option<Round> {
         let o = v.object(id)?;
         let work = v.work(id);
         let timer = v.row(id.as_str());
-        Some(Round { old: o.clone(), o, old_work: work.clone(), work, timer, v })
+        Some(Round { old: o.clone(), o, old_work: work.clone(), work, timer, v, seen: vec![] })
     }
     /// Starts a change with whatever differs from the store. Every change depends on the object.
     fn tx(&self, db: &Db) -> Tx {
@@ -105,6 +109,7 @@ impl Round {
         if self.work != self.old_work {
             tx.put(self.work.clone());
         }
+        self.seen.iter().for_each(|op| tx.drop_row(op.clone()));
         tx
     }
     fn ready(&mut self, now: u64, answer: Answer, reason: &str, text: &str, fix: &str) {
@@ -144,9 +149,19 @@ pub fn subject(
         children: v.children(&o.id),
         used,
         done: work.done.clone(),
+        answers: answers(v, &o.id).into_iter().map(|(_, code, a)| (code, a)).collect(),
+        operation: None,
         now,
         object: o.clone(),
     }
+}
+/// Answers of people that no controller has seen yet.
+fn answers(v: &View, id: &Id) -> Vec<(OpRow, String, String)> {
+    let given = |op: OpRow| match &op.kind {
+        OpKind::Question { code, answer: Some(a), .. } => Some((op.clone(), code.clone(), a.clone())),
+        _ => None,
+    };
+    v.operations(id).into_iter().filter_map(given).collect()
 }
 /// Asks the gate about one call of this object, as things are now.
 pub fn ask_gate(
@@ -192,7 +207,7 @@ pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: b
 }
 /// Forgets questions and pauses that belong to an earlier plan or have been answered.
 pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
-    for op in v.operations(id) {
+    for op in v.operations(id).into_iter().filter(|op| !op.plan.starts_with("stray ")) {
         tx.drop_row(op);
     }
     if let Some(t) = v.row::<TimerRow>(id.as_str()) {
@@ -201,7 +216,7 @@ pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
 }
 
 impl Driver {
-    pub fn new(db: Db, engines: Engines, installation: &str, placements: Arc<PlacementFile>) -> Driver {
+    pub fn new(db: Db, engines: Arc<Engines>, installation: &str, placements: Arc<PlacementFile>) -> Driver {
         Driver {
             db,
             engines,
@@ -210,12 +225,12 @@ impl Driver {
             memory: Mutex::default(),
             calls: Semaphore::new(4),
             #[cfg(test)]
-            off: None,
+            off: vec![],
         }
     }
     fn off(&self, _what: Protection) -> bool {
         #[cfg(test)]
-        return self.off == Some(_what);
+        return self.off.contains(&_what);
         #[cfg(not(test))]
         false
     }
@@ -234,6 +249,11 @@ impl Driver {
         let mut turns: JoinSet<(Id, Result<Pause, WriteError>)> = JoinSet::new();
         let mut watch = None;
         let mut slots = 4;
+        let mut background = JoinSet::new();
+        if !self.off(Protection::Sweep) {
+            let me = self.clone();
+            background.spawn(async move { me.sweep().await });
+        }
         let mut grow = tokio::time::interval(Duration::from_secs(1));
         loop {
             let now = self.now();
@@ -342,23 +362,38 @@ impl Driver {
                 return self.trouble(r, &f, Answer::Unknown).await;
             }
         }
-        let mut s = subject(&r.v, &r.o, &r.work, &self.installation, None, now);
-        let reading = self.reading(&b, &s, &r.o).await;
-        match &reading {
-            Reading::CannotTell { why } => {
-                let f = Fault::new("CannotTell", format!("cannot find out how it is: {why}"));
-                return self.trouble(r, &f, Answer::Unknown).await;
-            }
-            Reading::NotFound if r.work.handle.is_some() => {
-                return match self.missing(&mut r, &info).await? {
-                    Some(p) => Ok(p),
-                    None => self.keep(r, Pause::Now).await,
-                };
-            }
-            _ => self.with(id, |m| m.missing_since = None),
+        if let Some(p) = self.stray(&mut r, &b).await? {
+            return Ok(p);
         }
-        s.reading = Some(reading.clone());
-        let next = b.next(s).await;
+        let mut s = subject(&r.v, &r.o, &r.work, &self.installation, None, now);
+        if b.local || r.work.handle.is_some() {
+            let reading = self.reading(&b, &s, &r.o).await;
+            match &reading {
+                Reading::CannotTell { why } => {
+                    let f = Fault::new("CannotTell", format!("cannot find out how it is: {why}"));
+                    return self.trouble(r, &f, Answer::Unknown).await;
+                }
+                Reading::NotFound if !b.local => {
+                    if let Some(wait) = self.missing(&r.o, &info) {
+                        let text = "it cannot be found. Looking again to be sure";
+                        r.ready(now, Answer::Unknown, "CannotFind", text, BY_ITSELF);
+                        return self.keep(r, Pause::After(wait)).await;
+                    }
+                }
+                _ => self.with(id, |m| m.missing_since = None),
+            }
+            s.reading = Some(reading);
+        }
+        let gone = !b.local && s.reading == Some(Reading::NotFound) && r.o.state == State::Wanted;
+        let reading = s.reading.clone();
+        #[allow(unused_mut)]
+        let mut next = b.next(s.clone()).await;
+        #[cfg(test)]
+        if let (Step::Ask { code, answers, .. }, true) = (&next.step, self.off(Protection::AskForData)) {
+            s.answers.insert(code.clone(), answers[0].clone());
+            next = b.next(s).await;
+        }
+        r.seen = answers(&r.v, id).into_iter().map(|a| a.0).collect();
         r.o.engine_state = next.engine_state;
         r.o.status = next.status;
         if next.connection.is_some() && r.o.state == State::Wanted {
@@ -366,6 +401,19 @@ impl Driver {
         }
         match next.step {
             Step::Call(call) => {
+                // What has vanished held data, so nothing empty takes its place without a person.
+                if gone && call.effect == Effect::Create && self.unagreed(&mut r) {
+                    let q = format!(
+                        "{} is gone, although nobody ordered that. It held data. Create a new, empty one?",
+                        r.o.label()
+                    );
+                    let id = question_id(&r.o, "DataMissing");
+                    let old = r.seen.iter().position(|op| op.id == id).map(|i| r.seen.remove(i));
+                    let answers = vec!["look-again".into(), "create-empty".into()];
+                    self.with(&r.o.id, |m| m.missing_since = None);
+                    self.ask(&mut r, "DataMissing", &q, answers, old).await?;
+                    return Ok(Pause::After(self.db.world.spread(300_000, 20)));
+                }
                 let i = self.intent(&r, call);
                 self.call(r, i, &b).await
             }
@@ -376,26 +424,26 @@ impl Driver {
                 self.keep(r, Pause::After(u64::from(seconds.clamp(1, 86_400)) * 1000)).await
             }
             Step::Settled { recheck_seconds } => {
-                self.settled(&mut r, &reading);
+                self.settled(&mut r, reading.as_ref());
                 self.with(id, |m| m.failures = 0);
                 let again = self.db.world.spread(u64::from(recheck_seconds.max(1)) * 1000, 20);
                 self.answered(r, Pause::After(again)).await
             }
-            Step::Ask { code, question, answers } => match self.ask(&mut r, &code, &question, answers).await? {
-                // The controller finds the answer among the finished steps.
-                Some(a) => {
-                    r.work.finish(&format!("answer:{code}:{a}"), now);
-                    self.answered(r, Pause::Now).await
-                }
-                None => Ok(Pause::Idle),
-            },
+            Step::Ask { code, question, answers } => {
+                // An answer that it saw just now was for the question before this one.
+                let id = question_id(&r.o, &code);
+                let old = r.seen.iter().position(|op| op.id == id).map(|i| r.seen.remove(i));
+                self.ask(&mut r, &code, &question, answers, old).await?;
+                Ok(Pause::Idle)
+            }
             Step::Failed(f) => {
                 r.ready(now, Answer::No, &f.code, &f.text, &f.fix);
                 self.keep(r, Pause::After(self.db.world.spread(300_000, 20))).await
             }
             Step::Gone if r.o.state == State::Retiring => self.remove(r).await,
             Step::Gone => {
-                let f = Fault::new("EngineMistake", "the engine says the object is gone, but nobody deleted it");
+                let f =
+                    Fault::new("EngineMistake", "the engine says the object is gone, but nobody deleted it");
                 self.trouble(r, &f, Answer::Unknown).await
             }
         }
@@ -479,70 +527,162 @@ impl Driver {
         r
     }
 
-    /// An object that we made cannot be found. `None`: believe it and forget the old one.
-    async fn missing(&self, r: &mut Round, info: &TypeInfo) -> Result<Option<Pause>, WriteError> {
+    /// How long until we believe that an object which we made is not there. A listing can lag
+    /// behind, and a call that left can still land.
+    fn missing(&self, o: &Object, info: &TypeInfo) -> Option<u64> {
         let now = self.now();
-        let since = self.with(&r.o.id, |m| *m.missing_since.get_or_insert(now));
-        let sure = u64::from(info.longest_call_seconds + info.listing_delay_seconds) * 1000;
-        if now < since + sure && !self.off(Protection::ConfirmMissing) {
-            let text = "it cannot be found. Looking again to be sure";
-            r.ready(now, Answer::Unknown, "CannotFind", text, BY_ITSELF);
-            self.db.commit(r.tx(&self.db)).await?;
-            return Ok(Some(Pause::After((since + sure - now).min(5_000))));
-        }
+        let since = self.with(&o.id, |m| *m.missing_since.get_or_insert(now));
+        let sure = since + u64::from(info.longest_call_seconds + info.listing_delay_seconds) * 1000;
+        (now < sure && !self.off(Protection::ConfirmMissing)).then(|| (sure - now).min(5_000))
+    }
+    /// Nobody has agreed yet to replace the vanished data by something empty.
+    fn unagreed(&self, r: &mut Round) -> bool {
         let data = kermanich_types::get(&r.o.kind).is_none_or(|d| d.holds_data);
-        if r.o.state == State::Wanted && data && !self.off(Protection::AskForData) {
-            let q = format!(
-                "{} is gone, although nobody ordered that. It held data. Create a new, empty one?",
-                r.o.label()
-            );
-            let answers = vec!["look-again".into(), "create-empty".into()];
-            match self.ask(r, "DataMissing", &q, answers).await?.as_deref() {
-                None => return Ok(Some(Pause::After(self.db.world.spread(60_000, 20)))),
-                Some("create-empty") => r.work.handle = None,
-                Some(_) => self.with(&r.o.id, |m| m.missing_since = None),
+        // Only the engine knows what the answers to its own questions mean, and it creates now.
+        let agreed = r.seen.iter().any(|op| match &op.kind {
+            OpKind::Question { code, answer, .. } => {
+                code != "DataMissing" || answer.as_deref() == Some("create-empty")
             }
-            let mut tx = r.tx(&self.db);
-            tx.audit(Some(&r.o), "a person answered about the missing data", Value::Null);
-            drop_stale(&mut tx, &r.v, &r.o.id);
-            self.db.commit(tx).await?;
-            return Ok(Some(Pause::Now));
+            OpKind::Permit { .. } => false,
+        });
+        if agreed {
+            r.work.given_up = r.work.handle.clone();
         }
-        r.work.handle = None;
+        data && r.work.given_up != r.work.handle && !self.off(Protection::AskForData)
+    }
+
+    /// Looks for things outside that carry our mark and that no object knows. Absence from a list
+    /// means nothing.
+    async fn sweep(&self) {
+        let mut seen: HashMap<String, u64> = HashMap::new();
+        loop {
+            sleep_ms(self.db.world.spread(SWEEP_MS, 20)).await;
+            for b in self.engines.outside() {
+                let Ok(m) = b.manifest().await else { continue };
+                let Ok(found) = b.engine.list(&self.installation).await else { continue };
+                let sure = m.types.iter().map(|t| t.longest_call_seconds + t.listing_delay_seconds).max();
+                let sure = u64::from(sure.unwrap_or(3600)) * 1000;
+                for f in found {
+                    let Some(id) = &f.object else { continue };
+                    let (v, now) = (self.db.view(), self.now());
+                    let Some(o) = v.object(id) else { continue };
+                    let known =
+                        v.work(id).handle.as_ref() == Some(&f.handle) || names(&o.engine_state, &f.handle);
+                    let busy = v.row::<Intent>(id.as_str()).is_some();
+                    if known || busy || o.state == State::Detached {
+                        seen.remove(&f.handle);
+                        continue;
+                    }
+                    let s = StrayRow { rev: 0, object: id.clone(), handle: f.handle.clone() };
+                    let since = *seen.entry(f.handle).or_insert(now);
+                    if now < since + sure || v.row::<StrayRow>(&s.key()).is_some() {
+                        continue;
+                    }
+                    let mut tx = self.db.tx("core");
+                    tx.expect_object(&o);
+                    tx.audit(Some(&o), "found a stray", Value::map([("handle", s.handle.as_str().into())]));
+                    tx.put(s);
+                    let _ = self.db.commit(tx).await; // The next sweep finds it again.
+                }
+            }
+        }
+    }
+    /// Takes one stray away, through the engine and past the gate. `None`: there is nothing to do
+    /// now, and the object goes on as usual.
+    async fn stray(&self, r: &mut Round, b: &Backend) -> Result<Option<Pause>, WriteError> {
+        for row in r.v.rows::<StrayRow>(&format!("{}/", r.o.id)) {
+            let mut work = Work::new(r.o.id.clone());
+            (work.handle, work.plan) = (Some(row.handle.clone()), stray_plan(&row.handle));
+            let o = Object { state: State::Retiring, engine_state: Value::Null, ..r.o.clone() };
+            let mut s = subject(&r.v, &o, &work, &self.installation, None, self.now());
+            s.answers.clear();
+            s.children.clear();
+            s.reading = Some(b.read(&s).await);
+            if matches!(s.reading, Some(Reading::CannotTell { .. })) {
+                continue;
+            }
+            let call = match b.next(s).await.step {
+                Step::Call(c) => c,
+                Step::Gone => {
+                    let mut tx = self.db.tx("core");
+                    tx.drop_row(row);
+                    self.db.commit(tx).await?;
+                    return Ok(Some(Pause::Now));
+                }
+                _ => continue,
+            };
+            let gate = ask_gate(&r.v, &r.o, &work, &call.step, call.effect, &call.loss, self.now());
+            let id = op_id(&r.o.id, &call.step, &work.plan);
+            match gate {
+                Verdict::Go(_) => {
+                    let mut i = self.intent(r, call);
+                    i.handle = Some(row.handle);
+                    let again = Round::load(r.v.clone(), &r.o.id).expect("it is in this picture");
+                    return self.call(again, i, b).await.map(Some);
+                }
+                Verdict::NeedsPerson(why) if r.v.row::<OpRow>(&id).is_none() => {
+                    let mut tx = self.db.tx("core");
+                    tx.expect_object(&r.old);
+                    let text = format!("{} made twice: {why}", r.o.label());
+                    let open = OpKind::Permit { at: None };
+                    let l = loses(&call.loss, &r.o);
+                    let x =
+                        Round { work, ..Round::load(r.v.clone(), &r.o.id).expect("it is in this picture") };
+                    add_op(&mut tx, &x, 0, id, &call.step, l, &text, open);
+                    self.db.commit(tx).await?;
+                    return Ok(Some(Pause::Now));
+                }
+                _ => {}
+            }
+        }
         Ok(None)
     }
 
-    /// Puts a question to a person, or gives the answer if there is one.
+    /// Puts a question to a person, or gives the answer if there is one. `used` is a row whose
+    /// answer has had its effect already.
     async fn ask(
         &self,
         r: &mut Round,
         code: &str,
         question: &str,
         answers: Vec<String>,
+        used: Option<OpRow>,
     ) -> Result<Option<String>, WriteError> {
-        let id = op_id(&r.o.id, code, &stamp(&r.o).to_string());
-        let found = r.v.row::<OpRow>(&id);
+        let id = question_id(&r.o, code);
+        let found = r.v.row::<OpRow>(&id).filter(|_| used.is_none());
         if let Some(OpRow { kind: OpKind::Question { answer: Some(a), .. }, .. }) = &found {
             return Ok(Some(a.clone()));
         }
-        r.ready(self.now(), Answer::No, code, question, &format!("kermanich answer {id} {}", answers.join("|")));
+        r.ready(
+            self.now(),
+            Answer::No,
+            code,
+            question,
+            &format!("kermanich answer {id} {}", answers.join("|")),
+        );
         let mut tx = r.tx(&self.db);
         if found.is_none() {
             let kind =
                 OpKind::Question { code: code.into(), question: question.into(), answers, answer: None };
-            add_op(&mut tx, r, id, code, vec![], question, kind);
+            add_op(&mut tx, r, used.map_or(0, |op| op.rev), id, code, vec![], question, kind);
         }
         self.db.commit(tx).await?;
         Ok(None)
     }
-    async fn needs_permit(&self, mut r: Round, step: &str, loss: &Loss, why: &str) -> Result<Pause, WriteError> {
+    async fn needs_permit(
+        &self,
+        mut r: Round,
+        step: &str,
+        loss: &Loss,
+        why: &str,
+    ) -> Result<Pause, WriteError> {
         let id = op_id(&r.o.id, step, &r.work.plan);
         let text = format!("the step `{step}` waits for a person: {why}");
         r.ready(self.now(), Answer::No, "NeedsPerson", &text, &format!("kermanich allow {id}"));
         let mut tx = r.tx(&self.db);
         let open = OpKind::Permit { at: None };
         match r.v.row::<OpRow>(&id) {
-            None => add_op(&mut tx, &r, id, step, loses(loss, &r.o), why, open),
+            None => add_op(&mut tx, &r, 0, id, step, loses(loss, &r.o), why, open),
             // A permit that has run out must be given again.
             Some(mut op) if op.kind != open => {
                 op.kind = open;
@@ -558,7 +698,7 @@ impl Driver {
     async fn call(&self, mut r: Round, mut i: Intent, b: &Backend) -> Result<Pause, WriteError> {
         let now = self.now();
         let (step, loss) = (i.call.step.clone(), i.call.loss.clone());
-        let pass = match ask_gate(&r.v, &r.o, &r.work, &step, i.call.effect, &loss, now) {
+        let pass = match ask_gate(&r.v, &r.o, &orders(&r, &i), &step, i.call.effect, &loss, now) {
             Verdict::Go(p) => p,
             #[cfg(test)]
             _ if self.off(Protection::Gate) => crate::gate::no_gate(),
@@ -585,7 +725,7 @@ impl Driver {
             let d = [
                 ("effect", format!("{:?}", i.call.effect)),
                 ("loses", format!("{loss:?}")),
-                ("plan", r.work.plan.clone()),
+                ("plan", orders(&r, &i).plan),
             ];
             tx.audit(Some(&r.o), &format!("calls `{step}`"), Value::map(d.map(|(k, v)| (k, v.into()))));
         }
@@ -631,7 +771,8 @@ impl Driver {
         let clear = match outcome {
             Outcome::Done { .. } => true,
             Outcome::Unclear { .. } => false,
-            _ => i.attempt == 1 || i.call.again == Again::Harmless,
+            // Steps of our own are one write: refused means that nothing happened.
+            _ => i.attempt == 1 || b.local || !matches!(i.call.effect, Effect::Create | Effect::Run),
         };
         loop {
             let Some(mut r) = Round::load(self.db.view(), &was.id) else { return Ok(Pause::Idle) };
@@ -639,7 +780,9 @@ impl Driver {
             let step = &i.call.step;
             let mut next = Pause::Now;
             let mut fault = None;
+            let stray = stray_of(&r, i);
             match &outcome {
+                Outcome::Done { .. } if stray.is_some() => self.with(&was.id, |m| m.failures = 0),
                 Outcome::Done { handle, reading } => {
                     if handle.is_some() {
                         r.work.handle = handle.clone();
@@ -650,14 +793,14 @@ impl Driver {
                         r.work.finish(step, now);
                     }
                     self.with(&was.id, |m| {
-                        m.failures = 0;
+                        (m.failures, m.missing_since) = (0, None);
                         if let Some(x) = reading.as_ref().filter(|x| matches!(x, Reading::Found { .. })) {
                             m.reading = Some((stamp(was), now, x.clone()));
                         }
                     });
                 }
                 Outcome::Refused { fault: f, permanent } => {
-                    if *permanent && clear {
+                    if *permanent && clear && stray.is_none() {
                         r.work.failed = Some((was.spec_version, f.clone()));
                     }
                     fault = Some(f.clone());
@@ -677,7 +820,8 @@ impl Driver {
                     next = Pause::After(u64::from(s) * 1000);
                 }
                 Outcome::Unclear { why } => {
-                    fault = Some(Fault::new("Unclear", format!("the result of `{step}` is not known: {why}")));
+                    fault =
+                        Some(Fault::new("Unclear", format!("the result of `{step}` is not known: {why}")));
                 }
             }
             let failures = r.timer.as_ref().map_or(0, |t| t.failures) + 1;
@@ -691,6 +835,9 @@ impl Driver {
                 _ => 0,
             };
             let mut tx = r.tx(&self.db);
+            if let Some(s) = stray.filter(|_| matches!(outcome, Outcome::Done { .. })) {
+                tx.drop_row(s);
+            }
             match r.v.row::<Intent>(was.id.as_str()) {
                 Some(x) if clear => tx.drop_row(x),
                 Some(mut x) => {
@@ -737,17 +884,37 @@ impl Driver {
             Ok(i) => i,
             Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
         };
-        let verdict = ask_gate(&r.v, &r.o, &r.work, &i.call.step, i.call.effect, &i.call.loss, now);
+        let verdict = ask_gate(&r.v, &r.o, &orders(&r, &i), &i.call.step, i.call.effect, &i.call.loss, now);
         let allowed = matches!(verdict, Verdict::Go(_)) || self.off(Protection::Gate);
         // The token carries the time of the first try.
         let first = Id::parse(&i.token).map_or(i.at, |t| millis(&t));
         match i.call.again {
             Again::Harmless if allowed => return self.call(r, i, &b).await,
             Again::Token if allowed && now < first + TOKEN_MS => return self.call(r, i, &b).await,
+            Again::Never if allowed && self.off(Protection::AskUnknown) => return self.call(r, i, &b).await,
+            Again::Never if i.call.effect == Effect::Create => {
+                // A copy that nobody knows would stay for ever, so it has to go before the next try.
+                let q = format!(
+                    "Nobody knows whether `{}` made something. Look for it and remove it by hand. Is nothing there now?",
+                    i.call.step
+                );
+                let answers = vec!["nothing-is-there".into()];
+                if self.ask(&mut r, "UnknownResult", &q, answers, None).await?.is_none() {
+                    return Ok(Pause::Idle);
+                }
+                let mut tx = r.tx(&self.db);
+                let what = format!("a person says that `{}` left nothing", i.call.step);
+                tx.audit(Some(&r.o), &what, Value::Null);
+                drop_stale(&mut tx, &r.v, &r.o.id);
+                tx.drop_row(i);
+                self.db.commit(tx).await?;
+                return Ok(Pause::Now);
+            }
             Again::Never => {
-                let q = format!("Nobody knows whether `{}` took effect. Look at it: did it happen?", i.call.step);
+                let q =
+                    format!("Nobody knows whether `{}` took effect. Look at it: did it happen?", i.call.step);
                 let answers = vec!["it-happened".into(), "it-did-not".into()];
-                let Some(a) = self.ask(&mut r, "UnknownResult", &q, answers).await? else {
+                let Some(a) = self.ask(&mut r, "UnknownResult", &q, answers, None).await? else {
                     return Ok(Pause::Idle);
                 };
                 if a == "it-happened" {
@@ -784,8 +951,11 @@ impl Driver {
                     r.work.finish(&i.call.step, now);
                 }
                 many => {
-                    let q = format!("several things carry the mark of this object: {}. Remove all but one by hand", many.join(", "));
-                    if self.ask(&mut r, "Duplicate", &q, vec!["look-again".into()]).await?.is_some() {
+                    let q = format!(
+                        "several things carry the mark of this object: {}. Remove all but one by hand",
+                        many.join(", ")
+                    );
+                    if self.ask(&mut r, "Duplicate", &q, vec!["look-again".into()], None).await?.is_some() {
                         return self.answered(r, Pause::Now).await;
                     }
                     return Ok(Pause::Idle);
@@ -802,11 +972,11 @@ impl Driver {
     }
 
     /// Everything matches. Was the plan right?
-    fn settled(&self, r: &mut Round, reading: &Reading) {
+    fn settled(&self, r: &mut Round, reading: Option<&Reading>) {
         let now = self.now();
         r.ready(now, Answer::Yes, "Settled", "everything is as described", "");
         let expected = std::mem::take(&mut r.work.expected);
-        let Reading::Found { values, .. } = reading else { return };
+        let Some(Reading::Found { values, .. }) = reading else { return };
         let real = |path: &str| values.get(path.strip_prefix("spec.").unwrap_or(path));
         let wrong = expected.iter().find(|l| {
             l.certainty == Certainty::Exact
@@ -814,7 +984,12 @@ impl Driver {
                 && real(&l.path).is_some_and(|x| x.is_known() && *x != Value::Null && !same(x, &l.after))
         });
         if let Some(l) = wrong {
-            let text = format!("the plan promised {} for `{}`, and it is {}", show(&l.after), l.path, show(real(&l.path).unwrap_or(&Value::Null)));
+            let text = format!(
+                "the plan promised {} for `{}`, and it is {}",
+                show(&l.after),
+                l.path,
+                show(real(&l.path).unwrap_or(&Value::Null))
+            );
             r.o.set_condition(Condition {
                 name: "PlanWasWrong".into(),
                 answer: Answer::Yes,
@@ -867,8 +1042,8 @@ impl Driver {
             };
             let owners = r.v.owners(&old);
             if !owners.contains(&r.o.id) {
-                // Several objects of one kind may share a child, such as databases on one server.
-                let shared = owners.iter().any(|i| r.v.object(i).is_some_and(|p| p.kind == r.o.kind));
+                // Shared: the first parent made it, such as a server for several databases.
+                let shared = c.shared && !owners.is_empty();
                 let orphan = owners.is_empty() && old.origin.by == r.o.label();
                 if !shared && !orphan {
                     let f = Fault::new("NameTaken", format!("{label} exists and belongs to someone else"));
@@ -961,11 +1136,45 @@ impl Driver {
     }
 }
 
-fn add_op(tx: &mut Tx, r: &Round, id: String, step: &str, loses: Vec<String>, reason: &str, kind: OpKind) {
+/// Does this value hold the text somewhere?
+fn names(v: &Value, text: &str) -> bool {
+    match v {
+        Value::Text(t) => t == text,
+        Value::List(l) => l.iter().any(|x| names(x, text)),
+        Value::Map(m) => m.values().any(|x| names(x, text)),
+        _ => false,
+    }
+}
+/// The stray that this call is about, if it is about one.
+fn stray_of(r: &Round, i: &Intent) -> Option<StrayRow> {
+    let h = i.handle.as_ref().filter(|h| r.work.handle.as_ref() != Some(*h))?;
+    r.v.row(&format!("{}/{h}", r.o.id))
+}
+/// What ordered this call: the plan of the object, or the sweep.
+fn orders(r: &Round, i: &Intent) -> Work {
+    match stray_of(r, i) {
+        Some(s) => Work { plan: stray_plan(&s.handle), surprise: false, ..r.work.clone() },
+        None => r.work.clone(),
+    }
+}
+fn question_id(o: &Object, code: &str) -> String {
+    op_id(&o.id, code, &stamp(o).to_string())
+}
+#[allow(clippy::too_many_arguments)]
+fn add_op(
+    tx: &mut Tx,
+    r: &Round,
+    rev: u64,
+    id: String,
+    step: &str,
+    loses: Vec<String>,
+    reason: &str,
+    kind: OpKind,
+) {
     let d = [("operation", id.as_str().into()), ("why", reason.into())];
     tx.audit(Some(&r.o), "waits for a person", Value::map(d));
     tx.put(OpRow {
-        rev: 0,
+        rev,
         id,
         object: r.o.id.clone(),
         label: r.o.label(),

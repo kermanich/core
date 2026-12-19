@@ -1,0 +1,216 @@
+//! From what Git sync finds to changes in the store. Anything but a complete set of files holds
+//! the target where it is.
+use crate::{
+    db::{Db, SourceRow, WriteError},
+    plan::{From, Planner, Refusal},
+    sources::{Applied, Found, Look, Sources},
+    world::sleep_ms,
+};
+use kermanich_file::FileError;
+use kermanich_model::Value;
+use kermanich_proto::Fault;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+const EVERY_MS: u64 = 30_000;
+const WARN_MS: u64 = 600_000;
+
+/// The last look at one target folder. In memory only: a look without news writes nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SourceNow {
+    pub seen: String,
+    /// `Applied`, `Held`, `Detached`, `HistoryChanged`, `Unreachable` or `Refused`.
+    pub state: String,
+    pub text: String,
+    pub fix: String,
+    pub errors: Vec<FileError>,
+    /// Since when it cannot be reached.
+    pub lost_since: Option<u64>,
+}
+type Folder = (String, String);
+
+pub struct Syncer {
+    pub db: Db,
+    pub planner: Arc<Planner>,
+    sources: Arc<dyn Sources>,
+    now: Mutex<BTreeMap<Folder, SourceNow>>,
+    one: tokio::sync::Mutex<()>,
+}
+impl Syncer {
+    pub fn new(db: Db, planner: Arc<Planner>, sources: Arc<dyn Sources>) -> Syncer {
+        Syncer { db, planner, sources, now: Mutex::default(), one: Default::default() }
+    }
+    pub async fn run(&self) {
+        loop {
+            self.look().await;
+            sleep_ms(self.db.world.spread(EVERY_MS, 10)).await;
+        }
+    }
+    pub fn state(&self) -> BTreeMap<Folder, SourceNow> {
+        self.now.lock().unwrap().clone()
+    }
+
+    /// Fetches and acts on everything that was found.
+    pub async fn look(&self) {
+        let _one = self.one.lock().await;
+        let rows: Vec<SourceRow> = self.db.view().rows("");
+        let git = rows.iter().filter(|s| !s.repository.is_empty());
+        let applied: Vec<Applied> = git
+            .map(|s| Applied {
+                repository: s.repository.clone(),
+                folder: s.folder.clone(),
+                commit: s.commit.clone(),
+                accept: s.accept.clone(),
+            })
+            .collect();
+        for l in self.sources.look(&applied).await {
+            let key = (l.repository.clone(), l.folder.clone());
+            let old = self.now.lock().unwrap().get(&key).cloned().unwrap_or_default();
+            let new = self.act(&l, &old).await;
+            self.now.lock().unwrap().insert(key, new);
+        }
+    }
+    async fn act(&self, l: &Look, old: &SourceNow) -> SourceNow {
+        let row = || {
+            let all: Vec<SourceRow> = self.db.view().rows("");
+            all.into_iter().find(|s| (&s.repository, &s.folder) == (&l.repository, &l.folder))
+        };
+        let mut s = SourceNow { seen: l.seen.clone(), ..SourceNow::default() };
+        let mut say = |state: &str, text: String, fix: &str| {
+            (s.state, s.text, s.fix) = (state.into(), text, fix.into());
+        };
+        match &l.found {
+            Found::Unchanged if row().is_some_and(|r| r.detached) => {
+                say(
+                    "Detached",
+                    "the folder is gone. Its objects stay as they are".into(),
+                    "bring the folder back, or retire the target",
+                );
+            }
+            Found::Unchanged => say("Applied", String::new(), ""),
+            Found::Loaded(files) => {
+                let from = From {
+                    repository: l.repository.clone(),
+                    folder: l.folder.clone(),
+                    commit: l.seen.clone(),
+                    by: String::new(),
+                };
+                match self.planner.apply(files, &from, None).await {
+                    Ok(_) => say("Applied", String::new(), ""),
+                    Err(Refusal::Files(errors)) => {
+                        say(
+                            "Held",
+                            "the files cannot be applied. Nothing was changed".into(),
+                            "correct the files and commit",
+                        );
+                        s.errors = errors;
+                    }
+                    Err(Refusal::Other(f)) => say("Refused", f.text, &f.fix),
+                }
+            }
+            Found::Broken(errors) => {
+                say(
+                    "Held",
+                    "some files cannot be read. The target keeps its last state".into(),
+                    "correct the files and commit",
+                );
+                s.errors = errors.clone();
+            }
+            Found::Removed => {
+                let result = match row() {
+                    Some(r) if !r.detached => self.planner.detach(&r, &l.seen).await,
+                    _ => Ok(()),
+                };
+                match result {
+                    Ok(()) => say(
+                        "Detached",
+                        "the folder is gone. Its objects stay as they are".into(),
+                        "bring the folder back, or retire the target",
+                    ),
+                    Err(e) => say("Refused", e.to_string(), "it is tried again"),
+                }
+            }
+            Found::HistoryChanged => {
+                say(
+                    "HistoryChanged",
+                    format!("the commit {} does not follow the applied one. Nothing was changed", l.seen),
+                    &format!("look at the history, then `kermanich source accept {}`", l.seen),
+                );
+            }
+            Found::Unreachable(why) => {
+                let now = self.db.world.now();
+                let since = old.lost_since.unwrap_or(now);
+                let long = if now - since >= WARN_MS {
+                    format!(" for {} minutes", (now - since) / 60_000)
+                } else {
+                    String::new()
+                };
+                say(
+                    "Unreachable",
+                    format!("the repository cannot be read{long}: {why}"),
+                    "check the address and the network. Nothing changes meanwhile",
+                );
+                s.lost_since = Some(since);
+                s.seen = old.seen.clone();
+            }
+        }
+        s
+    }
+
+    /// `kermanich sync`: looks now, and answers once that has been applied, held or refused.
+    pub async fn sync(&self, target: Option<&str>) -> Result<String, Fault> {
+        self.look().await;
+        let all = self.state();
+        let mine = |k: &Folder| target.is_none_or(|t| k.1 == t || k.1.ends_with(&format!("/{t}")));
+        let found: Vec<_> = all.iter().filter(|(k, _)| mine(k)).collect();
+        if found.is_empty() {
+            return Err(Fault::new("NotFound", "no trusted repository has such a target folder")
+                .fix("look at `sources.yaml`, and at the branch that it names"));
+        }
+        if let Some((k, s)) = found.iter().find(|(_, s)| s.state == "Refused") {
+            return Err(Fault::new("Refused", format!("{}: {}", k.1, s.text)).fix(s.fix.clone()));
+        }
+        let line = |(k, s): &(&Folder, &SourceNow)| {
+            let mut out = format!(
+                "{} {} {}",
+                if k.1.is_empty() { &k.0 } else { &k.1 },
+                s.state,
+                s.seen.get(..8).unwrap_or_default()
+            );
+            for e in &s.errors {
+                out += &format!("\n  {e}");
+            }
+            out
+        };
+        Ok(found.iter().map(line).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// A person accepts a commit that does not follow the applied one.
+    pub async fn accept(&self, who: &str, target: &str, commit: &str) -> Result<String, Fault> {
+        loop {
+            let rows: Vec<SourceRow> = self.db.view().rows("");
+            let names = |s: &SourceRow| {
+                s.target.as_str() == target || s.folder == target || s.folder.ends_with(&format!("/{target}"))
+            };
+            let Some(mut row) = rows.into_iter().find(names) else {
+                return Err(Fault::new("NotFound", format!("no target {target} has been applied")));
+            };
+            row.accept = Some(commit.into());
+            let mut tx = self.db.tx(who);
+            tx.audit(
+                None,
+                "history accepted",
+                Value::map([("target", target.into()), ("commit", commit.into())]),
+            );
+            tx.put(row);
+            match self.db.commit(tx).await {
+                Ok(_) => break,
+                Err(WriteError::Conflict(_)) => sleep_ms(5).await,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.sync(None).await
+    }
+}

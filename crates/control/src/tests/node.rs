@@ -363,6 +363,10 @@ impl State {
     }
 }
 impl FakeNode {
+    /// Says something that its agent would not say by itself.
+    pub fn say(&self, m: FromNode) {
+        self.state.lock().unwrap().out.push(m);
+    }
     pub fn new(m: &Machine) -> (FakeNode, JoinSet<()>) {
         FakeNode::numbered(m, 0, None)
     }
@@ -387,7 +391,7 @@ impl FakeNode {
             address: if n == 0 { Ipv4Addr::new(100, 96, 0, 1) } else { Ipv4Addr::new(100, 64, n, 1) },
             key: None,
             features: vec!["lasting-address".into()],
-            tunnel_key: if n == 0 { String::new() } else { format!("key {n}") },
+            tunnel_key: if n == 0 { String::new() } else { format!("{n:0>43}=") },
             endpoint: None,
             packet_size: 0,
         };

@@ -251,6 +251,15 @@ impl Planner {
         if let Some(a) = account.as_ref().filter(|a| !a.manage) {
             notes.push(format!("{} is only observed: what is planned here changes nothing there", a.place));
         }
+        // What is managed already, read once: 100,000 objects can be adopted in one plan.
+        let mut taken: BTreeMap<String, Vec<Id>> = BTreeMap::new();
+        if wanted.iter().any(|(d, _)| d.adopt.is_some()) {
+            for w in v.rows::<Work>("") {
+                if let Some(h) = w.handle {
+                    taken.entry(h).or_default().push(w.object);
+                }
+            }
+        }
         let mut acts = Vec::new();
         for n in &spaces {
             match v.namespace(&n.id) {
@@ -269,9 +278,13 @@ impl Planner {
             let Some(old) = v.named(&o.namespace, &o.label()) else {
                 if let (Some(name), Some(a)) = (&d.adopt, &account) {
                     let handle = a.place.handle(name);
-                    let taken = v.rows::<Work>("").into_iter().find(|w| w.handle.as_ref() == Some(&handle));
-                    if let Some(w) = taken {
-                        let by = v.object(&w.object).map_or(w.object.to_string(), |o| o.label());
+                    // A role and a bucket can have the same name.
+                    let by = taken.get(&handle).into_iter().flatten().find_map(|id| match v.object(id) {
+                        Some(o) if o.kind != d.kind => None,
+                        Some(o) => Some(o.label()),
+                        None => Some(id.to_string()),
+                    });
+                    if let Some(by) = by {
                         bad.at(d, "spec", format!("adopts {name}, which is {by} already"));
                         continue;
                     }

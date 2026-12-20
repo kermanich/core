@@ -147,8 +147,9 @@ impl Api {
         }
         connect(&mut all);
 
+        let known: BTreeMap<String, &Object> = all.iter().map(|o| (o.object.label(), &o.object)).collect();
         for one in &all {
-            if let Err(why) = self.proof(&b, one, &all, &cloud, &target).await {
+            if let Err(why) = self.proof(&b, one, &known, &cloud, &target).await {
                 report.not_empty.push((one.object.label(), why));
             }
         }
@@ -166,9 +167,13 @@ impl Api {
         match kermanich_file::load(folder, &mut |_: Option<&str>| Ok(loaded.clone())) {
             kermanich_file::Read::Complete(l) if l.objects.len() == all.len() => {
                 // What is in the files is what was proven.
-                for (d, o) in l.objects.iter().filter_map(|d| {
-                    Some((d, all.iter().find(|o| o.object.kind == d.kind && o.object.name == d.name)?))
-                }) {
+                let by_name: BTreeMap<_, _> =
+                    all.iter().map(|o| ((o.object.kind.as_str(), o.object.name.as_str()), o)).collect();
+                for (d, o) in l
+                    .objects
+                    .iter()
+                    .filter_map(|d| Some((d, *by_name.get(&(d.kind.as_str(), d.name.as_str()))?)))
+                {
                     if d.spec != o.object.spec || d.adopt.as_deref() != Some(&o.what.identifier) {
                         report
                             .not_empty
@@ -193,7 +198,7 @@ impl Api {
         &self,
         b: &Arc<Backend>,
         one: &One,
-        all: &[One],
+        known: &BTreeMap<String, &Object>,
         cloud: &InCloud,
         target: &kermanich_model::Id,
     ) -> Result<(), String> {
@@ -209,9 +214,7 @@ impl Api {
         real.extend(one.got.status.as_map().cloned().unwrap_or_default());
         let used = crate::refs::uses(&o.kind, &o.spec)
             .into_iter()
-            .filter_map(|(_, l)| {
-                Some((l.clone(), all.iter().find(|x| x.object.label() == l)?.object.clone()))
-            })
+            .filter_map(|(_, l)| Some((l.clone(), (*known.get(&l)?).clone())))
             .collect();
         let s = Subject {
             object: o.clone(),

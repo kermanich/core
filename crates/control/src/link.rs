@@ -27,6 +27,7 @@ use kermanich_proto::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -35,6 +36,8 @@ use tokio::{sync::mpsc, time::Instant};
 /// A node that does not confirm within this time must not keep old copies alive for ever.
 const CONFIRM: Duration = Duration::from_secs(10);
 const OUTPUT: usize = 4_000;
+/// A node says who it is at once. So long may it take, also when the line is bad.
+pub const FIRST: Duration = Duration::from_secs(10);
 
 /// What is known about connected nodes, in memory only.
 pub struct Nodes {
@@ -46,9 +49,11 @@ pub struct Nodes {
     /// When each node was heard last, also those that are not connected now.
     heard: Mutex<BTreeMap<Id, u64>>,
     /// Questions to neighbours that nobody has answered yet.
-    questions: Mutex<BTreeMap<u64, mpsc::Sender<bool>>>,
+    questions: Mutex<BTreeMap<u64, Question>>,
     cores: Mutex<Vec<CoreAt>>,
 }
+/// Who was asked and has not answered yet, and where the answers go.
+type Question = (BTreeSet<Id>, mpsc::Sender<bool>);
 pub struct Live {
     connection: u64,
     pub protocol: u32,
@@ -107,16 +112,17 @@ impl Nodes {
         let (tx, mut rx) = mpsc::channel(3);
         let about_hash = u64::from_str_radix(&Value::text(about.as_str()).digest()[..12], 16).ok()?;
         let question = now ^ about_hash;
-        self.questions.lock().unwrap().insert(question, tx);
-        let outs: Vec<mpsc::Sender<ToNode>> = {
+        let outs: Vec<(Id, mpsc::Sender<ToNode>)> = {
             let live = self.live.lock().unwrap();
-            let can: Vec<&Live> =
-                near.iter().filter_map(|n| live.get(n)).filter(|l| l.protocol >= 2).collect();
+            let can: Vec<(&Id, &Live)> =
+                near.iter().filter_map(|n| live.get_key_value(n)).filter(|l| l.1.protocol >= 2).collect();
             let from = (now / 1000) as usize;
-            (0..can.len().min(3)).map(|i| can[(from + i) % can.len()].out.clone()).collect()
+            let one = |(n, l): (&Id, &Live)| (n.clone(), l.out.clone());
+            (0..can.len().min(3)).map(|i| one(can[(from + i) % can.len()])).collect()
         };
         let asked = outs.len();
-        for o in outs {
+        self.questions.lock().unwrap().insert(question, (outs.iter().map(|o| o.0.clone()).collect(), tx));
+        for (_, o) in outs {
             let _ = o.try_send(ToNode::DoYouSee { question, node: about.clone() });
         }
         let mut seen = None;
@@ -133,6 +139,14 @@ impl Nodes {
         }
         self.questions.lock().unwrap().remove(&question);
         seen
+    }
+    /// Only those that were asked are heard, each of them once.
+    fn answered(&self, question: u64, by: &Id, seen: bool) {
+        if let Some((asked, to)) = self.questions.lock().unwrap().get_mut(&question)
+            && asked.remove(by)
+        {
+            let _ = to.try_send(seen);
+        }
     }
     pub fn each<T>(&self, mut f: impl FnMut(&Id, &Live) -> T) -> Vec<T> {
         self.live.lock().unwrap().iter().map(|(i, l)| f(i, l)).collect()
@@ -252,8 +266,12 @@ impl Links {
                 return "the machine stopped waiting".into();
             }
             last = answer;
+            if over {
+                let _ = tokio::time::timeout(Duration::from_secs(2), link.inn.recv()).await;
+                return "the machine has its answer".into();
+            }
             tokio::select! {
-                m = link.inn.recv() => if m.is_none() || over { return "the machine has its answer".into() },
+                m = link.inn.recv() => if m.is_none() { return "the machine stopped waiting".into() },
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
@@ -277,7 +295,8 @@ impl Links {
         Err(why.into())
     }
     async fn talk(self, link: &mut Link<ToNode, FromNode>, key: Option<PublicKey>) -> Result<(), Over> {
-        let hello = match link.inn.recv().await {
+        let first = tokio::time::timeout(FIRST, link.inn.recv()).await;
+        let hello = match first.map_err(|_| "it did not say who it is")? {
             Some(FromNode::Hello(h)) => h,
             Some(FromNode::Join(q)) => {
                 return Err(match key {
@@ -588,7 +607,9 @@ impl Conversation {
         match m {
             FromNode::Copy(s) => self.copy(s).await.map(|_| false),
             FromNode::Volume(s) => self.volume(s).await.map(|_| false),
-            FromNode::Pulse(p) => {
+            FromNode::Pulse(mut p) => {
+                let v = self.links.db.view();
+                p.copies.retain(|c| v.copy(&c.copy).is_some_and(|r| r.node == self.node));
                 let now = self.links.db.world.now();
                 nodes.note(&self.node, now);
                 nodes.usage.lock().unwrap().add(&self.node, &p, now);
@@ -654,9 +675,7 @@ impl Conversation {
             }
             FromNode::NetworkRefused { .. } | FromNode::SendWhole(_) => Ok(false),
             FromNode::Seen { question, seen, .. } => {
-                if let Some(q) = nodes.questions.lock().unwrap().get(&question) {
-                    let _ = q.try_send(seen);
-                }
+                nodes.answered(question, &self.node, seen);
                 Ok(false)
             }
             FromNode::Hello(_) | FromNode::Holding(_) | FromNode::Join(_) => {
@@ -689,12 +708,21 @@ impl Conversation {
                 let Some(old) = v.copy(&s.copy).filter(|c| !c.is_over() && s.revision >= c.revision) else {
                     return;
                 };
+                // Every node knows the copies of all the others. It speaks only for its own.
+                if old.node != self.node {
+                    return;
+                }
                 let mut c = old.clone();
                 if s.ready && !c.ready {
                     c.ready_since = if s.at == 0 { tx.now } else { s.at.min(tx.now) };
                 }
                 (c.phase, c.ready, c.restarts) = (Some(s.phase), s.ready, s.restarts);
-                c.address = s.address.or(c.address);
+                let at = v.row::<MachineRow>(self.node.as_str()).map(|m| m.address);
+                let own = |a: &Ipv4Addr| {
+                    at.is_some_and(|m| nodes::range(m) == nodes::range(*a))
+                        || c.slot.as_ref().is_some_and(|s| s.address == *a)
+                };
+                c.address = s.address.filter(own).or(c.address);
                 c.exit_code = s.exit_code.or(c.exit_code);
                 (c.reason, c.text) = (s.reason.clone(), s.text.clone());
                 if !output.is_empty() {
@@ -721,5 +749,23 @@ impl Conversation {
                 }
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_those_who_were_asked_are_heard() {
+        let (nodes, _wakes) = Nodes::new();
+        let (a, b) = (Id::fresh(), Id::fresh());
+        let (tx, mut rx) = mpsc::channel(3);
+        nodes.questions.lock().unwrap().insert(5, ([a.clone()].into(), tx));
+        nodes.answered(5, &b, false);
+        assert!(rx.try_recv().is_err(), "nobody asked it");
+        nodes.answered(5, &a, true);
+        nodes.answered(5, &a, false);
+        assert_eq!((rx.try_recv().ok(), rx.try_recv().ok()), (Some(true), None), "one answer each");
     }
 }

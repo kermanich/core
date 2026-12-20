@@ -5,9 +5,10 @@ use crate::{
     db::{Intent, OpKind, OpRow, StrayRow},
     world::sleep_ms,
 };
-use kermanich_model::{Answer, State};
+use kermanich_model::{Answer, Object, State};
 use kermanich_sim::{Claim, Cloud, Damage, Faults};
-use std::fmt::Write as _;
+use kermanich_store::{Change, Entry, Table};
+use std::{fmt::Write as _, sync::atomic::AtomicUsize};
 
 const KINDS: [&str; 3] = ["Database", "Bucket", "Network"];
 const CHANGES_UNTIL: u64 = 3_000_000;
@@ -291,6 +292,66 @@ fn many(off: &[Protection], faults: Faults, worlds: u64, n: usize) -> Sum {
     all.first.sort();
     all.first.truncate(12);
     all
+}
+
+/// Counts the pictures of the store that somebody holds.
+struct Counted {
+    store: MemoryStore,
+    held: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+struct Held(Arc<dyn Snapshot>, Arc<AtomicUsize>);
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.1.fetch_sub(1, Relaxed);
+    }
+}
+impl Snapshot for Held {
+    fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+    fn get(&self, t: Table, k: &str) -> Option<Entry> {
+        self.0.get(t, k)
+    }
+    fn scan(&self, t: Table, p: &str, after: Option<&str>, limit: usize) -> Vec<(String, Entry)> {
+        self.0.scan(t, p, after, limit)
+    }
+}
+impl Store for Counted {
+    fn commit(&self, b: Batch) -> Commit<'_> {
+        self.store.commit(b)
+    }
+    fn snapshot(&self) -> Arc<dyn Snapshot> {
+        self.most.fetch_max(self.held.fetch_add(1, Relaxed) + 1, Relaxed);
+        Arc::new(Held(self.store.snapshot(), self.held.clone()))
+    }
+    fn watch(&self, from: u64) -> Result<mpsc::Receiver<Change>, TooOld> {
+        self.store.watch(from)
+    }
+}
+/// An old picture keeps everything that was replaced since. One per waiting object is too much.
+#[test]
+fn a_thousand_waiting_calls_hold_no_pictures_of_the_store() {
+    paused(async {
+        let cloud = Cloud::new(1, Faults::NONE);
+        let mut m = Machine::new(1);
+        m.engines = vec![("sim", Arc::new(cloud.clone()))];
+        let (held, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let store = Counted { store: m.store.clone(), held: held.clone(), most: most.clone() };
+        m.disk = Some(Arc::new(store));
+        let c = m.run();
+        let w: Wish = (0..1000).map(|i| (format!("x{i}"), ("Bucket", BTreeMap::new()))).collect();
+        c.apply(&files(&w), "t").await.unwrap();
+        let (mut open, mut peak) = (0, 0);
+        while !c.db.view().all_objects().iter().all(Object::is_ready) {
+            open = open.max(c.db.view().all_objects().iter().filter(|o| !o.is_ready()).count());
+            peak = peak.max(held.load(Relaxed));
+            sleep_ms(100).await;
+        }
+        assert!(open > 900, "only {open} waited at once, so this shows nothing");
+        println!("{open} waited, {peak} pictures held, {} for a moment", most.load(Relaxed));
+        assert!(peak < 50, "{peak} pictures were held");
+    });
 }
 
 #[test]

@@ -42,6 +42,8 @@ const TOKEN_MS: u64 = 12 * 3_600_000;
 /// Pause between two looks at everything that exists outside.
 const SWEEP_MS: u64 = 600_000;
 const MAX_CALLS: usize = 64;
+/// Objects in a cloud that are looked at at once. The budget decides how fast that goes.
+const LOOKS: usize = 8;
 pub const BY_ITSELF: &str = "nothing to do: it goes on by itself";
 
 /// One protection switched off, to prove that the tests notice.
@@ -87,6 +89,8 @@ pub struct Driver {
     pub placements: Arc<PlacementFile>,
     memory: Mutex<HashMap<Id, Memory>>,
     calls: Semaphore,
+    /// Looks at objects in a cloud.
+    line: cloud::line::Line,
     #[cfg(test)]
     pub off: Vec<Protection>,
 }
@@ -301,6 +305,7 @@ impl Driver {
             placements,
             memory: Mutex::default(),
             calls: Semaphore::new(4),
+            line: cloud::line::Line::new(LOOKS),
             #[cfg(test)]
             off: vec![],
         }
@@ -404,6 +409,17 @@ impl Driver {
 
     /// One step for one object.
     pub async fn turn(&self, id: &Id) -> Result<Pause, WriteError> {
+        // In the line before anything is read from the store: what is seen there after hours would be
+        // old, and an old view of the store costs memory.
+        let urgency = {
+            let v = self.db.view();
+            let o = v.object(id).filter(|o| cloud::in_cloud(&o.kind));
+            o.filter(|_| v.row::<Intent>(id.as_str()).is_none()).map(|o| cloud::urgency(&o))
+        };
+        let place = match urgency {
+            Some(u) => Some(self.line.enter(u).await),
+            None => None,
+        };
         let Some(mut r) = Round::load(self.db.view(), id) else {
             self.memory.lock().unwrap().remove(id);
             return Ok(Pause::Idle);
@@ -460,14 +476,21 @@ impl Driver {
         }
         let mut s = subject(&r.v, &r.o, &r.work, &self.installation, None, now);
         if b.local || r.work.handle.is_some() {
+            if !b.local {
+                r.v = View::nothing();
+            }
             let reading = self.reading(&b, &s, &r.o).await;
+            drop(place);
+            if !b.local {
+                r.v = self.db.view();
+            }
             match &reading {
                 Reading::CannotTell { why } => {
                     let f = Fault::new("CannotTell", format!("cannot find out how it is: {why}"));
                     return self.trouble(r, &f, Answer::Unknown).await;
                 }
                 Reading::NotFound if !b.local => {
-                    if let Some(wait) = self.missing(&r.o, &info) {
+                    if let Some(wait) = self.missing(&r, &info) {
                         let text = "it cannot be found. Looking again to be sure";
                         r.ready(now, Answer::Unknown, "CannotFind", text, BY_ITSELF);
                         return self.keep(r, Pause::After(wait)).await;
@@ -476,6 +499,8 @@ impl Driver {
                 _ => self.with(id, |m| m.missing_since = None),
             }
             s.reading = Some(reading);
+        } else {
+            drop(place);
         }
         let gone = !b.local && s.reading == Some(Reading::NotFound) && r.o.state == State::Wanted;
         let reading = s.reading.clone();
@@ -668,10 +693,14 @@ impl Driver {
 
     /// How long until we believe that an object which we made is not there. A listing can lag
     /// behind, and a call that left can still land.
-    fn missing(&self, o: &Object, info: &TypeInfo) -> Option<u64> {
+    fn missing(&self, r: &Round, info: &TypeInfo) -> Option<u64> {
+        let o = &r.o;
+        // We removed it, and no call is open that could still make it. Only readings can lag.
+        let removed = r.work.handle.is_some() && r.work.removed == r.work.handle;
+        let call = if removed { 0 } else { info.longest_call_seconds };
         let now = self.now();
         let since = self.with(&o.id, |m| *m.missing_since.get_or_insert(now));
-        let sure = since + u64::from(info.longest_call_seconds + info.listing_delay_seconds) * 1000;
+        let sure = since + u64::from(call + info.listing_delay_seconds) * 1000;
         (now < sure && !self.off(Protection::ConfirmMissing)).then(|| (sure - now).min(5_000))
     }
     /// Nobody has agreed yet to replace the vanished data by something empty.
@@ -758,6 +787,7 @@ impl Driver {
                     let mut i = self.intent(r, call);
                     i.handle = Some(row.handle);
                     let again = Round::load(r.v.clone(), &r.o.id).expect("it is in this picture");
+                    r.v = View::nothing();
                     return self.call(again, i, b).await.map(Some);
                 }
                 Verdict::NeedsPerson(why) if r.v.row::<OpRow>(&id).is_none() => {
@@ -840,25 +870,32 @@ impl Driver {
     async fn call(&self, mut r: Round, mut i: Intent, b: &Backend) -> Result<Pause, WriteError> {
         let now = self.now();
         let (step, loss) = (i.call.step.clone(), i.call.loss.clone());
-        let pass = match ask_gate(&r.v, &r.o, &orders(&r, &i), &step, i.call.effect, &loss, now) {
-            Verdict::Go(p) => p,
-            #[cfg(test)]
-            _ if self.off(Protection::Gate) => crate::gate::no_gate(),
-            Verdict::NeedsPerson(why) => return self.needs_permit(r, &step, &loss, &why).await,
-            Verdict::Never(why) => {
-                r.ready(now, Answer::No, "Refused", &format!("the step `{step}` is refused: {why}"), why);
+        let mut place = None;
+        let pass = loop {
+            let pass = match ask_gate(&r.v, &r.o, &orders(&r, &i), &step, i.call.effect, &loss, now) {
+                Verdict::Go(p) => p,
+                #[cfg(test)]
+                _ if self.off(Protection::Gate) => crate::gate::no_gate(),
+                Verdict::NeedsPerson(why) => return self.needs_permit(r, &step, &loss, &why).await,
+                Verdict::Never(why) => {
+                    r.ready(now, Answer::No, "Refused", &format!("the step `{step}` is refused: {why}"), why);
+                    return self.keep(r, Pause::After(300_000)).await;
+                }
+            };
+            if cloud::of(&r.v, &r.o).is_some_and(|c| !c.manage) {
+                let text =
+                    format!("the step `{step}` would change the account, and this target only observes");
+                r.ready(now, Answer::No, "ObserveOnly", &text, "write `manage: true` in its target.yaml");
                 return self.keep(r, Pause::After(300_000)).await;
             }
-        };
-        if cloud::of(&r.v, &r.o).is_some_and(|c| !c.manage) {
-            let text = format!("the step `{step}` would change the account, and this target only observes");
-            r.ready(now, Answer::No, "ObserveOnly", &text, "write `manage: true` in its target.yaml");
-            return self.keep(r, Pause::After(300_000)).await;
-        }
-        let (_all, _slot) = if b.local {
-            (None, None)
-        } else {
-            (self.calls.acquire().await.ok(), b.slots.acquire().await.ok())
+            if b.local || place.is_some() {
+                break pass;
+            }
+            // Thousands can wait here, and each would keep its own old picture of the store.
+            r.v = View::nothing();
+            place = Some((self.calls.acquire().await.ok(), b.slots.acquire().await.ok()));
+            // The gate looks again. Whether the object is the same is a condition of the write below.
+            r.v = self.db.view();
         };
         i.attempt += 1;
         i.at = self.now();
@@ -883,8 +920,10 @@ impl Driver {
 
         let reading = self.with(&r.o.id, |m| m.reading.take()).map(|x| x.2);
         let p = self.repeatable(&r, &i, reading);
+        let was = r.o.clone();
+        drop(r);
         let outcome = self.perform(b, &p, pass).await;
-        self.record(&r.o, &i, outcome, b).await
+        self.record(&was, &i, outcome, b).await
     }
     /// The same request for every try, whatever happened to the object since.
     fn repeatable(&self, r: &Round, i: &Intent, reading: Option<Reading>) -> Perform {
@@ -931,6 +970,9 @@ impl Driver {
             match &outcome {
                 Outcome::Done { .. } if stray.is_some() => self.with(&was.id, |m| m.failures = 0),
                 Outcome::Done { handle, reading } => {
+                    if i.call.effect == Effect::Delete && i.call.target == r.work.handle {
+                        r.work.removed = r.work.handle.clone();
+                    }
                     if handle.is_some() {
                         r.work.handle = handle.clone();
                     } else if i.call.effect == Effect::Delete && i.call.target == r.work.handle {
@@ -1110,13 +1152,33 @@ impl Driver {
             }
             _ => {}
         }
+        let mut answered = false;
         if matches!(i.call.effect, Effect::Create | Effect::Run) {
             let found = match b.find(&self.repeatable(&r, &i, None)).await {
                 Ok(f) => f,
                 Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
             };
-            let mine = |f: &Found| f.object.as_ref().is_none_or(|o| *o == r.o.id);
-            let ours: Vec<String> = found.into_iter().filter(mine).map(|f| f.handle).collect();
+            let (marked, others): (Vec<Found>, Vec<Found>) =
+                found.into_iter().partition(|f| f.object.as_ref() == Some(&r.o.id));
+            let mut ours: Vec<String> = marked.into_iter().map(|f| f.handle).collect();
+            let unmarked: Vec<String> =
+                others.into_iter().filter(|f| f.object.is_none()).map(|f| f.handle).collect();
+            // It has the right name and no mark. It can be anybody's, so a person decides.
+            if ours.is_empty() && !unmarked.is_empty() {
+                let q = format!(
+                    "The result of `{}` got lost, and {} exists without any mark. Is it ours?",
+                    i.call.step,
+                    unmarked.join(", ")
+                );
+                let answers = vec!["it-is-ours".into(), "it-is-not".into()];
+                let Some(a) = self.ask(&mut r, "Unmarked", &q, answers, None).await? else {
+                    return Ok(Pause::Idle);
+                };
+                if a == "it-is-ours" {
+                    ours = unmarked;
+                }
+                answered = true;
+            }
             match &ours[..] {
                 [] => {}
                 [one] => {
@@ -1139,6 +1201,9 @@ impl Driver {
         self.with(&r.o.id, |m| m.reading = None);
         let mut tx = r.tx(&self.db);
         tx.audit(Some(&r.o), &format!("cleared `{}`", i.call.step), Value::Null);
+        if answered {
+            drop_stale(&mut tx, &r.v, &r.o.id);
+        }
         tx.drop_row(i);
         self.db.commit(tx).await?;
         Ok(Pause::Now)

@@ -5,7 +5,46 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 const HISTORY: usize = 10_000;
-type Data = BTreeMap<Key, Entry>;
+/// Parts of at most this many entries.
+const PART: usize = 512;
+
+/// Parts by their lowest possible key. A commit next to an open snapshot copies only the parts that
+/// it touches, and not all of 100,000 objects.
+#[derive(Clone)]
+struct Data(BTreeMap<Key, Arc<BTreeMap<Key, Entry>>>);
+impl Default for Data {
+    fn default() -> Self {
+        Data(BTreeMap::from([(Key::new("", ""), Arc::default())]))
+    }
+}
+impl Data {
+    fn get(&self, k: &Key) -> Option<&Entry> {
+        self.0.range(..=k).next_back()?.1.get(k)
+    }
+    /// All from this key on.
+    fn from(&self, k: &Key) -> impl Iterator<Item = (&Key, &Entry)> {
+        let first = self.0.range(..=k).next_back().map(|(k, _)| k.clone()).unwrap_or(k.clone());
+        self.0.range(first..).flat_map(move |(_, part)| part.range(k.clone()..))
+    }
+    fn put(&mut self, k: Key, e: Entry) {
+        let (_, part) = self.0.range_mut(..=&k).next_back().expect("the first part begins before all keys");
+        let part = Arc::make_mut(part);
+        part.insert(k, e);
+        if part.len() > PART {
+            let middle = part.keys().nth(PART / 2).cloned().expect("there are more");
+            let upper = part.split_off(&middle);
+            self.0.insert(middle, Arc::new(upper));
+        }
+    }
+    fn remove(&mut self, k: &Key) {
+        let Some((low, part)) = self.0.range_mut(..=k).next_back() else { return };
+        Arc::make_mut(part).remove(k);
+        if part.is_empty() && *low != Key::new("", "") {
+            let low = low.clone();
+            self.0.remove(&low);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -28,7 +67,7 @@ impl Snapshot for View {
     fn scan(&self, table: Table, prefix: &str, after: Option<&str>, limit: usize) -> Vec<(String, Entry)> {
         let start = after.map_or(prefix, |a| a.max(prefix));
         self.1
-            .range(Key::new(table, start)..)
+            .from(&Key::new(table, start))
             .filter(|(k, _)| after != Some(k.key.as_str()))
             .take_while(|(k, _)| k.table == table && k.key.starts_with(prefix))
             .take(limit)
@@ -57,7 +96,7 @@ impl Store for MemoryStore {
             for w in &b.writes {
                 match w {
                     Write::Put(k, v) => {
-                        data.insert(k.clone(), Entry { revision, value: v.as_slice().into() });
+                        data.put(k.clone(), Entry { revision, value: v.as_slice().into() });
                     }
                     Write::Delete(k) => {
                         data.remove(k);
@@ -95,6 +134,30 @@ impl Store for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parts_behave_like_one_map() {
+        let seed = fastrand::u64(..);
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let (mut parts, mut one) = (Data::default(), BTreeMap::new());
+        for n in 0..30_000u64 {
+            let k = Key::new(if rng.bool() { "a" } else { "b" }, format!("{:04}", rng.u32(..5000)));
+            // First it grows, then it shrinks to almost nothing.
+            if rng.u64(..30_000) > n {
+                let e = Entry { revision: n, value: vec![1].into() };
+                parts.put(k.clone(), e.clone());
+                one.insert(k, e);
+            } else {
+                parts.remove(&k);
+                one.remove(&k);
+            }
+            if n % 500 == 0 {
+                let k = Key::new("a", format!("{:04}", rng.u32(..5000)));
+                assert!(parts.from(&k).eq(one.range(k.clone()..)), "seed {seed}");
+                assert_eq!(parts.get(&k), one.get(&k), "seed {seed}");
+            }
+        }
+        assert!(one.len() < 5000 && parts.0.len() > 3, "seed {seed}");
+    }
     #[tokio::test]
     async fn conditions_scan_and_watch() {
         let s = MemoryStore::default();

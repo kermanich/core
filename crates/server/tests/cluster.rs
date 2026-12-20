@@ -395,3 +395,40 @@ async fn a_machine_joins_over_the_network_and_follows_the_leader() {
     link.out.send(FromNode::Hello(h)).await.unwrap();
     assert!(welcome(&mut link).await > term);
 }
+
+/// Anybody who reaches the port can make a key. That must not cost the core more than a little.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_get_little() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = Core::new("kcs", 1);
+    c.start();
+    until("it leads", 20, async || c.members().await.iter().any(|m| m.leads)).await;
+    let q = ClusterRequest::AddNode { name: "n2".into(), labels: BTreeMap::new() };
+    let ClusterReply::Token(t) = c.cluster(q).await.unwrap() else { panic!() };
+    let core = kermanich_proto::node::JoinToken::read(&t).unwrap().cores.remove(0);
+    let (at, key) = (core.address.to_string(), core.key);
+    let dial = async |what| Dialer::new(&SecretKey::fresh()).unwrap().dial(&at, &[key], what).await;
+    for what in [Purpose::Node, Purpose::Person] {
+        // It only says how much is to come. Too much for a stranger, so nobody waits for the rest.
+        let mut s = dial(what).await.unwrap();
+        s.write_all(&(wire::FIRST_FRAME as u32 + 1).to_be_bytes()).await.unwrap();
+        let ended = timeout(Duration::from_secs(5), s.read_to_end(&mut vec![])).await;
+        let _ = ended.expect("a large message ends it at once");
+        // It says nothing at all.
+        let mut s = dial(what).await.unwrap();
+        let begin = Instant::now();
+        let _ = timeout(Duration::from_secs(20), s.read_to_end(&mut vec![])).await.expect("silence ends it");
+        assert!(begin.elapsed() > Duration::from_secs(5), "a slow line has its time");
+    }
+    // Many at once from one address: the first ones are heard, the others are not.
+    let mut open = vec![];
+    for _ in 0..40 {
+        open.push(dial(Purpose::Node).await);
+    }
+    let good = open.iter().filter(|s| s.is_ok()).count();
+    assert!((20..=32).contains(&good), "{good}");
+    drop(open);
+    until("room again", 10, async || dial(Purpose::Node).await.is_ok()).await;
+    // And the core has served its own people all the time.
+    assert!(c.members().await.iter().any(|m| m.leads));
+}

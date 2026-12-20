@@ -10,6 +10,7 @@ use crate::{
 use kermanich_control::{
     api::Api,
     courier::{Courier, Socket},
+    link::FIRST,
     nodes, people,
 };
 use kermanich_model::Id;
@@ -24,7 +25,13 @@ use kermanich_proto::{
     wire::{self, Link},
 };
 use kermanich_store::{DiskStore, MemberError, Place};
-use std::{collections::BTreeMap, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, UnixListener, UnixStream},
@@ -34,6 +41,36 @@ use tokio::{
 /// An election takes about two seconds. People wait this long before they get old answers.
 const PATIENCE: Duration = Duration::from_secs(8);
 const LEADER: Duration = Duration::from_secs(1);
+
+/// Connections whose key says nothing to us yet: so many in all, and from one address.
+const STRANGERS: (usize, usize) = (256, 32);
+
+#[derive(Clone, Default)]
+struct Strangers(Arc<Mutex<BTreeMap<IpAddr, usize>>>);
+/// Is given back when it goes.
+struct Room(Strangers, IpAddr);
+impl Strangers {
+    fn enter(&self, from: IpAddr) -> Option<Room> {
+        let mut all = self.0.lock().unwrap();
+        let here = all.get(&from).copied().unwrap_or(0);
+        if all.values().sum::<usize>() >= STRANGERS.0 || here >= STRANGERS.1 {
+            return None;
+        }
+        all.insert(from, here + 1);
+        Some(Room(self.clone(), from))
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut all = self.0.0.lock().unwrap();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Doors {
@@ -64,7 +101,7 @@ impl Doors {
                     let Ok((s, _)) = s else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
                     let Ok(who) = s.peer_cred() else { continue };
                     let me = self.clone();
-                    tokio::spawn(async move { me.person(s, Caller::Local(name_of(who.uid()))).await });
+                    tokio::spawn(async move { me.person(s, Caller::Local(name_of(who.uid())), false).await });
                 }
                 s = node.accept() => {
                     let Ok((s, _)) = s else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
@@ -93,16 +130,20 @@ impl Doors {
             Ok(a) => a,
             Err(e) => return format!("cannot use the key of this machine: {e}"),
         };
+        let strangers = Strangers::default();
         let others = async {
             loop {
-                let Ok((tcp, _)) = for_others.accept().await else {
+                let Ok((tcp, from)) = for_others.accept().await else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
+                let Some(place) = strangers.enter(from.ip()) else { continue };
                 let (me, answerer) = (self.clone(), answerer.clone());
                 tokio::spawn(async move {
                     if let Ok((s, key, what)) = answerer.accept(tcp).await {
-                        me.guest(s, key, what).await;
+                        // Somebody known makes room, so that strangers cannot keep them out for long.
+                        let place = (!me.knows(&key)).then_some(place);
+                        me.guest(s, key, what, place.is_some()).await;
                     }
                 });
             }
@@ -118,16 +159,23 @@ impl Doors {
         let world = kermanich_control::world::World::real();
         kermanich_control::db::Db::new(Arc::new(self.store.clone()), world).view()
     }
-    async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose) {
+    fn knows(&self, key: &PublicKey) -> bool {
+        let v = self.view();
+        members::known(&self.store, key)
+            || nodes::by_key(&v, key).is_some()
+            || people::by_key(&v, key).is_some()
+    }
+    async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose, stranger: bool) {
+        let limit = if stranger { wire::FIRST_FRAME } else { wire::MAX_FRAME };
         match what {
-            Purpose::Node => self.node(Link::new(s), Some(key)).await,
+            Purpose::Node => self.node(Link::up_to(s, limit), Some(key)).await,
             Purpose::Person => {
                 let who =
                     if members::known(&self.store, &key) { Caller::Member } else { Caller::Stranger(key) };
                 // The other half is an ordinary caller, so that everything behind it exists once.
                 let Ok((a, b)) = UnixStream::pair() else { return };
                 let work = async {
-                    self.person(b, who).await;
+                    self.person(b, who, stranger).await;
                     // The end of the answer is still on its way. A caller that never closes is cut off.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 };
@@ -174,7 +222,7 @@ impl Doors {
             // During an election the answer is a moment away, and a node has nowhere else to go.
             let wait = tokio::time::timeout(LEADER, crown.wait_for(Option::is_some));
             if !matches!(wait.await, Ok(Ok(_))) || crown.borrow().is_none() {
-                let _ = link.inn.recv().await;
+                let _ = tokio::time::timeout(FIRST, link.inn.recv()).await;
                 let _ = link.out.send(ToNode::NotLeader { leader: self.leader() }).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 return;
@@ -194,8 +242,14 @@ impl Doors {
         }
     }
 
-    async fn person(&self, s: UnixStream, who: Caller) {
-        let Some((s, q)) = wire::question::<Request>(s).await else { return };
+    async fn person(&self, s: UnixStream, who: Caller, stranger: bool) {
+        let q = if stranger {
+            let first = wire::question_up_to::<Request>(s, wire::FIRST_FRAME);
+            tokio::time::timeout(FIRST, first).await.ok().flatten()
+        } else {
+            wire::question::<Request>(s).await
+        };
+        let Some((s, q)) = q else { return };
         let checked = match who {
             Caller::Local(name) => on_behalf(name, q),
             Caller::Member => match q {

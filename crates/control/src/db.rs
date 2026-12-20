@@ -93,6 +93,9 @@ pub struct Work {
     pub operation: Option<String>,
     /// Steps finished since the spec last changed.
     pub done: Vec<DoneStep>,
+    /// The outside thing that our own finished call has deleted. Readings can still show it.
+    #[serde(default)]
+    pub removed: Option<String>,
     pub connection: Option<Connection>,
     /// `Exact` lines that must be true once the object has settled.
     pub expected: Vec<PlanLine>,
@@ -113,6 +116,7 @@ impl Work {
             handle: None,
             given_up: None,
             operation: None,
+            removed: None,
             done: vec![],
             connection: None,
             expected: vec![],
@@ -486,7 +490,25 @@ fn encode<T: Serialize>(t: &T) -> Vec<u8> {
 /// A consistent picture of one revision.
 #[derive(Clone)]
 pub struct View(Arc<dyn Snapshot>);
+/// A picture without anything in it.
+struct Nothing;
+impl Snapshot for Nothing {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn get(&self, _: Table, _: &str) -> Option<kermanich_store::Entry> {
+        None
+    }
+    fn scan(&self, _: Table, _: &str, _: Option<&str>, _: usize) -> Vec<(String, kermanich_store::Entry)> {
+        vec![]
+    }
+}
 impl View {
+    /// Takes the place of a picture that is let go before a long wait. Whatever is written meanwhile
+    /// would otherwise be kept twice, for each one that waits.
+    pub(crate) fn nothing() -> View {
+        View(Arc::new(Nothing))
+    }
     pub fn of(s: Arc<dyn Snapshot>) -> View {
         View(s)
     }

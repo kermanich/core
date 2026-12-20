@@ -4,6 +4,7 @@ pub mod budget;
 pub mod drift;
 pub mod import;
 pub mod lend;
+pub mod line;
 pub mod status;
 pub mod sweep;
 
@@ -39,13 +40,16 @@ impl Row for AccountRow {
 pub fn in_cloud(kind: &str) -> bool {
     kermanich_types::get(kind).is_some_and(|d| d.cloud.is_some())
 }
+pub fn urgency(o: &Object) -> Urgency {
+    if o.is_ready() { Urgency::Drift } else { Urgency::Change }
+}
 /// Where the object lives. The credential comes later, right before a call.
 pub fn of(v: &View, o: &Object) -> Option<InCloud> {
     if !in_cloud(&o.kind) {
         return None;
     }
     let a: AccountRow = v.row(o.origin.target.as_ref()?.as_str())?;
-    let urgency = if o.is_ready() { Urgency::Drift } else { Urgency::Change };
+    let urgency = urgency(o);
     Some(InCloud {
         place: a.place,
         target: a.target.to_string(),

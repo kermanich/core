@@ -1,6 +1,6 @@
 # core, build 3: ready for a real cloud
 
-Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS2.md`.
+Status: built in the night of 2026-12-20, without an AWS account. Deviations are in section 11.
 
 ## 1. Scope
 
@@ -77,3 +77,23 @@ The final test of build 3 is in [`aws/spec3.md`](https://github.com/kermanich/aw
 **Cut first:** grouping by VPC, events, cost of strays. **Never cut:** reader and writer separated, empty plan after import, `observe` as default.
 
 Size: 5,000–7,000 lines including tests *(estimate)*.
+
+## 11. As built
+
+In `crates/control/src/cloud/`: `lend` (credentials), `budget`, `line` (who looks first), `import`, `drift`, `sweep`, `status`.
+
+| Spec | Built |
+|---|---|
+| broker is part of the core | a program of its own in the `aws` repository, `kermanich-broker-aws`. Only the core's user may ask it |
+| token from the courier, or a key from OpenBao | **missing.** The broker reads a key from a file or uses a web identity token |
+| a quarter of the known limit stays free | AWS publishes no limits for Cloud Control. The budget starts at 5 a second, grows slowly and halves when throttled |
+| import grouped by tag or VPC | cut. One file per service, split at 700 KiB |
+| drift: events, `pullRequest` | cut. `report` and `correct` exist |
+| sweep: cost of a stray | cut. Age and mark are reported |
+| one target for one account and region | a target holds at most 10 MiB of files, roughly 100,000 small objects |
+
+Added: objects never move to another account or region by an edit; an object in a cloud that vanished and held data is asked about.
+
+**What the test with many objects changed:** an object waited for its turn while it held an old view of the store. With 20,000 objects that took 7.5 GB of memory. Now it waits in line before it reads anything, and what a person ordered goes before drift checks. The same was still true for calls: a turn kept its view while it waited for a place and for the answer. Now it lets the view go, reads again and asks the gate again. Whether the object is unchanged stays a condition of the write.
+
+**Prior art read:** `kcc` `c49d1c67`, `pkg/lease/leaser/leaser.go`: "the last writer will win", so a mark is no lock. **Not read:** how `kcc` adopts, OpenTofu's `lineage.go`, AWS's IaC generator. An import only writes to a new folder, so it cannot overwrite anything.

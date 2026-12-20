@@ -919,3 +919,94 @@ fn certificates_carry_one_name() {
         w.until(120, "the other name", || who() == [Some(w.object("Identity/shared").id)].into()).await;
     });
 }
+
+/// Somebody has taken over one node. It may say what it likes about its own copies, and nothing
+/// about those of others.
+#[test]
+fn a_node_speaks_only_for_its_own_copies() {
+    use kermanich_proto::node::{CopyState, CopyUse, FromNode, Pulse};
+    paused(async {
+        let w = World4::new(3, 4).await;
+        w.apply(
+            &(program("StatefulService", "db", "db", DB)
+                + &program("Service", "web", "web", "  copies: 4\n")),
+        )
+        .await;
+        w.ready(120, "StatefulService/db").await;
+        w.ready(120, "Service/web").await;
+        let evil = &w.nodes[1].0;
+        let all = || w.core().db.view().rows::<CopyRow>("");
+        let (mine, others): (Vec<_>, Vec<_>) = all().into_iter().partition(|c| c.node == evil.id);
+        assert!(!mine.is_empty() && others.len() >= 3);
+        let say = |c: &CopyRow, phase, ready, address: &str, restarts| {
+            let (copy, revision) = (c.id.clone(), c.revision + 1_000);
+            evil.say(FromNode::Copy(CopyState {
+                copy,
+                revision,
+                phase,
+                ready,
+                address: Some(address.parse().unwrap()),
+                restarts,
+                exit_code: None,
+                reason: String::new(),
+                text: String::new(),
+                last_output: String::new(),
+                at: 0,
+            }));
+        };
+        let row = |c: &CopyRow| w.core().db.view().copy(&c.id).unwrap();
+        for c in &others {
+            for (phase, ready) in [(Phase::Running, true), (Phase::Running, false), (Phase::Gone, false)] {
+                say(c, phase, ready, "100.64.9.9", 77);
+                sleep_ms(1_000).await;
+                let now = row(c);
+                assert_eq!((now.phase, now.ready, now.address), (c.phase, c.ready, c.address), "{phase:?}");
+                assert_ne!(now.restarts, 77);
+            }
+        }
+        // For its own copy it is believed, but not with an address that belongs to somebody else.
+        let c = mine.iter().find(|c| c.slot.is_none()).unwrap();
+        say(c, Phase::Running, true, &others[0].address.unwrap().to_string(), 77);
+        sleep_ms(1_000).await;
+        assert_eq!((row(c).restarts, row(c).address), (77, c.address));
+
+        let used = |cpu_usec| CopyUse {
+            copy: others[0].id.clone(),
+            cpu_usec,
+            memory: 3 << 40,
+            out_of_memory: 1_000,
+            requests: None,
+            cpu_pressure: None,
+            memory_pressure: None,
+        };
+        for i in 0..4 {
+            evil.say(FromNode::Pulse(Pulse { copies: vec![used(i << 40)], ..Pulse::default() }));
+            sleep_ms(5_000).await;
+        }
+        let usage = w.core().links.nodes.usage.lock().unwrap();
+        let points = usage.copies.get(&others[0].id).map(|l| l.points.iter().map(|p| p.memory_kib).max());
+        assert!(points.flatten().is_none_or(|m| m < 3 << 30), "the use of a foreign copy");
+    });
+}
+
+/// Every node writes the tunnel keys of all others into its settings.
+#[test]
+fn a_node_cannot_take_the_tunnel_of_another() {
+    paused(async {
+        let w = World4::new(1, 3).await;
+        let db = &w.core().db;
+        let v = db.view();
+        let hello = |i: usize| v.row::<NodeRow>(w.nodes[i].0.id.as_str()).unwrap().hello;
+        let other = hello(2).tunnel_key;
+        assert!(!other.is_empty() && hello(1).tunnel_key != other);
+        let admit = |tunnel_key: String| {
+            let h = kermanich_proto::node::Hello { tunnel_key, ..hello(1) };
+            nodes::admit(&v, &mut db.tx("test"), &h, h.key.as_ref())
+        };
+        admit(hello(1).tunnel_key).unwrap();
+        let more = format!("{other}\n[Peer]\nPublicKey = {other}\nAllowedIPs = 100.64.0.0/10");
+        for bad in [other, more, "key".into()] {
+            assert!(admit(bad).unwrap_err().contains("tunnel key"));
+        }
+    });
+}

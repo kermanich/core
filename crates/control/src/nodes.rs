@@ -10,6 +10,7 @@ use kermanich_model::{Id, Value};
 use kermanich_proto::{
     Fault,
     cluster::{ClusterReply, ClusterRequest, NodeView},
+    network::is_tunnel_key,
     node::{Accepted, CoreAt, Hello, JoinAnswer, JoinRequest, JoinToken},
     tls::PublicKey,
 };
@@ -158,7 +159,8 @@ fn plain(name: &str) -> Result<(), Fault> {
     let text = "a name has up to 63 lower case letters, digits and `-`";
     if ok { Ok(()) } else { Err(Fault::new("BadName", text)) }
 }
-fn range(a: Ipv4Addr) -> [u8; 3] {
+/// The 256 addresses that belong to one node.
+pub(crate) fn range(a: Ipv4Addr) -> [u8; 3] {
     let [a, b, c, _] = a.octets();
     [a, b, c]
 }
@@ -173,6 +175,17 @@ fn free_address(v: &View) -> Option<Ipv4Addr> {
 pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Result<(), String> {
     if key.is_some() && key != h.key.as_ref() {
         return Err("this connection does not belong to the key that the node names".into());
+    }
+    if !h.tunnel_key.is_empty() {
+        if !is_tunnel_key(&h.tunnel_key) {
+            return Err("its tunnel key is not a key".into());
+        }
+        // All nodes would send to one of the two what belongs to the other.
+        let same = |n: &NodeRow| n.hello.node != h.node && n.hello.tunnel_key == h.tunnel_key;
+        let taken = v.rows::<NodeRow>("").into_iter().filter(same);
+        if let Some(m) = taken.filter_map(|n| v.row::<MachineRow>(n.hello.node.as_str())).next() {
+            return Err(format!("its tunnel key belongs to the node {}", m.name));
+        }
     }
     let old = v.row::<MachineRow>(h.node.as_str());
     match (old, key) {

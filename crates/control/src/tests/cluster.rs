@@ -390,6 +390,59 @@ fn a_dead_machine_needs_the_word_of_a_person() {
     });
 }
 
+/// A machine that burnt down cannot say that its disk is destroyed.
+#[test]
+fn a_dead_machine_can_be_forgotten() {
+    paused(async {
+        let mut w = World4::new(5, 4).await;
+        let web = program("Service", "web", "web", WEB);
+        w.apply(
+            &(web.clone()
+                + &program("StatefulService", "db", "db", &DB.replace("1Gi,", "1Gi, keepAfterDelete: 30m,"))),
+        )
+        .await;
+        w.ready(120, "StatefulService/db").await;
+        let i = w.on("StatefulService/db")[0];
+        let name = format!("n{}", i + 1);
+        w.power_off(i);
+        w.until(60, "lost", || w.state(i) == NodeState::Lost).await;
+        w.apply(&web).await;
+        let permit = async |w: &World4| {
+            let wants = |o: &crate::db::OpRow| matches!(o.kind, crate::db::OpKind::Permit { at: None });
+            for o in w.core().db.view().rows::<crate::db::OpRow>("").iter().filter(|o| wants(o)) {
+                w.core().approve(&o.id).await.unwrap();
+            }
+        };
+        let disks = |w: &World4| {
+            w.core()
+                .db
+                .view()
+                .rows::<crate::db::VolumeRow>("")
+                .iter()
+                .filter_map(|r| w.nodes.iter().position(|n| n.0.id == r.node))
+                .collect::<Vec<_>>()
+        };
+        let remove = || ClusterRequest::RemoveNode { name: name.clone() };
+        // Nobody has said that the machine is off, so its copy may still write.
+        for _ in 0..4 {
+            sleep_ms(20 * 60_000).await;
+            permit(&w).await;
+        }
+        assert!(disks(&w).contains(&i), "{:?}", disks(&w));
+        assert_eq!(w.ask(remove()).await.unwrap_err().code, "NotEmpty");
+        w.ask(ClusterRequest::ConfirmDead { name: name.clone(), boot: "b".into(), reason: "burnt".into() })
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            sleep_ms(20 * 60_000).await;
+            permit(&w).await;
+        }
+        w.until(600, "the deletion ends", || disks(&w).is_empty()).await;
+        w.ask(remove()).await.unwrap();
+        w.fine();
+    });
+}
+
 #[test]
 fn numbered_copies_change_one_after_the_other() {
     paused(async {

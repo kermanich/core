@@ -1,7 +1,7 @@
 //! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
 use super::{Context, Controller, call, change, next, one_role, refused, retiring, set, wait, write};
 use crate::db::{View, VolumeRow};
-use crate::{compile::size, loads::Need};
+use crate::{compile::size, loads::Need, nodes::MachineRow};
 use kermanich_model::{Id, Loss, Object, Value, units};
 use kermanich_proto::{
     BoxFuture,
@@ -23,6 +23,9 @@ pub struct Seen {
     text: String,
     node: String,
     trashed_at: u64,
+    /// A person confirmed that the machine with the disk is off. It answers no order any more.
+    #[serde(default)]
+    dead: bool,
     /// `false` until the disk has been ordered.
     known: bool,
 }
@@ -55,6 +58,7 @@ impl Controller for Volumes {
                     text: String::new(),
                     node: String::new(),
                     trashed_at: 0,
+                    dead: false,
                     known: false,
                 });
             };
@@ -73,6 +77,7 @@ impl Controller for Volumes {
                 text: r.text,
                 node,
                 trashed_at: r.trashed_at,
+                dead: v.row::<MachineRow>(r.node.as_str()).is_some_and(|m| m.dead.is_some()),
                 known: true,
             })
         })
@@ -99,8 +104,10 @@ impl Controller for Volumes {
                 ("", _) => Step::Gone,
                 ("destroyed", Some("Destroyed" | "Missing")) => Step::Gone,
                 ("trashed", Some("Missing")) => Step::Gone,
+                // If the machine comes back after all, it still has the disk, and nobody orders it away.
+                ("destroyed", _) if seen.dead => Step::Gone,
                 ("destroyed", _) => busy(),
-                ("trashed", Some("Trashed")) => {
+                ("trashed", it) if it == Some("Trashed") || seen.dead => {
                     let end = seen.trashed_at + keep_for(o);
                     if s.now < end && !hurry {
                         let days = (end - s.now).div_ceil(86_400_000);

@@ -31,20 +31,28 @@ Final test 8, the simulator, is in `crates/store/src/sim`.
 
 ## Results of 2026-12-20
 
-On a Mac with an M4, three VMs, while other work kept the Mac busy (its load was between 3 and 101). The phases ran one by one over the night, with programs of three builds, not as one run of `run.sh`.
+On a Mac with an M4, three VMs, while other work kept the Mac busy (its load was between 3 and 101). Most phases ran twice: one by one during the night with earlier programs, and from 07:30 in one run from empty VMs with the programs of 07:27. That run left out the 10 minutes of test 3 and was ended before it threw a machine away, because others needed the memory.
 
 | Final test | Result |
 |---|---|
-| 1 one to three | none of 265 requests failed; the numbered copies were there after 6.4 s. The copies of the shop had spread after about 17 minutes, none of 1,352 failed |
-| 2 random faults | **85 of the 200**: 25 with seed 1, 60 with seed 2. No confirmed change lost (4,559 and 20,221), the same content on all three. Seed 2: 369 of 32,498 requests failed, longest silence 0.8 s, whole again in the middle after 0.7 s. Seed 1 was silent for 10.3 s, because all copies still ran on one machine |
-| 3 two of three off, 10 minutes | 10 of 6,167 requests failed, all in the first 3 s, when the edge still sent some to copies on the dead machines. Whole 3.2 s after both were on |
-| 4 drain and replace | none of 191 requests failed while draining, none of 3,099 while another machine took the place. The old *node* stays in the list as long as a deleted disk on it is kept (7 days) |
-| 5 a disk on a dead machine | the copy waits, `why` says for which machine, and it has its own data afterwards. 56 of 4,483 requests failed, longest silence 3.0 s |
+| 1 one to three | none of 253 requests failed (earlier run: none of 265). The shop had spread by itself after 19 minutes, none of 34,865 failed |
+| 2 random faults | **135 of the 200**, with seeds 1, 2 and 3; see below. No confirmed change lost, the same content on all three |
+| 3 two of three off, 10 minutes | earlier programs only: 10 of 6,167 requests failed, all in the first 3 s, when the edge still sent some to copies on the dead machines. Whole 3.2 s after both were on |
+| 4 drain and replace | earlier programs only: none of 191 requests failed while draining, none of 3,099 while another machine took the place |
+| 5 a disk on a dead machine | the copy waits, `why` says for which machine, and it has its own data afterwards. 4 of 1,374 requests failed, longest silence 0.2 s |
 | 6 an unlisted connection | refused, and `why` explains it |
-| 7 power cut of all three | whole 36 s and 41 s after the last was on, the same content |
+| 7 power cut of all three | whole 42 s after the order to switch them on, the same content (earlier runs: 36 s and 41 s) |
+
+| Faults | Programs | Confirmed changes kept | Failed requests | Longest silence | Whole again, middle / longest |
+|---|---|---|---|---|---|
+| 25, seed 1 | 05:22 | 4,559 of 4,559 | 625 of 4,704 | 10.3 s | an agent did not come back |
+| 60, seed 2 | 05:46 | 20,221 of 20,221 | 369 of 32,498 | 0.8 s | 0.7 s / 4.8 s, but for round 24: never |
+| 50, seed 3 | 07:27, with R2, R3 and R6 of the review | 11,316 of 11,316 | 278 of 19,422 | 0.8 s | 0.7 s / 8.6 s |
+
+With seed 1 all copies of the shop still ran on one machine, hence the long silence. Two of the 135 were not whole faults: systemd refused to freeze some units (seed 2 round 34, seed 3 round 50, where the same machine's programs had been killed a moment before).
 
 **What the faults found**
 - An agent waited for ever for a core whose machine vanished during the greeting. It gives up after 30 s now.
-- An agent that was killed while LVM activated the pool left it half active, and the volume never came back. It repairs that now; tried by hand on that machine.
+- An agent that was killed while LVM activated the pool left it half active, and the volume never came back (seed 2, round 24). It repairs that now. The state was made again on a VM: `vgchange` alone refuses, the new agent had the pool back within 2 s.
 - Without a leader, dead machines were shown as `ready`.
 - In this test itself: it asked too early whether all was whole, and gave machines an address that `systemd-networkd` removes when it starts again.

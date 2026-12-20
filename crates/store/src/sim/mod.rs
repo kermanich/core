@@ -1,0 +1,186 @@
+//! Members, their disks and the network between them in one thread, with a clock that jumps and chance
+//! from a seed. A failure prints the seed, and the same seed does the same again.
+pub mod check;
+mod cluster;
+mod disk;
+
+use openraft_rt::{AsyncRuntime, OptionalSend};
+use openraft_rt_tokio::*;
+use rand::SeedableRng;
+use rand::rngs::SmallRng;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+/// Adds a line to what happened when `TRACE` names a file. Two runs of a seed write the same.
+fn trace(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static FILE: std::sync::LazyLock<Option<Mutex<std::fs::File>>> = std::sync::LazyLock::new(|| {
+        Some(Mutex::new(std::fs::File::create(std::env::var_os("TRACE")?).expect("the file for the trace")))
+    });
+    if let Some(f) = &*FILE {
+        let t = START.get().map_or(0, |s| s.elapsed().as_micros());
+        let _ = writeln!(f.lock().unwrap(), "{t} {}", line());
+    }
+}
+/// Everything that runs on one machine.
+#[derive(Default)]
+pub struct Machine {
+    frozen: AtomicBool,
+    dead: AtomicBool,
+    wakers: Mutex<BTreeMap<u64, Waker>>,
+    tasks: AtomicU64,
+}
+impl Machine {
+    fn wake(&self) {
+        std::mem::take(&mut *self.wakers.lock().unwrap()).into_values().for_each(Waker::wake);
+    }
+    pub fn freeze(&self, yes: bool) {
+        self.frozen.store(yes, Ordering::SeqCst);
+        self.wake();
+    }
+    pub fn kill(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+    /// Runs `f`; what it spawns belongs to this machine.
+    pub fn run<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+        let before = HERE.replace(Some(self.clone()));
+        let r = f();
+        HERE.set(before);
+        r
+    }
+}
+thread_local! {
+    static HERE: RefCell<Option<Arc<Machine>>> = const { RefCell::new(None) };
+    static START: std::cell::Cell<Option<tokio::time::Instant>> = const { std::cell::Cell::new(None) };
+    static CHANCE: RefCell<SmallRng> = RefCell::new(SmallRng::seed_from_u64(0));
+}
+
+/// A task on a machine. It stands still while the machine is frozen, and vanishes with it.
+pub struct On<T> {
+    machine: Arc<Machine>,
+    id: u64,
+    task: Option<Pin<Box<T>>>,
+}
+impl<T: Future> Future for On<T> {
+    type Output = T::Output;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T::Output> {
+        let m = self.machine.clone();
+        if m.dead.load(Ordering::SeqCst) {
+            self.task = None;
+            return Poll::Pending;
+        }
+        // Also to be dropped at once when the machine dies.
+        m.wakers.lock().unwrap().insert(self.id, cx.waker().clone());
+        if m.frozen.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        let Some(task) = &mut self.task else { return Poll::Pending };
+        m.run(|| task.as_mut().poll(cx))
+    }
+}
+impl<T> Drop for On<T> {
+    fn drop(&mut self) {
+        self.machine.wakers.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub struct Dice;
+impl rand::TryRng for Dice {
+    type Error = Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        CHANCE.with_borrow_mut(|r| r.try_next_u32())
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        CHANCE.with_borrow_mut(|r| r.try_next_u64())
+    }
+    fn try_fill_bytes(&mut self, b: &mut [u8]) -> Result<(), Infallible> {
+        CHANCE.with_borrow_mut(|r| r.try_fill_bytes(b))
+    }
+}
+
+/// Tokio, but tasks belong to a machine and chance comes from the seed.
+#[derive(Debug)]
+pub struct Runtime;
+impl AsyncRuntime for Runtime {
+    type JoinError = tokio::task::JoinError;
+    type JoinHandle<T: OptionalSend + 'static> = tokio::task::JoinHandle<T>;
+    type Sleep = tokio::time::Sleep;
+    type Instant = TokioInstant;
+    type TimeoutError = tokio::time::error::Elapsed;
+    type Timeout<R, T: Future<Output = R> + OptionalSend> = tokio::time::Timeout<T>;
+    type ThreadLocalRng = Dice;
+    type Mpsc = TokioMpsc;
+    type Watch = TokioWatch;
+    type Oneshot = TokioOneshot;
+    type Mutex<T: OptionalSend + 'static> = TokioMutex<T>;
+
+    fn spawn<T>(future: T) -> Self::JoinHandle<T::Output>
+    where
+        T: Future + OptionalSend + 'static,
+        T::Output: OptionalSend + 'static,
+    {
+        match HERE.with_borrow(Clone::clone) {
+            Some(machine) => {
+                let id = machine.tasks.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(On { machine, id, task: Some(Box::pin(future)) })
+            }
+            None => tokio::spawn(future),
+        }
+    }
+    fn sleep(d: Duration) -> Self::Sleep {
+        tokio::time::sleep(d)
+    }
+    fn sleep_until(deadline: Self::Instant) -> Self::Sleep {
+        <TokioRuntime as AsyncRuntime>::sleep_until(deadline)
+    }
+    fn timeout<R, F: Future<Output = R> + OptionalSend>(d: Duration, f: F) -> Self::Timeout<R, F> {
+        tokio::time::timeout(d, f)
+    }
+    fn timeout_at<R, F: Future<Output = R> + OptionalSend>(
+        deadline: Self::Instant,
+        f: F,
+    ) -> Self::Timeout<R, F> {
+        <TokioRuntime as AsyncRuntime>::timeout_at(deadline, f)
+    }
+    fn is_panic(e: &Self::JoinError) -> bool {
+        e.is_panic()
+    }
+    fn thread_rng() -> Dice {
+        Dice
+    }
+    fn new(_: usize) -> Runtime {
+        Runtime
+    }
+    fn block_on<F, T>(&mut self, future: F) -> T
+    where
+        F: Future<Output = T>,
+    {
+        start(future)
+    }
+}
+/// Tokio wakes the readers of a `watch` in a random order. Only `--cfg tokio_unstable` lets us choose the
+/// seed of that too, so a seed does exactly the same again only when built with it.
+#[allow(unexpected_cfgs)]
+fn start<T>(f: impl Future<Output = T>) -> T {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    #[cfg(tokio_unstable)]
+    b.rng_seed(tokio::runtime::RngSeed::from_bytes(&fastrand::u64(..).to_le_bytes()));
+    b.enable_time().start_paused(true).build().unwrap().block_on(f)
+}
+/// Runs `f` with all chance taken from `seed`.
+pub fn with_seed<T>(seed: u64, f: impl Future<Output = T>) -> T {
+    CHANCE.set(SmallRng::seed_from_u64(seed));
+    fastrand::seed(seed);
+    start(async {
+        START.set(Some(tokio::time::Instant::now()));
+        f.await
+    })
+}

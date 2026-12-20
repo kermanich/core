@@ -1,6 +1,10 @@
 //! The state: every key with its latest value, built from the log. Losing it costs time, not data.
+use crate::files::{Files, Handle};
 use crate::*;
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, TableError};
+use redb::{
+    BackendError, Database, Durability, ReadableDatabase, ReadableTable, StorageBackend, TableDefinition,
+    TableError,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,6 +16,20 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const SUMS: TableDefinition<&str, u128> = TableDefinition::new("sums");
 const LAYOUT: u64 = 1;
 
+/// Our own rows, next to those of the callers: what Raft needs to know about the last applied record.
+/// They are part of the checksums and of every snapshot.
+pub const OWN: &str = "_raft";
+pub const TERM: &str = "term";
+pub const MEMBERS: &str = "members";
+/// Which store this is. A new number after a recovery keeps the old members away.
+pub const HISTORY: &str = "history";
+
+/// All writes of one revision, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub revision: u64,
+    pub writes: Arc<[Write]>,
+}
 pub type Sums = BTreeMap<String, u128>;
 type Each<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), String>;
 
@@ -20,7 +38,8 @@ pub trait State: Send {
     fn revision(&self) -> u64;
     /// All changes in one transaction, together with the revision. `safe` also flushes them and
     /// everything before them. Without it a crash may take the state back to the last safe point.
-    fn apply(&mut self, changes: &[Change], safe: bool) -> Result<(), String>;
+    fn apply(&mut self, changes: &[Step], revision: u64, safe: bool) -> Result<(), String>;
+    fn sums(&self) -> &Sums;
     /// Fills an empty state from a snapshot file.
     fn fill(&mut self, revision: u64, entries: &mut dyn Iterator<Item = Pair>) -> Result<Sums, String>;
     fn view(&self) -> Result<Arc<dyn View>, String>;
@@ -72,6 +91,17 @@ pub(crate) fn same(a: &Sums, b: &Sums) -> Result<(), String> {
     }
 }
 
+/// One number for the whole content. Members that applied the same records have the same.
+pub fn whole(s: &Sums) -> u128 {
+    let mut h = Sha256::new();
+    for (k, v) in s.iter().filter(|x| *x.1 != 0) {
+        h.update((k.len() as u64).to_le_bytes());
+        h.update(k);
+        h.update(v.to_le_bytes());
+    }
+    u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
+}
+
 pub struct Redb {
     db: Database,
     revision: u64,
@@ -81,11 +111,40 @@ fn e(x: impl std::fmt::Display) -> String {
     x.to_string()
 }
 
+#[derive(Debug)]
+struct Backend(Arc<dyn Handle>);
+impl StorageBackend for Backend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.0.len().map_err(BackendError::Io)
+    }
+    fn read(&self, at: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.0.read_at(at, out).map_err(BackendError::Io)
+    }
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.0.set_len(len).map_err(BackendError::Io)
+    }
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.0.sync().map_err(BackendError::Io)
+    }
+    fn write(&self, at: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.0.write_at(at, data).map_err(BackendError::Io)
+    }
+}
+
 impl Redb {
-    /// Opens or makes the file. Every page is checked, so damage is found here and not later.
-    pub fn open(path: &Path, cache: usize) -> Result<Redb, String> {
+    /// Opens or makes the file. Every page is checked, so damage is found here and not later. The
+    /// folder's lock keeps other programs away.
+    pub fn open(files: &dyn Files, path: &Path, cache: usize) -> Result<Redb, String> {
+        // Redb 5.0.1 panics on some files that a killed program leaves behind. The log has everything, so
+        // that is one more reason to build the state again, and none to stop.
+        let open = std::panic::AssertUnwindSafe(|| Redb::open_file(files, path, cache));
+        std::panic::catch_unwind(open).unwrap_or_else(|_| Err("it cannot be read".into()))
+    }
+    fn open_file(files: &dyn Files, path: &Path, cache: usize) -> Result<Redb, String> {
+        let file = if files.exists(path) { files.open(path) } else { files.create(path) }.map_err(e)?;
         let mut b = Database::builder();
-        let db = b.set_cache_size(cache).set_check_integrity_on_open(true).create(path).map_err(e)?;
+        b.set_cache_size(cache).set_check_integrity_on_open(true);
+        let db = b.create_with_backend(Backend(file)).map_err(e)?;
         let w = db.begin_write().map_err(e)?;
         let (revision, sums) = {
             w.open_table(DATA).map_err(e)?;
@@ -116,8 +175,10 @@ impl State for Redb {
     fn revision(&self) -> u64 {
         self.revision
     }
-    fn apply(&mut self, changes: &[Change], safe: bool) -> Result<(), String> {
-        let revision = changes.last().map_or(self.revision, |c| c.revision);
+    fn sums(&self) -> &Sums {
+        &self.sums
+    }
+    fn apply(&mut self, changes: &[Step], revision: u64, safe: bool) -> Result<(), String> {
         let mut sums = self.sums.clone();
         let mut w = self.db.begin_write().map_err(e)?;
         w.set_durability(if safe { Durability::Immediate } else { Durability::None }).map_err(e)?;
@@ -239,10 +300,10 @@ impl View for RedbView {
 
 /// Changes a value behind the back of the checksums.
 #[cfg(test)]
-pub(crate) fn tamper(path: &Path) {
+pub(crate) fn tamper(path: &Path, revision: u64) {
     let db = Database::open(path).unwrap();
     let w = db.begin_write().unwrap();
-    let mut v = 4u64.to_le_bytes().to_vec();
+    let mut v = revision.to_le_bytes().to_vec();
     v.extend(b"evil");
     w.open_table(DATA).unwrap().insert(b"a\x003".as_slice(), v.as_slice()).unwrap();
     w.commit().unwrap();

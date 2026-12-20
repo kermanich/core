@@ -4,7 +4,7 @@
 //! with the condition that nothing it looked at has changed. So there is one code path, and what
 //! is applied is what would have been shown.
 use crate::{
-    builtin::{config, is_workload, job},
+    builtin::{config, is_workload, job, policy, stateful},
     compile::{domain, may},
     db::{
         Db, DetachedRow, NamespaceRow, OpKind, OpRow, SourceRow, Tx, View, Work, WriteError, new_object,
@@ -457,6 +457,16 @@ impl Planner {
                         bad.at(d, "spec.copies", "must be 1, because only one copy can write to a Volume");
                     }
                 }
+                "StatefulService" => {
+                    for (path, text) in stateful::check(o) {
+                        bad.at(d, &path, text);
+                    }
+                }
+                "NetworkPolicy" => {
+                    for (path, text) in policy::check(&o.spec) {
+                        bad.at(d, &path, text);
+                    }
+                }
                 "Route" => {
                     for c in claims(o) {
                         if let Some(by) = hosts.get(&c) {
@@ -533,7 +543,7 @@ impl Planner {
             })
             .collect();
         let mut out = Vec::new();
-        for (_, o) in wanted.iter().filter(|(_, o)| o.kind == "Service") {
+        for (_, o) in wanted.iter().filter(|(_, o)| is_workload(&o.kind) && o.kind != "Job") {
             let mine = format!("{}/{}", o.namespace, o.label());
             if changed.contains_key(&mine) || v.named(&o.namespace, &o.label()).is_none() {
                 continue;

@@ -29,7 +29,9 @@ pub fn ports(o: &Object) -> Vec<(String, u16, String, String)> {
 }
 
 pub fn services(v: &View, installation: &str) -> Services {
-    let objects = v.of_kind("Service");
+    let mut objects = v.of_kind("Service");
+    objects.extend(v.of_kind("StatefulService"));
+    objects.extend(v.of_kind("NodeService"));
     let mut out = Vec::new();
     for o in &objects {
         let Some(address) = address(o) else { continue };
@@ -47,10 +49,10 @@ pub fn services(v: &View, installation: &str) -> Services {
         let target = |c: &CopyRow, to: &str| {
             Some(Target {
                 copy: c.id.clone(),
-                address: c.address?,
+                address: c.slot.as_ref().map(|s| s.address).or(c.address)?,
                 port: *numbers[c.version.as_str()].get(to)?,
                 version: c.version.clone(),
-                node: None,
+                node: Some(c.node.clone()),
             })
         };
         let ports: Vec<ServicePort> = ports(o)
@@ -77,7 +79,7 @@ pub fn services(v: &View, installation: &str) -> Services {
             ports,
             no_targets_because,
             split: vec![],
-            same_node_only: false,
+            same_node_only: o.kind == "NodeService",
         });
     }
     // A service without an address is too new to be called by anyone.

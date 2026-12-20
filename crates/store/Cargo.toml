@@ -12,7 +12,16 @@ redb.workspace = true
 crc32c.workspace = true
 sha2.workspace = true
 rustix.workspace = true
-[dev-dependencies]
 fastrand.workspace = true
+futures-util = { version = "0.3", default-features = false }
+openraft-rt = "=0.10.2"
+openraft-rt-tokio = "=0.10.2"
+serde_bytes = "0.11"
+openraft = { version = "=0.10.2", default-features = false, features = ["serde"] }
+kermanich-proto.workspace = true
+[dev-dependencies]
+rand = "0.10"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

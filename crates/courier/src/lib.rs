@@ -69,7 +69,9 @@ enum Found {
 impl Courier {
     pub async fn answer(&self, who: Caller, uid: u32, q: Request) -> Result<Reply, Fault> {
         let allowed = match q {
-            Request::NodeKey { .. } | Request::Envelope { .. } => who == Caller::Root,
+            Request::NodeKey { .. } | Request::Envelope { .. } | Request::Certificate { .. } => {
+                who == Caller::Root
+            }
             Request::Use { .. } => who == Caller::Engine,
             Request::Health => matches!(who, Caller::Core | Caller::Root),
             _ => who == Caller::Core,
@@ -82,6 +84,9 @@ impl Courier {
             Request::Store { what, keys } => self.store(uid, &what, keys).await,
             Request::Use { what, for_object } => self.use_by(uid, &what, &for_object).await,
             Request::Envelope { copy, node } => self.envelope(uid, &copy, &node).await,
+            Request::Certificate { .. } => {
+                Err(Fault::new("NotAvailable", "this courier gives no certificates yet"))
+            }
             Request::NodeKey { node, public } => self.node_key(uid, &node, &public),
             Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,
             Request::Exists { what } => {

@@ -1,4 +1,5 @@
 //! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
+mod cluster;
 mod doctor;
 mod local;
 mod show;
@@ -149,6 +150,10 @@ enum What {
     },
     #[command(subcommand)]
     Source(SourceCommand),
+    #[command(subcommand)]
+    Node(cluster::NodeCommand),
+    #[command(subcommand)]
+    Member(cluster::MemberCommand),
     /// Sign in to the web console: prints a link that works once.
     Ui {
         /// End your sessions instead. As root: those of everybody.
@@ -500,6 +505,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             let (namespace, label) = object.find().await?;
             done(ask(Request::Operate { namespace, label, operation }, SHORT).await?)
         }
+        What::Node(c) => cluster::nodes(c, json).await,
+        What::Member(c) => cluster::members(c, json).await,
         What::Source(SourceCommand::Accept { commit, target }) => {
             done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)
         }

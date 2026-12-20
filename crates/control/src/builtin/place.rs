@@ -2,11 +2,14 @@
 use super::{Context, refused, write};
 use crate::{
     compile::{Compiled, compile},
-    db::{CopyRow, NodeRow, Tx, View, VolumeRow},
+    db::{CopyRow, NodeRow, Slot, Tx, View, VolumeRow},
+    loads::Need,
+    nodes::MachineRow,
 };
 use kermanich_model::{Id, Object};
 use kermanich_proto::engine::{Outcome, Perform};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A copy as a controller sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +26,23 @@ pub struct Copy {
     pub reason: String,
     pub text: String,
     pub run: Option<(Id, u32)>,
+    /// Number of a copy that keeps its name.
+    #[serde(default)]
+    pub number: Option<u32>,
+    /// Its node is being emptied, so it has to go elsewhere.
+    #[serde(default)]
+    pub away: bool,
+    #[serde(default)]
+    pub node: Option<Id>,
+}
+impl Copy {
+    pub fn all(v: &View, o: &Id, now: u64) -> Vec<Copy> {
+        let of = |c: &CopyRow| Copy {
+            away: v.row::<MachineRow>(c.node.as_str()).is_some_and(|m| m.draining(now)),
+            ..Copy::from(c)
+        };
+        v.copies(o).iter().map(of).collect()
+    }
 }
 impl From<&CopyRow> for Copy {
     fn from(c: &CopyRow) -> Copy {
@@ -39,6 +59,9 @@ impl From<&CopyRow> for Copy {
             reason: c.reason.clone(),
             text: c.text.clone(),
             run: c.run.clone(),
+            number: c.slot.as_ref().map(|s| s.number),
+            away: false,
+            node: Some(c.node.clone()),
         }
     }
 }
@@ -55,47 +78,6 @@ impl Copy {
             (r, t) => format!("{r}: {t}"),
         }
     }
-}
-
-/// What one copy needs.
-pub struct Need {
-    pub cpu_milli: u64,
-    pub memory: u64,
-    /// A disk lies on one node, and the copy has to go there.
-    pub node: Option<Id>,
-}
-/// The scheduler: a function from needs and a table of nodes to a proposal. The commit fails if the
-/// room has gone meanwhile.
-pub fn choose(v: &View, need: &Need) -> Result<Id, String> {
-    let nodes: Vec<NodeRow> = v.rows("");
-    if nodes.is_empty() {
-        return Err("no node has joined yet".into());
-    }
-    let copies: Vec<CopyRow> = v.rows("");
-    let mut best: Option<(u64, Id)> = None;
-    let mut why = String::new();
-    for n in nodes {
-        let h = &n.hello;
-        if need.node.as_ref().is_some_and(|w| *w != h.node) {
-            continue;
-        }
-        let here = || copies.iter().filter(|c| c.node == h.node && !c.is_over());
-        let cpu: u64 = here().map(|c| c.cpu_milli).sum();
-        let memory: u64 = here().map(|c| c.memory).sum();
-        let free = h.memory_bytes.saturating_sub(memory);
-        let missing = [
-            (here().count() >= h.slots as usize, "address"),
-            (cpu + need.cpu_milli > h.cpu_milli, "CPU"),
-            (need.memory > free, "memory"),
-        ];
-        match missing.iter().find(|m| m.0) {
-            Some((_, what)) => why = format!("{} has not enough free {what}", h.name),
-            None if best.as_ref().is_none_or(|b| free > b.0) => best = Some((free, h.node.clone())),
-            None => {}
-        }
-    }
-    best.map(|b| b.1)
-        .ok_or_else(|| if why.is_empty() { "the node with its disk is not known".into() } else { why })
 }
 
 /// IDs that are the same for every repeat of one call: the time of the token, then a hash.
@@ -117,12 +99,31 @@ pub async fn start(
     c: &Context,
     p: &Perform,
     s: Start<'_>,
+    more: impl FnMut(&View, &mut Tx) -> Result<(), Outcome> + Send,
+) -> Outcome {
+    start_as(c, p, s, None, None, more).await
+}
+/// The same for one copy with a name of its own, or for one that belongs on this node.
+pub async fn start_as(
+    c: &Context,
+    p: &Perform,
+    s: Start<'_>,
+    slot: Option<Slot>,
+    on: Option<&Id>,
     mut more: impl FnMut(&View, &mut Tx) -> Result<(), Outcome> + Send,
 ) -> Outcome {
     let o = &p.subject.object;
-    write(c, |v, tx| {
+    let _turn = c.db.placing.acquire().await;
+    let from = c.db.world.below(1 << 30) as usize;
+    let mut held: Vec<Id> = vec![];
+    let done = write(c, |v, tx| {
         if v.copy(&copy_id(&p.token, 0)).is_some() {
             return Ok(()); // This very call has worked before.
+        }
+        if let Some(n) = slot.as_ref().map(|s| s.number)
+            && v.copies(&o.id).iter().any(|c| !c.is_over() && c.slot.as_ref().is_some_and(|s| s.number == n))
+        {
+            return Err(refused("NumberInUse", format!("a copy with the number {n} may still run")));
         }
         let stored = v.template(&o.id, s.version);
         let t = match compile(v, o, &c.installation) {
@@ -137,14 +138,20 @@ pub async fn start(
                 }
             },
         };
-        let mut node = None;
+        let mut node = on.cloned();
         let mut disks: Vec<VolumeRow> = vec![];
-        for id in t.template.volumes.iter().map(|m| &m.volume) {
+        let own = slot.iter().flat_map(|s| &s.mounts);
+        let writes =
+            |id: &Id| t.writes.contains(id) || slot.iter().flat_map(|s| &s.mounts).any(|m| m.volume == *id);
+        for id in t.template.volumes.iter().chain(own).map(|m| &m.volume) {
             let Some(d) = v.row::<VolumeRow>(id.as_str()) else {
                 return Err(refused("VolumeMissing", "a volume it needs does not exist yet"));
             };
+            if node.as_ref().is_some_and(|n| *n != d.node) {
+                return Err(refused("DisksApart", "the disks that it needs lie on different nodes"));
+            }
             node = Some(d.node.clone());
-            if t.writes.contains(id) && !disks.iter().any(|x| x.volume == *id) {
+            if writes(id) && !disks.iter().any(|x| x.volume == *id) {
                 let holder = d.holder.as_ref().and_then(|h| v.copy(h)).filter(|h| !h.is_over());
                 if holder.is_some() {
                     return Err(refused("VolumeInUse", "another copy still writes to its volume"));
@@ -153,19 +160,48 @@ pub async fn start(
             }
         }
         let count = if disks.is_empty() { s.count } else { 1 };
-        let need = Need { cpu_milli: t.cpu_milli, memory: t.memory, node };
-        // One batch puts all copies on one node; the next turn continues elsewhere if it is full.
-        let place =
-            choose(v, &need).map_err(|why| refused("NoRoom", format!("no room for another copy: {why}")))?;
-        let mut free = room(v, &place);
-        tx.claim_room(v, &place);
-        for n in 0..count {
-            let fits = free.0 >= need.cpu_milli && free.1 >= need.memory && free.2 > 0;
-            if !fits {
-                break;
+        let chosen = {
+            let mut loads = c.db.loads();
+            let need = Need {
+                cpu_milli: t.cpu_milli,
+                memory: t.memory,
+                node: node.as_ref(),
+                workload: &o.id,
+                avoid: &[],
+            };
+            let mut chosen = vec![];
+            for _ in 0..count {
+                match loads.choose(&need, &chosen, from, tx.now) {
+                    Ok(n) => chosen.push(n),
+                    Err(why) if chosen.is_empty() => {
+                        return Err(refused("NoRoom", format!("no room for another copy: {why}")));
+                    }
+                    Err(_) => break,
+                }
             }
-            free = (free.0 - need.cpu_milli, free.1 - need.memory, free.2 - 1);
-            let id = copy_id(&p.token, n);
+            loads.end(&held);
+            held.clone_from(&chosen);
+            loads.begin(&held);
+            chosen
+        };
+        // The table may be a moment behind, so the room is counted again from the rows.
+        let mut by_node: BTreeMap<&Id, Vec<(Id, Id)>> = BTreeMap::new();
+        let mut free: BTreeMap<&Id, (u64, u64, u64)> = BTreeMap::new();
+        for (n, place) in chosen.iter().enumerate() {
+            let f = free.entry(place).or_insert_with(|| room(v, place));
+            if f.0 < t.cpu_milli || f.1 < t.memory || f.2 == 0 {
+                continue;
+            }
+            *f = (f.0 - t.cpu_milli, f.1 - t.memory, f.2 - 1);
+            by_node.entry(place).or_default().push((o.id.clone(), copy_id(&p.token, n)));
+        }
+        if by_node.is_empty() {
+            return Err(refused("NoRoom", "the room for another copy has just gone"));
+        }
+        for (place, new) in &by_node {
+            tx.claim_room(v, place, new);
+        }
+        for (place, id) in by_node.into_iter().flat_map(|(p, l)| l.into_iter().map(move |c| (p, c.1))) {
             for d in &disks {
                 tx.put(VolumeRow { holder: Some(id.clone()), ..d.clone() });
             }
@@ -187,14 +223,15 @@ pub async fn start(
                 reason: String::new(),
                 text: String::new(),
                 last_output: String::new(),
-                cpu_milli: need.cpu_milli,
-                memory: need.memory,
+                cpu_milli: t.cpu_milli,
+                memory: t.memory,
                 volumes: disks.iter().map(|d| d.volume.clone()).collect(),
                 secrets: t.template.secrets.clone(),
                 run: s.run.clone(),
                 env: s.env.clone(),
                 deadline_seconds: s.deadline_seconds,
                 lost: false,
+                slot: slot.clone(),
             });
         }
         if stored.is_none() {
@@ -202,7 +239,9 @@ pub async fn start(
         }
         more(v, tx)
     })
-    .await
+    .await;
+    c.db.loads().end(&held);
+    done
 }
 fn from_template(template: kermanich_proto::node::Assignment) -> Compiled {
     let writes = template.volumes.iter().filter(|m| !m.read_only).map(|m| m.volume.clone()).collect();
@@ -213,11 +252,10 @@ fn from_template(template: kermanich_proto::node::Assignment) -> Compiled {
         template,
     }
 }
-/// Free CPU, memory and addresses.
+/// Free CPU, memory and addresses, counted from the rows.
 fn room(v: &View, node: &Id) -> (u64, u64, u64) {
     let Some(n) = v.row::<NodeRow>(node.as_str()) else { return (0, 0, 0) };
-    let here: Vec<CopyRow> =
-        v.rows("").into_iter().filter(|c: &CopyRow| c.node == *node && !c.is_over()).collect();
+    let here = v.placed(node);
     (
         n.hello.cpu_milli.saturating_sub(here.iter().map(|c| c.cpu_milli).sum()),
         n.hello.memory_bytes.saturating_sub(here.iter().map(|c| c.memory).sum()),

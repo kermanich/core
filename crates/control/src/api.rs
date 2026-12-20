@@ -206,6 +206,9 @@ impl Api {
             | Request::Rollout { .. }
             | Request::StartWorkflow { .. }
             | Request::WorkflowRuns { .. } => Err(Fault::new("NotYet", "this core cannot do that yet")),
+            Request::Cluster(q) => {
+                crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
+            }
             Request::Watch => watch(self.db(), early).await,
             Request::Activity { before, limit } => {
                 let before = if before == 0 { self.db().world.now() + 1 } else { before };
@@ -769,7 +772,7 @@ impl Api {
         if o.is_ready() {
             // A change of something it uses may not have reached it yet.
             let current = || compile(v, o, &self.c.installation).map(|c| c.template.version).ok();
-            return o.kind != "Service"
+            return !matches!(o.kind.as_str(), "Service" | "StatefulService" | "NodeService")
                 || o.status.get("version").and_then(Value::as_text) == current().as_deref();
         }
         // The disk is only kept for a while.

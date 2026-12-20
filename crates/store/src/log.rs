@@ -1,132 +1,20 @@
-//! The log: the truth. Files named after their first record, each record checked by a CRC32C.
+//! The log: the truth. Files named after their first record.
 //!
-//! ```text
-//! length u32 | crc32c u32 | version u8 | number u64 | group u64 | term u64 | time u64 | writes
-//! ```
-//! The length counts everything after the checksum, and the checksum covers the length too.
-//! `group` is the number of the first record that was written and flushed together with this one.
-//! A later group starts only after a flush, so a broken record is a torn write exactly when no good
-//! record of a *later group* follows it.
+//! One writer changes the files, in the order in which it was told. Everybody reads: the newest
+//! records from memory, also before they are on disk, and older ones from the files.
+use crate::files::{Files, Handle, io_at, name, numbered, read};
+use crate::record::{Bad, Record, alone, later_group};
 use crate::*;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::collections::VecDeque;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const VERSION: u8 = 1;
-const HEAD: usize = 8;
-const FIXED: usize = 1 + 4 * 8;
-/// Larger batches are refused before they reach the log.
-pub const MAX_RECORD: usize = 256 << 20;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Record {
-    pub number: u64,
-    pub group: u64,
-    /// Always 1 until the log is replicated.
-    pub term: u64,
-    /// Milliseconds since 1970.
-    pub time: u64,
-    pub writes: Arc<[Write]>,
-}
-
-/// Bytes that a batch takes in the log.
-pub fn size_of(writes: &[Write]) -> usize {
-    let one = |w: &Write| match w {
-        Write::Put(k, v) => 11 + k.table.len() + k.key.len() + v.len(),
-        Write::Delete(k) => 7 + k.table.len() + k.key.len(),
-    };
-    HEAD + FIXED + writes.iter().map(one).sum::<usize>()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Bad {
-    pub what: &'static str,
-    /// The checksum is right, so this is no torn write.
-    whole: bool,
-}
-const fn bad(what: &'static str) -> Bad {
-    Bad { what, whole: false }
-}
-
-impl Record {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        let start = out.len();
-        out.extend([0; HEAD]);
-        out.push(VERSION);
-        for n in [self.number, self.group, self.term, self.time] {
-            out.extend(n.to_le_bytes());
-        }
-        for w in self.writes.iter() {
-            let k = w.key();
-            out.push(matches!(w, Write::Delete(_)) as u8);
-            out.extend((k.table.len() as u16).to_le_bytes());
-            out.extend((k.key.len() as u32).to_le_bytes());
-            out.extend(k.table.as_bytes());
-            out.extend(k.key.as_bytes());
-            if let Write::Put(_, v) = w {
-                out.extend((v.len() as u32).to_le_bytes());
-                out.extend(v);
-            }
-        }
-        let len = ((out.len() - start - HEAD) as u32).to_le_bytes();
-        out[start..start + 4].copy_from_slice(&len);
-        let crc = crc32c::crc32c_append(crc32c::crc32c(&len), &out[start + HEAD..]);
-        out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
-    }
-
-    /// The record at the start of `b` and its size, or what is wrong with it.
-    pub fn decode(b: &[u8]) -> Result<(Record, usize), Bad> {
-        let body = frame(b)?;
-        let (fixed, rest) = body.split_at(FIXED);
-        if fixed[0] != VERSION {
-            return Err(Bad { what: "it was written by another version of kermanich", whole: true });
-        }
-        let n = |i: usize| u64::from_le_bytes(fixed[1 + i * 8..9 + i * 8].try_into().unwrap());
-        let writes = writes_of(rest).ok_or(Bad { what: "its content cannot be read", whole: true })?;
-        let r = Record { number: n(0), group: n(1), term: n(2), time: n(3), writes };
-        Ok((r, HEAD + body.len()))
-    }
-}
-
-/// Checks length and checksum only.
-fn frame(b: &[u8]) -> Result<&[u8], Bad> {
-    if b.len() < HEAD {
-        return Err(bad("it is cut off"));
-    }
-    let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
-    if !(FIXED..=MAX_RECORD).contains(&len) {
-        return Err(bad("its length makes no sense"));
-    }
-    let body = b.get(HEAD..HEAD + len).ok_or(bad("it is cut off"))?;
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&b[..4]), body);
-    if crc.to_le_bytes() != b[4..8] { Err(bad("its checksum is wrong")) } else { Ok(body) }
-}
-
-fn writes_of(mut b: &[u8]) -> Option<Arc<[Write]>> {
-    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        let (a, rest) = b.split_at_checked(n)?;
-        *b = rest;
-        Some(a)
-    }
-    let long = |b: &mut &[u8]| Some(u32::from_le_bytes(take(b, 4)?.try_into().ok()?) as usize);
-    let mut out = Vec::new();
-    while !b.is_empty() {
-        let kind = take(&mut b, 1)?[0];
-        let t = u16::from_le_bytes(take(&mut b, 2)?.try_into().ok()?) as usize;
-        let k = long(&mut b)?;
-        let table = String::from_utf8(take(&mut b, t)?.to_vec()).ok()?;
-        let key = Key { table, key: String::from_utf8(take(&mut b, k)?.to_vec()).ok()? };
-        out.push(match kind {
-            0 => {
-                let n = long(&mut b)?;
-                Write::Put(key, take(&mut b, n)?.to_vec())
-            }
-            1 => Write::Delete(key),
-            _ => return None,
-        });
-    }
-    Some(out.into())
-}
+/// Records in memory, for followers that are nearly up to date.
+const RECENT: usize = 16 << 20;
+/// Most bytes that one reading gives.
+const READ: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -136,95 +24,226 @@ pub enum LogError {
     #[error("{} is damaged at byte {at}, record {record}: {what}", path.display())]
     Damaged { path: PathBuf, at: u64, record: u64, what: String },
 }
-pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> LogError + '_ {
-    move |error| LogError::Io { path: path.into(), error }
-}
 
-pub(crate) fn name(first: u64, ext: &str) -> String {
-    format!("{first:020}.{ext}")
-}
-/// Files named by number, in order. A folder that cannot be read is an error, not an empty list.
-pub(crate) fn numbered(dir: &Path, ext: &str) -> Result<Vec<(u64, PathBuf)>, LogError> {
-    let mut v = Vec::new();
-    for e in fs::read_dir(dir).map_err(io_at(dir))? {
-        let p = e.map_err(io_at(dir))?.path();
-        if p.extension().is_some_and(|x| x == ext)
-            && let Some(n) = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse().ok())
-        {
-            v.push((n, p));
-        }
-    }
-    v.sort();
-    Ok(v)
-}
-pub(crate) fn sync_dir(dir: &Path) -> Result<(), LogError> {
-    File::open(dir).and_then(|f| f.sync_all()).map_err(io_at(dir))
-}
+/// Term and number of a record.
+pub type At = (u64, u64);
 
-pub struct Log {
-    dir: PathBuf,
-    file: File,
+pub struct Cached {
+    pub record: Record,
+    written: AtomicBool,
+}
+struct Segment {
+    first: u64,
     path: PathBuf,
-    size: u64,
+    file: Arc<dyn Handle>,
+    /// Where each record ends.
+    ends: Vec<u64>,
+}
+impl Segment {
+    fn size(&self) -> u64 {
+        self.ends.last().copied().unwrap_or(0)
+    }
+    fn next(&self) -> u64 {
+        self.first + self.ends.len() as u64
+    }
+    fn start_of(&self, n: u64) -> u64 {
+        (n - self.first).checked_sub(1).map_or(0, |i| self.ends[i as usize])
+    }
+}
+struct Tail {
+    /// What the writer has written. Never empty.
+    segments: Vec<Segment>,
+    recent: VecDeque<Arc<Cached>>,
+    bytes: usize,
+    last: Option<At>,
+    purged: Option<At>,
+}
+/// What readers see. It changes at once; the files follow.
+pub struct Records(Mutex<Tail>);
+
+impl Records {
+    /// The last record that was given up, and the last one there is.
+    pub fn ends(&self) -> (Option<At>, Option<At>) {
+        let t = self.0.lock().unwrap();
+        (t.purged, t.last.max(t.purged))
+    }
+    /// The last record that is safe in the files.
+    pub fn safe(&self) -> u64 {
+        self.0.lock().unwrap().segments.last().map_or(0, |s| s.next() - 1)
+    }
+    pub fn add(&self, new: Vec<Record>) -> Vec<Arc<Cached>> {
+        let mut t = self.0.lock().unwrap();
+        let mut out = Vec::with_capacity(new.len());
+        for record in new {
+            t.bytes += record.size();
+            t.last = Some((record.term, record.number));
+            let c = Arc::new(Cached { record, written: AtomicBool::new(false) });
+            t.recent.push_back(c.clone());
+            out.push(c);
+        }
+        out
+    }
+    /// Readers no longer see anything after `n`.
+    pub fn cut(&self, last: Option<At>) {
+        let mut t = self.0.lock().unwrap();
+        let n = last.map_or(0, |l| l.1);
+        while t.recent.back().is_some_and(|c| c.record.number > n) {
+            let c = t.recent.pop_back().expect("just seen");
+            t.bytes -= c.record.size();
+        }
+        t.last = last;
+    }
+    /// Readers no longer see anything up to `to`. True when nothing is left at all.
+    pub fn purge(&self, to: At) -> bool {
+        let mut t = self.0.lock().unwrap();
+        t.purged = t.purged.max(Some(to));
+        let over = t.last.is_none_or(|l| l.1 <= to.1);
+        if over {
+            (t.last, t.bytes) = (None, 0);
+            t.recent.clear();
+        }
+        over
+    }
+    /// Records `from..to`, as many as fit into one reading but at least one.
+    pub fn read(&self, from: u64, to: u64) -> io::Result<Vec<Record>> {
+        let begin = self.0.lock().unwrap().purged.map_or(0, |p| p.1 + 1);
+        self.read_raw(from.max(begin), to)
+    }
+    /// The same, also for what has been given up but is still there.
+    pub fn read_raw(&self, from: u64, to: u64) -> io::Result<Vec<Record>> {
+        // A file can be cut while it is read. Then the second look sees the new state.
+        let mut last = None;
+        for _ in 0..3 {
+            match self.once(from, to) {
+                Ok(v) => return Ok(v),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("tried"))
+    }
+    fn once(&self, from: u64, to: u64) -> io::Result<Vec<Record>> {
+        let (mut out, mut bytes) = (Vec::new(), 0);
+        let mut at = from;
+        while at < to && bytes < READ {
+            let (file, start, end, first) = {
+                let t = self.0.lock().unwrap();
+                if t.last.is_none_or(|l| at > l.1) {
+                    break;
+                }
+                let front = t.recent.front().map_or(u64::MAX, |c| c.record.number);
+                if at >= front {
+                    for c in t.recent.iter().skip((at - front) as usize).take((to - at) as usize) {
+                        bytes += c.record.size();
+                        out.push(c.record.clone());
+                        if bytes >= READ {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let s = t.segments.iter().rev().find(|s| s.first <= at && at < s.next());
+                let s = s.ok_or_else(|| io::Error::other(format!("record {at} is not in the log")))?;
+                let start = s.start_of(at);
+                let mut until = at + 1;
+                while until < to.min(s.next()).min(front) && s.start_of(until + 1) - start <= READ as u64 {
+                    until += 1;
+                }
+                (s.file.clone(), start, s.start_of(until), at)
+            };
+            let mut b = vec![0; (end - start) as usize];
+            file.read_at(start, &mut b)?;
+            let mut rest = &b[..];
+            while !rest.is_empty() {
+                let (r, n) = Record::decode(rest)
+                    .map_err(|e| io::Error::other(format!("record {at} in the log: {}", e.what)))?;
+                if r.number != at {
+                    return Err(io::Error::other(format!("record {} is in the place of {at}", r.number)));
+                }
+                rest = &rest[n..];
+                out.push(r);
+                at += 1;
+            }
+            bytes += b.len();
+            debug_assert!(at > first);
+        }
+        Ok(out)
+    }
+    /// Finished files whose records are all at most `n`, with the number of their first record.
+    pub fn files_up_to(&self, n: u64) -> Vec<(u64, PathBuf)> {
+        let t = self.0.lock().unwrap();
+        let old = t.segments.windows(2).take_while(|w| w[1].first <= n + 1);
+        old.map(|w| (w[0].first, w[0].path.clone())).collect()
+    }
+    pub fn first_file(&self) -> u64 {
+        self.0.lock().unwrap().segments[0].first
+    }
+}
+
+/// The only one who changes files.
+pub struct Writer {
+    files: Arc<dyn Files>,
+    dir: PathBuf,
+    pub records: Arc<Records>,
+    file_bytes: u64,
     /// After a failed flush nobody knows what is on disk. Asking again may wrongly say "fine",
     /// because the kernel forgets the pages it could not write.
-    broken: bool,
+    broken: Option<String>,
+    /// There are records of a store with members. Build 1 wrote only the other kind.
+    pub raft: bool,
     buf: Vec<u8>,
-    #[cfg(test)]
-    pub(crate) fail_sync: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Debug)]
-pub enum AppendError {
-    /// Nothing was kept, and the log can be used again.
-    NoRoom,
-    Broken(String),
-}
-
-impl Log {
-    /// Reads every record, gives it to `each`, cuts off a torn end and opens the log for writing.
-    /// The state holds everything up to `known`: the log must go on from there without a gap, and
-    /// must not end before it. Returns the last number.
+impl Writer {
+    /// Reads every record, cuts off a torn end and opens the log for writing. Records up to `known`
+    /// were confirmed, so the log must reach that far, unless the state up to `installed` came from
+    /// another member.
     pub fn open(
+        files: &Arc<dyn Files>,
         dir: &Path,
         known: u64,
-        mut each: impl FnMut(Record) -> Result<(), LogError>,
-    ) -> Result<(Log, u64), LogError> {
-        let files = numbered(dir, "seg")?;
-        let mut next = files.first().map_or(1, |f| f.0);
-        let damaged = |path: &Path, at: usize, record: u64, what: String| LogError::Damaged {
+        installed: u64,
+        purged: Option<At>,
+        file_bytes: u64,
+    ) -> Result<Writer, LogError> {
+        let found = numbered(&**files, dir, "seg")?;
+        let begin = purged.map_or(1, |p| p.1 + 1);
+        let mut next = found.first().map_or(begin, |f| f.0);
+        let damaged = |path: &Path, at: u64, record: u64, what: String| LogError::Damaged {
             path: path.into(),
-            at: at as u64,
+            at,
             record,
             what,
         };
-        if next > known + 1 {
-            return Err(damaged(dir, 0, known + 1, format!("the log starts only at record {next}")));
-        }
-        let mut end = 0;
-        for (i, (first, path)) in files.iter().enumerate() {
-            let last = i + 1 == files.len();
-            let bytes = fs::read(path).map_err(io_at(path))?;
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut last: Option<At> = None;
+        let mut raft = false;
+        for (i, (first, path)) in found.iter().enumerate() {
+            let is_last = i + 1 == found.len();
+            let bytes = read(&**files, path).map_err(io_at(path))?;
             if *first != next {
                 return Err(damaged(path, 0, next, format!("the file with record {next} is missing")));
             }
-            let mut at = 0;
+            let file = files.open(path).map_err(io_at(path))?;
+            let (mut at, mut ends) = (0, Vec::new());
             while at < bytes.len() {
                 let Bad { what, whole } = match Record::decode(&bytes[at..]) {
                     Ok((r, _)) if r.number != next => {
-                        return Err(damaged(path, at, next, format!("record {} is in its place", r.number)));
+                        let what = format!("record {} is in its place", r.number);
+                        return Err(damaged(path, at as u64, next, what));
                     }
                     Ok((r, n)) => {
-                        each(r)?;
+                        raft |= !alone(&bytes[at..]);
+                        last = Some((r.term, r.number));
                         next += 1;
                         at += n;
+                        ends.push(at as u64);
                         continue;
                     }
                     Err(b) => b,
                 };
                 let why = if whole {
                     Some(what.to_owned())
-                } else if !last {
+                } else if !is_last {
                     Some(format!("{what}, and later files follow"))
                 } else if next <= known {
                     Some(format!("{what}, and the state file shows that it was confirmed"))
@@ -234,111 +253,175 @@ impl Log {
                     })
                 };
                 if let Some(why) = why {
-                    return Err(damaged(path, at, next, why));
+                    return Err(damaged(path, at as u64, next, why));
                 }
-                cut(path, &bytes[at..], at as u64)?;
+                cut(&**files, path, &*file, &bytes[at..], at as u64)?;
                 break;
             }
-            end = at as u64;
+            segments.push(Segment { first: *first, path: path.clone(), file, ends });
         }
-        if next <= known {
-            let what =
-                format!("the log ends at record {}, but records up to {known} were confirmed", next - 1);
-            return Err(damaged(files.last().map_or(dir, |f| &f.1), end as usize, next, what));
-        }
-        let path = files.last().map_or_else(|| dir.join(name(next, "seg")), |f| f.1.clone());
-        let mut log = Log {
+        let tail = Tail { segments, recent: VecDeque::new(), bytes: 0, last, purged };
+        let mut w = Writer {
+            files: files.clone(),
             dir: dir.into(),
-            file: open_end(&path)?,
-            path,
-            size: end,
-            broken: false,
+            records: Arc::new(Records(Mutex::new(tail))),
+            file_bytes,
+            broken: None,
+            raft,
             buf: Vec::new(),
-            #[cfg(test)]
-            fail_sync: Arc::default(),
         };
-        // Records that a crash left only in memory must be on disk before anyone sees them.
-        log.sync().map_err(|e| LogError::Io { path: log.path.clone(), error: io::Error::other(e) })?;
-        sync_dir(dir)?;
-        Ok((log, next - 1))
+        if next < begin.max(known + 1) {
+            // Given up on purpose and interrupted, or replaced by a state from another member.
+            let on_purpose = known <= installed.max(begin - 1);
+            if !on_purpose {
+                let what =
+                    format!("the log ends at record {}, but records up to {known} were confirmed", next - 1);
+                let last = found.last().map_or(dir, |f| &f.1);
+                return Err(damaged(last, 0, next, what));
+            }
+            if next < begin {
+                w.reset(begin).map_err(io_at(dir))?;
+            }
+        } else if found.first().is_some_and(|f| f.0 > begin) {
+            let first = found[0].0;
+            return Err(damaged(dir, 0, begin, format!("the log starts only at record {first}")));
+        }
+        if w.records.0.lock().unwrap().segments.is_empty() {
+            w.start(next).map_err(io_at(dir))?;
+        }
+        // Records that a crash left only in memory must be on disk before anyone counts on them.
+        let file = w.records.0.lock().unwrap().segments.last().expect("one exists").file.clone();
+        file.sync().map_err(io_at(dir))?;
+        files.sync_dir(dir).map_err(io_at(dir))?;
+        Ok(w)
+    }
+
+    fn guard<T>(&mut self, what: &str, r: io::Result<T>) -> io::Result<T> {
+        r.map_err(|e| {
+            let why = format!("cannot {what} in {}: {e}", self.dir.display());
+            self.broken = Some(why.clone());
+            io::Error::new(e.kind(), why)
+        })
+    }
+    fn whole(&self) -> io::Result<()> {
+        self.broken.as_ref().map_or(Ok(()), |why| Err(io::Error::other(why.clone())))
+    }
+    /// A new file whose first record is `next`.
+    fn start(&mut self, next: u64) -> io::Result<()> {
+        let path = self.dir.join(name(next, "seg"));
+        let file = self.files.create(&path)?;
+        self.files.sync_dir(&self.dir)?;
+        let s = Segment { first: next, path, file, ends: Vec::new() };
+        self.records.0.lock().unwrap().segments.push(s);
+        Ok(())
     }
 
     /// Appends a group and returns once it is on disk.
-    pub fn append(&mut self, group: &[Record]) -> Result<(), AppendError> {
-        if self.broken {
-            return Err(AppendError::Broken("an earlier write failed".into()));
+    pub fn append(&mut self, group: &[Arc<Cached>]) -> io::Result<()> {
+        self.whole()?;
+        let Some(first) = group.first() else { return Ok(()) };
+        let first = first.record.number;
+        let (mut file, mut size, next) = {
+            let t = self.records.0.lock().unwrap();
+            let s = t.segments.last().expect("one exists");
+            (s.file.clone(), s.size(), s.next())
+        };
+        if first != next {
+            let e = Err(io::Error::other(format!("record {first} does not follow {}", next - 1)));
+            return self.guard("write", e);
+        }
+        if size >= self.file_bytes {
+            let r = self.start(next);
+            self.guard("start a file", r)?;
+            file = self.records.0.lock().unwrap().segments.last().expect("just made").file.clone();
+            size = 0;
         }
         self.buf.clear();
-        group.iter().for_each(|r| r.encode(&mut self.buf));
-        if let Err(e) = self.file.write_all(&self.buf) {
-            let full = matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded);
-            // Nobody was told about these bytes, so they may go.
-            if full && self.file.set_len(self.size).is_ok() {
-                return Err(AppendError::NoRoom);
-            }
-            self.broken = true;
-            return Err(AppendError::Broken(format!("cannot write {}: {e}", self.path.display())));
+        let mut ends = Vec::with_capacity(group.len());
+        for c in group {
+            Record { group: first, ..c.record.clone() }.encode(&mut self.buf);
+            ends.push(size + self.buf.len() as u64);
         }
-        self.sync().map_err(AppendError::Broken)?;
-        self.size += self.buf.len() as u64;
+        let r = file.write_at(size, &self.buf).and_then(|()| file.sync());
+        self.guard("write", r)?;
         self.buf.shrink_to(4 << 20);
-        Ok(())
-    }
-    fn sync(&mut self) -> Result<(), String> {
-        let r = self.file.sync_data();
-        #[cfg(test)]
-        let r = match self.fail_sync.load(std::sync::atomic::Ordering::SeqCst) {
-            true => Err(io::Error::other("planned failure")),
-            false => r,
-        };
-        r.map_err(|e| {
-            self.broken = true;
-            format!("cannot flush {}: {e}", self.path.display())
-        })
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-    /// Starts a new file whose first record is `next`.
-    pub fn roll(&mut self, next: u64) -> Result<(), LogError> {
-        if self.size == 0 {
-            return Ok(());
+        let mut t = self.records.0.lock().unwrap();
+        t.segments.last_mut().expect("one exists").ends.extend(ends);
+        group.iter().for_each(|c| c.written.store(true, Ordering::Relaxed));
+        while t.bytes > RECENT && t.recent.front().is_some_and(|c| c.written.load(Ordering::Relaxed)) {
+            let c = t.recent.pop_front().expect("just seen");
+            t.bytes -= c.record.size();
         }
-        let path = self.dir.join(name(next, "seg"));
-        self.file = open_end(&path)?;
-        sync_dir(&self.dir)?;
-        (self.path, self.size) = (path, 0);
         Ok(())
     }
-}
-
-fn open_end(path: &Path) -> Result<File, LogError> {
-    OpenOptions::new().create(true).append(true).open(path).map_err(io_at(path))
-}
-
-/// Looks at every byte after a broken record for a good one of a group that began after `broken`.
-fn later_group(b: &[u8], from: usize, broken: u64) -> Option<(u64, usize)> {
-    (from..b.len().saturating_sub(HEAD + FIXED - 1)).find_map(|at| {
-        let h = &b[at..];
-        let n = |i: usize| u64::from_le_bytes(h[HEAD + 1 + i * 8..HEAD + 9 + i * 8].try_into().unwrap());
-        // Cheap tests first: a checksum at every byte would take minutes.
-        let likely = h[HEAD] == VERSION && n(1) > broken && n(0) >= n(1) && n(0) - broken < 1 << 32;
-        (likely && frame(h).is_ok()).then(|| (n(0), at))
-    })
+    /// Removes every record after `n`, from the end backwards. Nothing is written after them before
+    /// they are gone for good.
+    pub fn truncate(&mut self, n: u64) -> io::Result<()> {
+        self.whole()?;
+        loop {
+            let (path, file, cut_at, only) = {
+                let mut t = self.records.0.lock().unwrap();
+                let only = t.segments.len() == 1;
+                let s = t.segments.last_mut().expect("one exists");
+                if s.first > n && !only {
+                    let s = t.segments.pop().expect("one exists");
+                    (s.path, s.file, None, false)
+                } else {
+                    let keep = (n + 1).saturating_sub(s.first) as usize;
+                    s.ends.truncate(keep);
+                    (s.path.clone(), s.file.clone(), Some(s.size()), only)
+                }
+            };
+            let r = match cut_at {
+                None => self.files.remove(&path).and_then(|()| self.files.sync_dir(&self.dir)),
+                Some(size) => file.set_len(size).and_then(|()| file.sync()),
+            };
+            self.guard("cut the end off", r)?;
+            if cut_at.is_some() || only {
+                return Ok(());
+            }
+        }
+    }
+    /// Forgets everything. The next record is `next`.
+    pub fn reset(&mut self, next: u64) -> io::Result<()> {
+        self.whole()?;
+        let old = std::mem::take(&mut self.records.0.lock().unwrap().segments);
+        let r = old
+            .iter()
+            .try_for_each(|s| self.files.remove(&s.path))
+            .and_then(|()| self.files.sync_dir(&self.dir))
+            .and_then(|()| self.start(next));
+        self.guard("begin anew", r)
+    }
+    /// Removes finished files that begin before `first`.
+    pub fn drop_before(&mut self, first: u64) -> io::Result<()> {
+        loop {
+            let path = {
+                let mut t = self.records.0.lock().unwrap();
+                if t.segments.len() < 2 || t.segments[0].first >= first {
+                    return Ok(());
+                }
+                t.segments.remove(0).path
+            };
+            let r = self.files.remove(&path);
+            self.guard("remove old records", r)?;
+            let _ = self.files.remove(&path.with_extension("torn"));
+        }
+    }
 }
 
 /// Cuts a torn end off, and keeps the bytes next to the log for whoever wants to look.
-fn cut(path: &Path, tail: &[u8], at: u64) -> Result<(), LogError> {
-    let _ = fs::write(path.with_extension("torn"), tail);
+fn cut(files: &dyn Files, path: &Path, file: &dyn Handle, tail: &[u8], at: u64) -> Result<(), LogError> {
+    if let Ok(f) = files.create(&path.with_extension("torn")) {
+        let _ = f.write_at(0, tail);
+    }
     eprintln!("store: cut {} bytes of an unfinished write off {} at byte {at}", tail.len(), path.display());
-    let f = OpenOptions::new().write(true).open(path).map_err(io_at(path))?;
-    f.set_len(at).and_then(|()| f.sync_all()).map_err(io_at(path))
+    file.set_len(at).and_then(|()| file.sync()).map_err(io_at(path))
 }
 
 /// Every record of one finished file, for the audit export.
-pub(crate) fn read_file(path: &Path) -> Result<Vec<Record>, LogError> {
-    let bytes = fs::read(path).map_err(io_at(path))?;
+pub(crate) fn read_file(files: &dyn Files, path: &Path) -> Result<Vec<Record>, LogError> {
+    let bytes = read(files, path).map_err(io_at(path))?;
     let (mut at, mut out) = (0, Vec::<Record>::new());
     while at < bytes.len() {
         let (r, n) = Record::decode(&bytes[at..]).map_err(|b| LogError::Damaged {

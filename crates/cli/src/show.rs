@@ -104,7 +104,7 @@ pub fn age(since: u64) -> String {
 }
 
 /// Columns as wide as their longest cell. Colour codes do not count.
-fn table(rows: &[Vec<String>]) -> String {
+pub fn table(rows: &[Vec<String>]) -> String {
     let width = |s: &str| {
         let mut n = 0;
         let mut code = false;

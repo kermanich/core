@@ -2,7 +2,7 @@
 //! the core should never have asked.
 use super::*;
 use crate::world::sleep_ms;
-use kermanich_proto::{node::*, wire::Link};
+use kermanich_proto::{network::NetworkState, node::*, wire::Link};
 use std::net::Ipv4Addr;
 
 pub struct OnNode {
@@ -29,8 +29,13 @@ pub struct State {
     pub outages: u64,
     pub started: usize,
     next_address: u32,
+    /// Addresses of copies begin here.
+    base: u32,
     pub talks: BTreeMap<Id, Talk>,
     out: Vec<FromNode>,
+    pub network: Option<NetworkState>,
+    /// No power: nothing runs, and nothing is said.
+    pub off: bool,
 }
 /// A command that somebody runs.
 pub struct Talk {
@@ -46,6 +51,9 @@ pub struct FakeNode {
     world: World,
     /// Programs with this first argument never get ready.
     broken: &'static str,
+    hello: Hello,
+    /// Nodes that answer on the network between machines. `None`: there is only this one.
+    pub net: Option<Arc<Mutex<BTreeSet<Id>>>>,
 }
 impl State {
     fn tell(&mut self, id: &Id, now: u64) {
@@ -86,7 +94,7 @@ impl State {
                     }
                 }
                 self.next_address += 1;
-                let address = Ipv4Addr::from(0x6460_0000 + self.next_address);
+                let address = a.lasting_address.unwrap_or(Ipv4Addr::from(self.base + 1 + self.next_address));
                 let id = a.copy.clone();
                 let c = OnNode {
                     a: *a,
@@ -199,6 +207,13 @@ impl State {
                     }
                 }
             }
+            ToNode::Network(n) => {
+                if n.peers.is_empty() && n.copies.is_empty() && n.allows.is_empty() && !n.on_purpose_empty {
+                    self.wrong.push("an empty network without a reason".into());
+                }
+                self.network = Some(*n);
+                self.applied();
+            }
             ToNode::Refused { why } => self.wrong.push(why),
             _ => {}
         }
@@ -206,7 +221,11 @@ impl State {
     fn applied(&mut self) {
         let services = self.services.as_ref().map_or(0, |s| s.revision);
         let edge = self.edge.as_ref().map_or(0, |e| e.revision);
-        self.out.push(FromNode::Applied { services, edge, network: 0 });
+        self.out.push(FromNode::Applied {
+            services,
+            edge,
+            network: self.network.as_ref().map_or(0, |n| n.revision),
+        });
     }
     /// What programs do by themselves, with the core or without it.
     fn live(&mut self, now: u64, broken: &str) {
@@ -259,7 +278,9 @@ impl State {
         for s in self.services.iter().flat_map(|s| &s.services) {
             for p in &s.ports {
                 for t in &p.targets {
-                    if !self.copies.get(&t.copy).is_some_and(|c| c.ready && c.address == t.address) {
+                    if t.node.is_none()
+                        && !self.copies.get(&t.copy).is_some_and(|c| c.ready && c.address == t.address)
+                    {
                         self.outages += 1;
                     }
                 }
@@ -269,17 +290,63 @@ impl State {
 }
 impl FakeNode {
     pub fn new(m: &Machine) -> (FakeNode, JoinSet<()>) {
-        let id = Id::from_parts(START, 77);
-        let n = FakeNode { id, state: Arc::default(), world: m.world.clone(), broken: "broken" };
+        FakeNode::numbered(m, 0, None)
+    }
+    /// Node `n` with the addresses `100.64.<n>.x`.
+    pub fn numbered(m: &Machine, n: u8, net: Option<Arc<Mutex<BTreeSet<Id>>>>) -> (FakeNode, JoinSet<()>) {
+        let id = Id::from_parts(START, 77 + u128::from(n));
+        if let Some(net) = &net {
+            net.lock().unwrap().insert(id.clone());
+        }
+        let hello = Hello {
+            node: id.clone(),
+            name: if n == 0 { "vm".into() } else { format!("n{n}") },
+            boot: "b".into(),
+            agent_version: "0".into(),
+            protocol_min: PROTOCOL,
+            protocol_max: if n == 0 { PROTOCOL } else { PROTOCOL_MAX },
+            platform: "linux/arm64".into(),
+            kernel: "7".into(),
+            cpu_milli: 4000,
+            memory_bytes: 8 << 30,
+            slots: 252,
+            address: if n == 0 { Ipv4Addr::new(100, 96, 0, 1) } else { Ipv4Addr::new(100, 64, n, 1) },
+            key: None,
+            features: vec!["lasting-address".into()],
+            tunnel_key: if n == 0 { String::new() } else { format!("key {n}") },
+            endpoint: None,
+            packet_size: 0,
+        };
+        let base = u32::from(hello.address);
+        let state = State { base, ..State::default() };
+        let state = Arc::new(Mutex::new(state));
+        let n = FakeNode { id, state, world: m.world.clone(), broken: "broken", hello, net };
         let mut t = JoinSet::new();
         let me = n.clone();
         t.spawn(async move {
             loop {
                 sleep_ms(100).await;
-                me.state.lock().unwrap().live(me.world.now(), me.broken);
+                let mut s = me.state.lock().unwrap();
+                if !s.off {
+                    s.live(me.world.now(), me.broken);
+                }
             }
         });
         (n, t)
+    }
+    pub fn hello(&self) -> &Hello {
+        &self.hello
+    }
+    /// Power is back: the agent starts everything again that it had.
+    pub fn boot(&self, now: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.off = false;
+        for c in s.copies.values_mut() {
+            (c.ready, c.since, c.restarts) = (false, now, c.restarts + 1);
+            if c.phase != Phase::Finished {
+                c.phase = Phase::Waiting;
+            }
+        }
     }
     /// Dials a core again and again, like the real one.
     pub fn connect(&self, links: Links) -> JoinSet<()> {
@@ -288,7 +355,7 @@ impl FakeNode {
         t.spawn(async move {
             loop {
                 let (a, b) = tokio::io::duplex(1 << 20);
-                let core = links.clone().serve(Link::new(a));
+                let core = links.clone().serve(Link::new(a), None);
                 tokio::select! {
                     why = core => drop(why),
                     () = me.talk(Link::new(b), &links) => {}
@@ -299,25 +366,7 @@ impl FakeNode {
         t
     }
     async fn talk(&self, mut l: Link<FromNode, ToNode>, links: &Links) {
-        let hello = Hello {
-            node: self.id.clone(),
-            name: "vm".into(),
-            boot: "b".into(),
-            agent_version: "0".into(),
-            protocol_min: PROTOCOL,
-            protocol_max: PROTOCOL,
-            platform: "linux/arm64".into(),
-            kernel: "7".into(),
-            cpu_milli: 4000,
-            memory_bytes: 8 << 30,
-            slots: 252,
-            address: Ipv4Addr::new(100, 96, 0, 1),
-            key: None,
-            features: vec![],
-            tunnel_key: String::new(),
-            endpoint: None,
-            packet_size: 0,
-        };
+        let hello = self.hello.clone();
         let now = self.world.now();
         let _ = l.out.send(FromNode::Hello(hello)).await;
         let held = {
@@ -328,7 +377,12 @@ impl FakeNode {
             s.copies.values().map(|c| Held { copy: c.a.copy.clone(), revision: c.a.revision }).collect()
         };
         let _ = l.out.send(FromNode::Holding(held)).await;
+        let mut pulse = 0;
         loop {
+            if self.world.now() >= pulse {
+                pulse = self.world.now() + 5_000;
+                let _ = l.out.send(FromNode::Pulse(Pulse::default())).await;
+            }
             let out = std::mem::take(&mut self.state.lock().unwrap().out);
             for m in out {
                 if l.out.send(m).await.is_err() {
@@ -337,6 +391,10 @@ impl FakeNode {
             }
             let m = tokio::time::timeout(Duration::from_millis(20), l.inn.recv()).await;
             match m {
+                Ok(Some(ToNode::DoYouSee { question, node })) => {
+                    let seen = self.net.as_ref().is_some_and(|n| n.lock().unwrap().contains(&node));
+                    let _ = l.out.send(FromNode::Seen { question, node, seen }).await;
+                }
                 Ok(Some(m)) => self.state.lock().unwrap().hear(m, self.world.now(), links),
                 Ok(None) => return,
                 Err(_) => {}

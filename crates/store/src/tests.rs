@@ -1,10 +1,13 @@
 use crate::disk::*;
-use crate::log::{self, Log, Record, numbered};
+use crate::files::{Disk, Files, Handle, name};
+use crate::log::{self, LogError, Writer};
+use crate::record::{Content, Record, encode_alone};
+use crate::state::State;
 use crate::*;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 struct Dir(PathBuf);
@@ -29,12 +32,21 @@ impl std::ops::Deref for Dir {
         &self.0
     }
 }
+fn numbered(dir: &Path, ext: &str) -> Result<Vec<(u64, PathBuf)>, LogError> {
+    crate::files::numbered(&Disk, dir, ext)
+}
 /// The disk of the test machine must not decide.
 fn roomy() -> Options {
     Options { free: Arc::new(|_| Some(0.5)), ..Options::default() }
 }
 fn small() -> Options {
-    Options { snapshot_records: 150, file_bytes: 8_000, state_every: Duration::from_millis(50), ..roomy() }
+    Options {
+        snapshot_records: 150,
+        keep_records: 50,
+        file_bytes: 8_000,
+        state_every: Duration::from_millis(50),
+        ..roomy()
+    }
 }
 fn put(t: &str, k: &str, v: &[u8]) -> Write {
     Write::Put(Key { table: t.into(), key: k.into() }, v.to_vec())
@@ -43,63 +55,87 @@ fn batch(writes: Vec<Write>) -> Batch {
     Batch { writes, ..Batch::default() }
 }
 const TABLES: [&str; 3] = ["a", "ab", "objects"];
-fn all(s: &dyn Snapshot) -> Vec<(&'static str, String, Entry)> {
-    TABLES.iter().flat_map(|t| s.scan(t, "", None, usize::MAX).into_iter().map(|(k, e)| (*t, k, e))).collect()
-}
 
 #[tokio::test]
 async fn behaves_like_the_store_in_memory() {
     for seed in 0..4 {
         let dir = Dir::new("same");
         let mut r = fastrand::Rng::with_seed(seed);
-        let (mem, mut disk) = (MemoryStore::default(), DiskStore::open(&dir, small()).unwrap());
+        let (mem, mut disk) = (MemoryStore::default(), DiskStore::open(&dir, small()).await.unwrap());
+        // The disk also counts records that write nothing. This is the revision there for one here.
+        let mut there: Vec<u64> = vec![disk.snapshot().revision()];
+        let same = |there: &[u64], m: Vec<(String, Entry)>| -> Vec<(String, Entry)> {
+            m.into_iter().map(|(k, e)| (k, Entry { revision: there[e.revision as usize], ..e })).collect()
+        };
+        let whole = |there: &[u64], m: &MemoryStore, d: &DiskStore| {
+            for t in TABLES {
+                let m = same(there, m.snapshot().scan(t, "", None, usize::MAX));
+                assert_eq!(m, d.snapshot().scan(t, "", None, usize::MAX));
+            }
+        };
         for step in 0..600 {
             let mut key = || Key { table: TABLES[r.usize(..3)].into(), key: format!("{:x}", r.u32(..40)) };
             let mut writes: BTreeMap<Key, Write> = BTreeMap::new();
             for n in 0..3 {
                 let k = key();
-                let w = if n == 2 {
-                    Write::Delete(k.clone())
-                } else {
-                    Write::Put(k.clone(), vec![step as u8; n * 70])
+                let w = match n == 2 {
+                    true => Write::Delete(k.clone()),
+                    false => Write::Put(k.clone(), vec![step as u8; n * 70]),
                 };
                 writes.insert(k, w);
             }
             let k = key();
             let seen = mem.snapshot().get(TABLES.iter().find(|t| **t == k.table).unwrap(), &k.key);
-            let condition = match seen {
-                Some(e) if r.u8(..5) > 0 => Condition::Is(k, e.revision),
-                _ => Condition::Absent(k),
+            let (here, disks) = match seen {
+                Some(e) if r.u8(..5) > 0 => {
+                    (Condition::Is(k.clone(), e.revision), Condition::Is(k, there[e.revision as usize]))
+                }
+                _ => (Condition::Absent(k.clone()), Condition::Absent(k)),
             };
-            let b =
-                Batch { conditions: vec![condition], writes: writes.into_values().collect(), urgent: false };
-            assert_eq!(mem.commit(b.clone()).await, disk.commit(b).await, "seed {seed} step {step}");
+            let b = |c| Batch {
+                conditions: vec![c],
+                writes: writes.values().cloned().collect(),
+                ..Batch::default()
+            };
+            let (m, d) = (mem.commit(b(here)).await, disk.commit(b(disks)).await);
+            match (m, d) {
+                (Ok(m), Ok(d)) => {
+                    assert_eq!(m as usize, there.len());
+                    assert!(d > *there.last().unwrap());
+                    there.push(d);
+                }
+                (Err(CommitError::Conflict { key, found }), d) => {
+                    let found = found.map(|f| there[f as usize]);
+                    assert_eq!(d, Err(CommitError::Conflict { key, found }), "seed {seed} step {step}");
+                }
+                other => panic!("seed {seed} step {step}: {other:?}"),
+            }
             if r.u32(..150) == 0 {
-                drop(disk);
-                disk = DiskStore::open(&dir, small()).unwrap();
+                disk.close().await;
+                disk = DiskStore::open(&dir, small()).await.unwrap();
             }
             let (m, d) = (mem.snapshot(), disk.snapshot());
-            assert_eq!(m.revision(), d.revision());
             let (t, p, a) =
                 (TABLES[r.usize(..3)], format!("{:x}", r.u32(..16)), format!("{:x}", r.u32(..40)));
-            assert_eq!(m.scan(t, &p, None, 5), d.scan(t, &p, None, 5));
-            assert_eq!(m.scan(t, "", Some(&a), 5), d.scan(t, "", Some(&a), 5));
+            assert_eq!(same(&there, m.scan(t, &p, None, 5)), d.scan(t, &p, None, 5));
+            assert_eq!(same(&there, m.scan(t, "", Some(&a), 5)), d.scan(t, "", Some(&a), 5));
         }
-        assert_eq!(all(&*mem.snapshot()), all(&*disk.snapshot()));
-        drop(disk);
+        whole(&there, &mem, &disk);
+        disk.close().await;
         // Without the state file and with a damaged one the result is the same.
         std::fs::remove_file(dir.join("state.redb")).unwrap();
-        let disk = DiskStore::open(&dir, small()).unwrap();
-        assert_eq!(all(&*mem.snapshot()), all(&*disk.snapshot()));
-        drop(disk);
+        let disk = DiskStore::open(&dir, small()).await.unwrap();
+        whole(&there, &mem, &disk);
+        disk.close().await;
         let mut bytes = std::fs::read(dir.join("state.redb")).unwrap();
         for _ in 0..200 {
             let i = r.usize(..bytes.len());
             bytes[i] ^= 1 << r.u8(..8);
         }
         std::fs::write(dir.join("state.redb"), bytes).unwrap();
-        let disk = DiskStore::open(&dir, small()).unwrap();
-        assert_eq!(all(&*mem.snapshot()), all(&*disk.snapshot()));
+        let disk = DiskStore::open(&dir, small()).await.unwrap();
+        whole(&there, &mem, &disk);
+        disk.close().await;
     }
 }
 
@@ -113,7 +149,9 @@ fn little_log() -> (Vec<u8>, Vec<Record>, Vec<usize>) {
                 put("a", &format!("k{n}"), &vec![n as u8; n as usize % 4 * 9]),
                 Write::Delete(Key::new("b", "x")),
             ];
-            let r = Record { number: n, group, term: 1, time: 1_700_000_000_000 + n, writes: writes.into() };
+            let b = Batch { writes: writes.into(), ..Batch::default() };
+            let content = Content::Batch(Arc::new(b));
+            let r = Record { number: n, group, term: 1, time: 1_700_000_000_000 + n, content };
             r.encode(&mut bytes);
             records.push(r);
             ends.push(bytes.len());
@@ -126,14 +164,10 @@ fn reopen(dir: &Path, bytes: &[u8], known: u64) -> Result<Vec<Record>, String> {
     for (_, p) in numbered(dir, "seg").unwrap() {
         std::fs::remove_file(p).unwrap();
     }
-    std::fs::write(dir.join(log::name(1, "seg")), bytes).unwrap();
-    let mut got = vec![];
-    let r = Log::open(dir, known, |r| {
-        got.push(r);
-        Ok(())
-    });
-    r.map(|(_, last)| assert_eq!(last, got.len() as u64)).map_err(|e| e.to_string())?;
-    Ok(got)
+    std::fs::write(dir.join(name(1, "seg")), bytes).unwrap();
+    let files: Arc<dyn Files> = Arc::new(Disk);
+    let w = Writer::open(&files, dir, known, 0, None, 1 << 20).map_err(|e| e.to_string())?;
+    Ok(w.records.read(1, u64::MAX).unwrap())
 }
 
 #[test]
@@ -177,43 +211,111 @@ fn log_damaged_at_every_byte() {
 #[tokio::test]
 async fn damage_stops_the_start_with_an_explanation() {
     let dir = Dir::new("damage");
-    let s = DiskStore::open(&dir, roomy()).unwrap();
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
     for i in 0..20 {
         s.commit(batch(vec![put("a", &i.to_string(), b"some value")])).await.unwrap();
     }
-    assert!(matches!(DiskStore::open(&dir, roomy()), Err(OpenError::Busy(_))));
-    drop(s);
+    assert!(matches!(DiskStore::open(&dir, roomy()).await, Err(OpenError::Busy(_))));
+    s.close().await;
     let file = numbered(&dir.join("log"), "seg").unwrap()[0].1.clone();
     let good = std::fs::read(&file).unwrap();
     let mut b = good.clone();
     b[good.len() / 2] ^= 4;
     std::fs::write(&file, &b).unwrap();
     for _ in 0..2 {
-        let e = DiskStore::open(&dir, roomy()).err().unwrap().to_string();
-        assert!(e.contains("damaged at byte") && e.contains("Restore the whole folder"), "{e}");
+        let e = DiskStore::open(&dir, roomy()).await.err().unwrap().to_string();
+        assert!(e.contains("damaged at byte") && e.contains("restore the whole folder"), "{e}");
         let _ = std::fs::remove_file(dir.join("state.redb"));
     }
     assert_eq!(std::fs::read(&file).unwrap(), b, "a damaged log must stay as it is");
     std::fs::write(&file, &good).unwrap();
-    assert_eq!(DiskStore::open(&dir, roomy()).unwrap().snapshot().revision(), 20);
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
+    assert_eq!(s.snapshot().scan("a", "", None, 99).len(), 20);
+    s.close().await;
     // A log that vanished is no empty store.
     std::fs::remove_file(&file).unwrap();
-    assert!(DiskStore::open(&dir, roomy()).is_err());
+    assert!(DiskStore::open(&dir, roomy()).await.is_err());
 }
 
+/// The real disk, except that flushing a log file fails when told so.
+struct Failing(Arc<AtomicBool>);
+#[derive(Debug)]
+struct FailingFile(Arc<dyn Handle>, Arc<AtomicBool>);
+impl Handle for FailingFile {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+    fn read_at(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(at, out)
+    }
+    fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_at(at, data)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        match self.1.load(Ordering::SeqCst) {
+            true => Err(io::Error::other("the disk cannot flush")),
+            false => self.0.sync(),
+        }
+    }
+}
+impl Failing {
+    fn wrap(&self, p: &Path, h: Arc<dyn Handle>) -> Arc<dyn Handle> {
+        match p.extension().is_some_and(|x| x == "seg") {
+            true => Arc::new(FailingFile(h, self.0.clone())),
+            false => h,
+        }
+    }
+}
+impl Files for Failing {
+    fn make_dir(&self, p: &Path) -> io::Result<()> {
+        Disk.make_dir(p)
+    }
+    fn list(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        Disk.list(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        Disk.exists(p)
+    }
+    fn open(&self, p: &Path) -> io::Result<Arc<dyn Handle>> {
+        Disk.open(p).map(|h| self.wrap(p, h))
+    }
+    fn create(&self, p: &Path) -> io::Result<Arc<dyn Handle>> {
+        Disk.create(p).map(|h| self.wrap(p, h))
+    }
+    fn rename(&self, a: &Path, b: &Path) -> io::Result<()> {
+        Disk.rename(a, b)
+    }
+    fn remove(&self, p: &Path) -> io::Result<()> {
+        Disk.remove(p)
+    }
+    fn sync_dir(&self, p: &Path) -> io::Result<()> {
+        Disk.sync_dir(p)
+    }
+    fn lock(&self, p: &Path) -> io::Result<Box<dyn std::any::Any + Send + Sync>> {
+        Disk.lock(p)
+    }
+    fn free(&self, p: &Path) -> Option<f64> {
+        Disk.free(p)
+    }
+}
 #[tokio::test]
 async fn a_failed_flush_stops_for_good() {
     let dir = Dir::new("fsync");
-    let (s, fail) = DiskStore::start(&dir, roomy()).unwrap();
-    let mut w = s.watch(0).unwrap();
-    assert_eq!(s.commit(batch(vec![put("a", "1", b"x")])).await, Ok(1));
+    let fail = Arc::new(AtomicBool::new(false));
+    let o = Options { files: Arc::new(Failing(fail.clone())), ..roomy() };
+    let s = DiskStore::open(&dir, o).await.unwrap();
+    let mut w = s.watch(s.snapshot().revision()).unwrap();
+    let first = s.commit(batch(vec![put("a", "1", b"x")])).await.unwrap();
     fail.store(true, Ordering::SeqCst);
     assert!(matches!(s.commit(batch(vec![put("a", "2", b"x")])).await, Err(CommitError::Stopped(_))));
     fail.store(false, Ordering::SeqCst);
     assert!(matches!(s.commit(batch(vec![put("a", "3", b"x")])).await, Err(CommitError::Stopped(_))));
-    assert!(s.stopped().unwrap().contains("flush"));
+    assert!(s.stopped().unwrap().contains("flush"), "{:?}", s.stopped());
     assert!(s.snapshot().get("a", "1").is_some() && s.snapshot().get("a", "2").is_none());
-    assert_eq!(w.recv().await.unwrap().revision, 1);
+    assert_eq!(w.recv().await.unwrap().revision, first);
     assert!(w.recv().await.is_none(), "watchers are told by closing");
 }
 
@@ -226,7 +328,7 @@ async fn a_full_disk_still_takes_deletes_and_status() {
         free: Arc::new(move |_| Some(f.load(Ordering::SeqCst) as f64 / 100.0)),
         ..Options::default()
     };
-    let s = DiskStore::open(&dir, o).unwrap();
+    let s = DiskStore::open(&dir, o).await.unwrap();
     s.commit(batch(vec![put("objects", "old", b"1")])).await.unwrap();
     let set = |n| {
         free.store(n, Ordering::SeqCst);
@@ -249,22 +351,24 @@ async fn a_full_disk_still_takes_deletes_and_status() {
 async fn slow_watchers_are_cut_off() {
     let dir = Dir::new("slow");
     let o = Options { history: 100, history_bytes: 50_000, ..roomy() };
-    let s = DiskStore::open(&dir, o).unwrap();
-    let (mut slow, mut quick) = (s.watch(0).unwrap(), s.watch(0).unwrap());
-    for i in 1..=300u64 {
-        s.commit(batch(vec![put("a", "k", &[0; 10])])).await.unwrap();
-        assert_eq!(quick.recv().await.unwrap().revision, i);
+    let s = DiskStore::open(&dir, o).await.unwrap();
+    let first = s.snapshot().revision();
+    let (mut slow, mut quick) = (s.watch(first).unwrap(), s.watch(first).unwrap());
+    for _ in 1..=300u64 {
+        let n = s.commit(batch(vec![put("a", "k", &[0; 10])])).await.unwrap();
+        assert_eq!(quick.recv().await.unwrap().revision, n);
     }
     let mut n = 0;
     while slow.recv().await.is_some() {
         n += 1;
     }
     assert!((90..=101).contains(&n), "{n}");
-    assert_eq!(s.watch(10).err().unwrap(), TooOld { oldest: 200 });
+    assert_eq!(s.watch(10).err().unwrap(), TooOld { oldest: first + 200 });
     // The same by bytes.
-    let mut slow = s.watch(300).unwrap();
-    for _ in 0..20 {
-        s.commit(batch(vec![put("a", "k", &[0; 10_000])])).await.unwrap();
+    let mut slow = s.watch(s.snapshot().revision()).unwrap();
+    for i in 0..20 {
+        let k = format!("{i}{}", "k".repeat(10_000));
+        s.commit(batch(vec![put("a", &k, &[0; 10])])).await.unwrap();
         quick.recv().await.unwrap();
     }
     let mut n = 0;
@@ -272,16 +376,18 @@ async fn slow_watchers_are_cut_off() {
         n += 1;
     }
     assert!(n < 10, "{n}");
-    // A new start remembers what the log still has.
-    drop((slow, quick, s));
-    let s = DiskStore::open(&dir, roomy()).unwrap();
-    assert_eq!(s.watch(5).unwrap().recv().await.unwrap().revision, 6);
+    // After a new start everybody looks at everything again.
+    drop((slow, quick));
+    s.close().await;
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
+    assert!(s.watch(5).is_err());
+    assert!(s.watch(s.snapshot().revision()).is_ok());
 }
 
 #[tokio::test]
 async fn snapshots_clean_up_and_keep_the_audit() {
     let dir = Dir::new("snap");
-    let mut s = DiskStore::open(&dir, small()).unwrap();
+    let mut s = DiskStore::open(&dir, small()).await.unwrap();
     for i in 0..1500 {
         let k = i.to_string();
         s.commit(batch(vec![put("a", &(i % 50).to_string(), &[7; 60]), put("audit", &k, b"who")]))
@@ -291,54 +397,62 @@ async fn snapshots_clean_up_and_keep_the_audit() {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
-    drop(s);
+    s.close().await;
     let snaps = numbered(&dir.join("snapshots"), "snap").unwrap();
     let files = numbered(&dir.join("log"), "seg").unwrap();
     assert_eq!(snaps.len(), 2, "{snaps:?}");
     assert!(files[0].0 > 1 && files[0].0 <= snaps[0].0 + 1, "{files:?} {snaps:?}");
-    let exported: Vec<u64> = numbered(&dir.join("audit"), "audit")
+    let mut exported: Vec<u64> = numbered(&dir.join("audit"), "audit")
         .unwrap()
         .iter()
-        .flat_map(|(_, p)| log::read_file(p).unwrap())
+        .flat_map(|(_, p)| log::read_file(&Disk, p).unwrap())
         .map(|r| r.number)
         .collect();
-    assert_eq!(exported, (1..files[0].0).collect::<Vec<_>>());
+    // Everything that is no longer in the log, except the few records that were no batch.
+    let entry = s.snapshot().scan("audit", "", None, 9999).into_iter().map(|(_, e)| e.revision);
+    let mut want: Vec<u64> = entry.filter(|r| *r < files[0].0).collect();
+    want.sort();
+    // Closing may come between copying the entries and removing the file.
+    exported.retain(|r| *r < files[0].0);
+    assert_eq!(exported, want);
     // The newest snapshot is damaged: the older one and the log are enough.
     std::fs::remove_file(dir.join("state.redb")).unwrap();
     let mut b = std::fs::read(&snaps[1].1).unwrap();
     let mid = b.len() / 2;
     b[mid] ^= 1;
     std::fs::write(&snaps[1].1, b).unwrap();
-    s = DiskStore::open(&dir, small()).unwrap();
-    assert_eq!(s.snapshot().revision(), 1500);
+    s = DiskStore::open(&dir, small()).await.unwrap();
     assert_eq!(s.snapshot().scan("audit", "", None, 9999).len(), 1500);
-    drop(s);
-    // Both are damaged and the beginning of the log is gone: that must not become a half-empty store.
+    s.close().await;
+    // All are damaged and the beginning of the log is gone: that must not become a half-empty store.
     std::fs::remove_file(dir.join("state.redb")).unwrap();
-    std::fs::write(&snaps[0].1, b"x").unwrap();
-    let e = DiskStore::open(&dir, small()).err().unwrap();
+    for (_, p) in numbered(&dir.join("snapshots"), "snap").unwrap() {
+        std::fs::write(&p, b"x").unwrap();
+    }
+    let e = DiskStore::open(&dir, small()).await.err().unwrap();
     assert!(matches!(e, OpenError::Damaged { .. }), "{e}");
 }
 
 #[tokio::test]
 async fn a_state_that_differs_is_found_and_built_again() {
     let dir = Dir::new("sums");
-    let s = DiskStore::open(&dir, roomy()).unwrap();
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
     for i in 0..10 {
         s.commit(batch(vec![put("a", &i.to_string(), b"good")])).await.unwrap();
     }
-    drop(s);
-    crate::state::tamper(&dir.join("state.redb"));
+    s.close().await;
+    let r = { crate::state::Redb::open(&Disk, &dir.join("state.redb"), 0).unwrap().revision() };
+    crate::state::tamper(&dir.join("state.redb"), r);
     let o = Options { check_every: Duration::from_millis(100), ..roomy() };
-    let s = DiskStore::open(&dir, o).unwrap();
+    let s = DiskStore::open(&dir, o).await.unwrap();
     assert_eq!(&*s.snapshot().get("a", "3").unwrap().value, b"evil");
     let end = Instant::now() + Duration::from_secs(5);
     while s.stopped().is_none() && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(s.stopped().unwrap().contains("`a` differs"), "{:?}", s.stopped());
-    drop(s);
-    let s = DiskStore::open(&dir, roomy()).unwrap();
+    s.close().await;
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
     assert_eq!(&*s.snapshot().get("a", "3").unwrap().value, b"good");
 }
 
@@ -349,7 +463,7 @@ fn child_that_writes() {
     let Some(dir) = std::env::var_os("KERM_STORE_CHILD") else { return };
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let s = DiskStore::open(Path::new(&dir), small()).unwrap();
+        let s = DiskStore::open(Path::new(&dir), small()).await.unwrap();
         println!("\nopen {}", s.snapshot().revision());
         for task in 0..8 {
             let s = s.clone();
@@ -366,7 +480,8 @@ fn child_that_writes() {
                     let v = n.to_le_bytes().repeat(1 + n as usize % 40);
                     let writes =
                         vec![put("a", &k, &v), put("ab", &k, &v), put("objects", &format!("{k}-{n}"), b"")];
-                    let r = s.commit(Batch { conditions: vec![c], writes, urgent: false }).await.unwrap();
+                    let r =
+                        s.commit(Batch { conditions: vec![c], writes, ..Batch::default() }).await.unwrap();
                     println!("ok {task} {n} {r}");
                 }
             });
@@ -378,6 +493,7 @@ fn child_that_writes() {
 #[test]
 fn killed_at_random_moments() {
     let dir = Dir::new("kill");
+    let rt = tokio::runtime::Runtime::new().unwrap();
     let rounds = std::env::var("KERM_STORE_KILLS").map_or(40, |v| v.parse().unwrap());
     let (mut confirmed, mut last, mut total) = ([0u64; 8], 0, 0);
     for round in 0..rounds {
@@ -404,7 +520,7 @@ fn killed_at_random_moments() {
         if round % 5 == 4 {
             let _ = std::fs::remove_file(dir.join("state.redb"));
         }
-        let s = DiskStore::open(&dir, small()).unwrap();
+        let s = rt.block_on(DiskStore::open(&dir, small())).unwrap();
         let v = s.snapshot();
         assert!(v.revision() >= last);
         for (t, want) in confirmed.iter().enumerate() {
@@ -415,6 +531,7 @@ fn killed_at_random_moments() {
             assert!(n >= *want, "round {round}: task {t} lost {n}..{want}");
             assert_eq!(v.scan("objects", &format!("{k}-"), None, usize::MAX).len() as u64, n);
         }
+        rt.block_on(s.close());
     }
     assert!(total > 100, "the children did nearly nothing: {total}");
     println!("{rounds} kills, {total} confirmed batches, none lost");
@@ -430,7 +547,7 @@ async fn speed() {
         let dir = base.join(format!("kerm-speed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let s = DiskStore::open(&dir, roomy()).unwrap();
+        let s = DiskStore::open(&dir, roomy()).await.unwrap();
         let (start, n) = (Instant::now(), Arc::new(AtomicU64::new(0)));
         let slowest = Arc::new(AtomicU64::new(0));
         let tasks: Vec<_> = (0..callers)
@@ -459,11 +576,36 @@ async fn speed() {
         println!(
             "{callers} callers, {size} bytes: {per:.0} confirmed batches a second, slowest {slow:.1} ms"
         );
-        drop(s);
+        s.close().await;
         let t = Instant::now();
-        let s = DiskStore::open(&dir, roomy()).unwrap();
+        let s = DiskStore::open(&dir, roomy()).await.unwrap();
         println!("  opened again in {} ms at revision {}", t.elapsed().as_millis(), s.snapshot().revision());
-        drop(s);
+        s.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A store of build 1: one machine, records without conditions, and no file that says who it is.
+#[tokio::test]
+async fn a_store_of_build_1_goes_on() {
+    let dir = Dir::new("old");
+    std::fs::create_dir_all(dir.join("log")).unwrap();
+    let mut b = vec![];
+    for n in 1..=30u64 {
+        encode_alone(n, n, &[put("a", &(n % 7).to_string(), &[n as u8])], &mut b);
+    }
+    std::fs::write(dir.join("log").join(name(1, "seg")), b).unwrap();
+    for round in 0..3 {
+        let s = DiskStore::open(&dir, roomy()).await.unwrap();
+        let v = s.snapshot();
+        assert_eq!(v.get("a", "2").unwrap(), Entry { revision: 30, value: [30u8].as_slice().into() });
+        assert_eq!(v.scan("a", "", None, 99).len(), 7);
+        let w = put("b", &round.to_string(), b"new");
+        assert!(s.commit(batch(vec![w])).await.unwrap() > 30);
+        s.close().await;
+    }
+    // Without the member file it is not taken for an old store again.
+    std::fs::remove_file(dir.join("member")).unwrap();
+    let e = DiskStore::open(&dir, roomy()).await.err().unwrap().to_string();
+    assert!(e.contains("which member this is"), "{e}");
 }

@@ -62,7 +62,7 @@ impl Controller for Services {
             Ok(Seen {
                 writes: compiled.as_ref().is_ok_and(|c| !c.writes.is_empty()),
                 version: compiled.map(|c| c.template.version).map_err(|b| (b.text, b.later)),
-                copies: v.copies(&o.id).iter().map(Copy::from).collect(),
+                copies: Copy::all(&v, &o.id, c.db.world.now()),
                 templates: v.templates(&o.id),
                 names: traffic::names(&v, o, &c.installation),
                 up_since: c.up_since,
@@ -135,7 +135,7 @@ impl Controller for Services {
     }
 }
 
-async fn give_address(c: &Context, id: &Id) -> Outcome {
+pub async fn give_address(c: &Context, id: &Id) -> Outcome {
     let from = c.db.world.below(u64::from(ADDRESSES)) as u32;
     write(c, |v, tx| {
         let Some(o) = v.object(id) else { return Ok(()) };
@@ -170,7 +170,7 @@ fn duration(spec: &Value, path: &str, default: u64) -> u64 {
     spec.get(path).and_then(Value::as_text).and_then(units::duration).unwrap_or(default)
 }
 /// A number or a share of the copies.
-fn count(v: Option<&Value>, of: usize, up: bool) -> usize {
+pub fn count(v: Option<&Value>, of: usize, up: bool) -> usize {
     match v {
         Some(Value::Int(i)) => *i as usize,
         Some(Value::Text(t)) => match units::share(t) {
@@ -234,10 +234,20 @@ fn decide(s: &Subject, seen: &Seen, state: &mut Rollout) -> Step {
     state.ready = ready_new;
 
     if new.len() > want {
-        // First those that do not serve, then the youngest.
+        // First those whose node is being emptied, then those that do not serve, then the youngest.
         let mut extra = new.clone();
-        extra.sort_by(|a, b| (a.ready, &b.id).cmp(&(b.ready, &a.id)));
-        return stop(&extra[..new.len() - want], "fewer copies are wanted");
+        extra.sort_by(|a, b| (!a.away, a.ready, &b.id).cmp(&(!b.away, b.ready, &a.id)));
+        extra.truncate(new.len() - want);
+        // A copy that has to leave its node stays until its replacement serves.
+        let moving = new.iter().any(|c| c.away);
+        if !moving || ready_new - extra.iter().filter(|c| c.ready).count() >= want {
+            let why = if moving { "its node is being emptied" } else { "fewer copies are wanted" };
+            return stop(&extra, why);
+        }
+        if new.iter().all(|c| !c.away || c.ready) {
+            let bad = new.iter().find(|c| !c.ready).map_or_else(String::new, |c| c.trouble());
+            return wait(30, format!("copies move to another node, and their replacements get ready: {bad}"));
+        }
     }
     if old.is_empty() || want == 0 {
         if !old.is_empty() {
@@ -245,6 +255,15 @@ fn decide(s: &Subject, seen: &Seen, state: &mut Rollout) -> Step {
         }
         if new.len() < want && !(seen.writes && stopping > 0) && !(one_only(s, seen) && stopping > 0) {
             return start(&target, want - new.len());
+        }
+        let away = new.iter().filter(|c| c.away).count();
+        // A disk stays where it is, and so does its copy.
+        if away > 0 && !seen.writes && new.len() == want {
+            if one_only(s, seen) {
+                let all: Vec<&Copy> = new.iter().copied().filter(|c| c.away).collect();
+                return stop(&all, "its node is being emptied, and only one may run at a time");
+            }
+            return start(&target, away);
         }
         if ready_new == want && new.len() == want {
             (state.good, state.proven) = (Some(target), true);

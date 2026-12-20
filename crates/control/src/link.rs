@@ -8,15 +8,19 @@ use crate::{
     compile::assignment,
     courier::PlacementFile,
     db::{CopyRow, Db, NodeRow, View, VolumeRow, WriteError},
+    network,
+    nodes::{self, MachineRow},
     traffic::{self, Routes},
     usage::History,
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
+    network::NetworkState,
     node::{
-        CopyState, Edge, FromNode, Held, Hello, PROTOCOL, Phase, Pulse, Services, SessionEvent, SessionOrder,
-        ToNode, VolumeOrder, VolumeState,
+        CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, PROTOCOL, PROTOCOL_MAX,
+        Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
     },
+    tls::PublicKey,
     wire::Link,
 };
 use std::{
@@ -36,9 +40,16 @@ pub struct Nodes {
     /// Objects that a driver should look at again.
     wake: mpsc::UnboundedSender<Id>,
     pub usage: Mutex<History>,
+    /// When each node was heard last, also those that are not connected now.
+    heard: Mutex<BTreeMap<Id, u64>>,
+    /// Questions to neighbours that nobody has answered yet.
+    questions: Mutex<BTreeMap<u64, mpsc::Sender<bool>>>,
+    cores: Mutex<Vec<CoreAt>>,
 }
 pub struct Live {
     connection: u64,
+    pub protocol: u32,
+    boot: String,
     pub name: String,
     out: mpsc::Sender<ToNode>,
     pub pulse: Pulse,
@@ -52,7 +63,67 @@ pub struct Live {
 impl Nodes {
     pub fn new() -> (Arc<Nodes>, mpsc::UnboundedReceiver<Id>) {
         let (wake, wakes) = mpsc::unbounded_channel();
-        (Arc::new(Nodes { live: Mutex::default(), wake, usage: Mutex::default() }), wakes)
+        let n = Nodes {
+            live: Mutex::default(),
+            wake,
+            usage: Mutex::default(),
+            heard: Mutex::default(),
+            questions: Mutex::default(),
+            cores: Mutex::default(),
+        };
+        (Arc::new(n), wakes)
+    }
+    /// Where nodes and people reach the cores now.
+    pub fn cores(&self) -> Vec<CoreAt> {
+        self.cores.lock().unwrap().clone()
+    }
+    /// An empty list says nothing and changes nothing.
+    pub fn set_cores(&self, new: Vec<CoreAt>) {
+        if new.is_empty() || *self.cores.lock().unwrap() == new {
+            return;
+        }
+        self.cores.lock().unwrap().clone_from(&new);
+        for out in self.each(|_, l| (l.protocol >= 2).then(|| l.out.clone())).into_iter().flatten() {
+            let _ = out.try_send(ToNode::Cores(new.clone()));
+        }
+    }
+    pub fn last_pulse(&self, node: &Id) -> Option<u64> {
+        self.heard.lock().unwrap().get(node).copied()
+    }
+    pub(crate) fn note(&self, node: &Id, now: u64) {
+        self.heard.lock().unwrap().insert(node.clone(), now);
+    }
+    /// Asks up to three nodes whether `about` still answers them. `None`: nobody could say.
+    pub async fn ask_neighbours(&self, near: &[Id], about: &Id, now: u64) -> Option<bool> {
+        let (tx, mut rx) = mpsc::channel(3);
+        let about_hash = u64::from_str_radix(&Value::text(about.as_str()).digest()[..12], 16).ok()?;
+        let question = now ^ about_hash;
+        self.questions.lock().unwrap().insert(question, tx);
+        let outs: Vec<mpsc::Sender<ToNode>> = {
+            let live = self.live.lock().unwrap();
+            let can: Vec<&Live> =
+                near.iter().filter_map(|n| live.get(n)).filter(|l| l.protocol >= 2).collect();
+            let from = (now / 1000) as usize;
+            (0..can.len().min(3)).map(|i| can[(from + i) % can.len()].out.clone()).collect()
+        };
+        let asked = outs.len();
+        for o in outs {
+            let _ = o.try_send(ToNode::DoYouSee { question, node: about.clone() });
+        }
+        let mut seen = None;
+        let limit = Instant::now() + Duration::from_secs(2);
+        for _ in 0..asked {
+            match tokio::time::timeout_at(limit, rx.recv()).await {
+                Ok(Some(true)) => {
+                    seen = Some(true);
+                    break;
+                }
+                Ok(Some(false)) => seen = Some(false),
+                _ => break,
+            }
+        }
+        self.questions.lock().unwrap().remove(&question);
+        seen
     }
     pub fn each<T>(&self, mut f: impl FnMut(&Id, &Live) -> T) -> Vec<T> {
         self.live.lock().unwrap().iter().map(|(i, l)| f(i, l)).collect()
@@ -111,6 +182,8 @@ pub struct Links {
     pub nodes: Arc<Nodes>,
     pub placements: Arc<PlacementFile>,
     pub installation: String,
+    /// Changes when the store was restored from a copy.
+    pub history: String,
 }
 /// What this connection has sent, so that nothing is sent twice.
 struct Conversation {
@@ -126,6 +199,8 @@ struct Conversation {
     volumes: BTreeMap<Id, u64>,
     services: Option<Services>,
     edge: Option<Edge>,
+    network: Option<NetworkState>,
+    protocol: u32,
     applied: u64,
 }
 type Over = String;
@@ -135,31 +210,95 @@ fn gone<T>(_: mpsc::error::SendError<T>) -> Over {
 
 impl Links {
     /// Talks to one node until either side ends it. The result says why.
-    pub async fn serve(self, mut link: Link<ToNode, FromNode>) -> Over {
-        self.talk(&mut link).await.err().unwrap_or_default()
+    /// `key` is what TLS has proven. Without it the node came over the socket of this machine.
+    pub async fn serve(self, mut link: Link<ToNode, FromNode>, key: Option<PublicKey>) -> Over {
+        self.talk(&mut link, key).await.err().unwrap_or_default()
     }
-    async fn talk(self, link: &mut Link<ToNode, FromNode>) -> Result<(), Over> {
+    /// Answers a machine that is no node yet until a person has decided.
+    async fn join(&self, link: &mut Link<ToNode, FromNode>, q: JoinRequest, key: PublicKey) -> Over {
+        let mut last = None;
+        loop {
+            let mut answer = None;
+            let cores = self.nodes.cores();
+            let ask = |v: &View, tx: &mut crate::db::Tx| {
+                answer = Some(nodes::join(v, tx, &q, &key, &self.installation, &cores));
+            };
+            if let Err(e) = self.change(ask).await {
+                return e;
+            }
+            let over = !matches!(answer, Some(JoinAnswer::Pending { .. }));
+            if answer != last
+                && let Some(a) = &answer
+                && link.out.send(ToNode::Joining(a.clone())).await.is_err()
+            {
+                return "the machine stopped waiting".into();
+            }
+            last = answer;
+            tokio::select! {
+                m = link.inn.recv() => if m.is_none() || over { return "the machine has its answer".into() },
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+    /// Two live machines with one key: one of them is a copy of the other, and nobody can tell which.
+    async fn twin(&self, h: &Hello) -> Result<(), Over> {
+        let now = self.db.world.now();
+        let other = self.nodes.live.lock().unwrap().get(&h.node).is_some_and(|l| l.boot != h.boot);
+        let fresh = self.nodes.last_pulse(&h.node).is_some_and(|at| at + 6_000 > now);
+        if !other || !fresh {
+            return Ok(()); // The old connection is what a restart left behind.
+        }
+        let why = "two live machines show the key of this node";
+        self.change(|v, tx| {
+            if let Some(m) = v.row::<MachineRow>(h.node.as_str()).filter(|m| m.blocked.is_none()) {
+                tx.audit(None, why, Value::map([("node", m.name.as_str().into())]));
+                tx.put(MachineRow { blocked: Some(why.into()), ..m });
+            }
+        })
+        .await?;
+        Err(why.into())
+    }
+    async fn talk(self, link: &mut Link<ToNode, FromNode>, key: Option<PublicKey>) -> Result<(), Over> {
         let hello = match link.inn.recv().await {
             Some(FromNode::Hello(h)) => h,
+            Some(FromNode::Join(q)) => {
+                return Err(match key {
+                    Some(k) => self.join(link, *q, k).await,
+                    None => "a machine joins over the network, where it proves its key".into(),
+                });
+            }
             Some(_) => return Err("the first message was not Hello".into()),
             None => return Err("closed before Hello".into()),
         };
-        if !(hello.protocol_min..=hello.protocol_max).contains(&PROTOCOL) {
-            let why = format!(
-                "this core speaks protocol {PROTOCOL}, the node {} to {}. Nothing on the node changes",
+        let protocol = hello.protocol_max.min(PROTOCOL_MAX);
+        let mut refusal = None;
+        if protocol < hello.protocol_min.max(PROTOCOL) {
+            refusal = Some(format!(
+                "this core speaks protocol {PROTOCOL} to {PROTOCOL_MAX}, the node {} to {}. Nothing on the node \
+                 changes",
                 hello.protocol_min, hello.protocol_max
-            );
+            ));
+        }
+        if refusal.is_none() {
+            let mut r = Ok(());
+            self.change(|v, tx| r = nodes::admit(v, tx, &hello, key.as_ref())).await?;
+            refusal = r.err();
+        }
+        if refusal.is_none() {
+            refusal = self.twin(&hello).await.err();
+        }
+        if let Some(why) = refusal {
             let _ = link.out.send(ToNode::Refused { why: why.clone() }).await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             return Err(why);
         }
         let now = self.db.world.now();
         let welcome = ToNode::Welcome {
-            protocol: PROTOCOL,
+            protocol,
             installation: self.installation.clone(),
             now,
-            term: 0,
-            history: String::new(),
+            term: self.db.term(),
+            history: self.history.clone(),
         };
         link.out.send(welcome).await.map_err(gone)?;
         let held = match link.inn.recv().await {
@@ -177,6 +316,8 @@ impl Links {
             node.clone(),
             Live {
                 connection,
+                protocol,
+                boot: hello.boot.clone(),
                 name: hello.name.clone(),
                 out: link.out.clone(),
                 pulse: Pulse::default(),
@@ -187,6 +328,11 @@ impl Links {
                 sessions: BTreeMap::new(),
             },
         );
+        self.nodes.note(&node, self.db.world.now());
+        let cores = self.nodes.cores();
+        if protocol >= 2 && !cores.is_empty() {
+            link.out.send(ToNode::Cores(cores)).await.map_err(gone)?;
+        }
         let mut c = Conversation {
             links: self.clone(),
             node: node.clone(),
@@ -198,6 +344,8 @@ impl Links {
             volumes: BTreeMap::new(),
             services: None,
             edge: None,
+            network: None,
+            protocol,
             applied: 0,
         };
         let result = async {
@@ -208,6 +356,12 @@ impl Links {
                 }
             }
             c.refresh().await?;
+            // After the new list of services, which no longer names them.
+            let over = v.row::<MachineRow>(node.as_str()).map(|m| m.over).unwrap_or_default();
+            for copy in over {
+                let reason = "a person has declared it over, and others may have its place".into();
+                c.send(ToNode::Stop { copy, reason }).await?;
+            }
             c.send(ToNode::AllSent { revision: v.revision() }).await?;
             loop {
                 let waiting = c.drained.iter().filter(|(i, _)| !c.stopped.contains(*i)).map(|(_, d)| d.1 + CONFIRM);
@@ -263,6 +417,15 @@ impl Links {
             }
         })
         .await?;
+        self.change(|v, tx| {
+            let Some(mut m) = v.row::<MachineRow>(node.as_str()) else { return };
+            let before = m.over.len();
+            m.over.retain(|i| there.contains(i));
+            if m.over.len() < before {
+                tx.put(m);
+            }
+        })
+        .await?;
         let v = self.db.view();
         Ok(held.iter().map(|h| &h.copy).filter(|i| v.copy(i).is_none()).cloned().collect())
     }
@@ -309,6 +472,8 @@ impl Conversation {
             self.send(ToNode::Assign(Box::new(assignment(&t, c)))).await?;
             self.there.insert(c.id.clone());
         }
+        // The way to a copy is open before anybody is told to call it.
+        self.network(&v).await?;
         self.services(&v).await?;
         self.edge(&v).await?;
 
@@ -345,7 +510,9 @@ impl Conversation {
         Ok(())
     }
     async fn services(&mut self, v: &View) -> Result<(), Over> {
-        let new = traffic::services(v, &self.links.installation);
+        let mut new = traffic::services(v, &self.links.installation);
+        let targets = new.services.iter_mut().flat_map(|s| &mut s.ports).flat_map(|p| &mut p.targets);
+        targets.filter(|t| t.node.as_ref() == Some(&self.node)).for_each(|t| t.node = None);
         let same = self
             .services
             .as_ref()
@@ -355,6 +522,22 @@ impl Conversation {
             self.send(ToNode::Services(new)).await?;
         }
         Ok(())
+    }
+    async fn network(&mut self, v: &View) -> Result<(), Over> {
+        if self.protocol < 2 {
+            return Ok(());
+        }
+        let all = network::picture(v, &self.links.installation, self.links.db.world.now());
+        let mut new = network::for_node(all, &self.node);
+        if let Some(old) = &self.network {
+            let revision = std::mem::replace(&mut new.revision, old.revision);
+            if *old == new {
+                return Ok(());
+            }
+            new.revision = revision;
+        }
+        self.network = Some(new.clone());
+        self.send(ToNode::Network(Box::new(new))).await
     }
     async fn edge(&mut self, v: &View) -> Result<(), Over> {
         let new = traffic::edge(v);
@@ -378,6 +561,7 @@ impl Conversation {
             FromNode::Volume(s) => self.volume(s).await.map(|_| false),
             FromNode::Pulse(p) => {
                 let now = self.links.db.world.now();
+                nodes.note(&self.node, now);
                 nodes.usage.lock().unwrap().add(&self.node, &p, now);
                 nodes.with(&self.node, self.connection, |l| l.pulse = p);
                 Ok(false)
@@ -427,8 +611,13 @@ impl Conversation {
             | FromNode::NetworkRefused { .. }
             | FromNode::Proxy(_)
             | FromNode::Numbers(_)
-            | FromNode::SendWhole(_)
-            | FromNode::Seen { .. } => Ok(false),
+            | FromNode::SendWhole(_) => Ok(false),
+            FromNode::Seen { question, seen, .. } => {
+                if let Some(q) = nodes.questions.lock().unwrap().get(&question) {
+                    let _ = q.try_send(seen);
+                }
+                Ok(false)
+            }
             FromNode::Hello(_) | FromNode::Holding(_) | FromNode::Join(_) => {
                 Err("the node introduced itself twice".into())
             }

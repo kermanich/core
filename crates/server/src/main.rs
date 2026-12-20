@@ -1,32 +1,20 @@
 //! `kermanich-core`: the store, the plans and the controllers behind two sockets. No options;
 //! paths come from the environment.
-use kermanich_control::{
-    api::Api,
-    builtin::{self, Context},
-    courier::{PlacementFile, Socket},
-    db::{Db, WriteError},
-    driver::Driver,
-    engines::Engines,
-    link::{Links, Nodes},
-    plan::Planner,
-    sync::Syncer,
-    world::World,
-};
-use kermanich_gitsync::GitSources;
-use kermanich_proto::{
-    Fault,
-    client::{Input, Reply, Request},
-    wire::{self, Link},
-};
-use kermanich_store::DiskStore;
+mod doors;
+mod leader;
+mod members;
+use doors::Doors;
+use kermanich_proto::{Fault, client::Request};
+use kermanich_store::{DiskStore, Store as _};
+use leader::Places;
 use std::{
     env, fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    time::Duration,
 };
-use tokio::{net::UnixListener, sync::mpsc};
+use tokio::{net::UnixListener, sync::watch};
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable).map_or_else(|| default.into(), PathBuf::from)
@@ -76,96 +64,48 @@ async fn run() -> Result<(), String> {
     let run = path("KERMANICH_RUN", "/run/kermanich");
     let data = path("KERMANICH_DATA", "/var/lib/kermanich");
     let etc = path("KERMANICH_ETC", "/etc/kermanich");
+    let here = members::Here::read(&etc, &data)?;
     let installation = installation(&etc)?;
 
-    let store = DiskStore::open(&data, Default::default()).map_err(|e| e.to_string())?;
-    let world = World::real();
-    let db = Db::new(Arc::new(store), world.clone());
-    let (nodes, wakes) = Nodes::new();
-    let c = Context {
-        db: db.clone(),
-        installation: installation.clone(),
-        nodes: nodes.clone(),
-        courier: Arc::new(Socket(run.join("courier.sock"))),
-        up_since: world.now(),
-    };
-    let mut engines = Engines::default();
-    builtin::install(&mut engines, &c);
-    engines.remote(&run.join("engines"));
-    let engines = Arc::new(engines);
-    let placements = Arc::new(PlacementFile::new(Some(data.join("placements.cbor"))));
-    placements.update(&db.view()).map_err(|e| format!("cannot write the placement table: {e}"))?;
-    let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &installation));
-    let sources = GitSources::new(etc.join("sources.yaml"), data.join("git"));
-    let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
-    let api = Arc::new(Api { c, planner, syncer: syncer.clone() });
-    let driver = Arc::new(Driver::new(db.clone(), engines, &installation, placements.clone()));
-    let links = Links { db: db.clone(), nodes, placements, installation };
-
+    // Refused when another core runs, before anything is touched.
+    let store = DiskStore::open(&data, here.options().map_err(|e| e.to_string())?).await;
+    let store = store.map_err(|e| e.to_string())?;
     let client = listen(&run.join("client.sock"), 0o660)?;
     let node = listen(&run.join("node.sock"), 0o600)?;
-    let own = fs::metadata(run.join("node.sock")).map_err(|e| e.to_string())?.uid();
-    eprintln!("core: listening in {}, the store is at revision {}", run.display(), db.view().revision());
+    let at = Places { run, data, etc, installation };
+    eprintln!(
+        "core: listening in {}, the store is at revision {}",
+        at.run.display(),
+        store.snapshot().revision()
+    );
 
-    tokio::spawn(give_memory_back(db.clone()));
-    tokio::spawn(async move { syncer.run().await });
-    tokio::spawn(async move {
-        loop {
-            let Ok((s, _)) = node.accept().await else {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            };
-            // The mode of the socket keeps others out already. This also holds if somebody changes it.
-            if !s.peer_cred().is_ok_and(|p| p.uid() == 0 || p.uid() == own) {
-                continue;
-            }
-            let links = links.clone();
-            tokio::spawn(async move {
-                eprintln!("core: a node connected");
-                let why = links.serve(Link::new(s)).await;
-                eprintln!("core: the connection to a node ended: {why}");
-            });
-        }
-    });
-    let answer = move |who: tokio::net::unix::UCred,
-                       q: Request,
-                       early: wire::Early<Reply>,
-                       more: mpsc::Receiver<Input>| {
-        let api = api.clone();
-        async move {
-            let (tx, mut rx) = mpsc::channel(16);
-            let (name, q) = on_behalf(name_of(who.uid()), q)?;
-            let work = api.talk(&name, q, &tx, more);
-            tokio::pin!(work);
-            let last = loop {
-                tokio::select! {
-                    biased;
-                    Some(r) = rx.recv() => if !early.send(r).await { break None },
-                    r = &mut work => break Some(r),
-                }
-            };
-            while let Ok(r) = rx.try_recv() {
-                early.send(r).await;
-            }
-            last.unwrap_or_else(|| Err(Fault::new("Interrupted", "nobody listens any more")))
-        }
-    };
-    tokio::select! {
-        why = driver.run(wakes) => Err(WriteError::Stopped(why).to_string()),
-        r = wire::serve_talk(client, answer) => Err(r.err().map_or_else(|| "the socket closed".into(), |e| e.to_string())),
+    let (crown, seen) = watch::channel(None);
+    let all = Doors { store: store.clone(), crown: seen, at: at.clone(), here: here.clone() };
+    tokio::spawn(give_memory_back(store.clone()));
+    let end = tokio::select! {
+        why = leader::reign(&store, &at, crown) => Err(why),
+        why = all.clone().sockets(client, node) => Err(why),
+        why = all.network() => Err(why),
+        why = here.join(&store) => Err(why),
         () = stop_signal() => {
             eprintln!("core: stopping");
             Ok(())
         }
-    }
+    };
+    // Others take over at once and need not find out first that this one is gone.
+    let since = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(5), store.hand_over()).await;
+    eprintln!("core: handed over after {:?}: {r:?}", since.elapsed());
+    store.close().await;
+    end
 }
 /// Planning thousands of objects needs much memory for a moment, and glibc keeps what was freed.
 /// Only looks at the store, so a quiet hour still writes nothing.
-async fn give_memory_back(db: Db) {
+async fn give_memory_back(store: DiskStore) {
     let mut last = 0;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        let now = db.view().revision();
+        let now = store.snapshot().revision();
         if now != last {
             last = now;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]

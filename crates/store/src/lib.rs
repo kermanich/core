@@ -1,13 +1,29 @@
 //! An ordered store of keys with one history. It knows nothing about what it holds.
 //!
 //! Every accepted batch gets the next revision. A batch succeeds or fails as a whole.
+//!
+//! One to five members keep the same log with Raft. A batch is confirmed once a majority has it on
+//! disk. A revision is the number of a record in that log; some records write nothing, so revisions
+//! rise with gaps.
 mod disk;
+pub mod files;
 pub mod log;
+mod member;
 mod memory;
+pub mod net;
+mod raft;
+pub mod record;
+mod recover;
 mod saved;
+#[cfg(test)]
+mod sim;
 mod state;
-pub use disk::{DiskStore, OpenError, Options};
+pub use disk::{DiskStore, Leading, MemberState, OpenError, Options, Room, Start};
+pub use member::Member;
 pub use memory::MemoryStore;
+pub use net::MemberError;
+pub use raft::Place;
+pub use recover::{Recovered, recover, skip};
 #[cfg(test)]
 mod tests;
 
@@ -61,6 +77,9 @@ pub struct Batch {
     pub writes: Vec<Write>,
     /// Allowed even when the disk is nearly full: deletes and status.
     pub urgent: bool,
+    /// Refused unless the leader of this term wrote it. Whoever works for a leader sets it, so that
+    /// nothing from before a change of leader is written after it.
+    pub term: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -70,16 +89,39 @@ pub enum CommitError {
     Conflict { key: Key, found: Option<u64> },
     #[error("the disk is nearly full")]
     Full,
+    /// Nothing was written: another member leads, or none does right now.
+    #[error("{}", leader.as_ref().map_or("there is no leader at the moment".into(), |l| format!("{l} leads")))]
+    NotLeader { leader: Option<String> },
+    /// Nothing was written: the batch belongs to the time of an earlier leader.
+    #[error("another leader has taken over since")]
+    OldTerm,
+    /// The leader changed or a majority did not answer. The batch may have been written or may still
+    /// be: read again before doing anything about it.
+    #[error("nobody knows yet whether this was written: {0}")]
+    Unclear(String),
     /// We do not know whether the batch was written. The store has stopped; the program must exit.
     #[error("the store has stopped: {0}")]
     Stopped(String),
 }
 
-/// All writes of one revision, in order.
+/// The keys that one revision wrote, in order. Whoever wants a value reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub revision: u64,
-    pub writes: Arc<[Write]>,
+    pub keys: Arc<[Touched]>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touched {
+    pub key: Key,
+    pub deleted: bool,
+}
+impl Change {
+    /// What was written to `skip` is nobody's business.
+    fn new(revision: u64, writes: &[Write], skip: &str) -> Change {
+        let seen = writes.iter().filter(|w| w.key().table != skip);
+        let keys = seen.map(|w| Touched { key: w.key().clone(), deleted: matches!(w, Write::Delete(_)) });
+        Change { revision, keys: keys.collect() }
+    }
 }
 /// The history before this revision is gone. Take a snapshot and watch from there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -97,11 +139,17 @@ pub trait Snapshot: Send + Sync {
 }
 
 pub type Commit<'a> = Pin<Box<dyn Future<Output = Result<u64, CommitError>> + Send + 'a>>;
+pub type Confirmed<'a> = Pin<Box<dyn Future<Output = Result<Arc<dyn Snapshot>, CommitError>> + Send + 'a>>;
 
 pub trait Store: Send + Sync {
     /// Returns once the batch is safe on disk.
     fn commit(&self, b: Batch) -> Commit<'_>;
+    /// What this member has applied. It may be behind, and carries its revision.
     fn snapshot(&self) -> Arc<dyn Snapshot>;
+    /// The newest state, after a majority has confirmed that this member still leads.
+    fn confirmed(&self) -> Confirmed<'_> {
+        Box::pin(async { Ok(self.snapshot()) })
+    }
     /// Every change after `from`. The channel closes when the reader falls too far behind.
     fn watch(&self, from: u64) -> Result<mpsc::Receiver<Change>, TooOld>;
 }

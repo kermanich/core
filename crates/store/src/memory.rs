@@ -64,7 +64,7 @@ impl Store for MemoryStore {
                     }
                 }
             }
-            let change = Change { revision, writes: b.writes.into() };
+            let change = Change::new(revision, &b.writes, "");
             i.watchers.retain(|w| w.try_send(change.clone()).is_ok());
             i.history.push_back(change);
             if i.history.len() > HISTORY {
@@ -100,7 +100,7 @@ mod tests {
         let s = MemoryStore::default();
         let k = |x: &str| Key::new("t", x);
         let put = |x: &str| Write::Put(k(x), vec![1]);
-        let b = |c, w| Batch { conditions: c, writes: w, urgent: false };
+        let b = |c, w| Batch { conditions: c, writes: w, ..Batch::default() };
         assert_eq!(
             s.commit(b(vec![Condition::Absent(k("a"))], vec![put("a"), put("ab"), put("b")])).await,
             Ok(1)

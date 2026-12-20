@@ -4,6 +4,7 @@
 //! wrote it meanwhile, so no caller can forget the check.
 use crate::{
     gate::{DeleteCounts, PERMIT_MS, Pass, Permit},
+    loads::Loads,
     refs,
     world::World,
 };
@@ -12,17 +13,17 @@ use kermanich_proto::{
     Fault,
     client::AuditEntry,
     engine::{Call, Connection, DoneStep},
-    node::{Assignment, Hello, Phase, VolumeIs, VolumeWant},
+    node::{Assignment, Hello, Mount, Phase, VolumeIs, VolumeWant},
     secrets::VersionRef,
     wire,
 };
-use kermanich_store::{Batch, CommitError, Condition, Key, Snapshot, Store, Table, Write};
+use kermanich_store::{Batch, CommitError, Condition, Key, Snapshot, Store, Table, Touched, Write};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -283,6 +284,19 @@ pub struct CopyRow {
     pub deadline_seconds: Option<u32>,
     /// The node had it and has it no more.
     pub lost: bool,
+    /// Copies of a `StatefulService` only.
+    #[serde(default)]
+    pub slot: Option<Slot>,
+}
+/// What stays when a numbered copy starts again or moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    pub number: u32,
+    /// `pg-0`
+    pub name: String,
+    pub address: Ipv4Addr,
+    /// Its own disks, besides those of the template.
+    pub mounts: Vec<Mount>,
 }
 row!(CopyRow, "copies", self => format!("{}/{}", self.workload, self.id));
 impl CopyRow {
@@ -354,6 +368,9 @@ fn encode<T: Serialize>(t: &T) -> Vec<u8> {
 #[derive(Clone)]
 pub struct View(Arc<dyn Snapshot>);
 impl View {
+    pub fn of(s: Arc<dyn Snapshot>) -> View {
+        View(s)
+    }
     pub fn revision(&self) -> u64 {
         self.0.revision()
     }
@@ -469,6 +486,18 @@ impl View {
     pub fn operations(&self, object: &Id) -> Vec<OpRow> {
         self.rows::<OpRow>("").into_iter().filter(|o| o.object == *object).collect()
     }
+    /// Copies on this node that are not over, exactly. Quick, because the node's row in `room` names
+    /// them. `None`: written by build 1, which did not.
+    pub fn placed(&self, node: &Id) -> Vec<CopyRow> {
+        let here = |c: &CopyRow| c.node == *node && !c.is_over();
+        match self.plain::<Option<Vec<(Id, Id)>>>(ROOM, node.as_str()) {
+            Some(None) => self.rows("").into_iter().filter(here).collect(),
+            Some(Some(l)) => {
+                l.iter().filter_map(|(w, c)| self.row(&format!("{w}/{c}"))).filter(here).collect()
+            }
+            None => vec![],
+        }
+    }
     pub fn permits(&self, object: &Id) -> Vec<Permit> {
         let permit = |o: OpRow| match o.kind {
             OpKind::Permit { at: Some(at) } => {
@@ -551,12 +580,20 @@ pub struct Db {
     store: Arc<dyn Store>,
     pub world: World,
     counter: Arc<AtomicU64>,
+    term: Option<u64>,
+    loads: Arc<Mutex<Loads>>,
+    /// More at once would only fight for the same nodes.
+    pub placing: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteError {
     /// Somebody else was faster. Read again.
     Conflict(String),
     Full,
+    /// Nothing was written: this member does not lead any more. Whoever leads now goes on.
+    NotLeader(String),
+    /// Nobody knows whether it was written. Read again before doing anything about it.
+    Unclear(String),
     /// The store has stopped, and so must the program.
     Stopped(String),
 }
@@ -565,6 +602,8 @@ impl std::fmt::Display for WriteError {
         match self {
             WriteError::Conflict(what) => write!(f, "{what} was changed by someone else"),
             WriteError::Full => f.write_str("the disk is nearly full"),
+            WriteError::NotLeader(why) => f.write_str(why),
+            WriteError::Unclear(why) => write!(f, "nobody knows yet whether this was written: {why}"),
             WriteError::Stopped(why) => write!(f, "the store has stopped: {why}"),
         }
     }
@@ -574,6 +613,8 @@ impl From<WriteError> for Fault {
         let code = match e {
             WriteError::Conflict(_) => "Conflict",
             WriteError::Full => "DiskFull",
+            WriteError::NotLeader(_) => "NotLeader",
+            WriteError::Unclear(_) => "Unclear",
             WriteError::Stopped(_) => "StoreStopped",
         };
         Fault::new(code, e.to_string())
@@ -582,10 +623,30 @@ impl From<WriteError> for Fault {
 
 impl Db {
     pub fn new(store: Arc<dyn Store>, world: World) -> Db {
-        Db { store, world, counter: Arc::default() }
+        Db {
+            store,
+            world,
+            counter: Arc::default(),
+            term: None,
+            loads: Arc::default(),
+            placing: Arc::new(tokio::sync::Semaphore::new(16)),
+        }
+    }
+    /// The same for whoever works as the leader of this term. Its writes fail once another one leads.
+    pub fn at_term(&self, term: u64) -> Db {
+        Db { term: Some(term), ..self.clone() }
+    }
+    pub fn term(&self) -> u64 {
+        self.term.unwrap_or_default()
     }
     pub fn view(&self) -> View {
         View(self.store.snapshot())
+    }
+    /// What the nodes carry now.
+    pub fn loads(&self) -> MutexGuard<'_, Loads> {
+        let mut t = self.loads.lock().unwrap();
+        t.follow(&*self.store);
+        t
     }
     pub fn store(&self) -> &Arc<dyn Store> {
         &self.store
@@ -614,10 +675,15 @@ impl Db {
                 .map(|(k, v)| v.map_or(Write::Delete(k.clone()), |v| Write::Put(k, v)))
                 .collect(),
             urgent: tx.urgent,
+            term: self.term,
         };
         self.store.commit(b).await.map_err(|e| match e {
             CommitError::Conflict { key, .. } => WriteError::Conflict(format!("{}/{}", key.table, key.key)),
             CommitError::Full => WriteError::Full,
+            e @ (CommitError::NotLeader { .. } | CommitError::OldTerm) => {
+                WriteError::NotLeader(e.to_string())
+            }
+            CommitError::Unclear(why) => WriteError::Unclear(why),
             CommitError::Stopped(why) => WriteError::Stopped(why),
         })
     }
@@ -731,6 +797,11 @@ impl Tx {
         if let Some(a) = o.status.get("address").and_then(Value::as_text) {
             self.erase(ADDRESSES, a);
         }
+        for a in o.status.get("addresses").and_then(Value::as_map).into_iter().flatten() {
+            if let Some(a) = a.1.as_text() {
+                self.erase(ADDRESSES, a);
+            }
+        }
         self.audit(Some(o), "removed", Value::Null);
     }
     /// Forgets a volume whose disk the node has really removed.
@@ -780,10 +851,12 @@ impl Tx {
         self.write(ADDRESSES, &key, service);
     }
     /// Two batches that place copies on one node cannot both succeed without seeing each other.
-    pub fn claim_room(&mut self, view: &View, node: &Id) {
+    pub fn claim_room(&mut self, view: &View, node: &Id, new: &[(Id, Id)]) {
         let rev = view.0.get(ROOM, node.as_str()).map_or(0, |e| e.revision);
         self.require(ROOM, node.as_str(), rev);
-        self.write(ROOM, node.as_str(), &());
+        let mut all: Vec<(Id, Id)> = view.placed(node).into_iter().map(|c| (c.workload, c.id)).collect();
+        all.extend(new.iter().cloned());
+        self.write(ROOM, node.as_str(), &Some(all));
     }
     /// Remembers an ordered delete and forgets those that no longer count.
     pub fn count_delete(&mut self, view: &View, o: &Object) {
@@ -817,8 +890,8 @@ fn index(o: &Object) -> BTreeSet<(Table, String)> {
 }
 
 /// Objects that a write may concern, for waking them.
-pub fn touched(view: &View, w: &Write) -> Vec<Id> {
-    let k = w.key();
+pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
+    let k = &t.key;
     let first = || Id::parse(k.key.split('/').next().unwrap_or_default()).into_iter().collect::<Vec<_>>();
     match k.table.as_str() {
         OBJECTS => {
@@ -833,7 +906,7 @@ pub fn touched(view: &View, w: &Write) -> Vec<Id> {
             out
         }
         // An object has gone: whatever it used may go now.
-        USED_BY if matches!(w, Write::Delete(_)) => {
+        USED_BY if t.deleted => {
             let mut p = k.key.splitn(3, '/');
             let (Some(ns), Some(kind), Some(rest)) = (p.next(), p.next(), p.next()) else { return vec![] };
             let name = rest.split('/').next().unwrap_or_default();
@@ -858,6 +931,16 @@ pub fn touched(view: &View, w: &Write) -> Vec<Id> {
         }
         "runs" | "volumes" | "strays" => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
+        // What waits for room may get some, and what ran there may have to move.
+        "machines" => {
+            let here = first().into_iter().flat_map(|n| crate::nodes::on(view, &n)).map(|c| c.workload);
+            let mut out: Vec<Id> = here.collect();
+            // These two count nodes themselves.
+            let all =
+                |o: &Object| !o.is_ready() || matches!(o.kind.as_str(), "NodeService" | "StatefulService");
+            out.extend(view.all_objects().into_iter().filter(all).map(|o| o.id));
+            out
+        }
         "nodes" => {
             let waiting = view.all_objects().into_iter().filter(|o| !o.is_ready());
             waiting.map(|o| o.id).collect()

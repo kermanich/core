@@ -1,0 +1,125 @@
+//! Everything that only the leader does: the driver, Git, the conversations with nodes and people.
+//!
+//! All of it is made anew for each term and dropped with it, so nothing that an earlier leader
+//! remembered can act later. Its writes carry the term, and the store refuses them from then on.
+use crate::members;
+use kermanich_control::{
+    api::Api,
+    builtin::{self, Context},
+    courier::{PlacementFile, Socket},
+    db::Db,
+    driver::Driver,
+    engines::Engines,
+    link::{Links, Nodes},
+    loss,
+    plan::Planner,
+    sync::Syncer,
+    world::World,
+};
+use kermanich_gitsync::GitSources;
+use kermanich_store::DiskStore;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::watch;
+
+#[derive(Clone)]
+pub struct Places {
+    pub run: PathBuf,
+    pub data: PathBuf,
+    pub etc: PathBuf,
+    pub installation: String,
+}
+/// What the doors need of the one who leads.
+pub struct Crown {
+    pub term: u64,
+    pub api: Arc<Api>,
+    pub links: Links,
+}
+struct Parts {
+    crown: Arc<Crown>,
+    driver: Arc<Driver>,
+    syncer: Arc<Syncer>,
+    wakes: tokio::sync::mpsc::UnboundedReceiver<kermanich_model::Id>,
+}
+
+fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, String> {
+    let world = World::real();
+    let db = Db::new(Arc::new(store.clone()), world.clone());
+    let db = term.map_or(db.clone(), |t| db.at_term(t));
+    let (nodes, wakes) = Nodes::new();
+    let c = Context {
+        db: db.clone(),
+        installation: at.installation.clone(),
+        nodes: nodes.clone(),
+        courier: Arc::new(Socket(at.run.join("courier.sock"))),
+        up_since: world.now(),
+    };
+    let mut engines = Engines::default();
+    builtin::install(&mut engines, &c);
+    engines.remote(&at.run.join("engines"));
+    let engines = Arc::new(engines);
+    // Only the leader writes the table. The courier of another member has no say meanwhile.
+    let table = term.map(|_| at.data.join("placements.cbor"));
+    let placements = Arc::new(PlacementFile::new(table));
+    placements.update(&db.view()).map_err(|e| format!("cannot write the placement table: {e}"))?;
+    let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &at.installation));
+    let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
+    let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
+    let api = Arc::new(Api { c, planner, syncer: syncer.clone() });
+    let driver = Arc::new(Driver::new(db.clone(), engines, &at.installation, placements.clone()));
+    let history = store.history().map_or_else(String::new, |h| h.to_string());
+    let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
+    let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
+    Ok(Parts { crown, driver, syncer, wakes })
+}
+/// Answers questions from what this member has, and cannot change anything.
+pub fn reader(store: &DiskStore, at: &Places) -> Result<Arc<Api>, String> {
+    build(store, at, None).map(|p| p.crown.api.clone())
+}
+
+/// Leads whenever the store says so. Returns only when the program has to stop.
+pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<Arc<Crown>>>) -> String {
+    let mut leading = store.leading();
+    loop {
+        if let Some(why) = store.stopped() {
+            return format!("the store has stopped: {why}");
+        }
+        let me = leading.borrow_and_update().me;
+        if let Some(term) = me {
+            let p = match build(store, at, Some(term)) {
+                Ok(p) => p,
+                Err(why) => return why,
+            };
+            eprintln!("core: this member leads, in term {term}");
+            p.crown.links.nodes.set_cores(members::cores(&store.members()));
+            crown.send_replace(Some(p.crown.clone()));
+            let db = p.crown.links.db.clone();
+            let nodes = p.crown.links.nodes.clone();
+            tokio::select! {
+                why = p.driver.run(p.wakes) => eprintln!("core: the driver ended: {why}"),
+                r = loss::watch(db, nodes) => {
+                    eprintln!("core: the watch over nodes ended: {}", r.err().map_or_else(String::new, |e| e.to_string()));
+                }
+                () = async { p.syncer.run().await } => {}
+                () = tell_cores(store, &p.crown) => {}
+                _ = leading.wait_for(|l| l.me != Some(term)) => {}
+            }
+            crown.send_replace(None);
+            eprintln!("core: this member does not lead any more");
+            // The store may need a moment to notice what the driver was told.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        tokio::select! {
+            r = leading.changed() => if r.is_err() { return "the store has closed".into() },
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// Nodes keep the list, and dial the next one when a member has gone.
+async fn tell_cores(store: &DiskStore, crown: &Crown) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        crown.links.nodes.set_cores(members::cores(&store.members()));
+    }
+}

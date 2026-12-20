@@ -1,6 +1,7 @@
 //! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
-use super::{Context, Controller, call, change, next, one_role, place, refused, retiring, set, wait, write};
+use super::{Context, Controller, call, change, next, one_role, refused, retiring, set, wait, write};
 use crate::db::{View, VolumeRow};
+use crate::{compile::size, loads::Need};
 use kermanich_model::{Id, Loss, Object, Value, units};
 use kermanich_proto::{
     BoxFuture,
@@ -171,8 +172,16 @@ impl Controller for Volumes {
                     if v.row::<VolumeRow>(o.id.as_str()).is_some() {
                         return Ok(());
                     }
-                    let need = place::Need { cpu_milli: 0, memory: 0, node: None };
-                    let node = place::choose(v, &need).map_err(|why| refused("NoNode", why))?;
+                    let near = Near::of(v, o)?;
+                    let need = Need {
+                        cpu_milli: near.cpu_milli,
+                        memory: near.memory,
+                        node: near.node.as_ref(),
+                        workload: &near.workload,
+                        avoid: &near.avoid,
+                    };
+                    let node = c.db.loads().choose(&need, &[], 0, tx.now);
+                    let node = node.map_err(|why| refused("NoNode", why))?;
                     tx.put(VolumeRow {
                         rev: 0,
                         volume: o.id.clone(),
@@ -219,6 +228,60 @@ impl Controller for Volumes {
                 Ok(())
             })
             .await
+        })
+    }
+}
+/// Where a new disk belongs: beside the other disks of the program that will use it, where that
+/// program has room, and for a copy with a number away from the others.
+struct Near {
+    node: Option<Id>,
+    avoid: Vec<Id>,
+    cpu_milli: u64,
+    memory: u64,
+    workload: Id,
+}
+impl Near {
+    fn of(v: &View, o: &Object) -> Result<Near, Outcome> {
+        let numbered = |o: &Object| o.name.rsplit_once('-').and_then(|(_, n)| n.parse::<u32>().ok());
+        let set = v.owners(o).into_iter().filter_map(|i| v.object(&i)).find(|s| s.kind == "StatefulService");
+        let (user, together, others): (Option<Object>, Vec<Object>, Vec<Object>) = match set {
+            Some(s) => {
+                let disks = v.children(&s.id).into_iter().filter(|c| c.kind == "Volume");
+                let (a, b) = disks.partition(|c| numbered(c) == numbered(o));
+                (Some(s), a, b)
+            }
+            None => {
+                let user = v.users(o).into_iter().find(|u| super::is_workload(&u.kind));
+                let uses = user.iter().flat_map(|u| crate::refs::uses(&u.kind, &u.spec));
+                let disks = uses.filter(|u| u.1.starts_with("Volume/"));
+                let all = disks.filter_map(|u| v.named(&o.namespace, &u.1)).collect();
+                (user, all, vec![])
+            }
+        };
+        let row = |x: &Object| v.row::<VolumeRow>(x.id.as_str());
+        let mut node = None;
+        for x in together.iter().filter(|x| x.id != o.id && x.state == o.state) {
+            match row(x) {
+                Some(r) => node = Some(r.node),
+                // Two that are placed at the same moment must not go apart.
+                None if x.id < o.id => {
+                    return Err(refused("Waits", format!("{} is placed first", x.label())));
+                }
+                None => {}
+            }
+        }
+        if node.is_none()
+            && let Some(x) = others.iter().find(|x| row(x).is_none() && numbered(x) < numbered(o))
+        {
+            return Err(refused("Waits", format!("{} is placed first", x.label())));
+        }
+        let (cpu_milli, memory) = user.as_ref().map_or((0, 0), |u| size(&u.spec));
+        Ok(Near {
+            node,
+            avoid: others.iter().filter_map(row).map(|r| r.node).collect(),
+            cpu_milli,
+            memory,
+            workload: user.map_or_else(|| o.id.clone(), |u| u.id),
         })
     }
 }

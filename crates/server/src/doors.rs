@@ -1,0 +1,383 @@
+//! The ways in: two sockets on this machine, and one port for nodes, people and other members.
+//!
+//! Only the leader answers. Another member passes questions of people on to it, and tells nodes
+//! where it is. Without a leader questions are answered from what this member has.
+use crate::{
+    leader::{self, Crown, Places},
+    members::{self, Here},
+    name_of, on_behalf,
+};
+use kermanich_control::{api::Api, nodes};
+use kermanich_proto::{
+    Fault,
+    client::{Input, Reply, Request},
+    cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
+    node::{CoreAt, FromNode, ToNode},
+    tls::{Accepted, Answerer, Dialer, PublicKey, Purpose},
+    wire::{self, Link},
+};
+use kermanich_store::{DiskStore, MemberError, Place};
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, UnixListener, UnixStream},
+    sync::{mpsc, watch},
+};
+
+/// An election takes about two seconds. People wait this long before they get old answers.
+const PATIENCE: Duration = Duration::from_secs(8);
+const LEADER: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub struct Doors {
+    pub store: DiskStore,
+    pub crown: watch::Receiver<Option<Arc<Crown>>>,
+    pub at: Places,
+    pub here: Here,
+}
+/// Who asks.
+#[derive(Clone, Debug)]
+enum Caller {
+    /// Somebody on this machine, by the name of the user.
+    Local(String),
+    /// Another member, which has checked who asks.
+    Member,
+    Stranger(PublicKey),
+}
+
+impl Doors {
+    fn leader(&self) -> Option<CoreAt> {
+        self.store.leading().borrow().leader.as_ref().and_then(members::core_at)
+    }
+    pub async fn sockets(self, client: UnixListener, node: UnixListener) -> String {
+        let own = std::fs::metadata(self.at.run.join("node.sock")).map_or(0, |m| m.uid());
+        loop {
+            tokio::select! {
+                s = client.accept() => {
+                    let Ok((s, _)) = s else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
+                    let Ok(who) = s.peer_cred() else { continue };
+                    let me = self.clone();
+                    tokio::spawn(async move { me.person(s, Caller::Local(name_of(who.uid()))).await });
+                }
+                s = node.accept() => {
+                    let Ok((s, _)) = s else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
+                    // The mode of the socket keeps others out already. This also holds if somebody changes it.
+                    if !s.peer_cred().is_ok_and(|p| p.uid() == 0 || p.uid() == own) {
+                        continue;
+                    }
+                    let me = self.clone();
+                    tokio::spawn(async move { me.node(Link::new(s), None).await });
+                }
+            }
+        }
+    }
+    /// Both ports of this machine.
+    pub async fn network(self) -> String {
+        let Some(address) = self.here.address else { return std::future::pending().await };
+        let mut people = address;
+        people.set_port(address.port().saturating_sub(1));
+        let bind = async |a| TcpListener::bind(a).await.map_err(|e| format!("cannot listen on {a}: {e}"));
+        let (for_members, for_others) = match (bind(address).await, bind(people).await) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        let purposes = [Purpose::Node, Purpose::Person, Purpose::Courier];
+        let answerer = match Answerer::new(&self.here.key, &purposes) {
+            Ok(a) => a,
+            Err(e) => return format!("cannot use the key of this machine: {e}"),
+        };
+        let others = async {
+            loop {
+                let Ok((tcp, _)) = for_others.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let (me, answerer) = (self.clone(), answerer.clone());
+                tokio::spawn(async move {
+                    if let Ok((s, key, what)) = answerer.accept(tcp).await {
+                        me.guest(s, key, what).await;
+                    }
+                });
+            }
+        };
+        tokio::select! {
+            r = kermanich_store::net::serve(for_members, &self.here.key, self.store.clone()) => {
+                r.err().map_or_else(|| "the store has stopped".into(), |e| e.to_string())
+            }
+            never = others => never,
+        }
+    }
+    async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose) {
+        match what {
+            Purpose::Node => self.node(Link::new(s), Some(key)).await,
+            Purpose::Person => {
+                let who =
+                    if members::known(&self.store, &key) { Caller::Member } else { Caller::Stranger(key) };
+                // The other half is an ordinary caller, so that everything behind it exists once.
+                let Ok((a, b)) = UnixStream::pair() else { return };
+                let work = async {
+                    self.person(b, who).await;
+                    // The end of the answer is still on its way. A caller that never closes is cut off.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                };
+                tokio::select! { () = splice(s, a) => {}, () = work => {} }
+            }
+            Purpose::Courier => {
+                let v = kermanich_control::db::Db::new(
+                    Arc::new(self.store.clone()),
+                    kermanich_control::world::World::real(),
+                )
+                .view();
+                if nodes::by_key(&v, &key).is_some_and(|m| m.blocked.is_none())
+                    && let Ok(c) = UnixStream::connect(self.at.run.join("courier.sock")).await
+                {
+                    splice(s, c).await;
+                }
+            }
+            Purpose::Member => {}
+        }
+    }
+
+    async fn node(&self, mut link: Link<ToNode, FromNode>, key: Option<PublicKey>) {
+        let mut crown = self.crown.clone();
+        let now = crown.borrow_and_update().clone();
+        let Some(c) = now else {
+            // During an election the answer is a moment away, and a node has nowhere else to go.
+            let wait = tokio::time::timeout(LEADER, crown.wait_for(Option::is_some));
+            if !matches!(wait.await, Ok(Ok(_))) || crown.borrow().is_none() {
+                let _ = link.inn.recv().await;
+                let _ = link.out.send(ToNode::NotLeader { leader: self.leader() }).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return;
+            }
+            return Box::pin(self.node(link, key)).await;
+        };
+        eprintln!("core: a node connected");
+        let out = link.out.clone();
+        let lost = async { crown.wait_for(|x| x.as_ref().is_none_or(|x| x.term != c.term)).await.is_ok() };
+        tokio::select! {
+            why = c.links.clone().serve(link, key) => eprintln!("core: the connection to a node ended: {why}"),
+            _ = lost => {
+                // Its writes would be refused from now on. The node goes to whoever leads.
+                let _ = out.try_send(ToNode::NotLeader { leader: self.leader() });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    async fn person(&self, s: UnixStream, who: Caller) {
+        let Some((s, q)) = wire::question::<Request>(s).await else { return };
+        let checked = match who {
+            Caller::Local(name) => on_behalf(name, q),
+            Caller::Member => match q {
+                Request::As { person, request } => Ok((person, *request)),
+                q @ Request::Cluster(ClusterRequest::JoinMember(_)) => Ok(("a new member".into(), q)),
+                _ => Err(Fault::new("BadRequest", "a member says for whom it asks")),
+            },
+            Caller::Stranger(key) => match q {
+                // It shows a secret, which is checked where the list of members is.
+                Request::Cluster(ClusterRequest::JoinMember(ref j)) if j.key == key => {
+                    Ok(("a new member".into(), q))
+                }
+                _ => Err(Fault::new("NotAllowed", "nobody here knows this key")
+                    .fix("sign in on one of the machines of the core")),
+            },
+        };
+        let (name, q) = match checked {
+            Ok(x) => x,
+            Err(f) => return wire::refuse(s, f).await,
+        };
+        let end = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let now = self.crown.borrow().clone();
+            if let Some(c) = now {
+                return self.answer(s, &c, name, q).await;
+            }
+            // A leader that is alive gives up its place before anybody else takes it, so this cannot go
+            // round in circles for long.
+            let mut leading = self.store.leading();
+            let at = leading.borrow_and_update().leader.as_ref().and_then(members::core_at);
+            if let Some(at) = at.filter(|l| l.key != self.here.key.public())
+                && let Ok(dial) = Dialer::new(&self.here.key)
+            {
+                // A machine that hangs still takes connections. Once the others have another leader, or none,
+                // nothing more is expected from it.
+                let key = at.key;
+                let gone = leading.wait_for(|l| l.leader.as_ref().is_none_or(|p| p.key != key));
+                tokio::pin!(gone);
+                let (address, keys) = (at.address.to_string(), [at.key]);
+                let far = tokio::select! {
+                    f = dial.dial(&address, &keys, Purpose::Person) => f.ok(),
+                    _ = &mut gone => None,
+                };
+                if let Some(mut far) = far {
+                    let joins = matches!(q, Request::Cluster(ClusterRequest::JoinMember(_)));
+                    let q = if joins { q } else { Request::As { person: name, request: Box::new(q) } };
+                    if wire::send(&mut far, &q).await.is_ok() {
+                        let gone = async {
+                            let _ = gone.await;
+                            // What it has answered already may still be on its way.
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        };
+                        tokio::select! { () = splice(s, far) => {}, () = gone => {} }
+                    }
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= end {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match leader::reader(&self.store, &self.at) {
+            Ok(api) => {
+                wire::answer(s, |early, more| async move {
+                    let r = ask(&api, &name, q, early, more).await;
+                    // Reading works on what this member has. Anything else says why it does not.
+                    r.map_err(|f| match f.code.as_str() {
+                        "NotLeader" | "Unclear" => Fault::new(
+                            "NoLeader",
+                            "more than half of the members are missing, so nothing can be changed now",
+                        )
+                        .fix("bring one of them back. Everything that runs goes on meanwhile"),
+                        _ => f,
+                    })
+                })
+                .await;
+            }
+            Err(why) => wire::refuse(s, Fault::new("NoLeader", why)).await,
+        }
+    }
+    async fn answer(&self, s: UnixStream, c: &Crown, name: String, q: Request) {
+        let mut crown = self.crown.clone();
+        wire::answer(s, |early, more| async move {
+            // Passing the lead on ends with another leader, and its answer comes a moment later.
+            let lost = async {
+                let _ = crown.wait_for(|x| x.as_ref().is_none_or(|x| x.term != c.term)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            let work = async {
+                match q {
+                    Request::Cluster(q) if about_members(&q) => {
+                        self.members(c, &name, q).await.map(Reply::Cluster)
+                    }
+                    q => ask(&c.api, &name, q, early, more).await,
+                }
+            };
+            tokio::select! {
+                biased;
+                r = work => r,
+                () = lost => Err(Fault::new("Interrupted", "another member leads now. The request may have been done")
+                    .fix("look, and ask again")),
+            }
+        })
+        .await;
+    }
+
+    async fn members(&self, c: &Crown, who: &str, q: ClusterRequest) -> Result<ClusterReply, Fault> {
+        let find = |name: &str| {
+            let found = self.store.members().into_iter().find(|m| m.place.name == name);
+            found.ok_or_else(|| Fault::new("NotFound", format!("there is no member {name}")))
+        };
+        let no = |e: MemberError| match e {
+            MemberError::NotLeader(_) => Fault::new("NotLeader", e.to_string()),
+            MemberError::Refused(_) => Fault::new("Refused", e.to_string()),
+        };
+        let db = &c.links.db;
+        match q {
+            ClusterRequest::AddMember { name } => {
+                if self.here.address.is_none() {
+                    let f = Fault::new("NoAddress", "this machine has no address for other members");
+                    return Err(f.fix(
+                        "write `name` and `address` to /etc/kermanich/member.yaml and restart the core",
+                    ));
+                }
+                if find(&name).is_ok() {
+                    return Err(Fault::new("NameTaken", format!("there is a member {name} already")));
+                }
+                let mut secret = Ok(String::new());
+                change(db, who, |v, tx| {
+                    secret = nodes::token(v, tx, &name, BTreeMap::new(), true);
+                })
+                .await?;
+                let cores = members::cores(&self.store.members());
+                let t =
+                    MemberToken { cores, installation: self.at.installation.clone(), name, secret: secret? };
+                return t.write().map(ClusterReply::Token).map_err(|e| Fault::new("Bug", e.to_string()));
+            }
+            ClusterRequest::JoinMember(j) => {
+                let JoinMember { secret, id, name, address, key } = *j;
+                let mut allowed = Ok(false);
+                change(db, who, |v, tx| allowed = nodes::use_member_token(v, tx, &secret, &name, &key))
+                    .await?;
+                allowed?;
+                self.store.add_member(id, Place { name, address, key }).await.map_err(no)?;
+                let members = self.store.members().iter().map(|m| m.place.key).collect();
+                return Ok(ClusterReply::Joined { installation: self.at.installation.clone(), members });
+            }
+            ClusterRequest::RetireMember { name } => {
+                let id = find(&name)?.id;
+                self.store.retire_members(&[id]).await.map_err(no)?;
+            }
+            ClusterRequest::HandOver => self.store.hand_over().await.map_err(no)?,
+            _ => {}
+        }
+        let view = |m: kermanich_store::MemberState| MemberView {
+            name: m.place.name,
+            id: m.id,
+            address: m.place.address,
+            leads: m.leads,
+            votes: m.voter,
+            applied: m.applied.map(|(r, ago)| (r, ago.as_millis() as u64)),
+        };
+        Ok(ClusterReply::Members(self.store.members().into_iter().map(view).collect()))
+    }
+}
+fn about_members(q: &ClusterRequest) -> bool {
+    use ClusterRequest::{AddMember, HandOver, JoinMember, Members, RetireMember};
+    matches!(q, Members | AddMember { .. } | JoinMember(_) | RetireMember { .. } | HandOver)
+}
+async fn change(
+    db: &kermanich_control::db::Db,
+    who: &str,
+    mut f: impl FnMut(&kermanich_control::db::View, &mut kermanich_control::db::Tx),
+) -> Result<(), Fault> {
+    loop {
+        let mut tx = db.tx(who);
+        f(&db.view(), &mut tx);
+        match db.commit(tx).await {
+            Ok(_) => return Ok(()),
+            Err(kermanich_control::db::WriteError::Conflict(_)) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+async fn ask(
+    api: &Api,
+    name: &str,
+    q: Request,
+    early: wire::Early<Reply>,
+    more: mpsc::Receiver<Input>,
+) -> Result<Reply, Fault> {
+    let (tx, mut rx) = mpsc::channel(16);
+    let work = api.talk(name, q, &tx, more);
+    tokio::pin!(work);
+    let last = loop {
+        tokio::select! {
+            biased;
+            Some(r) = rx.recv() => if !early.send(r).await { break None },
+            r = &mut work => break Some(r),
+        }
+    };
+    while let Ok(r) = rx.try_recv() {
+        early.send(r).await;
+    }
+    last.unwrap_or_else(|| Err(Fault::new("Interrupted", "nobody listens any more")))
+}
+/// Passes bytes on in both directions until one side has closed.
+async fn splice(a: impl AsyncRead + AsyncWrite, b: impl AsyncRead + AsyncWrite) {
+    tokio::pin!(a, b);
+    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+}

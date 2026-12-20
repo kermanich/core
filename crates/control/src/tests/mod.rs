@@ -1,6 +1,7 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
 mod cloud;
+mod cluster;
 mod console;
 mod contract;
 mod jobs;
@@ -139,7 +140,7 @@ pub struct Core {
     pub planner: Arc<Planner>,
     pub links: Links,
     pub fuse: Arc<Fuse>,
-    _tasks: JoinSet<()>,
+    pub tasks: JoinSet<()>,
 }
 impl Machine {
     pub fn new(seed: u64) -> Machine {
@@ -184,15 +185,9 @@ impl Machine {
         driver.off = self.off.clone();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move { drop(Arc::new(driver).run(wakes).await) });
-        let links = Links { db: db.clone(), nodes, placements, installation: "e2e".into() };
-        Core {
-            api: Arc::new(Api { c, planner: planner.clone(), syncer }),
-            db,
-            planner,
-            links,
-            fuse,
-            _tasks: tasks,
-        }
+        let links =
+            Links { db: db.clone(), nodes, placements, installation: "e2e".into(), history: String::new() };
+        Core { api: Arc::new(Api { c, planner: planner.clone(), syncer }), db, planner, links, fuse, tasks }
     }
     pub fn run(&self) -> Core {
         self.start(i64::MAX, false)

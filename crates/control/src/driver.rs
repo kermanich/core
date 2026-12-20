@@ -247,7 +247,7 @@ impl Driver {
         f(self.memory.lock().unwrap().entry(id.clone()).or_default())
     }
 
-    /// Runs until the store stops. Dropping it at any moment is safe.
+    /// Runs until the store stops or another member leads. Dropping it at any moment is safe.
     pub async fn run(self: Arc<Self>, mut wakes: mpsc::UnboundedReceiver<Id>) -> String {
         let mut q = Queue::default();
         let mut running: HashSet<Id> = HashSet::new();
@@ -298,7 +298,9 @@ impl Driver {
                         Ok(Pause::Idle) => None,
                         Err(WriteError::Conflict(_)) => Some(now + 5 + self.db.world.below(50)),
                         Err(WriteError::Full) => Some(now + 30_000),
-                        Err(WriteError::Stopped(why)) => return why,
+                        // Nothing is known about this write, so the next turn reads everything again.
+                        Err(WriteError::Unclear(_)) => Some(now + 100 + self.db.world.below(400)),
+                        Err(WriteError::NotLeader(why) | WriteError::Stopped(why)) => return why,
                     };
                     if again.remove(&id) {
                         at = Some(at.map_or(now + 100, |a| a.min(now + 100)));
@@ -310,7 +312,7 @@ impl Driver {
                 c = async { watch.as_mut().expect("set above").recv().await } => match c {
                     Some(c) => {
                         let v = self.db.view();
-                        let ids: BTreeSet<Id> = c.writes.iter().flat_map(|w| touched(&v, w)).collect();
+                        let ids: BTreeSet<Id> = c.keys.iter().flat_map(|k| touched(&v, k)).collect();
                         let at = self.now() + 100;
                         ids.into_iter().for_each(|id| q.set(id, at));
                     }

@@ -3,10 +3,13 @@
 pub mod config;
 pub mod cron;
 pub mod job;
+pub mod per_node;
 pub mod place;
+pub mod policy;
 pub mod route;
 pub mod secret;
 pub mod service;
+pub mod stateful;
 pub mod volume;
 
 use crate::{
@@ -27,7 +30,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub fn is_workload(kind: &str) -> bool {
-    matches!(kind, "Service" | "Job")
+    matches!(kind, "Service" | "Job" | "StatefulService" | "NodeService")
 }
 
 /// What controllers work with.
@@ -42,6 +45,9 @@ pub struct Context {
 }
 pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Service", Arc::new(Local { c: c.clone(), k: service::Services }));
+    engines.local("StatefulService", Arc::new(Local { c: c.clone(), k: stateful::Sets }));
+    engines.local("NodeService", Arc::new(Local { c: c.clone(), k: per_node::PerNode }));
+    engines.local("NetworkPolicy", Arc::new(Local { c: c.clone(), k: policy::Policies }));
     engines.local("Job", Arc::new(Local { c: c.clone(), k: job::Jobs }));
     engines.local("Config", Arc::new(Local { c: c.clone(), k: config::Configs }));
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
@@ -53,6 +59,8 @@ pub fn install(engines: &mut Engines, c: &Context) {
 /// The part that differs between controllers.
 pub trait Controller: Send + Sync + 'static {
     const KIND: &'static str;
+    /// Kinds that it may create.
+    const CHILDREN: &'static [&'static str] = &[];
     /// What `next` needs to know. It is the reading, so it can be printed and compared.
     type Seen: Serialize + DeserializeOwned + Send;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Self::Seen, Reading>>;
@@ -76,7 +84,7 @@ impl<K: Controller> Engine for Local<K> {
             name: "core".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             types: vec![t],
-            child_kinds: vec![],
+            child_kinds: K::CHILDREN.iter().map(|k| (*k).into()).collect(),
             needs_network: false,
             in_cloud: false,
         }
@@ -171,7 +179,7 @@ pub fn set(v: &mut Value, key: &str, x: Value) {
 }
 /// Writes what `f` adds. `f` runs again when somebody else was faster.
 pub async fn write(c: &Context, mut f: impl FnMut(&View, &mut Tx) -> Result<(), Outcome> + Send) -> Outcome {
-    for _ in 0..20 {
+    for n in 0..20 {
         let v = c.db.view();
         let mut tx = c.db.tx("core");
         tx.urgent = true;
@@ -180,9 +188,9 @@ pub async fn write(c: &Context, mut f: impl FnMut(&View, &mut Tx) -> Result<(), 
         }
         match c.db.commit(tx).await {
             Ok(_) => return done(),
-            Err(WriteError::Conflict(_)) => crate::world::sleep_ms(1).await,
+            Err(WriteError::Conflict(_)) => crate::world::sleep_ms(1 + c.db.world.below(1 << (n / 4))).await,
             Err(WriteError::Full) => return refused("DiskFull", "the disk of the core is nearly full"),
-            Err(WriteError::Stopped(why)) => return Outcome::Unclear { why },
+            Err(e) => return Outcome::Unclear { why: e.to_string() },
         }
     }
     refused("Busy", "others changed the same things again and again")

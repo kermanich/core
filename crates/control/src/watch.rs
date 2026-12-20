@@ -85,14 +85,14 @@ pub async fn watch(db: &Db, to: &mpsc::Sender<Reply>) -> Result<Reply, Fault> {
 
         while let Some(c) = news.recv().await {
             tokio::time::sleep(TOGETHER).await;
-            let mut writes = vec![c.writes];
+            let mut writes = vec![c.keys];
             while let Ok(c) = news.try_recv() {
-                writes.push(c.writes);
+                writes.push(c.keys);
             }
             let v = db.view();
             let (mut ids, mut asked, mut renamed) = (BTreeSet::new(), false, false);
             for w in writes.iter().flat_map(|w| w.iter()) {
-                let k = w.key();
+                let k = &w.key;
                 match k.table.as_str() {
                     "objects" | "by_owner" | "copies" => {
                         ids.extend(k.key.split('/').next().and_then(Id::parse));

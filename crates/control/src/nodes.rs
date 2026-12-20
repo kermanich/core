@@ -1,0 +1,587 @@
+//! Machines: how they join, what people decide about them, and what we remember of both.
+//!
+//! What a node says about itself is its `NodeRow`. What the core and people decided is its
+//! `MachineRow`, and a node cannot change that.
+use crate::{
+    db::{CopyRow, Db, NodeRow, Row, Tx, View},
+    link::Nodes,
+};
+use kermanich_model::{Id, Value};
+use kermanich_proto::{
+    Fault,
+    cluster::{ClusterReply, ClusterRequest, NodeView},
+    node::{Accepted, CoreAt, Hello, JoinAnswer, JoinRequest, JoinToken},
+    tls::PublicKey,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
+
+/// How long a token is good.
+const TOKEN_MS: u64 = 15 * 60_000;
+const LONGEST_DRAIN_MS: u64 = 30 * 86_400_000;
+/// Label that says which nodes fail together.
+pub const ZONE: &str = "zone";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeState {
+    Ready,
+    /// No pulse for 15 s: gets no new copies.
+    Silent,
+    /// No pulse for 30 s, and a neighbour still sees it. Its copies work.
+    Unreachable,
+    /// No pulse for 30 s, and no neighbour sees it.
+    Lost,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drain {
+    pub reason: String,
+    pub by: String,
+    pub until: u64,
+}
+/// The word of a person that a machine is off, for one boot of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dead {
+    pub boot: String,
+    pub by: String,
+    pub reason: String,
+    pub at: u64,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MachineRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub node: Id,
+    pub name: String,
+    /// `None`: it came over the socket of a core's own machine and showed no key.
+    pub key: Option<PublicKey>,
+    /// First address of its range of 256 for copies.
+    pub address: Ipv4Addr,
+    pub labels: BTreeMap<String, String>,
+    pub state: NodeState,
+    pub since: u64,
+    /// Why it is not `Ready`, or why nothing follows from that.
+    pub why: String,
+    pub drain: Option<Drain>,
+    pub dead: Option<Dead>,
+    /// Two machines show the same key. Neither gets anything new until a person has looked.
+    pub blocked: Option<String>,
+    /// Copies that a person declared to be over while the machine could not be asked. If it comes back
+    /// with them, it has to stop them: others may have their place.
+    #[serde(default)]
+    pub over: Vec<Id>,
+}
+impl Row for MachineRow {
+    const TABLE: &'static str = "machines";
+    fn key(&self) -> String {
+        self.node.to_string()
+    }
+    fn rev(&mut self) -> &mut u64 {
+        &mut self.rev
+    }
+}
+impl MachineRow {
+    /// Takes new copies.
+    pub fn open(&self, now: u64) -> Result<(), String> {
+        match (&self.drain, &self.blocked) {
+            (_, Some(why)) => Err(why.clone()),
+            (Some(d), _) if d.until > now => Err(format!("is drained: {}", d.reason)),
+            _ if self.state != NodeState::Ready => Err(format!("is {}", self.word())),
+            _ => Ok(()),
+        }
+    }
+    pub fn draining(&self, now: u64) -> bool {
+        self.drain.as_ref().is_some_and(|d| d.until > now)
+    }
+    pub fn zone(&self) -> &str {
+        self.labels.get(ZONE).map_or("", String::as_str)
+    }
+    pub fn word(&self) -> &'static str {
+        match self.state {
+            NodeState::Ready => "ready",
+            NodeState::Silent => "silent",
+            NodeState::Unreachable => "unreachable",
+            NodeState::Lost if self.dead.is_some() => "dead",
+            NodeState::Lost => "lost",
+        }
+    }
+}
+
+/// Permission for one machine to join. Its row is found by the hash of the secret.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub hash: String,
+    pub name: String,
+    /// For a member of the store, and not for a node.
+    pub member: bool,
+    pub labels: BTreeMap<String, String>,
+    pub until: u64,
+    /// The key that used it. The same key may ask again, another one never.
+    pub used: Option<PublicKey>,
+    /// What the machine said about itself.
+    pub asks: Option<Box<JoinRequest>>,
+    pub refused: Option<String>,
+}
+impl Row for TokenRow {
+    const TABLE: &'static str = "join_tokens";
+    fn key(&self) -> String {
+        self.hash.clone()
+    }
+    fn rev(&mut self) -> &mut u64 {
+        &mut self.rev
+    }
+}
+fn hash(secret: &str) -> String {
+    Value::text(secret).digest()
+}
+fn secret() -> String {
+    // 256 bits from the system.
+    kermanich_proto::tls::SecretKey::fresh().public().0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn machines(v: &View) -> Vec<MachineRow> {
+    v.rows("")
+}
+pub fn by_key(v: &View, key: &PublicKey) -> Option<MachineRow> {
+    machines(v).into_iter().find(|m| m.key.as_ref() == Some(key))
+}
+fn plain(name: &str) -> Result<(), Fault> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    let text = "a name has up to 63 lower case letters, digits and `-`";
+    if ok { Ok(()) } else { Err(Fault::new("BadName", text)) }
+}
+fn range(a: Ipv4Addr) -> [u8; 3] {
+    let [a, b, c, _] = a.octets();
+    [a, b, c]
+}
+/// `100.64.1.1` and further. The machine that the installation began on has chosen its own.
+fn free_address(v: &View) -> Option<Ipv4Addr> {
+    let taken: BTreeSet<[u8; 3]> = machines(v).iter().map(|m| range(m.address)).collect();
+    (1..=255).map(|n| Ipv4Addr::new(100, 64, n, 1)).find(|a| !taken.contains(&range(*a)))
+}
+
+/// A node that says hello. `key` is what TLS has proven; without it the node came over the socket of
+/// this machine, which only the administrator can open.
+pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Result<(), String> {
+    if key.is_some() && key != h.key.as_ref() {
+        return Err("this connection does not belong to the key that the node names".into());
+    }
+    let old = v.row::<MachineRow>(h.node.as_str());
+    match (old, key) {
+        (Some(m), k) => {
+            if let (Some(k), known) = (k, &m.key)
+                && known.as_ref() != Some(k)
+            {
+                return Err(format!("this key does not belong to the node {}", m.name));
+            }
+            if m.address != h.address {
+                return Err(format!("the node {} has the addresses from {}", m.name, m.address));
+            }
+            let mut new = m.clone();
+            // Over the socket of this machine it may say its key, and prove it later on a network.
+            new.key = m.key.or(h.key);
+            if h.key.is_some() && new.key != h.key {
+                return Err(format!("this key does not belong to the node {}", m.name));
+            }
+            if m.dead.as_ref().is_some_and(|d| d.boot != h.boot) {
+                // It has started again, so whatever it wrote to before is closed.
+                new.dead = None;
+            }
+            if new != m {
+                tx.put(new);
+            }
+            Ok(())
+        }
+        (None, Some(_)) => Err("this node is not known. Join it with a token of `kermanich node add`".into()),
+        (None, None) => {
+            if let Some(m) = machines(v).into_iter().find(|m| range(m.address) == range(h.address)) {
+                return Err(format!(
+                    "the addresses from {} belong to the node {}. Join this one with a token of `kermanich node add`",
+                    h.address, m.name
+                ));
+            }
+            tx.put(MachineRow {
+                rev: 0,
+                node: h.node.clone(),
+                name: h.name.clone(),
+                key: h.key,
+                address: h.address,
+                labels: BTreeMap::new(),
+                state: NodeState::Ready,
+                since: tx.now,
+                why: String::new(),
+                drain: None,
+                dead: None,
+                blocked: None,
+                over: vec![],
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Why this machine cannot take part, apart from who it is.
+fn unfit(q: &JoinRequest) -> Option<String> {
+    let overlaps = |r: &&String| {
+        let mut p = r.split('/');
+        let (Some(Ok(a)), bits) = (p.next().map(str::parse::<Ipv4Addr>), p.next()) else { return false };
+        let bits: u32 = bits.and_then(|b| b.parse().ok()).unwrap_or(32);
+        // 100.64.0.0/10 holds nodes and services. A default route overlaps with everything and harms nothing.
+        let wide = bits.min(10);
+        bits > 0 && (u32::from(a) ^ 0x6440_0000) >> (32 - wide.max(1)) == 0
+    };
+    q.routes.iter().find(overlaps).map(|r| {
+        format!("the machine has a route to {r}, and 100.64.0.0/10 is used for the addresses of copies")
+    })
+}
+/// One question of a machine that is no node yet. Asking again gives the same answer.
+pub fn join(
+    v: &View,
+    tx: &mut Tx,
+    q: &JoinRequest,
+    key: &PublicKey,
+    installation: &str,
+    cores: &[CoreAt],
+) -> JoinAnswer {
+    let no = |why: &str| JoinAnswer::Refused { why: why.into() };
+    if let Some(m) = by_key(v, key) {
+        return JoinAnswer::Accepted(Box::new(Accepted {
+            node: m.node.clone(),
+            name: m.name.clone(),
+            installation: installation.into(),
+            cores: cores.to_vec(),
+            address: m.address,
+            packet_size: 0,
+        }));
+    }
+    let Some(t) = v.row::<TokenRow>(&hash(&q.secret)).filter(|t| !t.member) else {
+        return no("this token is not known here");
+    };
+    if let Some(why) = &t.refused {
+        return no(why);
+    }
+    if t.until <= tx.now {
+        return no("this token is too old. Make a new one with `kermanich node add`");
+    }
+    match &t.used {
+        Some(k) if k == key => return JoinAnswer::Pending { fingerprint: key.fingerprint() },
+        Some(_) => {
+            // One of the two is false, and nobody can tell which.
+            let why = "two machines have used this token. Make a new one, and find out who the other was";
+            tx.audit(None, "a token was used twice", Value::map([("name", t.name.as_str().into())]));
+            tx.put(TokenRow { refused: Some(why.into()), ..t });
+            return no(why);
+        }
+        None => {}
+    }
+    if let Some(why) = unfit(q) {
+        return no(&why);
+    }
+    tx.audit(
+        None,
+        "a machine asks to join",
+        Value::map([("name", t.name.as_str().into()), ("key", key.fingerprint().into())]),
+    );
+    tx.put(TokenRow { used: Some(*key), asks: Some(Box::new(q.clone())), ..t });
+    JoinAnswer::Pending { fingerprint: key.fingerprint() }
+}
+
+fn unknown(name: &str) -> Fault {
+    Fault::new("NotFound", format!("there is no node {name}"))
+}
+fn named(v: &View, name: &str) -> Result<MachineRow, Fault> {
+    machines(v).into_iter().find(|m| m.name == name).ok_or_else(|| unknown(name))
+}
+/// Makes a token for a node or a member, and gives its secret once.
+pub fn token(
+    v: &View,
+    tx: &mut Tx,
+    name: &str,
+    labels: BTreeMap<String, String>,
+    member: bool,
+) -> Result<String, Fault> {
+    plain(name)?;
+    if !member && machines(v).iter().any(|m| m.name == name) {
+        return Err(Fault::new("NameTaken", format!("there is a node {name} already")));
+    }
+    for t in v.rows::<TokenRow>("") {
+        // A new token replaces one that nobody used, and old ones go.
+        if t.until <= tx.now || (t.name == name && t.member == member) {
+            tx.drop_row(t);
+        }
+    }
+    let secret = secret();
+    tx.put(TokenRow {
+        rev: 0,
+        hash: hash(&secret),
+        name: name.into(),
+        member,
+        labels,
+        until: tx.now + TOKEN_MS,
+        used: None,
+        asks: None,
+        refused: None,
+    });
+    let what = if member { "token for a member of the store" } else { "token for a node" };
+    tx.audit(None, what, Value::map([("name", name.into())]));
+    Ok(secret)
+}
+/// Checks the token of a machine that wants to be a member. `true` the first time.
+pub fn use_member_token(
+    v: &View,
+    tx: &mut Tx,
+    secret: &str,
+    name: &str,
+    key: &PublicKey,
+) -> Result<bool, Fault> {
+    let no = |why: &str| Fault::new("BadToken", why);
+    let t = v.row::<TokenRow>(&hash(secret)).filter(|t| t.member && t.name == name);
+    let t = t.ok_or_else(|| no("this token is not known here, or belongs to another name"))?;
+    match &t.used {
+        Some(k) if k == key => Ok(false),
+        Some(_) => Err(no("another machine has used this token")),
+        None if t.until <= tx.now => {
+            Err(no("this token is too old. Make a new one with `kermanich member add`"))
+        }
+        None => {
+            tx.audit(None, "a member joins", Value::map([("name", name.into())]));
+            tx.put(TokenRow { used: Some(*key), ..t });
+            Ok(true)
+        }
+    }
+}
+fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fault> {
+    let waiting = v.rows::<TokenRow>("").into_iter().filter(|t| !t.member && t.name == name);
+    let Some(t) = waiting.into_iter().find(|t| t.used.is_some() && t.refused.is_none()) else {
+        return match named(v, name) {
+            Ok(m) if m.key.is_some_and(|k| k.fingerprint() == fingerprint) => Ok(()),
+            _ => Err(Fault::new("NotFound", format!("no machine asks to join as {name}"))),
+        };
+    };
+    let (key, q) = (t.used.expect("just checked"), t.asks.clone().expect("written together"));
+    if key.fingerprint() != fingerprint {
+        let text = format!("the machine that asks has the key {key}. Compare it with the machine's screen");
+        return Err(Fault::new("WrongKey", text));
+    }
+    let address = free_address(v).ok_or_else(|| Fault::new("Full", "all ranges of addresses are in use"))?;
+    let node = Id::from_parts(tx.now, u128::from_be_bytes(key.0[..16].try_into().expect("16 bytes")));
+    // Says what it can do before it connects for the first time, so that a plan can count on it.
+    let hello =
+        Hello { node: node.clone(), name: name.into(), address, boot: String::new(), ..q.facts.clone() };
+    tx.put(NodeRow { rev: 0, hello });
+    tx.put(MachineRow {
+        rev: 0,
+        node,
+        name: name.into(),
+        key: Some(key),
+        address,
+        labels: t.labels.clone(),
+        state: NodeState::Silent,
+        since: tx.now,
+        why: "it has not connected yet".into(),
+        drain: None,
+        dead: None,
+        blocked: None,
+        over: vec![],
+    });
+    tx.audit(None, "node accepted", Value::map([("name", name.into()), ("key", key.fingerprint().into())]));
+    tx.drop_row(t);
+    Ok(())
+}
+
+/// Everything that is still on a node and not over.
+pub fn on(v: &View, node: &Id) -> Vec<CopyRow> {
+    v.placed(node)
+}
+fn volumes_on(v: &View, node: &Id) -> Vec<Id> {
+    let all = v.rows::<crate::db::VolumeRow>("").into_iter().filter(|r| r.node == *node);
+    let is_there =
+        |r: &crate::db::VolumeRow| !matches!(r.state, Some((_, kermanich_proto::node::VolumeIs::Destroyed)));
+    all.filter(is_there).map(|r| r.volume).collect()
+}
+fn label(v: &View, id: &Id) -> String {
+    v.object(id).map_or_else(|| id.short().into(), |o| format!("{} in {}", o.label(), v.path(&o.namespace)))
+}
+/// A person says that the machine is off. Only then may what it wrote to be used elsewhere.
+fn confirm_dead(v: &View, tx: &mut Tx, name: &str, boot: &str, reason: &str, who: &str) -> Result<(), Fault> {
+    let m = named(v, name)?;
+    if !matches!(m.state, NodeState::Lost | NodeState::Silent) {
+        let text = format!("{name} is {}, so something still hears it", m.word());
+        return Err(Fault::new("NotLost", text).fix("switch the machine off first"));
+    }
+    let now_boot = v.row::<NodeRow>(m.node.as_str()).map(|n| n.hello.boot).unwrap_or_default();
+    if now_boot != boot {
+        return Err(Fault::new("OtherBoot", format!("the last boot of {name} has the ID {now_boot}")));
+    }
+    let here = on(v, &m.node);
+    let over = m.over.iter().cloned().chain(here.iter().map(|c| c.id.clone())).collect();
+    for c in here {
+        tx.put(CopyRow {
+            lost: true,
+            reason: "NodeDead".into(),
+            text: format!("{who} confirmed that {name} is off"),
+            ..c
+        });
+    }
+    let detail = Value::map([("node", name.into()), ("boot", boot.into()), ("reason", reason.into())]);
+    tx.audit(None, "confirmed dead", detail);
+    let dead = Dead { boot: boot.into(), by: who.into(), reason: reason.into(), at: tx.now };
+    tx.put(MachineRow { dead: Some(dead), state: NodeState::Lost, why: reason.into(), over, ..m });
+    Ok(())
+}
+fn remove(v: &View, tx: &mut Tx, name: &str) -> Result<(), Fault> {
+    let m = named(v, name)?;
+    let mut left: Vec<String> = on(v, &m.node).iter().map(|c| label(v, &c.workload)).collect();
+    left.extend(volumes_on(v, &m.node).iter().map(|i| label(v, i)));
+    left.dedup();
+    if !left.is_empty() {
+        let text = format!("{name} still has {}", left.join(", "));
+        return Err(Fault::new("NotEmpty", text).fix(format!("`kermanich node drain {name}`")));
+    }
+    if let Some(n) = v.row::<NodeRow>(m.node.as_str()) {
+        tx.drop_row(n);
+    }
+    tx.audit(None, "node removed", Value::map([("name", name.into())]));
+    tx.drop_row(m);
+    Ok(())
+}
+
+pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
+    let mut out = vec![];
+    for m in machines(v) {
+        let hello = v.row::<NodeRow>(m.node.as_str()).map(|n| n.hello);
+        let here = on(v, &m.node);
+        let mut left: Vec<String> = vec![];
+        let draining = m.draining(now);
+        if draining {
+            left = here.iter().map(|c| label(v, &c.workload)).collect();
+            left.sort();
+            left.dedup();
+        }
+        let (state, why) = match () {
+            () if m.blocked.is_some() => ("blocked".into(), m.blocked.clone().unwrap_or_default()),
+            () if m.state == NodeState::Ready && draining && here.is_empty() => {
+                ("drained".into(), m.drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default())
+            }
+            () if m.state == NodeState::Ready && draining => {
+                ("draining".into(), m.drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default())
+            }
+            () => (m.word().to_owned(), m.why.clone()),
+        };
+        let (cpu, memory) = hello.as_ref().map_or((0, 0), |h| (h.cpu_milli, h.memory_bytes));
+        out.push(NodeView {
+            name: m.name.clone(),
+            id: m.node.to_string(),
+            state,
+            why,
+            since: m.since,
+            labels: m.labels.clone(),
+            copies: here.len() as u32,
+            cpu_milli: (here.iter().map(|c| c.cpu_milli).sum(), cpu),
+            memory_bytes: (here.iter().map(|c| c.memory).sum(), memory),
+            address: m.address.to_string(),
+            boot: hello.map(|h| h.boot).unwrap_or_default(),
+            fingerprint: m.key.map(|k| k.fingerprint()).unwrap_or_default(),
+            left,
+        });
+    }
+    for t in v.rows::<TokenRow>("").into_iter().filter(|t| !t.member && t.until > now) {
+        let Some(key) = t.used.filter(|_| t.refused.is_none()) else { continue };
+        let facts = t.asks.as_ref().map(|a| a.facts.clone());
+        out.push(NodeView {
+            name: t.name.clone(),
+            id: String::new(),
+            state: "joining".into(),
+            why: "waits until a person has compared its key".into(),
+            since: t.until - TOKEN_MS,
+            labels: t.labels.clone(),
+            copies: 0,
+            cpu_milli: (0, facts.as_ref().map_or(0, |f| f.cpu_milli)),
+            memory_bytes: (0, facts.as_ref().map_or(0, |f| f.memory_bytes)),
+            address: String::new(),
+            boot: facts.map(|f| f.boot).unwrap_or_default(),
+            fingerprint: key.fingerprint(),
+            left: vec![],
+        });
+    }
+    let _ = live;
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// What people ask about nodes. Members of the store are the server's business.
+pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Result<ClusterReply, Fault> {
+    let now = db.world.now();
+    let change = |f: &mut (dyn FnMut(&View, &mut Tx) -> Result<(), Fault> + Send)| {
+        // A closure per request would need a type for each; one loop is enough.
+        let mut tx = db.tx(who);
+        let v = db.view();
+        f(&v, &mut tx).map(|()| tx)
+    };
+    let mut made = None;
+    let mut act = |v: &View, tx: &mut Tx| -> Result<(), Fault> {
+        match &q {
+            ClusterRequest::Nodes => Ok(()),
+            ClusterRequest::AddNode { name, labels } => {
+                labels.iter().try_for_each(|(k, x)| plain(k).and_then(|()| plain(x)))?;
+                let secret = token(v, tx, name, labels.clone(), false)?;
+                let t = JoinToken { cores: nodes.cores(), name: name.clone(), secret };
+                made = Some(t.write().map_err(|e| Fault::new("Bug", e.to_string()))?);
+                Ok(())
+            }
+            ClusterRequest::AcceptNode { name, fingerprint } => accept(v, tx, name, fingerprint),
+            ClusterRequest::Label { name, set, remove } => {
+                let mut m = named(v, name)?;
+                set.iter().try_for_each(|(k, x)| plain(k).and_then(|()| plain(x)))?;
+                m.labels.retain(|k, _| !remove.contains(k));
+                m.labels.extend(set.clone());
+                tx.audit(None, "labels changed", Value::map([("node", name.as_str().into())]));
+                tx.put(m);
+                Ok(())
+            }
+            ClusterRequest::Drain { name, reason, for_ms } => {
+                if reason.trim().is_empty() {
+                    return Err(Fault::new("NoReason", "a drain needs a reason"));
+                }
+                let m = named(v, name)?;
+                let until = tx.now + (*for_ms).clamp(60_000, LONGEST_DRAIN_MS);
+                let d = Drain { reason: reason.clone(), by: who.into(), until };
+                let detail = [("node", name.as_str().into()), ("reason", reason.as_str().into())];
+                tx.audit(None, "drain", Value::map(detail));
+                tx.put(MachineRow { drain: Some(d), ..m });
+                Ok(())
+            }
+            ClusterRequest::Undrain { name } => {
+                let m = named(v, name)?;
+                tx.audit(None, "drain ended", Value::map([("node", name.as_str().into())]));
+                tx.put(MachineRow { drain: None, blocked: None, ..m });
+                Ok(())
+            }
+            ClusterRequest::ConfirmDead { name, boot, reason } => {
+                confirm_dead(v, tx, name, boot, reason, who)
+            }
+            ClusterRequest::RemoveNode { name } => remove(v, tx, name),
+            _ => Err(Fault::new("NotHere", "this core is not a member of a replicated store")),
+        }
+    };
+    loop {
+        let tx = change(&mut act)?;
+        match db.commit(tx).await {
+            Ok(_) => break,
+            Err(crate::db::WriteError::Conflict(_)) => crate::world::sleep_ms(5).await,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(match made {
+        Some(t) => ClusterReply::Token(t),
+        None => ClusterReply::Nodes(list(&db.view(), nodes, now)),
+    })
+}

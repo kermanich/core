@@ -180,6 +180,14 @@ fn given(v: &View, o: &Object, label: &str, role: Option<&str>) -> Result<Given,
     Ok(g)
 }
 
+/// CPU and memory that one copy reserves.
+pub fn size(spec: &Value) -> (u64, u64) {
+    let Ok((pod, _)) = pod::read(spec) else { return (0, 0) };
+    pod.containers.values().map(|c| reserved(&c.resources)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+fn reserved(r: &pod::Resources) -> (u64, u64) {
+    (r.cpu.cpu_milli().unwrap_or(100), r.memory.bytes().unwrap_or(128 << 20))
+}
 pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blocked> {
     let (pod, uses) = match pod::read(&o.spec) {
         Ok(x) => x,
@@ -302,7 +310,7 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
             .collect();
         let check = |k: &Option<pod::Check>| k.as_ref().map(|k| check(k, &ports));
         let r = &c.resources;
-        let (cpu, mem) = (r.cpu.cpu_milli().unwrap_or(100), r.memory.bytes().unwrap_or(128 << 20));
+        let (cpu, mem) = reserved(r);
         cpu_milli += cpu;
         memory += mem;
         if let Some(g) =
@@ -353,6 +361,11 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
             p.get("to").cloned().unwrap_or_default(),
             p.get("protocol").cloned().unwrap_or_default(),
         ]));
+    }
+    // Where the own disks of a numbered copy are, but not their size.
+    for (name, d) in o.spec.get("volumes").and_then(Value::as_map).into_iter().flatten() {
+        let field = |k: &str| d.get(k).cloned().unwrap_or_default();
+        stamps.push(Value::List(vec![name.as_str().into(), field("mount"), field("container")]));
     }
     stamps.push(o.spec.get("uses").cloned().unwrap_or_default());
     let version = Value::List(stamps).digest()[..16].to_owned();
@@ -408,6 +421,11 @@ fn check(k: &pod::Check, ports: &[node::Port]) -> node::Check {
 pub fn assignment(t: &Assignment, c: &crate::db::CopyRow) -> Assignment {
     let mut a = t.clone();
     (a.copy, a.revision) = (c.id.clone(), c.revision);
+    if let Some(s) = &c.slot {
+        (a.name, a.lasting_address) = (Some(s.name.clone()), Some(s.address));
+        a.needs.push("lasting-address".into());
+        a.volumes.extend(s.mounts.iter().cloned());
+    }
     if let Some(deadline_seconds) = c.deadline_seconds {
         a.restart = Restart::Never { deadline_seconds };
     }

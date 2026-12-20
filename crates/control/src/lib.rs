@@ -8,11 +8,16 @@ pub mod driver;
 pub mod engines;
 pub mod gate;
 pub mod link;
+pub mod loads;
+pub mod loss;
+pub mod network;
+pub mod nodes;
 pub mod plan;
 pub mod refs;
 pub mod remote;
 pub mod sources;
 pub mod sync;
+
 #[cfg(test)]
 mod tests;
 pub mod traffic;

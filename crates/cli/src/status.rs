@@ -18,7 +18,7 @@
 //!     fix: ""
 //!     errors:             # files that cannot be used; printed as `file:line: what`
 //!       - {file: targets/dev/bad.yaml, line: 1, what: …}
-//! waits:                  # one entry per operation that needs a person, printed with `kermanich allow <id>`
+//! waits:                  # one entry per operation that needs a person, printed with `kermanich approve <id>`
 //!   - {id: op-7f3a, object: Postgres/orders, namespace: /shop, step: delete, loses: ["all data of …"]}
 //! problems:               # objects that are not ready and do not only wait for another object
 //!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
@@ -30,7 +30,6 @@
 //!   A detached object still exists: `state: Detached`.
 //! - `Sync` answers `Done` after the fetch was applied or held, and a `Fault` when it was refused.
 //! - `Plan` without changes has empty `lines` (or only lines with `Action::None`).
-//! - `Allow` with a `plan_hash` that is no longer the current one: `Fault` with code `Outdated`.
 use crate::show::{Paint, clean};
 use kermanich_model::Value;
 
@@ -100,7 +99,7 @@ pub fn print(v: &Value, p: &Paint) -> String {
         for l in list(w, "loses").iter().filter_map(Value::as_text) {
             o.push(format!("  {}{}", if question { "" } else { "loses " }, clean(l)));
         }
-        let verb = if question { "answer" } else { "allow" };
+        let verb = if question { "answer" } else { "approve" };
         o.push(format!("  kermanich {verb} {}", clean(text(w, "id"))));
     }
     for x in list(v, "problems") {
@@ -137,7 +136,7 @@ mod tests {
         let t = print(&Value::from_json(&j), &Paint(false));
         for want in [
             "targets/dev/bad.yaml:1: ",
-            "kermanich allow op-7f3a\n",
+            "kermanich approve op-7f3a\n",
             "kermanich answer q-1\n",
             "1 detached",
             "newest is 22222222",

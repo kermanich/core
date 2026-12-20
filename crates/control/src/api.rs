@@ -2,22 +2,22 @@
 use crate::{
     builtin::{Context, job, secret, service, set},
     compile::compile,
-    db::op_id,
     db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunRow, RunState, SourceRow, Tx, View, WriteError},
-    driver::{ask_gate, drop_stale, loses},
-    gate::Verdict,
+    driver::drop_stale,
     plan::{From, Planner},
+    promote::Promoter,
+    rollout::{RolloutRow, Stage},
     sources::Wanted,
     sync::Syncer,
     watch::watch,
     why::why,
     world::sleep_ms,
 };
-use kermanich_model::{Answer, Field, Id, Loss, Object, State, Type, Value};
+use kermanich_model::{Answer, Field, Id, Object, State, Type, Value};
 use kermanich_proto::{
     Fault,
-    client::{CopyUsage, Files, Input, Listed, NodeUsage, Operation, Point, Reply, Request, Usage},
-    engine::{Effect, Outcome},
+    client::{CopyUsage, Files, Input, Listed, NodeUsage, Point, Reply, Request, Usage},
+    engine::Outcome,
     node::{Role, SessionEvent, SessionOrder, WINDOW, cost},
     secrets::{self, Hidden},
 };
@@ -34,49 +34,27 @@ pub struct Api {
     pub c: Context,
     pub planner: Arc<Planner>,
     pub syncer: Arc<Syncer>,
+    pub promoter: Option<Arc<Promoter>>,
 }
 type Answered = Result<Reply, Fault>;
 
-fn not_found(text: String) -> Fault {
+pub fn not_found(text: String) -> Fault {
     Fault::new("NotFound", text).fix("`kermanich status` and `kermanich get <kind>` show what exists")
 }
-pub fn operation(o: &OpRow) -> Operation {
-    let state = match &o.kind {
-        OpKind::Permit { at: None } => "Waiting".into(),
-        OpKind::Permit { .. } => "Permitted".into(),
-        OpKind::Question { question, answers, .. } => {
-            format!("Question: {question} Answers: {}", answers.join(", "))
-        }
-    };
-    let (question, answers) = match &o.kind {
-        OpKind::Question { question, answers, .. } => (question.clone(), answers.clone()),
-        OpKind::Permit { .. } => Default::default(),
-    };
-    Operation {
-        id: o.id.clone(),
-        object: o.label.clone(),
-        step: o.step.clone(),
-        plan_hash: o.plan.clone(),
-        loses: if o.loses.is_empty() { vec![o.reason.clone()] } else { o.loses.clone() },
-        state,
-        question,
-        answers,
-        details: Default::default(),
-    }
-}
+pub use crate::operations::describe as operation;
 
 impl Api {
-    fn db(&self) -> &Db {
+    pub fn db(&self) -> &Db {
         &self.c.db
     }
-    fn find(&self, v: &View, namespace: &str, label: &str) -> Result<Object, Fault> {
+    pub fn find(&self, v: &View, namespace: &str, label: &str) -> Result<Object, Fault> {
         let ns = v
             .namespace_at(namespace)
             .ok_or_else(|| not_found(format!("there is no namespace {namespace}")))?;
         v.named(&ns.id, label).ok_or_else(|| not_found(format!("there is no {label} in {namespace}")))
     }
     /// Repeats a change until nobody interferes.
-    async fn change<T>(
+    pub async fn change<T>(
         &self,
         who: &str,
         mut f: impl FnMut(&View, &mut Tx) -> Result<T, Fault>,
@@ -160,12 +138,11 @@ impl Api {
             Request::SetSecret { namespace, name, keys } => {
                 self.set_secret(who, &namespace, &name, keys).await
             }
-            Request::Operation { id } => {
-                let op =
-                    v.row::<OpRow>(&id).ok_or_else(|| not_found(format!("there is no operation {id}")))?;
-                Ok(Reply::Operation(Box::new(operation(&op))))
+            Request::Operation { id } => self.one_operation(&v, &id),
+            Request::Allow { id, .. } => {
+                Err(Fault::new("NeedsSignature", "a typed name permits nothing any more")
+                    .fix(format!("kermanich approve {id}")))
             }
-            Request::Allow { id, plan_hash } => self.allow(who, &id, &plan_hash).await,
             Request::Answer { question, choice } => self.decide(who, &question, &choice).await,
             Request::Logs { namespace, label, container, copy, tail, follow } => {
                 let o = self.find(&v, &namespace, &label)?;
@@ -195,17 +172,23 @@ impl Api {
             Request::As { .. } => {
                 Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
             }
-            Request::Approval { .. }
-            | Request::Approve { .. }
-            | Request::Approvers
-            | Request::AddApprover(_)
-            | Request::RemoveApprover { .. }
-            | Request::Operations { .. }
-            | Request::Claim { .. }
-            | Request::Cancel { .. }
-            | Request::Rollout { .. }
-            | Request::StartWorkflow { .. }
-            | Request::WorkflowRuns { .. } => Err(Fault::new("NotYet", "this core cannot do that yet")),
+            Request::Approval { id } => self.approval(&v, &id),
+            Request::Approve { content, signature } => self.approve(who, &content, &signature).await,
+            Request::Approvers => Ok(self.approvers(&v)),
+            Request::AddApprover(a) => self.add_approver(who, a).await,
+            Request::RemoveApprover { name } => self.remove_approver(who, &name).await,
+            Request::Operations { all } => self.operations(all).await,
+            Request::Claim { namespace, label, kind, value, for_ms, reason } => {
+                self.claim(who, &namespace, &label, kind, value, for_ms, &reason).await
+            }
+            Request::Cancel { id } => self.cancel(who, &id).await,
+            Request::Rollout { namespace, label, order, reason } => {
+                self.rollout(who, &namespace, &label, order, &reason).await
+            }
+            Request::StartWorkflow { namespace, name, inputs } => {
+                self.start_workflow(who, &namespace, &name, inputs).await
+            }
+            Request::WorkflowRuns { of } => self.workflow_runs(&v, of),
             Request::Cloud(r) => self.cloud(r).await.map(Reply::Cloud),
             Request::Cluster(q) => {
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
@@ -275,116 +258,12 @@ impl Api {
         }
     }
 
-    async fn allow(&self, who: &str, id: &str, plan: &str) -> Answered {
-        let label = self
-            .change(who, |v, tx| {
-                let mut op =
-                    v.row::<OpRow>(id).ok_or_else(|| not_found(format!("there is no operation {id}")))?;
-                let o = v.object(&op.object).ok_or_else(|| not_found(format!("{} is gone", op.label)))?;
-                if matches!(op.kind, OpKind::Question { .. }) {
-                    return Err(Fault::new("NotAPermit", "this is a question").fix("use `kermanich answer`"));
-                }
-                let current = op.plan.starts_with("stray ") || v.work(&o.id).plan == op.plan;
-                if op.plan != plan || !current {
-                    return Err(Fault::new("Outdated", "the plan has changed since you saw it")
-                        .fix(format!("look again: `kermanich allow {id}`")));
-                }
-                op.kind = OpKind::Permit { at: Some(tx.now) };
-                if op.operation {
-                    let mut w = v.work(&o.id);
-                    w.operation = Some(op.step.clone());
-                    tx.put(w);
-                }
-                let d = [("operation", id.into()), ("step", op.step.as_str().into()), ("plan", plan.into())];
-                tx.audit(Some(&o), "permitted", Value::map(d));
-                let label = format!("the step `{}` of {}", op.step, op.label);
-                tx.put(op);
-                Ok(label)
-            })
-            .await?;
-        Ok(Reply::Done(format!("{label} is permitted for one hour")))
-    }
-    /// Starts an operation of the definition. One that loses something first waits for `Allow`.
-    async fn operate(&self, who: &str, namespace: &str, label: &str, operation: &str) -> Answered {
-        let now = self.db().world.now();
-        let waits = self
-            .change(who, |v, tx| {
-                let o = self.find(v, namespace, label)?;
-                let all = kermanich_types::get(&o.kind).map(|d| &d.operations).into_iter().flatten();
-                let all: BTreeMap<&str, &Loss> = all
-                    .filter(|(_, x)| x.since <= kermanich_model::definition::BUILD)
-                    .map(|(k, x)| (k.as_str(), &x.loss))
-                    .collect();
-                let Some(loss) = all.get(operation) else {
-                    let valid = all.into_keys().collect::<Vec<_>>().join(", ");
-                    let valid =
-                        if valid.is_empty() { "there are none".into() } else { format!("valid are {valid}") };
-                    let text = format!("{} has no operation `{operation}`: {valid}", o.kind);
-                    return Err(Fault::new("UnknownOperation", text));
-                };
-                // `destroy` of our own kinds shortens a delete that was already ordered.
-                let deletes = operation == "destroy" && matches!(o.kind.as_str(), "Volume" | "Secret");
-                if o.state != if deletes { State::Retiring } else { State::Wanted } {
-                    let f = Fault::new(
-                        "NotNow",
-                        format!(
-                            "{label} is {}",
-                            match o.state {
-                                State::Wanted => "not being deleted",
-                                State::Detached => "detached",
-                                _ => "being deleted",
-                            }
-                        ),
-                    );
-                    return Err(if deletes { f.fix("take it out of its files first") } else { f });
-                }
-                let mut w = v.work(&o.id);
-                if let Some(old) = &w.operation {
-                    return Err(Fault::new("Busy", format!("`{old}` has not begun yet")));
-                }
-                tx.expect_object(&o);
-                let effect = if loss.is_loss() { Effect::Delete } else { Effect::Change };
-                match ask_gate(v, &o, &w, operation, effect, loss, now) {
-                    Verdict::Never(why) => Err(Fault::new("Refused", why)),
-                    Verdict::Go(_) => {
-                        w.operation = Some(operation.into());
-                        tx.put(w);
-                        tx.audit(Some(&o), &format!("`{operation}` started"), Value::Null);
-                        Ok(None)
-                    }
-                    Verdict::NeedsPerson(reason) => {
-                        let id = op_id(&o.id, operation, &w.plan);
-                        let old = v.row::<OpRow>(&id);
-                        tx.audit(Some(&o), &format!("`{operation}` was asked for"), Value::Null);
-                        tx.put(OpRow {
-                            rev: old.map_or(0, |x| x.rev),
-                            id: id.clone(),
-                            object: o.id.clone(),
-                            label: o.label(),
-                            step: operation.into(),
-                            plan: w.plan,
-                            loses: loses(loss, &o),
-                            reason,
-                            kind: OpKind::Permit { at: None },
-                            created: tx.now,
-                            operation: true,
-                        });
-                        Ok(Some(id))
-                    }
-                }
-            })
-            .await?;
-        Ok(Reply::Done(match waits {
-            None => format!("`{operation}` of {label} has started"),
-            Some(id) => format!("`{operation}` of {label} loses data and waits for: kermanich allow {id}"),
-        }))
-    }
     async fn decide(&self, who: &str, id: &str, choice: &str) -> Answered {
         self.change(who, |v, tx| {
             let mut op = v.row::<OpRow>(id).ok_or_else(|| not_found(format!("there is no question {id}")))?;
             let OpKind::Question { answers, answer, .. } = &mut op.kind else {
                 return Err(
-                    Fault::new("NotAQuestion", "this needs a permit").fix(format!("kermanich allow {id}"))
+                    Fault::new("NotAQuestion", "this needs a permit").fix(format!("kermanich approve {id}"))
                 );
             };
             if !answers.iter().any(|a| a == choice) {
@@ -773,8 +652,18 @@ impl Api {
         if o.is_ready() {
             // A change of something it uses may not have reached it yet.
             let current = || compile(v, o, &self.c.installation).map(|c| c.template.version).ok();
-            return !matches!(o.kind.as_str(), "Service" | "StatefulService" | "NodeService")
-                || o.status.get("version").and_then(Value::as_text) == current().as_deref();
+            if o.kind != "Service" {
+                return !matches!(o.kind.as_str(), "StatefulService" | "NodeService")
+                    || o.status.get("version").and_then(Value::as_text) == current().as_deref();
+            }
+            let wanted = current();
+            let Some(r) = v.row::<RolloutRow>(o.id.as_str()) else { return false };
+            let runs = match &r.run {
+                // Every copy runs it already, and only the time of the watch is left.
+                Some(run) => matches!(run.stage, Stage::Watch | Stage::After).then_some(&run.to),
+                None => r.stable.as_ref(),
+            };
+            return runs.map(|k| k.version.as_str()) == wanted.as_deref();
         }
         // The disk is only kept for a while.
         if o.state == State::Retiring && o.status.get("state").and_then(Value::as_text) == Some("Trashed") {

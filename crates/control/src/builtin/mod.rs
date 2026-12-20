@@ -6,6 +6,7 @@ pub mod job;
 pub mod per_node;
 pub mod place;
 pub mod policy;
+pub mod recipe;
 pub mod route;
 pub mod secret;
 pub mod service;
@@ -53,6 +54,9 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
     engines.local("Route", Arc::new(Local { c: c.clone(), k: route::Routes }));
     engines.local("Secret", Arc::new(Local { c: c.clone(), k: secret::Secrets }));
+    engines.local("Workflow", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<0> }));
+    engines.local("TargetSet", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<1> }));
+    engines.local("Promotion", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<2> }));
     engines.local("Volume", Arc::new(Local { c: c.clone(), k: volume::Volumes }));
 }
 

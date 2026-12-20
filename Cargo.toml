@@ -13,6 +13,7 @@ publish = false
 kermanich-model = { path = "../sdk/crates/model" }
 kermanich-file = { path = "../sdk/crates/file" }
 kermanich-proto = { path = "../sdk/crates/proto" }
+kermanich-sign = { path = "../sdk/crates/sign" }
 kermanich-types = { path = "../sdk/crates/types" }
 kermanich-sim = { path = "../sdk/crates/sim" }
 kermanich-store = { path = "crates/store" }
@@ -20,6 +21,7 @@ kermanich-control = { path = "crates/control" }
 kermanich-gitsync = { path = "crates/gitsync" }
 kermanich-courier = { path = "crates/courier" }
 kermanich-setup = { path = "crates/setup" }
+kermanich-github = { path = "crates/github" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
@@ -39,6 +41,11 @@ getrandom = "0.3"
 serde_json = "1"
 crc32c = "0.6"
 sha2 = "0.10"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-native-certs = "0.8"
+pulldown-cmark = { version = "0.13", default-features = false }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 
 [workspace.lints.rust]

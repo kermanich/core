@@ -1,0 +1,13 @@
+# A web program with several bad versions, used only by the end-to-end test. Not part of the product.
+[workspace]
+
+[package]
+name = "web"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+strip = true
+panic = "abort"

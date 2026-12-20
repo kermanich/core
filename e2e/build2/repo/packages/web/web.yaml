@@ -1,0 +1,30 @@
+kind: Service
+name: web
+spec:
+  copies: 4
+  ports:
+    - {port: 80, to: http, protocol: http}
+  pod:
+    containers:
+      main:
+        image: IMAGE
+        args: [good]
+        env: {VERSION: "1"}
+        ports: {http: 8080}
+        resources: {cpu: 50m, memory: 32Mi}
+        checks:
+          ready: {http: /ready, every: 1s}
+  rollout:
+    firstCopyFor: 10s
+    deadline: 2m
+    steps: [5%, 25%]
+    hold: 30s
+    watch: 1m
+    checks: [{errorRate: {max: 1%}}, {time: {max: 1s}}]
+---
+kind: Route
+name: web
+spec:
+  hosts: [web.test]
+  rules:
+    - to: Service/web

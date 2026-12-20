@@ -17,8 +17,12 @@ use kermanich_proto::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Values have signed numbers.
+const NEVER: u64 = i64::MAX as u64;
 /// A copy that started this often does not work.
 pub const STARTS: u32 = 3;
+/// How long the old version is asked after a way back, whether it has the same trouble.
+const COMPARE_MS: u64 = 300_000;
 /// Afterwards a rollout that nobody can judge goes back.
 const UNDECIDED_MS: u64 = 3_600_000;
 /// How often a version that could not be tested is tried again by itself.
@@ -71,6 +75,13 @@ pub enum Stage {
     After,
     Back,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Blame {
+    /// A limit was broken.
+    Limit,
+    /// It gave no numbers.
+    Silence,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -82,12 +93,13 @@ pub struct Run {
     /// When this stage began.
     pub since: u64,
     pub started: u64,
-    /// Revision of the store that carries the split of this stage. 0: the one being written now.
+    /// What to say about it at the end.
     pub note: String,
     /// Nobody can tell whether to go on, why, and since when.
     pub stuck: Option<(String, u64)>,
-    /// Going back was not the fault of this version.
-    pub blameless: bool,
+    /// Why it went back, if the old version had no numbers to compare with at that time.
+    #[serde(default)]
+    pub compare: Option<(Measure, Blame)>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rejected {
@@ -140,6 +152,14 @@ pub struct Copies {
     pub ready: usize,
     /// The latest time at which one of them got ready.
     pub ready_since: u64,
+    /// The same only for copies that had started before, and `NEVER` for one that has not got ready
+    /// again. A new copy on another node, or one more of them, says nothing about the version.
+    #[serde(default)]
+    pub again: u64,
+    /// When the youngest was made.
+    #[serde(default)]
+    pub newest: u64,
+    /// Of those that are not ready.
     pub restarts: u32,
     pub trouble: String,
 }
@@ -168,6 +188,8 @@ pub struct Facts {
     pub rules: Rules,
     pub want: usize,
     pub extra: usize,
+    /// How many may be missing meanwhile.
+    pub down: usize,
     pub copies: BTreeMap<String, Copies>,
     /// Every node that is connected has confirmed the split as it is written.
     pub confirmed: bool,
@@ -212,11 +234,20 @@ struct Look<'a> {
     off: &'a [Rule],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rules that are switched off in this thread.
+    pub static OFF: std::cell::RefCell<Vec<Rule>> = const { std::cell::RefCell::new(vec![]) };
+}
+
 pub fn advance(row: &RolloutRow, f: &Facts, id: &Id) -> (RolloutRow, Say) {
+    #[cfg(test)]
+    return OFF.with_borrow(|off| advance_without(row, f, id, off));
+    #[cfg(not(test))]
     advance_without(row, f, id, &[])
 }
 /// `off` is empty except in tests.
-pub fn advance_without(row: &RolloutRow, f: &Facts, id: &Id, off: &[Rule]) -> (RolloutRow, Say) {
+fn advance_without(row: &RolloutRow, f: &Facts, id: &Id, off: &[Rule]) -> (RolloutRow, Say) {
     let mut r = row.clone();
     let l = Look { f, off };
     let order = r.order.take().map(|o| o.0);
@@ -301,7 +332,10 @@ impl Look<'_> {
                 };
             }
             if f.frozen && r.stable.is_some() {
-                return Say::Wait(format!("version {} waits: somebody froze this service", short(&t.version)));
+                return Say::Wait(format!(
+                    "version {} waits: somebody froze this service",
+                    short(&t.version)
+                ));
             }
             let mut run = self.new_run(t, r.stable.clone(), id);
             self.begin(r, &mut run);
@@ -309,7 +343,8 @@ impl Look<'_> {
             return Say::Wait("a new version begins".into());
         }
         if let Some(x) = refused {
-            let what = format!("version {} was rejected and is not tried again: {}", short(&x.version), x.why);
+            let what =
+                format!("version {} was rejected and is not tried again: {}", short(&x.version), x.why);
             return Say::Trouble(what, format!("{CORRECT}. `kermanich rollout retry` tries it once more"));
         }
         match &f.wanted {
@@ -331,7 +366,7 @@ impl Look<'_> {
             started: now,
             note: String::new(),
             stuck: None,
-            blameless: false,
+            compare: None,
         }
     }
     fn enter(&self, run: &mut Run, s: Stage) {
@@ -357,10 +392,7 @@ impl Look<'_> {
             }
             Some(from) => {
                 let w = |x| if self.f.rules.steps.is_empty() { None } else { Some(x) };
-                r.split = vec![
-                    part(&from.version, w(100), Amount::Rest),
-                    part(&to, w(0), Amount::Share(0)),
-                ];
+                r.split = vec![part(&from.version, w(100), Amount::Rest), part(&to, w(0), Amount::Share(0))];
                 self.enter(run, Stage::First);
             }
         }
@@ -391,7 +423,7 @@ impl Look<'_> {
     }
     /// The version is bad: go back, or stop where a way back could do harm.
     fn fail(&self, r: &mut RolloutRow, run: &mut Run, why: &str) -> Say {
-        let name = short(&run.to.version);
+        let name = short(&run.to.version).to_owned();
         if run.from.is_none() {
             return Say::Trouble(format!("version {name} does not work: {why}"), CORRECT.into());
         }
@@ -407,7 +439,6 @@ impl Look<'_> {
     fn give_up(&self, r: &mut RolloutRow, run: &mut Run, why: &str) -> Say {
         let n = r.untested.as_ref().filter(|u| u.0 == run.to.version).map_or(0, |u| u.1) + 1;
         r.untested = Some((run.to.version.clone(), n, self.f.now + TRY_AGAIN_MS * u64::from(n)));
-        run.blameless = true;
         self.back(r, run, why, false);
         Say::Wait(format!("version {} goes back untested: {why}", short(&run.to.version)))
     }
@@ -469,18 +500,29 @@ impl Look<'_> {
         // What is bad is bad in every stage, also in a paused one.
         if !matches!(run.stage, Stage::Before | Stage::After) && !skip {
             if to.restarts >= STARTS && to.ready < to.live {
-                let why = format!("a copy started {} times and does not stay ready: {}", to.restarts, to.trouble);
+                let why =
+                    format!("a copy started {} times and does not stay ready: {}", to.restarts, to.trouble);
                 return self.fail(r, run, &why);
             }
-            if let Some((why, both)) = self.bad(run) {
+            if let Some((measure, why, old)) = self.bad(run) {
+                // Both were bad, and meanwhile the last old copy has gone: that clears nobody.
+                let was = run.stuck.as_ref().filter(|s| self.lasts(s.1) <= UNDECIDED_MS).is_some();
+                let both = old == Some(true) || (old.is_none() && was && self.f.rules.go_back);
                 if !both || self.off(Rule::Both) {
+                    run.compare = old.is_none().then_some((measure, Blame::Limit));
                     return self.fail(r, run, &why);
                 }
-                let why = format!("{why}, and version {} is as bad", run.from.as_ref().map_or("", |x| short(&x.version)));
+                let why = format!(
+                    "{why}, and version {} is as bad",
+                    run.from.as_ref().map_or("", |x| short(&x.version))
+                );
                 run.stuck.get_or_insert((why.clone(), f.now));
                 let fix = "look at what both depend on. `kermanich rollout back` or `skip` decides";
                 return Say::Trouble(format!("the rollout of version {name} waits: {why}"), fix.into());
             }
+        }
+        if !matches!(run.stage, Stage::Hold | Stage::Watch) {
+            run.stuck = None;
         }
         // Progress is whatever makes another copy ready.
         let moving = run.since.max(to.ready_since);
@@ -537,8 +579,8 @@ impl Look<'_> {
                 }
                 let healthy = self.lasts(to.ready_since.max(run.since));
                 if healthy < f.rules.first_ms && !skip {
-                    let left = (f.rules.first_ms - healthy).div_ceil(1000);
-                    return Say::Wait(format!("the first new copy has to stay healthy for {left} more seconds"));
+                    let time = minutes(f.rules.first_ms);
+                    return Say::Wait(format!("the first new copy has to stay healthy for {time}"));
                 }
                 self.step(r, run, 0);
                 Say::Wait("the first copy works".into())
@@ -562,7 +604,8 @@ impl Look<'_> {
                     self.enter(run, Stage::Hold);
                     return Say::Wait("every node has confirmed the new split".into());
                 }
-                let why = f.refused.clone().unwrap_or_else(|| "not every node has confirmed the new split".into());
+                let why =
+                    f.refused.clone().unwrap_or_else(|| "not every node has confirmed the new split".into());
                 if lasts > deadline {
                     return self.give_up(r, run, &why);
                 }
@@ -581,14 +624,20 @@ impl Look<'_> {
                 }
             }
             Stage::Batch => {
-                let others: usize = f.copies.iter().filter(|(v, _)| **v != run.to.version).map(|(_, c)| c.live).sum();
+                let others: usize =
+                    f.copies.iter().filter(|(v, _)| **v != run.to.version).map(|(_, c)| c.live).sum();
                 let kept = if r.keep.is_some() { f.extra } else { 0 };
                 if to.ready >= f.want && others <= kept {
                     r.avoid = r.keep.clone();
                     self.enter(run, Stage::Watch);
                     return Say::Wait(format!("all copies run version {name}"));
                 }
-                let what = format!("replacing copies: {} of {} run version {name}: {}", to.ready, f.want, to.words());
+                let what = format!(
+                    "replacing copies: {} of {} run version {name}: {}",
+                    to.ready,
+                    f.want,
+                    to.words()
+                );
                 not_ready(r, run, what)
             }
             Stage::Watch => {
@@ -608,7 +657,9 @@ impl Look<'_> {
                     Say::Wait("the rollout has ended".into())
                 }
                 Some((job, None)) => Say::Job(job.clone(), format!("rollout:{}:after:{}", run.id, run.step)),
-                Some((job, Some(RunState::Active))) => Say::Wait(format!("waits for {job}, which comes last")),
+                Some((job, Some(RunState::Active))) => {
+                    Say::Wait(format!("waits for {job}, which comes last"))
+                }
                 Some((job, Some(s))) => {
                     if *s != RunState::Succeeded {
                         r.last = format!("version {name} is stable, but {job} ended as {s:?}");
@@ -635,7 +686,8 @@ impl Look<'_> {
             None => {
                 r.split = vec![part(&to, None, Amount::All)];
                 // With steps somebody asked for care, and pays for copies that make going back quick.
-                r.keep = run.from.as_ref().map(|x| x.version.clone()).filter(|_| !self.f.rules.steps.is_empty());
+                r.keep =
+                    run.from.as_ref().map(|x| x.version.clone()).filter(|_| !self.f.rules.steps.is_empty());
                 self.enter(run, Stage::Batch);
             }
         }
@@ -661,6 +713,9 @@ impl Look<'_> {
         };
         let (old, new) = (self.copies(&from.version), self.copies(&run.to.version));
         if old.ready >= self.f.want && new.live == 0 {
+            if let Some(say) = self.compare(r, run, &from) {
+                return say;
+            }
             r.stable = Some(from);
             (r.avoid, r.keep) = (None, None);
             run.id.clear();
@@ -673,8 +728,45 @@ impl Look<'_> {
         Say::Wait(what)
     }
 
-    /// Is one limit broken? With it: is the old version just as bad?
-    fn bad(&self, run: &Run) -> Option<(String, bool)> {
+    /// The old version serves again, alone. Now it shows whether the new one was to blame.
+    fn compare(&self, r: &mut RolloutRow, run: &mut Run, old: &Known) -> Option<Say> {
+        let (measure, blame) = run.compare?;
+        if run.stuck.is_none() {
+            (run.stuck, run.since) = (Some((String::new(), self.f.now)), self.f.now);
+        }
+        let lasts = self.lasts(run.since);
+        let report = self.f.reports.get(&old.version).into_iter().flatten().find(|x| x.measure == measure);
+        // After a minute nothing from before is in the numbers.
+        let seen = report.filter(|_| lasts >= 60_000).map_or(Judgement::Unknown, |x| x.early.judge(x.limit));
+        if seen == Judgement::Unknown && lasts < COMPARE_MS {
+            return Some(Say::Wait(format!("{}. The old version is asked the same", r.last)));
+        }
+        let to = &run.to;
+        match (blame, seen) {
+            (Blame::Limit, Judgement::Bad) => {
+                r.rejected.retain(|x| x.version != to.version);
+                let n = r.untested.as_ref().filter(|u| u.0 == to.version).map_or(0, |u| u.1) + 1;
+                r.untested = Some((to.version.clone(), n, self.f.now + TRY_AGAIN_MS * u64::from(n)));
+                r.last += ". The old version has the same trouble, so it is not to blame";
+            }
+            (Blame::Silence, Judgement::Good | Judgement::Bad) if !self.off(Rule::StableTellsTheirs) => {
+                let why = "it gives no numbers, and the old version does".to_owned();
+                r.untested = None;
+                r.last = format!("version {} was rejected: {why}", short(&to.version));
+                r.rejected.push(Rejected {
+                    version: to.version.clone(),
+                    base: if to.base == old.base { String::new() } else { to.base.clone() },
+                    why,
+                    at: self.f.now,
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Is one limit broken? With it: is the old version just as bad, as far as one knows?
+    fn bad(&self, run: &Run) -> Option<(Measure, String, Option<bool>)> {
         let none = vec![];
         let of = |v: &str| self.f.reports.get(v).unwrap_or(&none);
         let is_bad = |x: &Report| {
@@ -683,7 +775,16 @@ impl Look<'_> {
         };
         let x = of(&run.to.version).iter().find(|x| is_bad(x))?;
         let old = run.from.as_ref().and_then(|v| of(&v.version).iter().find(|y| y.measure == x.measure));
-        Some((x.words(), old.is_some_and(is_bad)))
+        let old = old.and_then(|y| {
+            // The two did not serve at exactly the same times, so half as bad is as bad.
+            let near =
+                |a: &Answer, b: &Answer| a.value.zip(b.value).is_some_and(|(a, b)| b > 0 && b * 2 >= a);
+            let same = near(&x.answer, &y.answer) || near(&x.early, &y.early);
+            let there = run.from.as_ref().is_some_and(|f| self.copies(&f.version).ready > 0);
+            let serves = y.early.state == State::Value && there && run.stage != Stage::Watch;
+            (serves || is_bad(y)).then(|| is_bad(y) || y.early.judge(x.limit) == Judgement::Bad || same)
+        });
+        Some((x.measure, x.words(), old))
     }
     /// `None`: it was healthy for the whole time.
     fn judge(&self, r: &mut RolloutRow, run: &mut Run, time: u64, skip: bool, at: &str) -> Option<Say> {
@@ -694,12 +795,14 @@ impl Look<'_> {
         }
         let lasts = self.lasts(run.since);
         if lasts < time {
-            return Some(Say::Wait(format!("{at} for {} more", minutes(time - lasts))));
+            return Some(Say::Wait(format!("{at} for {}", minutes(time))));
         }
         let to = self.copies(&run.to.version);
         // A copy that started again meanwhile has not been healthy for the whole time.
         let steady = to.ready == to.live && (to.live > 0 || f.want == 0);
-        let steady = steady && (to.ready_since <= run.since.max(f.up_since) || lasts >= time + to.age(f.now, time));
+        // The only copy has to prove itself. Later a new one is as good as those beside it.
+        let since = if run.stage == Stage::First { to.ready_since } else { to.again };
+        let steady = steady && (since <= run.since.max(f.up_since) || f.now.saturating_sub(since) >= time);
         let none = vec![];
         let reports = f.reports.get(&run.to.version).unwrap_or(&none);
         let quiet = reports.iter().all(|x| x.quiet || x.answer.judge(x.limit) == Judgement::Good);
@@ -707,7 +810,13 @@ impl Look<'_> {
         let deadline = if self.off(Rule::Deadlines) { u64::MAX / 4 } else { f.rules.deadline_ms };
         match unknown {
             _ if !steady => {
-                if lasts > time + deadline {
+                // A new copy gets as long to start as the first ones had.
+                let young = to.again == 0
+                    && match to.ready == to.live {
+                        true => self.lasts(to.ready_since) <= time,
+                        false => self.lasts(to.newest) <= deadline,
+                    };
+                if lasts > time + deadline && !young {
                     return Some(self.fail(r, run, &format!("its copies do not stay ready: {}", to.trouble)));
                 }
                 Some(Say::Wait(format!("{at}, and its copies have to stay ready: {}", to.words())))
@@ -735,6 +844,7 @@ impl Look<'_> {
                 }
                 let (why, since) = run.stuck.get_or_insert((x.words(), f.now)).clone();
                 if self.lasts(since) > UNDECIDED_MS {
+                    run.compare = Some((x.measure, Blame::Silence));
                     return Some(self.give_up(r, run, &format!("nobody could tell how it does: {why}")));
                 }
                 let what = format!("{at}, but nobody knows how it does: {why}");
@@ -749,10 +859,19 @@ impl Copies {
     fn words(&self) -> String {
         if self.trouble.is_empty() { "no trouble".into() } else { self.trouble.clone() }
     }
-    /// How much longer to wait for a copy that started again: until it was ready for the same time.
-    fn age(&self, now: u64, time: u64) -> u64 {
-        let ready = now.saturating_sub(self.ready_since);
-        if ready >= time { 0 } else { u64::MAX / 2 }
+    /// Counts one more.
+    pub fn add(&mut self, ready: bool, ready_since: u64, restarts: u32, made: u64) {
+        self.live += 1;
+        self.newest = self.newest.max(made);
+        if ready {
+            self.ready += 1;
+            self.ready_since = self.ready_since.max(ready_since);
+        } else {
+            self.restarts = self.restarts.max(restarts);
+        }
+        if restarts > 0 {
+            self.again = self.again.max(if ready { ready_since } else { NEVER });
+        }
     }
 }
 impl Report {
@@ -798,7 +917,8 @@ impl RolloutRow {
     /// Templates that may still be needed.
     pub fn versions(&self) -> Vec<String> {
         let run = self.run.iter().flat_map(|r| [Some(&r.to), r.from.as_ref()]).flatten();
-        let known = [&self.stable, &self.previous].into_iter().flatten().chain(run).map(|k| k.version.clone());
+        let known =
+            [&self.stable, &self.previous].into_iter().flatten().chain(run).map(|k| k.version.clone());
         self.split.iter().map(|p| p.version.clone()).chain(known).collect()
     }
 }

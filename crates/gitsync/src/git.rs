@@ -163,13 +163,18 @@ impl Mirror {
         let c = self.text(&["rev-parse", "--verify", "-q", &format!("{reference}^{{commit}}")]).await?;
         if is_commit(&c) { Ok(c) } else { Err(failed("only repositories with SHA-1 commits work for now")) }
     }
-    pub async fn fetch_branch(&self, branch: &str, reference: &str) -> Result<String, Failed> {
+    /// Makes the mirror if there is none.
+    pub async fn prepare(&self) -> Result<(), Failed> {
         let io = |e: std::io::Error| failed(format!("cannot use {}: {e}", self.dir.display()));
         std::fs::create_dir_all(self.dir.parent().unwrap_or(Path::new("/"))).map_err(io)?;
         std::fs::write(&self.config, self.config()).map_err(io)?;
         if !self.dir.join("HEAD").exists() {
             self.run(&["init", "-q", "--bare", "--template="], None, LOCAL).await?;
         }
+        Ok(())
+    }
+    pub async fn fetch_branch(&self, branch: &str, reference: &str) -> Result<String, Failed> {
+        self.prepare().await?;
         let want = format!("+refs/heads/{branch}:{reference}");
         let args = [
             "fetch",
@@ -267,6 +272,11 @@ impl Mirror {
         }
         args.extend([commit, "--", if inside { below.as_str() } else { path }]);
         let out = self.run(&args, None, LOCAL).await?;
+        entries(&out).ok_or_else(|| failed("a file name in this commit is not valid text"))
+    }
+    /// Every file of a commit.
+    pub async fn list_all(&self, commit: &str) -> Result<Vec<Entry>, Failed> {
+        let out = self.run(&["ls-tree", "-z", "-l", "-r", "--full-tree", commit], None, LOCAL).await?;
         entries(&out).ok_or_else(|| failed("a file name in this commit is not valid text"))
     }
     /// Contents of blobs, in the order of `objects`.

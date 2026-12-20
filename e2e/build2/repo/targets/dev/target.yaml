@@ -1,0 +1,6 @@
+target: 01k9x3m7q2v8r4t6w0y1z5b001
+installation: dev
+namespace: /web
+packages:
+  - {from: packages/web}
+  - {from: packages/promote}

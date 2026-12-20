@@ -195,6 +195,8 @@ pub struct Shared {
     saving: tokio::sync::Mutex<()>,
     room: Mutex<(Instant, Room)>,
     closed: AtomicBool,
+    /// Work on files in other threads. It goes on when nobody waits for it any more.
+    busy: Arc<watch::Sender<usize>>,
     lock: Mutex<Option<Box<dyn Any + Send + Sync>>>,
     #[cfg(test)]
     spoilt: AtomicBool,
@@ -222,6 +224,18 @@ impl Shared {
             tokio::task::yield_now().await;
             return f();
         }
+        struct Busy(Arc<watch::Sender<usize>>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n -= 1);
+            }
+        }
+        self.busy.send_modify(|n| *n += 1);
+        let busy = Busy(self.busy.clone());
+        let f = move || {
+            let _busy = busy;
+            f()
+        };
         match tokio::task::spawn_blocking(f).await {
             Ok(x) => x,
             Err(e) => {
@@ -923,6 +937,7 @@ impl DiskStore {
             saving: tokio::sync::Mutex::new(()),
             room: Mutex::new((Instant::now(), Room::Enough)),
             closed: AtomicBool::new(false),
+            busy: Arc::new(watch::Sender::new(0)),
             #[cfg(test)]
             spoilt: AtomicBool::new(false),
             lock: Mutex::new(Some(lock)),
@@ -1001,6 +1016,8 @@ impl DiskStore {
         if let Some(w) = self.0.writer.lock().unwrap().take() {
             let _ = w.join();
         }
+        // A snapshot on its way would land in the folder of the next one who opens it.
+        let _ = s.busy.subscribe().wait_for(|n| *n == 0).await;
         s.lock.lock().unwrap().take();
     }
 }

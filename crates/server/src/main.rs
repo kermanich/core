@@ -3,6 +3,7 @@
 mod doors;
 mod leader;
 mod members;
+mod others;
 use doors::Doors;
 use kermanich_control::{cloud::budget::Budgets, world::World};
 use kermanich_proto::{

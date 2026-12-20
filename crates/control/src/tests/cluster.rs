@@ -365,7 +365,7 @@ fn a_dead_machine_needs_the_word_of_a_person() {
         assert_eq!(w.on("StatefulService/db").len(), 2, "it waits for a permit");
         let ops = w.core().db.view().rows::<crate::db::OpRow>("");
         let op = ops.iter().find(|o| o.step == "replace").expect("asks for a permit");
-        w.core().ask(Request::Allow { id: op.id.clone(), plan_hash: op.plan.clone() }).await.unwrap();
+        w.core().approve(&op.id).await.unwrap();
         w.ready(120, "StatefulService/db").await;
         let s = w.object("StatefulService/db").status;
         let numbers = |k: &str| {
@@ -445,8 +445,9 @@ fn numbered_copies_change_one_after_the_other() {
         w.apply(&program("Service", "other", "o", "")).await;
         sleep_ms(120_000).await;
         let ops = w.core().db.view().rows::<crate::db::OpRow>("");
-        for op in ops {
-            w.core().ask(Request::Allow { id: op.id, plan_hash: op.plan }).await.unwrap();
+        let waits = |o: &crate::db::OpRow| o.kind == crate::db::OpKind::Permit { at: None };
+        for op in ops.into_iter().filter(waits) {
+            w.core().approve(&op.id).await.unwrap();
         }
         w.until(120, "stopped", || w.on("StatefulService/db").is_empty()).await;
     });

@@ -11,7 +11,8 @@ use crate::{
         WriteError, new_object, op_id, stray_plan, target_key, touched,
     },
     engines::{Backend, Engines},
-    gate::{Declared, Pass, Verdict, gate},
+    gate::{Declared, Pass, Permit, Verdict, gate},
+    operations::finish,
     refs,
     world::{pause, sleep_ms},
 };
@@ -20,6 +21,8 @@ use kermanich_model::{
 };
 use kermanich_proto::{
     Fault,
+    approval::Lost,
+    change::{Asked, AskedFrom, ClaimKind, Phase},
     engine::{Again, Call, Child, Effect, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
 };
 use std::{
@@ -98,6 +101,8 @@ struct Round {
     timer: Option<TimerRow>,
     /// Answers that the controller has seen in this turn. They go with the next write.
     seen: Vec<OpRow>,
+    /// An operation that begins with this turn.
+    begins: Option<OpRow>,
     /// Only for objects in a cloud.
     drift: Option<(DriftRow, DriftRow)>,
 }
@@ -107,7 +112,8 @@ impl Round {
         let work = v.work(id);
         let timer = v.row(id.as_str());
         let drift = cloud::in_cloud(&o.kind).then(|| DriftRow::load(&v, id)).map(|d| (d.clone(), d));
-        Some(Round { old: o.clone(), o, old_work: work.clone(), work, timer, v, seen: vec![], drift })
+        let (old, old_work) = (o.clone(), work.clone());
+        Some(Round { old, o, old_work, work, timer, v, seen: vec![], begins: None, drift })
     }
     /// Starts a change with whatever differs from the store. Every change depends on the object.
     fn tx(&self, db: &Db) -> Tx {
@@ -121,6 +127,7 @@ impl Round {
             tx.put(self.work.clone());
         }
         self.seen.iter().for_each(|op| tx.drop_row(op.clone()));
+        self.begins.iter().for_each(|op| tx.put(op.clone()));
         if let Some((old, new)) = self.drift.as_ref().filter(|(a, b)| a != b) {
             if new.found != old.found {
                 tx.audit(
@@ -197,7 +204,8 @@ fn answers(v: &View, id: &Id) -> Vec<(OpRow, String, String)> {
         OpKind::Question { code, answer: Some(a), .. } => Some((op.clone(), code.clone(), a.clone())),
         _ => None,
     };
-    v.operations(id).into_iter().filter_map(given).collect()
+    // What a workflow run asks has nothing to do with the steps of its object.
+    v.operations(id).into_iter().filter(|op| op.asked.from != AskedFrom::Run).filter_map(given).collect()
 }
 /// Asks the gate about one call of this object, as things are now.
 pub fn ask_gate(
@@ -211,7 +219,14 @@ pub fn ask_gate(
 ) -> Verdict {
     let (plan, surprise) = (work.plan.as_str(), work.surprise);
     let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise };
-    gate(&d, &v.permits(&o.id), v.delete_counts(&target_key(o), now), now)
+    // Counting reads every key of the target, and only a delete needs it.
+    let counts =
+        if effect == Effect::Delete { v.delete_counts(&target_key(o), now) } else { Default::default() };
+    let mut permits = v.permits(&o.id);
+    // Somebody signed the loss as it was then. Another one needs another signature.
+    let what = loses(loss, o);
+    permits.iter_mut().filter(|p| p.step == step && !covers(p, &what)).for_each(|p| p.used = true);
+    gate(&d, &permits, counts, now)
 }
 pub fn loses(loss: &Loss, o: &Object) -> Vec<String> {
     match loss {
@@ -219,6 +234,22 @@ pub fn loses(loss: &Loss, o: &Object) -> Vec<String> {
         Loss::Named(w) => vec![format!("{w} ({})", o.label())],
         Loss::Data => vec![format!("possibly all data of {}", o.label())],
     }
+}
+/// For an operation of the definition, the definition says what is lost. The call may say it in more
+/// words, and nothing else.
+fn covers(p: &Permit, now: &[String]) -> bool {
+    let words = |s: &String| s.rsplit_once(" (").map_or(s.clone(), |x| x.0.into());
+    let more = |(a, b): (&String, &String)| words(b).starts_with(&words(a));
+    p.loses == now || (p.asked && p.loses.len() == now.len() && p.loses.iter().zip(now).all(more))
+}
+/// The same with identities, as a person signs it. No type can take a backup before that yet.
+pub fn lost(loss: &Loss, o: &Object) -> Vec<Lost> {
+    let what = match loss {
+        Loss::Nothing => "nothing that can be named. The number of deletes is unusual".into(),
+        Loss::Named(w) => format!("{w}. There will be no backup"),
+        Loss::Data => "possibly all its data. There will be no backup".into(),
+    };
+    vec![Lost { object: o.id.clone(), kind: o.kind.clone(), name: o.name.clone(), what }]
 }
 /// Orders a delete. Whether it may happen is decided later, by the gate, for every single step.
 pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: bool) {
@@ -244,7 +275,17 @@ pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: b
 /// Forgets questions and pauses that belong to an earlier plan or have been answered.
 pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
     for op in v.operations(id).into_iter().filter(|op| !op.plan.starts_with("stray ")) {
-        tx.drop_row(op);
+        match op.kind {
+            // These are about the object and not about one plan for it.
+            OpKind::Claim { .. } | OpKind::Plain => {}
+            // A workflow run asks, and takes its question back itself.
+            OpKind::Question { .. } if op.asked.from == AskedFrom::Run => {}
+            OpKind::Permit { .. } if op.operation && op.phase == Phase::Running => {}
+            OpKind::Permit { .. } if op.operation => {
+                finish(tx, op, Phase::Cancelled, "the plan has changed, and with it what would be lost")
+            }
+            _ => tx.drop_row(op),
+        }
     }
     if let Some(t) = v.row::<TimerRow>(id.as_str()) {
         tx.drop_row(t);
@@ -279,6 +320,9 @@ impl Driver {
 
     /// Runs until the store stops or another member leads. Dropping it at any moment is safe.
     pub async fn run(self: Arc<Self>, mut wakes: mpsc::UnboundedReceiver<Id>) -> String {
+        if let Err(WriteError::Stopped(why)) = self.db.upgrade().await {
+            return why;
+        }
         let mut q = Queue::default();
         let mut running: HashSet<Id> = HashSet::new();
         let mut again: HashSet<Id> = HashSet::new();
@@ -378,6 +422,10 @@ impl Driver {
             r.ready(now, Answer::No, &f.code, &f.text, &f.fix);
             return self.keep(r, Pause::Idle).await;
         }
+        if let Some((until, why)) = held(&r, now) {
+            r.ready(now, Answer::No, "Held", &why, "wait, or end it with `kermanich cancel`");
+            return self.keep(r, Pause::After((until - now).min(60_000))).await;
+        }
         if let Some(why) = self.waits(&r) {
             r.ready(now, Answer::No, "Waiting", &why, BY_ITSELF);
             return self.keep(r, Pause::After(60_000)).await;
@@ -402,6 +450,13 @@ impl Driver {
         }
         if let Some(p) = self.stray(&mut r, &b).await? {
             return Ok(p);
+        }
+        if r.work.operation.is_none()
+            && let Some(mut op) = next_operation(&r.v, id, now)
+        {
+            r.work.operation = Some(op.step.clone());
+            op.phase = Phase::Running;
+            r.begins = Some(op);
         }
         let mut s = subject(&r.v, &r.o, &r.work, &self.installation, None, now);
         if b.local || r.work.handle.is_some() {
@@ -487,7 +542,14 @@ impl Driver {
             }
             Step::Failed(f) => {
                 r.ready(now, Answer::No, &f.code, &f.text, &f.fix);
-                self.keep(r, Pause::After(self.db.world.spread(300_000, 20))).await
+                // Looking at our own rows costs nothing, and what is wrong may pass.
+                let again = if b.local { 15_000 } else { 300_000 };
+                let mut tx = r.tx(&self.db);
+                for op in running(&r) {
+                    finish(&mut tx, op, Phase::Failed, &f.text);
+                }
+                self.db.commit(tx).await?;
+                Ok(Pause::After(self.db.world.spread(again, 20)))
             }
             Step::Gone if r.o.state == State::Retiring => self.remove(r).await,
             Step::Gone => {
@@ -521,13 +583,24 @@ impl Driver {
     /// The same, and no question about this object is open any more.
     async fn answered(&self, r: Round, p: Pause) -> Result<Pause, WriteError> {
         let mut tx = r.tx(&self.db);
-        for op in r.v.operations(&r.o.id) {
-            // What a person asked for has nothing to do with whether everything matches now.
+        for mut op in r.v.operations(&r.o.id) {
             let now = tx.now;
-            let fresh = |at: Option<u64>| at.is_none_or(|at| now < at + crate::gate::PERMIT_MS);
-            let asked = op.operation && matches!(op.kind, OpKind::Permit { at } if fresh(at));
-            if !asked && !op.plan.starts_with("stray ") {
-                tx.drop_row(op);
+            let over = |at: u64| now >= at + crate::gate::PERMIT_MS;
+            match op.kind {
+                // It begins with this very write.
+                _ if r.begins.as_ref().is_some_and(|b| b.id == op.id) => {}
+                _ if op.plan.starts_with("stray ") => {}
+                OpKind::Claim { .. } => {}
+                OpKind::Question { .. } if op.asked.from == AskedFrom::Run => {}
+                _ if op.operation && op.phase == Phase::Running => finish(&mut tx, op, Phase::Done, ""),
+                // What a person asked for has nothing to do with whether everything matches now.
+                OpKind::Permit { at: Some(at) } if op.operation && over(at) => {
+                    op.kind = OpKind::Permit { at: None };
+                    tx.put(op);
+                }
+                _ if op.operation => {}
+                OpKind::Permit { at: Some(_) } if op.used => finish(&mut tx, op, Phase::Done, ""),
+                _ => tx.drop_row(op),
             }
         }
         if let Some(t) = r.v.row::<TimerRow>(r.o.id.as_str()) {
@@ -573,8 +646,11 @@ impl Driver {
     async fn reading(&self, b: &Backend, s: &Subject, o: &Object) -> Reading {
         let (now, stamp) = (self.now(), stamp(o));
         let known = self.with(&o.id, |m| m.reading.clone());
+        // Right before something is lost, only what is true now counts.
+        let risky = !self.db.view().permits(&o.id).is_empty();
         if let Some((v, at, r)) = known
             && !b.local
+            && !risky
             && v == stamp
             && now < at + FRESH_MS
         {
@@ -606,7 +682,7 @@ impl Driver {
             OpKind::Question { code, answer, .. } => {
                 code != "DataMissing" || answer.as_deref() == Some("create-empty")
             }
-            OpKind::Permit { .. } => false,
+            _ => false,
         });
         if agreed {
             r.work.given_up = r.work.handle.clone();
@@ -689,10 +765,9 @@ impl Driver {
                     tx.expect_object(&r.old);
                     let text = format!("{} made twice: {why}", r.o.label());
                     let open = OpKind::Permit { at: None };
-                    let l = loses(&call.loss, &r.o);
                     let x =
                         Round { work, ..Round::load(r.v.clone(), &r.o.id).expect("it is in this picture") };
-                    add_op(&mut tx, &x, 0, id, &call.step, l, &text, open);
+                    add_op(&mut tx, &x, 0, id, &call.step, &call.loss, &text, open);
                     self.db.commit(tx).await?;
                     return Ok(Some(Pause::Now));
                 }
@@ -728,7 +803,8 @@ impl Driver {
         if found.is_none() {
             let kind =
                 OpKind::Question { code: code.into(), question: question.into(), answers, answer: None };
-            add_op(&mut tx, r, used.map_or(0, |op| op.rev), id, code, vec![], question, kind);
+            let rev = used.map_or(0, |op| op.rev);
+            add_op(&mut tx, r, rev, id, code, &Loss::Nothing, question, kind);
         }
         self.db.commit(tx).await?;
         Ok(None)
@@ -742,14 +818,16 @@ impl Driver {
     ) -> Result<Pause, WriteError> {
         let id = op_id(&r.o.id, step, &r.work.plan);
         let text = format!("the step `{step}` waits for a person: {why}");
-        r.ready(self.now(), Answer::No, "NeedsPerson", &text, &format!("kermanich allow {id}"));
+        r.ready(self.now(), Answer::No, "NeedsPerson", &text, &format!("kermanich approve {id}"));
         let mut tx = r.tx(&self.db);
         let open = OpKind::Permit { at: None };
         match r.v.row::<OpRow>(&id) {
-            None => add_op(&mut tx, &r, 0, id, step, loses(loss, &r.o), why, open),
+            None => add_op(&mut tx, &r, 0, id, step, loss, why, open),
             // A permit that has run out must be given again.
             Some(mut op) if op.kind != open => {
-                op.kind = open;
+                (op.kind, op.used, op.signed_by) = (open, false, vec![]);
+                (op.loses, op.lost, op.reason) = (loses(loss, &r.o), lost(loss, &r.o), why.into());
+                (op.created, op.phase) = (tx.now, Phase::Planned);
                 tx.put(op);
             }
             Some(_) => {}
@@ -941,6 +1019,15 @@ impl Driver {
                 tx.audit(Some(&r.o), &format!("`{step}` failed"), Value::map([("why", f.text.into())]));
             } else if matches!(outcome, Outcome::Done { .. }) {
                 tx.audit(Some(&r.o), &format!("`{step}` done"), Value::Null);
+                // A signature counts for one step, once.
+                let plan = orders(&r, i).plan;
+                let mine = |op: &OpRow| op.step == *step && op.plan == plan;
+                for mut op in r.v.operations(&was.id).into_iter().filter(mine) {
+                    if matches!(op.kind, OpKind::Permit { at: Some(_) }) && i.call.loss.is_loss() {
+                        op.used = true;
+                        tx.put(op);
+                    }
+                }
             }
             match self.db.commit(tx).await {
                 Err(WriteError::Conflict(_)) => sleep_ms(2).await,
@@ -1060,6 +1147,7 @@ impl Driver {
     /// Everything matches. Was the plan right?
     fn settled(&self, r: &mut Round, reading: Option<&Reading>) {
         let now = self.now();
+        r.work.settled = r.o.spec_version;
         match r
             .o
             .condition("Drift")
@@ -1235,6 +1323,13 @@ impl Driver {
         if let Some(v) = r.v.row::<VolumeRow>(r.o.id.as_str()) {
             tx.remove_volume(v, &pass);
         }
+        for op in r.v.operations(&r.o.id) {
+            let done = op.used || op.phase == Phase::Running;
+            if op.operation || op.used {
+                let phase = if done { Phase::Done } else { Phase::Cancelled };
+                finish(&mut tx, op, phase, "the object is gone");
+            }
+        }
         tx.remove_object(&r.v, &r.o, &pass);
         // The last object of a retired target takes its namespaces and its source with it.
         crate::plan::forget_empty(&mut tx, &r.v, &r.o);
@@ -1243,6 +1338,43 @@ impl Driver {
     }
 }
 
+/// The oldest operation that may begin. One at a time: while another one runs there is none.
+fn next_operation(v: &View, id: &Id, now: u64) -> Option<OpRow> {
+    let mut all: Vec<OpRow> = v.operations(id).into_iter().filter(|o| o.operation).collect();
+    if all.iter().any(|o| o.phase == Phase::Running) {
+        return None;
+    }
+    all.retain(|o| match o.kind {
+        OpKind::Plain => true,
+        OpKind::Permit { at: Some(at) } => at <= now && now < at + crate::gate::PERMIT_MS,
+        _ => false,
+    });
+    all.into_iter().min_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)))
+}
+fn running(r: &Round) -> Vec<OpRow> {
+    let mine = |o: &OpRow| o.operation && o.phase == Phase::Running;
+    r.v.operations(&r.o.id).into_iter().filter(mine).collect()
+}
+/// A claim that stops what would happen now: until when, and why.
+fn held(r: &Round, now: u64) -> Option<(u64, String)> {
+    let goes = r.o.state == State::Retiring;
+    // A `Service` keeps its copies by itself, and only its version stays.
+    let changes = r.o.kind != "Service" && r.work.settled != 0 && r.work.settled != r.o.spec_version;
+    r.v.operations(&r.o.id).into_iter().find_map(|op| match op.kind {
+        OpKind::Claim { kind, until, .. } if until > now => {
+            let stops = match kind {
+                ClaimKind::Hold => goes,
+                ClaimKind::Freeze => goes || changes,
+                _ => false,
+            };
+            let by = &op.asked.by;
+            let what = if goes { "is not deleted" } else { "does not change" };
+            stops
+                .then(|| (until, format!("{} {what}: {by} holds `{}` with {}", op.label, kind.name(), op.id)))
+        }
+        _ => None,
+    })
+}
 /// Does this value hold the text somewhere?
 fn names(v: &Value, text: &str) -> bool {
     match v {
@@ -1268,16 +1400,7 @@ fn question_id(o: &Object, code: &str) -> String {
     op_id(&o.id, code, &stamp(o).to_string())
 }
 #[allow(clippy::too_many_arguments)]
-fn add_op(
-    tx: &mut Tx,
-    r: &Round,
-    rev: u64,
-    id: String,
-    step: &str,
-    loses: Vec<String>,
-    reason: &str,
-    kind: OpKind,
-) {
+fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss, reason: &str, kind: OpKind) {
     let d = [("operation", id.as_str().into()), ("why", reason.into())];
     tx.audit(Some(&r.o), "waits for a person", Value::map(d));
     tx.put(OpRow {
@@ -1287,11 +1410,19 @@ fn add_op(
         label: r.o.label(),
         step: step.into(),
         plan: r.work.plan.clone(),
-        loses,
+        loses: loses(loss, &r.o),
         reason: reason.into(),
-        kind,
         created: tx.now,
         operation: false,
+        asked: Asked { by: "core".into(), from: AskedFrom::Controller, reason: r.o.origin.commit.clone() },
+        input: Value::Null,
+        phase: Phase::Planned,
+        ended: 0,
+        result: String::new(),
+        lost: if matches!(kind, OpKind::Permit { .. }) { lost(loss, &r.o) } else { vec![] },
+        signed_by: vec![],
+        used: false,
+        kind,
     });
 }
 

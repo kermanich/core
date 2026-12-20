@@ -1,0 +1,8 @@
+Only what `crates/github` added. The older crates of this repository are not listed yet.
+
+| Crate | Licence | Why |
+|---|---|---|
+| ring | Apache-2.0 and ISC | signs the token of the GitHub App, checks webhooks |
+| rustls, tokio-rustls | MIT or Apache-2.0 (rustls also ISC) | HTTPS to GitHub |
+| rustls-native-certs | Apache-2.0, ISC or MIT | the list of trusted authorities of the system |
+| pulldown-cmark | MIT | tests only: reads our Markdown as GitHub would |

@@ -87,7 +87,7 @@ step5() {
     cp $WORK/packages/shop/shop.yaml /root/good.yaml
     sed -i '0,/args: \[serve\]/s//args: [broken]/' $WORK/packages/shop/shop.yaml
     commit "A version that does not start"
-    stuck() { k why Service/shop -n /shop | grep -Eiq 'rollout|stopped'; }
+    stuck() { k why Service/shop -n /shop | grep -Eiq 'rollout|stopped|rejected'; }
     check "5 the rollout stops and says why" until_ok 180 stuck
     k why Service/shop -n /shop | tee $LOG/why.txt
     check "5 old copies keep serving" web /ready -o /dev/null
@@ -157,12 +157,15 @@ p = sys.argv[1]; docs = open(p).read().split("---\n")
 open(p, "w").write("---\n".join(d for d in docs if "name: migrate" not in d))
 P
     commit "Remove the database"
-    asks() { k status | grep -q 'kermanich allow'; }
+    asks() { k status | grep -q 'kermanich approve'; }
     check "10 removing a database waits for a person" until_ok 120 asks
     sleep 20
     check "10 it is still there" bash -c "kermanich get Postgres/orders -n /shop >/dev/null"
-    local op; op=$(k status | grep -o 'kermanich allow [a-z0-9-]*' | head -1 | cut -d' ' -f3)
-    k allow "$op" --yes
+    local op; op=$(k status | grep -o 'kermanich approve [a-z0-9-]*' | head -1 | cut -d' ' -f3)
+    # Root adds the first approver. This key is only a file, so it has to be said.
+    [ -e /root/approver ] || ssh-keygen -q -t ed25519 -N '' -f /root/approver
+    k approver add root /root/approver.pub --software
+    k approve "$op" --yes --key /root/approver
     gone() { ! k get Postgres/orders -n /shop >/dev/null 2>&1; }
     check "10 after the permission it goes" until_ok 180 gone
 }

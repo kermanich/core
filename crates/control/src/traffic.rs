@@ -2,10 +2,11 @@
 use crate::{
     compile::domain,
     db::{CopyRow, View},
+    rollout::RolloutRow,
 };
 use kermanich_model::{Id, Object, State, Value, units};
 use kermanich_proto::node::{
-    Edge, EdgeHost, EdgeRule, HttpMode, Role, Service, ServicePort, Services, Target,
+    Edge, EdgeHost, EdgeRule, HttpMode, Part, Role, Service, ServicePort, Services, Target,
 };
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
@@ -78,13 +79,38 @@ pub fn services(v: &View, installation: &str) -> Services {
             address,
             ports,
             no_targets_because,
-            split: vec![],
+            split: split(v, o, &serving),
             same_node_only: o.kind == "NodeService",
         });
     }
     // A service without an address is too new to be called by anyone.
     let on_purpose_empty = objects.iter().all(|o| address(o).is_none());
     Services { revision: v.revision(), on_purpose_empty, services: out }
+}
+
+/// Do enough copies serve, so that a bad version can do without traffic?
+pub fn enough(good: usize, want: usize) -> bool {
+    good > 0 && good * 4 >= want
+}
+/// The shares that a rollout ordered. Empty: all copies get the same.
+fn split(v: &View, o: &Object, serving: &[&CopyRow]) -> Vec<Part> {
+    let Some(r) = v.row::<RolloutRow>(o.id.as_str()) else { return vec![] };
+    if r.split.iter().any(|p| p.weight.is_some()) {
+        let weight = |p: &crate::rollout::Part| p.weight.unwrap_or(0);
+        return r.split.iter().map(|p| Part { version: p.version.clone(), weight: weight(p) }).collect();
+    }
+    let Some(bad) = &r.avoid else { return vec![] };
+    let mut good: BTreeMap<&str, u32> = BTreeMap::new();
+    for c in serving.iter().filter(|c| c.version != *bad) {
+        *good.entry(&c.version).or_default() += 1;
+    }
+    let now = serving.iter().map(|c| c.ready_since).max().unwrap_or(0);
+    let want = crate::builtin::service::wanted(v, o, now);
+    if !enough(good.values().sum::<u32>() as usize, want) || serving.iter().all(|c| c.version != *bad) {
+        return vec![];
+    }
+    let part = |(v, n): (&str, u32)| Part { version: v.into(), weight: n };
+    good.into_iter().map(part).chain([Part { version: bad.clone(), weight: 0 }]).collect()
 }
 
 /// Rules of a route in the order they were written.

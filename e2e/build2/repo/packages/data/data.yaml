@@ -1,0 +1,7 @@
+kind: Postgres
+name: orders
+spec: {class: dev}
+---
+kind: Postgres
+name: invoices
+spec: {class: dev}

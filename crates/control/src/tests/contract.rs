@@ -397,7 +397,7 @@ fn operations_that_lose_data_need_a_person() {
         assert_eq!(operate(&s, "Volume/uploads", "destroy").await.unwrap_err().code, "NotNow");
 
         assert!(
-            matches!(operate(&s, "Postgres/orders", "rotate").await, Ok(Reply::Done(t)) if t.contains("started"))
+            matches!(operate(&s, "Postgres/orders", "rotate").await, Ok(Reply::Done(t)) if t.contains("begins"))
         );
 
         // A disk in the trash goes at once, with one permit for exactly that.
@@ -415,7 +415,7 @@ fn operations_that_lose_data_need_a_person() {
         let disk = |s: &Shop| object(s.core(), "Volume/uploads").status.get("state").cloned();
         assert_eq!(disk(&s), Some("Trashed".into()));
         let Ok(Reply::Done(t)) = operate(&s, "Volume/uploads", "destroy").await else { panic!() };
-        assert!(t.contains("kermanich allow op-"));
+        assert!(t.contains("kermanich approve op-"));
         // It waits as long as it takes, and nothing has started.
         sleep_ms(2 * 3_600_000).await;
         assert_eq!(disk(&s), Some("Trashed".into()));

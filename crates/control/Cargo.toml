@@ -8,6 +8,7 @@ publish.workspace = true
 kermanich-model.workspace = true
 kermanich-file.workspace = true
 kermanich-proto.workspace = true
+kermanich-sign.workspace = true
 kermanich-types.workspace = true
 kermanich-store.workspace = true
 serde.workspace = true
@@ -15,6 +16,7 @@ tokio.workspace = true
 fastrand.workspace = true
 jiff.workspace = true
 [dev-dependencies]
+ed25519-dalek.workspace = true
 kermanich-sim.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 [lints]

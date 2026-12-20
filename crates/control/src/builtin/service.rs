@@ -1,88 +1,81 @@
-//! `Service`: copies, one stable address, and replacement in batches with the first copy alone.
+//! `Service`: copies, one stable address, and what a rollout decided about versions.
 //!
-//! Compared with Kubernetes 1218fe6f, pkg/controller/deployment/rolling.go: the same two limits and
-//! the same care for copies that do not work. Different: one new copy has to prove itself alone,
-//! and a rollout that fails stops instead of waiting for ever.
+//! `rollout::advance` says which versions run and how many copies each gets. This file makes that
+//! true: it starts and stops copies. Compared with Kubernetes 1218fe6f,
+//! pkg/controller/deployment/rolling.go: the same two limits for batches and the same care for copies
+//! that do not work.
 use super::{
-    Context, Controller, call, change, ids, next, one_role, place,
+    Context, Controller, call, change, ids, job, next, one_role, place,
     place::{Copy, Start},
     refused, retiring, set, wait, write,
 };
-use crate::{compile::compile, db::CopyRow, traffic};
-use kermanich_model::{Id, Loss, Value, units};
+use crate::{
+    compile::compile,
+    db::{CopyRow, RunState, View},
+    rollout::{self, Amount, Copies, Facts, Known, Report, RolloutRow, Rules, STARTS, Say, Stage},
+    traffic,
+};
+use kermanich_model::{Id, Loss, Object, State, Value, units};
 use kermanich_proto::{
     BoxFuture, Fault,
+    change::ClaimKind,
     engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
+    health::{Measure, Question},
+    node::{Assignment, EnvValue, FileContent},
+    wire,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
-/// A copy that started this often without getting ready does not work.
-const STARTS: u32 = 3;
 /// `100.112.0.0/14`
 const FIRST_ADDRESS: u32 = 0x6470_0000;
 const ADDRESSES: u32 = 1 << 18;
+/// Fewer requests say nothing good about a version.
+const MIN_REQUESTS: u64 = 100;
+/// Fewer requests say nothing bad about it either.
+const EARLY_REQUESTS: u64 = 10;
+const MAX_AGE_MS: u64 = 20_000;
 
 pub struct Services;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Seen {
-    /// The version that the spec and everything it uses add up to, or why there is none.
-    version: Result<String, (String, bool)>,
-    /// Writes to a disk, so two versions can never run at once.
-    writes: bool,
+    row: RolloutRow,
+    /// Of the row, because it is not part of its content.
+    rev: u64,
+    facts: Facts,
+    /// Nothing can start now, and why: the rest is kept as it is.
+    blocked: Option<(String, bool)>,
     copies: Vec<Copy>,
+    /// Its disk stays where it is, and so does its copy.
+    writes: bool,
     /// Versions that can still be started.
     templates: Vec<String>,
     names: Vec<String>,
-    up_since: u64,
-}
-/// Kept between turns.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Rollout {
-    version: String,
-    /// Last time that another new copy got ready.
-    progress: u64,
-    ready: usize,
-    /// The first copy has been healthy long enough.
-    proven: bool,
-    failed: Option<String>,
-    /// Last version that ran with all its copies.
-    good: Option<String>,
 }
 
 impl Controller for Services {
     const KIND: &'static str = "Service";
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
-        Box::pin(async move {
-            let (v, o) = (c.db.view(), &s.object);
-            let compiled = compile(&v, o, &c.installation);
-            Ok(Seen {
-                writes: compiled.as_ref().is_ok_and(|c| !c.writes.is_empty()),
-                version: compiled.map(|c| c.template.version).map_err(|b| (b.text, b.later)),
-                copies: Copy::all(&v, &o.id, c.db.world.now()),
-                templates: v.templates(&o.id),
-                names: traffic::names(&v, o, &c.installation),
-                up_since: c.up_since,
-            })
-        })
+        Box::pin(async move { Ok(look(c, &c.db.view(), &s.object, s.now)) })
     }
 
     fn next(&self, s: &Subject, seen: Seen) -> Next {
-        let mut state: Rollout = s.object.engine_state.parse().unwrap_or_default();
-        let step = decide(s, &seen, &mut state);
+        let step = decide(s, &seen);
         let mut n = next(s, step);
-        n.engine_state = Value::from_typed(&state).expect("plain data");
         let ready = seen.copies.iter().filter(|c| c.ready).count() as i64;
         let live = seen.copies.iter().filter(|c| c.live()).count() as i64;
-        let version = state.good.clone().unwrap_or_else(|| state.version.clone());
+        let row = &seen.row;
+        let stable = row.stable.as_ref().map(|k| k.version.clone());
+        let newest = row.run.as_ref().map(|r| r.to.version.clone());
+        let version = stable.clone().or(newest).unwrap_or_default();
         for (k, x) in [("copies", live.into()), ("ready", ready.into()), ("version", version.into())] {
             set(&mut n.status, k, x);
         }
         set(&mut n.status, "names", Value::List(seen.names.iter().map(|x| x.as_str().into()).collect()));
-        if let (Some(a), true) = (traffic::address(&s.object), state.good.is_some()) {
+        set(&mut n.status, "rollout", describe_rollout(row));
+        if let (Some(a), true) = (traffic::address(&s.object), stable.is_some()) {
             let mut keys = BTreeMap::from([
                 ("host".into(), seen.names[0].as_str().into()),
                 ("address".into(), a.to_string().into()),
@@ -98,33 +91,62 @@ impl Controller for Services {
     fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
             let (o, r) = (&p.subject.object, &p.call.request);
+            let text = |k: &str| r.get(k).and_then(Value::as_text).unwrap_or_default();
             match p.call.step.as_str() {
                 "start" => {
-                    let version = r.get("version").and_then(Value::as_text).unwrap_or_default();
                     let count = r.get("count").and_then(Value::as_int).unwrap_or(0) as usize;
+                    let version = text("version");
                     let s = Start { version, count, run: None, env: vec![], deadline_seconds: None };
                     place::start(c, p, s, |_, _| Ok(())).await
                 }
                 "stop" | "delete" => {
-                    let why = r.get("why").and_then(Value::as_text).unwrap_or_default();
                     let which = ids(r.get("copies"));
                     write(c, |v, tx| {
-                        place::stop(v, tx, &which, why);
+                        place::stop(v, tx, &which, text("why"));
                         Ok(())
                     })
                     .await
                 }
                 "clear" => {
-                    let keep: Vec<String> = r
-                        .get("keep")
-                        .and_then(Value::as_list)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|k| k.as_text().map(str::to_owned))
-                        .collect();
                     write(c, |v, tx| {
-                        place::clear(v, tx, o, &keep);
+                        let row = v.row::<RolloutRow>(o.id.as_str()).unwrap_or_default();
+                        place::clear(v, tx, o, &row.versions());
                         Ok(())
+                    })
+                    .await
+                }
+                "rollout" => {
+                    let new = r.get("row").and_then(|x| x.parse::<RolloutRow>().ok());
+                    let Some(new) = new else { return refused("Bug", "the rollout cannot be read") };
+                    let was = r.get("rev").and_then(Value::as_int).unwrap_or(0) as u64;
+                    write(c, |v, tx| {
+                        let rev = v.row::<RolloutRow>(o.id.as_str()).map_or(0, |x| x.rev);
+                        if rev != was {
+                            return Ok(()); // Decided on an old picture, or written already. Look again.
+                        }
+                        // The same program with the secrets of today has no template yet.
+                        if let Some(t) = new.stable.as_ref().and_then(|s| refresh(v, o, &s.version))
+                            && new.versions().contains(&t.version)
+                            && v.template(&o.id, &t.version).is_none()
+                        {
+                            tx.put_template(&o.id, &t.version, &t);
+                        }
+                        tx.audit(Some(o), "rollout", Value::map([("now", text("say").into())]));
+                        tx.put(RolloutRow { rev, ..new.clone() });
+                        Ok(())
+                    })
+                    .await
+                }
+                "job" => {
+                    let id = c.db.world.id();
+                    write(c, |v, tx| {
+                        let Some(j) = v.named(&o.namespace, text("job")) else {
+                            return Err(refused("JobMissing", format!("{} does not exist", text("job"))));
+                        };
+                        if v.run_of(&j.id, text("cause")).is_some() {
+                            return Ok(());
+                        }
+                        job::begin(v, tx, &j, &id, text("cause"), vec![]).map(drop)
                     })
                     .await
                 }
@@ -133,6 +155,246 @@ impl Controller for Services {
             }
         })
     }
+}
+
+/// The same template with today's versions of its secrets, if that makes a difference.
+fn refresh(v: &View, o: &Object, version: &str) -> Option<Assignment> {
+    let old = v.template(&o.id, version)?;
+    let mut new = old.clone();
+    each_secret(&mut new, &mut |s| {
+        if let Some(x) = v.object(&s.secret).filter(|x| x.state == State::Wanted) {
+            s.version = s.version.max(crate::courier::version(&x));
+        }
+    });
+    if new == old {
+        return Some(old);
+    }
+    new.version = Value::text(format!("{}/{}", base(&new), digest(&new))).digest()[..16].to_owned();
+    Some(new)
+}
+fn each_secret(a: &mut Assignment, f: &mut dyn FnMut(&mut kermanich_proto::secrets::VersionRef)) {
+    a.secrets.iter_mut().for_each(&mut *f);
+    for c in &mut a.containers {
+        for (_, e) in &mut c.env {
+            if let EnvValue::Secret { what, .. } = e {
+                f(what);
+            }
+        }
+        for x in &mut c.files {
+            if let FileContent::Secret { what, .. } = &mut x.content {
+                f(what);
+            }
+        }
+    }
+}
+fn digest(a: &Assignment) -> String {
+    Value::Bytes(wire::encode(a).expect("a template can always be written")).digest()[..16].to_owned()
+}
+/// Names a template without the versions of its secrets.
+fn base(a: &Assignment) -> String {
+    let mut a = a.clone();
+    a.version.clear();
+    each_secret(&mut a, &mut |s| s.version = 0);
+    digest(&a)
+}
+
+/// How many copies should run now.
+pub fn wanted(v: &View, o: &Object, now: u64) -> usize {
+    let claims = v.claims(&o.id, now).into_iter();
+    let least = claims.filter(|c| c.0 == ClaimKind::Scale).map(|c| c.1).max().unwrap_or(0);
+    number(v, o).max(least) as usize
+}
+/// The same without what people claim.
+pub fn number(v: &View, o: &Object) -> u32 {
+    let fixed = o.spec.get("copies").and_then(Value::as_int).unwrap_or(1) as u32;
+    match bounds(o) {
+        Some((min, max)) => {
+            let n = v.row::<crate::scale::ScaleRow>(o.id.as_str()).map_or(fixed, |r| r.copies);
+            n.clamp(min, max)
+        }
+        None => fixed,
+    }
+}
+/// Least and most copies, when the load decides.
+pub fn bounds(o: &Object) -> Option<(u32, u32)> {
+    let n = |k| o.spec.get(k).and_then(Value::as_int).map(|i| i as u32);
+    Some((n("scale.min")?, n("scale.max")?))
+}
+fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
+    let compiled = compile(v, o, &c.installation);
+    let writes = compiled.as_ref().is_ok_and(|c| !c.writes.is_empty());
+    let wanted_version = compiled
+        .as_ref()
+        .map(|x| Known { version: x.template.version.clone(), base: base(&x.template) })
+        .map_err(|b| b.text.clone());
+    let blocked = compiled.as_ref().err().map(|b| (b.text.clone(), b.later));
+    let copies = Copy::all(v, &o.id, now);
+    let row = v.row::<RolloutRow>(o.id.as_str()).unwrap_or_else(|| begin(o, v, &copies));
+    let want = wanted(v, o, now);
+    let extra = count(o.spec.get("maxExtra"), want, true).max(1);
+
+    let mut by_version: BTreeMap<String, Copies> = BTreeMap::new();
+    for x in copies.iter().filter(|c| c.live()) {
+        let e = by_version.entry(x.version.clone()).or_default();
+        e.add(x.ready, x.ready_since, x.restarts, x.id.millis());
+        if !x.ready && e.trouble.is_empty() {
+            e.trouble = x.trouble();
+            let row = v.copy(&x.id);
+            let last = row.as_ref().and_then(|r| r.last_output.lines().rev().find(|l| !l.trim().is_empty()));
+            if let Some(l) = last {
+                e.trouble += &format!(". Last output: {l}");
+            }
+        }
+    }
+    let reports = match &row.run {
+        Some(r) => {
+            let both = [Some(&r.to), r.from.as_ref()].into_iter().flatten();
+            both.map(|k| (k.version.clone(), reports(c, o, &k.version, r.since, now))).collect()
+        }
+        None => BTreeMap::new(),
+    };
+    let stage_jobs = |list: &str, name: &str| -> Vec<(String, Option<RunState>)> {
+        let jobs =
+            o.spec.get("rollout").and_then(|r| r.get(list)).and_then(Value::as_list).unwrap_or_default();
+        let one = |(i, j): (usize, &Value)| {
+            let label = j.get("run").and_then(Value::as_text).unwrap_or_default().to_owned();
+            let run = row.run.as_ref().and_then(|r| {
+                let job = v.named(&o.namespace, &label)?;
+                let id = v.run_of(&job.id, &format!("rollout:{}:{name}:{i}", r.id))?;
+                // A run that was cleared away long ago has ended, and we have seen how.
+                Some(
+                    v.row::<crate::db::RunRow>(&format!("{}/{id}", job.id))
+                        .map_or(RunState::Unknown, |r| r.state),
+                )
+            });
+            (label, run)
+        };
+        jobs.iter().enumerate().map(one).collect()
+    };
+    let stable = row.stable.as_ref().map(|s| s.version.clone());
+    let fresh = stable.as_deref().and_then(|s| refresh(v, o, s));
+    let templates = v.templates(&o.id);
+    let has = |k: ClaimKind| v.claims(&o.id, now).iter().any(|c| c.0 == k);
+    let (confirmed, refused) = c.nodes.confirmed(row.rev);
+    let facts = Facts {
+        now,
+        up_since: c.up_since,
+        spread_ms: spread(v, o, c.up_since, now),
+        wanted: wanted_version,
+        fresh: fresh.map(|t| Known { version: t.version.clone(), base: base(&t) }),
+        previous_there: row.previous.as_ref().is_some_and(|p| templates.contains(&p.version)),
+        rules: rules(o, writes),
+        want,
+        extra,
+        down: count(o.spec.get("maxDown"), want, false),
+        copies: by_version,
+        confirmed,
+        refused,
+        reports,
+        before: stage_jobs("before", "before"),
+        after: stage_jobs("after", "after"),
+        paused: has(ClaimKind::Pause),
+        frozen: has(ClaimKind::Freeze),
+    };
+    Seen {
+        rev: row.rev,
+        row,
+        facts,
+        blocked,
+        copies,
+        writes,
+        templates,
+        names: traffic::names(v, o, &c.installation),
+    }
+}
+/// What build 1 left behind: the version that ran with all its copies.
+fn begin(o: &Object, v: &View, copies: &[Copy]) -> RolloutRow {
+    let good = o.engine_state.get("good").and_then(Value::as_text);
+    let known = good.filter(|g| copies.iter().any(|c| c.live() && c.version == **g));
+    let known = known.and_then(|g| Some(Known { version: g.into(), base: base(&v.template(&o.id, g)?) }));
+    let split =
+        known.iter().map(|k| rollout::Part { version: k.version.clone(), weight: None, copies: Amount::All });
+    RolloutRow { object: o.id.to_string(), split: split.collect(), stable: known, ..RolloutRow::default() }
+}
+/// After a restart of the core, at most a tenth of the rollouts go on in one minute.
+fn spread(v: &View, o: &Object, up_since: u64, now: u64) -> u64 {
+    if now > up_since + 20 * 60_000 {
+        return 0;
+    }
+    let running: Vec<String> =
+        v.rows::<RolloutRow>("").into_iter().filter(|r| r.run.is_some()).map(|r| r.object).collect();
+    let mine = running.iter().position(|x| x == o.id.as_str()).unwrap_or(0);
+    let per_minute = running.len().div_ceil(10).max(10);
+    (mine / per_minute) as u64 * 60_000
+}
+/// Two versions may never run at once, as far as the definition tells.
+pub fn one_only(o: &Object) -> bool {
+    o.spec.get("oneVersionOnly") == Some(&Value::Bool(true))
+}
+pub fn rules(o: &Object, writes: bool) -> Rules {
+    let steps = o.spec.get("rollout.steps").and_then(Value::as_list).unwrap_or_default();
+    let one_only = writes || one_only(o);
+    let on_failure = o.spec.get("rollout.onFailure").and_then(Value::as_text);
+    Rules {
+        steps: steps.iter().filter_map(|s| units::share(s.as_text()?)).map(|p| p as u32).collect(),
+        first_ms: duration(&o.spec, "rollout.firstCopyFor", 60_000),
+        hold_ms: duration(&o.spec, "rollout.hold", 300_000),
+        watch_ms: duration(&o.spec, "rollout.watch", 1_800_000),
+        deadline_ms: duration(&o.spec, "rollout.deadline", 600_000),
+        go_back: on_failure.map_or(!writes, |f| f == "goBack"),
+        one_only,
+    }
+}
+/// `1%` or `0.25%` in millionths.
+pub fn millionths(t: &str) -> Option<u64> {
+    let t = t.strip_suffix('%')?;
+    let (whole, part) = t.split_once('.').unwrap_or((t, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || part.len() > 4 || !digits(whole) || !digits(part) {
+        return None;
+    }
+    let part: u64 = format!("{part:0<4}").parse().ok()?;
+    whole.parse::<u64>().ok().filter(|w| *w <= 100).map(|w| w * 10_000 + part)
+}
+/// What is checked, with its limits.
+fn limits(o: &Object) -> Vec<(Measure, u64)> {
+    if !traffic::ports(o).iter().any(|p| p.3 == "http" || p.3 == "grpc") {
+        return vec![];
+    }
+    let mut out = vec![(Measure::Errors, 10_000)];
+    let Some(list) = o.spec.get("rollout.checks").and_then(Value::as_list) else { return out };
+    if list.is_empty() {
+        return vec![]; // Somebody wrote `checks: []`: only the copies count.
+    }
+    for c in list {
+        if let Some(m) = c.get("errorRate.max").and_then(Value::as_text).and_then(millionths) {
+            out[0].1 = m;
+        }
+        if let Some(t) = c.get("time.max").and_then(Value::as_text).and_then(units::duration) {
+            out.push((Measure::Time, t));
+        }
+    }
+    out
+}
+fn reports(c: &Context, o: &Object, version: &str, since: u64, now: u64) -> Vec<Report> {
+    let nodes = c.nodes.each(|id, _| id.clone());
+    let book = c.nodes.health.lock().unwrap();
+    let report = |(measure, limit)| {
+        let q = |window_ms: u64, min_events| Question {
+            object: o.id.clone(),
+            version: version.into(),
+            reporters: nodes.len() as u32,
+            measure,
+            window_ms,
+            max_age_ms: MAX_AGE_MS,
+            min_events,
+        };
+        let whole = q(now.saturating_sub(since).clamp(30_000, 900_000), MIN_REQUESTS);
+        let answer = book.ask(&whole, &nodes, now);
+        let early = book.ask(&q(60_000, EARLY_REQUESTS), &nodes, now);
+        Report { measure, limit, quiet: answer.is_quiet(&whole), answer, early }
+    };
+    limits(o).into_iter().map(report).collect()
 }
 
 pub async fn give_address(c: &Context, id: &Id) -> Outcome {
@@ -183,12 +445,10 @@ pub fn count(v: Option<&Value>, of: usize, up: bool) -> usize {
 }
 
 /// The whole logic, as a pure function.
-fn decide(s: &Subject, seen: &Seen, state: &mut Rollout) -> Step {
-    let (o, now) = (&s.object, s.now);
+fn decide(s: &Subject, seen: &Seen) -> Step {
+    let o = &s.object;
     if seen.copies.iter().any(|c| c.over) {
-        let keep = [Some(state.version.as_str()), state.good.as_deref()];
-        let keep = Value::List(keep.into_iter().flatten().map(Into::into).collect());
-        return change("clear", Value::map([("keep", keep)]));
+        return change("clear", Value::Null);
     }
     let live: Vec<&Copy> = seen.copies.iter().filter(|c| c.live()).collect();
     let stopping = seen.copies.len() - live.len();
@@ -205,120 +465,177 @@ fn decide(s: &Subject, seen: &Seen, state: &mut Rollout) -> Step {
     if !traffic::ports(o).is_empty() && traffic::address(o).is_none() {
         return call("address", Effect::Create, Loss::Nothing, Value::Null);
     }
-    let want = o.spec.get("copies").and_then(Value::as_int).unwrap_or(1) as usize;
-    let target = match &seen.version {
-        Ok(v) => v.clone(),
-        Err((why, later)) => {
-            // Keep the copies that there are at full number, with the version they have.
-            if let Some(g) = state.good.as_ref().filter(|g| live.len() < want && seen.templates.contains(g)) {
-                return start(g, want - live.len());
-            }
-            return if *later {
-                wait(60, why.clone())
-            } else {
-                failed("CannotStart", why, "correct the object and commit")
-            };
-        }
+    let (row, say) = rollout::advance(&seen.row, &seen.facts, &o.id);
+    if row != seen.row {
+        let text = match &say {
+            Say::Wait(t) | Say::Trouble(t, _) => t.as_str(),
+            _ => "",
+        };
+        let row = Value::from_typed(&row).expect("plain data");
+        let r = [("row", row), ("rev", (seen.rev as i64).into()), ("say", text.into())];
+        return change("rollout", Value::map(r));
+    }
+    let copies = if row.split.len() > 1 {
+        several(seen, &live)
+    } else {
+        row.split.first().and_then(|p| batches(seen, &p.version, &live, stopping))
     };
-    let (new, old): (Vec<&Copy>, Vec<&Copy>) = live.iter().partition(|c| c.version == target);
-    if state.version != target {
-        let good = state.good.take();
-        // Going back to what worked, or starting for the first time, needs no proof.
-        let proven = old.is_empty() || good.as_ref() == Some(&target);
-        *state = Rollout { version: target.clone(), progress: now, proven, good, ..Rollout::default() };
+    if let Some(step) = copies {
+        return step;
     }
-    let ready_new = new.iter().filter(|c| c.ready).count();
-    if ready_new > state.ready {
-        state.progress = now;
+    if let (None, Some((why, later))) = (&row.run, &seen.blocked) {
+        return if *later {
+            wait(60, why.clone())
+        } else {
+            failed("CannotStart", why, "correct the object and commit")
+        };
     }
-    state.ready = ready_new;
-
-    if new.len() > want {
-        // First those whose node is being emptied, then those that do not serve, then the youngest.
-        let mut extra = new.clone();
-        extra.sort_by(|a, b| (!a.away, a.ready, &b.id).cmp(&(!b.away, b.ready, &a.id)));
-        extra.truncate(new.len() - want);
-        // A copy that has to leave its node stays until its replacement serves.
-        let moving = new.iter().any(|c| c.away);
-        if !moving || ready_new - extra.iter().filter(|c| c.ready).count() >= want {
-            let why = if moving { "its node is being emptied" } else { "fewer copies are wanted" };
-            return stop(&extra, why);
+    let (want, ready) = (seen.facts.want, live.iter().filter(|c| c.ready).count());
+    let first = || live.iter().find(|c| !c.ready).map_or_else(String::new, |c| format!(": {}", c.trouble()));
+    match say {
+        Say::Job(job, cause) => {
+            change("job", Value::map([("job", job.as_str().into()), ("cause", cause.as_str().into())]))
         }
-        if new.iter().all(|c| !c.away || c.ready) {
-            let bad = new.iter().find(|c| !c.ready).map_or_else(String::new, |c| c.trouble());
-            return wait(30, format!("copies move to another node, and their replacements get ready: {bad}"));
-        }
-    }
-    if old.is_empty() || want == 0 {
-        if !old.is_empty() {
-            return stop(&old, "scaled to zero");
-        }
-        if new.len() < want && !(seen.writes && stopping > 0) && !(one_only(s, seen) && stopping > 0) {
-            return start(&target, want - new.len());
-        }
-        let away = new.iter().filter(|c| c.away).count();
-        // A disk stays where it is, and so does its copy.
-        if away > 0 && !seen.writes && new.len() == want {
-            if one_only(s, seen) {
-                let all: Vec<&Copy> = new.iter().copied().filter(|c| c.away).collect();
-                return stop(&all, "its node is being emptied, and only one may run at a time");
+        Say::Trouble(text, fix) => failed("RolloutStopped", &text, &fix),
+        // All copies run the new version. That it is watched shows in the status.
+        Say::Wait(_) if row.run.as_ref().is_some_and(|r| matches!(r.stage, Stage::Watch | Stage::After)) => {
+            if ready < want {
+                wait(10, format!("{ready} of {want} copies are ready{}", first()))
+            } else {
+                settled(10)
             }
-            return start(&target, away);
         }
-        if ready_new == want && new.len() == want {
-            (state.good, state.proven) = (Some(target), true);
-            return Step::Settled { recheck_seconds: 300 };
+        Say::Wait(text) => wait(5, text),
+        Say::Calm if ready < want => {
+            let text = format!("{ready} of {want} copies are ready{}", first());
+            match live.iter().find(|c| !c.ready && c.restarts >= STARTS) {
+                Some(_) => failed("CopiesFail", &text, "`kermanich logs` shows their output"),
+                None => wait(60, text),
+            }
         }
-        let bad = new
-            .iter()
-            .find(|c| !c.ready)
-            .map_or_else(|| "waits until old copies have stopped".into(), |c| c.trouble());
-        return wait(60, format!("{ready_new} of {want} copies are ready: {bad}"));
+        Say::Calm => settled(300),
     }
-    if one_only(s, seen) {
-        return stop(&old, "only one version may run at a time");
+}
+fn settled(recheck_seconds: u32) -> Step {
+    Step::Settled { recheck_seconds }
+}
+/// Can a copy of this version be started?
+fn startable(seen: &Seen, version: &str) -> bool {
+    seen.templates.iter().any(|t| t == version)
+        || seen.facts.wanted.as_ref().is_ok_and(|w| w.version == version)
+}
+/// Two versions side by side, each with its number of copies.
+fn several(seen: &Seen, live: &[&Copy]) -> Option<Step> {
+    let counts = seen.row.counts(seen.facts.want, seen.facts.extra);
+    let others: Vec<&Copy> =
+        live.iter().copied().filter(|c| !counts.iter().any(|x| x.0 == c.version)).collect();
+    if !others.is_empty() {
+        return Some(stop(&others, "its version is not part of the rollout any more"));
     }
-
-    let deadline = duration(&o.spec, "rollout.deadline", 600_000);
-    let first_for = duration(&o.spec, "rollout.firstCopyFor", 60_000);
-    if state.failed.is_none() {
-        let broken = new.iter().find(|c| !c.ready && c.restarts >= STARTS);
-        let late =
-            now > state.progress.max(seen.up_since) + deadline + if state.proven { 0 } else { first_for };
-        let slow = new.iter().find(|c| !c.ready).filter(|_| late);
-        state.failed = broken.or(slow).map(|c| c.trouble());
-    }
-    if let Some(why) = &state.failed {
-        // The old copies keep serving, and a lost one is replaced by its own version.
-        if let Some(g) = state.good.as_ref().filter(|g| old.len() < want && seen.templates.contains(g)) {
-            return start(g, want - old.len());
+    let mine = |v: &str| live.iter().copied().filter(|c| c.version == *v).collect::<Vec<&Copy>>();
+    for (v, n) in &counts {
+        let all = mine(v);
+        if all.len() > *n && (all.iter().any(|c| c.away) || seen.writes) {
+            if let Moved::Stop(go) = moved(&all, *n) {
+                return Some(stop(&go, "its node is being emptied"));
+            }
+        } else if all.len() > *n {
+            return Some(stop(&surplus(all, *n), "the other version takes its place"));
         }
-        let text = format!(
-            "the rollout has stopped, {} old copies keep serving. A new copy does not work: {why}",
-            old.len()
-        );
-        return failed(
-            "RolloutStopped",
-            &text,
-            "correct the version or take the change back, and commit. `kermanich logs` shows its output",
-        );
     }
-    if !state.proven {
-        let Some(first) = new.first() else { return start(&target, 1) };
-        let healthy = now.saturating_sub(first.ready_since);
-        if !first.ready {
-            return wait(30, format!("the first new copy has to get ready: {}", first.trouble()));
-        }
-        if healthy < first_for {
-            let left = (first_for - healthy).div_ceil(1000);
-            return wait(left, format!("the first new copy has to stay healthy for {left} more seconds"));
-        }
-        (state.proven, state.progress) = (true, now);
+    if let Some((v, n)) = counts.iter().find(|(v, n)| mine(v).len() < *n && startable(seen, v)) {
+        return Some(start(v, n - mine(v).len()));
     }
-    let extra = count(o.spec.get("maxExtra"), want, true).max(1);
-    let least = want.saturating_sub(count(o.spec.get("maxDown"), want, false));
+    let leaving = |v: &str| mine(v).iter().filter(|c| c.away).count();
+    let (v, _) = counts
+        .iter()
+        .find(|(v, n)| leaving(v) > 0 && mine(v).len() == *n && !seen.writes && startable(seen, v))?;
+    Some(start(v, leaving(v)))
+}
+enum Moved<'a> {
+    Stop(Vec<&'a Copy>),
+    /// Replacements are not ready yet.
+    Waits,
+}
+/// More copies than `keep`, and some of them have to leave their node: each stays until its
+/// replacement serves.
+fn moved<'a>(all: &[&'a Copy], keep: usize) -> Moved<'a> {
+    let go = surplus(all.to_vec(), keep);
+    let ready = |l: &[&Copy]| l.iter().filter(|c| c.ready).count();
+    match ready(all) - ready(&go) >= keep {
+        true => Moved::Stop(go),
+        false => Moved::Waits,
+    }
+}
+/// Those to stop: first the ones whose node is being emptied, then those that do not serve, then the
+/// youngest.
+fn surplus(mut all: Vec<&Copy>, keep: usize) -> Vec<&Copy> {
+    all.sort_by(|a, b| (!a.away, a.ready, &b.id).cmp(&(!b.away, b.ready, &a.id)));
+    all.truncate(all.len() - keep);
+    all
+}
+/// All copies get one version, with at most `maxExtra` more and `maxDown` less than wanted.
+fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option<Step> {
+    let (want, extra) = (seen.facts.want, seen.facts.extra);
+    let (new, mut old): (Vec<&Copy>, Vec<&Copy>) = live.iter().partition(|c| c.version == target);
+    let one_only = seen.facts.rules.one_only;
+    let mut kept = 0;
+    if let Some(k) = seen.row.keep.as_ref().filter(|_| !one_only && want > 0) {
+        old.retain(|c| {
+            let stays = c.version == *k && c.ready && kept < extra;
+            kept += usize::from(stays);
+            !stays
+        });
+    }
+    if new.len() > want {
+        if !new.iter().any(|c| c.away) {
+            return Some(stop(&surplus(new.clone(), want), "fewer copies are wanted"));
+        }
+        if let Moved::Stop(go) = moved(&new, want) {
+            return Some(stop(&go, "its node is being emptied"));
+        }
+        // One that does not get ready must not keep the others from going on.
+        if old.is_empty() && new.iter().all(|c| !c.away || c.ready) {
+            let bad = new.iter().find(|c| !c.ready).map_or_else(String::new, |c| c.trouble());
+            return Some(wait(
+                30,
+                format!("copies move to another node, and their replacements get ready: {bad}"),
+            ));
+        }
+    }
+    if want == 0 && !old.is_empty() {
+        return Some(stop(&old, "scaled to zero"));
+    }
+    if !old.is_empty() && one_only {
+        return Some(stop(&old, "only one version may run at a time"));
+    }
+    if let Some(bad) = &seen.row.avoid
+        && traffic::enough(live.iter().filter(|c| c.ready && c.version != *bad).count(), want)
+    {
+        // Nobody sends it anything any more.
+        let go: Vec<&Copy> = old.iter().copied().filter(|c| c.version == *bad).collect();
+        if !go.is_empty() {
+            return Some(stop(&go, "its version was rejected"));
+        }
+    }
+    let may = startable(seen, target) && !(one_only && stopping > 0);
+    if old.is_empty() {
+        if new.len() < want {
+            return may.then(|| start(target, want - new.len()));
+        }
+        let leaving: Vec<&Copy> = new.iter().copied().filter(|c| c.away).collect();
+        if leaving.is_empty() || seen.writes || new.len() > want {
+            return None;
+        }
+        if one_only {
+            return Some(stop(&leaving, "its node is being emptied, and only one may run at a time"));
+        }
+        return may.then(|| start(target, leaving.len()));
+    }
+    let least = want.saturating_sub(seen.facts.down);
+    let ready_new = new.iter().filter(|c| c.ready).count();
     let ready_old: Vec<&Copy> = old.iter().copied().filter(|c| c.ready).collect();
-    let spare = (ready_new + ready_old.len()).saturating_sub(least);
+    let spare = (ready_new + ready_old.len() + kept).saturating_sub(least);
     // Old copies that do not serve go first: nobody misses them. New ones that are not ready yet
     // count as missing, so that they cannot push out old ones that may come back.
     let unready_new = new.len() - ready_new;
@@ -326,19 +643,38 @@ fn decide(s: &Subject, seen: &Seen, state: &mut Rollout) -> Step {
     let mut go: Vec<&Copy> = old.iter().copied().filter(|c| !c.ready).take(room).collect();
     go.extend(ready_old.iter().take(spare));
     if !go.is_empty() {
-        return stop(&go, "replaced by a new version");
+        return Some(stop(&go, "replaced by a new version"));
     }
-    let add = (want - new.len()).min((want + extra).saturating_sub(live.len() + stopping));
-    if add > 0 {
-        return start(&target, add);
-    }
-    wait(30, format!("replacing copies: {ready_new} of {want} run the new version"))
-}
-fn one_only(s: &Subject, seen: &Seen) -> bool {
-    seen.writes || s.object.spec.get("oneVersionOnly") == Some(&Value::Bool(true))
+    let add = want.saturating_sub(new.len()).min((want + extra).saturating_sub(live.len() + stopping));
+    (add > 0 && may).then(|| start(target, add))
 }
 fn failed(code: &str, text: &str, fix: &str) -> Step {
     Step::Failed(Fault::new(code, text).fix(fix))
+}
+fn describe_rollout(r: &RolloutRow) -> Value {
+    let text = |s: &str| Value::text(s);
+    let mut m = vec![("last", text(&r.last))];
+    if let Some(x) = &r.run {
+        let from = x.from.as_ref().map_or(Value::Null, |f| text(&f.version));
+        m.extend([
+            ("id", text(&x.id)),
+            ("to", text(&x.to.version)),
+            ("from", from),
+            ("stage", text(&format!("{:?}", x.stage))),
+            ("step", (x.step as i64).into()),
+            ("since", (x.since as i64).into()),
+        ]);
+    }
+    let split = r.split.iter().map(|p| {
+        let w = p.weight.map_or(Value::Null, |w| i64::from(w).into());
+        Value::map([("version", text(&p.version)), ("weight", w)])
+    });
+    m.push(("split", Value::List(split.collect())));
+    let rejected = r.rejected.iter().map(|x| {
+        Value::map([("version", text(&x.version)), ("why", text(&x.why)), ("at", (x.at as i64).into())])
+    });
+    m.push(("rejected", Value::List(rejected.collect())));
+    Value::map(m)
 }
 
 /// Keeps only what `Copies` shows to people.
@@ -363,3 +699,7 @@ pub fn describe(c: &CopyRow, node: &str) -> Value {
         ("created", (c.created as i64).into()),
     ])
 }
+
+#[cfg(test)]
+#[path = "../tests/rollouts.rs"]
+mod tests;

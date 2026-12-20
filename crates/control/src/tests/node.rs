@@ -29,6 +29,12 @@ pub struct State {
     pub outages: u64,
     pub started: usize,
     next_address: u32,
+    counts: BTreeMap<(Id, u16, String), HttpCounts>,
+    counted: u64,
+    /// Requests that callers sent, and those that failed.
+    pub requests: (u64, u64),
+    /// The proxy does not come up.
+    pub no_numbers: bool,
     /// Addresses of copies begin here.
     base: u32,
     pub talks: BTreeMap<Id, Talk>,
@@ -54,6 +60,9 @@ pub struct FakeNode {
     hello: Hello,
     /// Nodes that answer on the network between machines. `None`: there is only this one.
     pub net: Option<Arc<Mutex<BTreeSet<Id>>>>,
+}
+fn args_of(a: &Assignment) -> Vec<String> {
+    a.containers.iter().flat_map(|x| x.args.iter().flatten().cloned()).collect()
 }
 impl State {
     fn tell(&mut self, id: &Id, now: u64) {
@@ -227,6 +236,55 @@ impl State {
             network: self.network.as_ref().map_or(0, |n| n.revision),
         });
     }
+    /// Every 5 s, 100 requests arrive for each service that speaks http, and the node reports.
+    fn traffic(&mut self, now: u64) {
+        if now < self.counted + 5_000 {
+            return;
+        }
+        self.counted = now;
+        let mut versions = vec![];
+        for s in self.services.iter().flat_map(|s| &s.services) {
+            for p in s.ports.iter().filter(|p| p.protocol == "http") {
+                let mut by: BTreeMap<String, (u64, &str, bool)> = BTreeMap::new();
+                for t in &p.targets {
+                    let Some(c) = self.copies.get(&t.copy) else { continue };
+                    let kind = c.a.containers.iter().find_map(|x| x.args.as_ref()?.first());
+                    let e = by.entry(t.version.clone()).or_insert((0, "", true));
+                    let weight = s.split.iter().find(|x| x.version == t.version).map(|x| u64::from(x.weight));
+                    e.0 = if s.split.is_empty() { e.0 + 1 } else { weight.unwrap_or(0) };
+                    e.1 = kind.map_or("", String::as_str);
+                    e.2 &= c.ready;
+                }
+                let all: u64 = by.values().map(|x| x.0).sum();
+                for (version, (weight, kind, up)) in by {
+                    let n = if all == 0 { 0 } else { (100 * weight).div_ceil(all) };
+                    let bad = if up && kind != "errors" { 0 } else { n.div_ceil(3) };
+                    self.requests = (self.requests.0 + n, self.requests.1 + bad);
+                    let key = (s.id.clone(), p.port, version.clone());
+                    let c =
+                        self.counts.entry(key).or_insert(HttpCounts { since: now, ..HttpCounts::default() });
+                    c.requests += n;
+                    c.errors += bad;
+                    let fast = if kind == "slow" { 0 } else { c.requests };
+                    c.millis = vec![(50, fast), (10_000, c.requests)];
+                    let http = if kind == "silent" || self.no_numbers {
+                        Measured::Missing("no answer from the proxy".into())
+                    } else {
+                        Measured::Known(c.clone())
+                    };
+                    let connections = Measured::Missing("not counted".into());
+                    versions.push(VersionNumbers {
+                        service: s.id.clone(),
+                        port: p.port,
+                        version,
+                        http,
+                        connections,
+                    });
+                }
+            }
+        }
+        self.out.push(FromNode::Numbers(Box::new(Numbers { agent_started: 1, at: now, versions })));
+    }
     /// What programs do by themselves, with the core or without it.
     fn live(&mut self, now: u64, broken: &str) {
         let ids: Vec<Id> = self.copies.keys().cloned().collect();
@@ -263,6 +321,13 @@ impl State {
                 }
                 Phase::Running if bad && !job && age >= 5_000 => {
                     (c.restarts, c.since, c.exit) = (c.restarts + 1, now, Some(2));
+                }
+                // `[dies, "90"]` falls over after so many seconds, again and again.
+                Phase::Running if c.ready && args_of(&c.a).first().is_some_and(|a| a == "dies") => {
+                    if age < args_of(&c.a)[1].parse::<u64>().unwrap() * 1000 {
+                        continue;
+                    }
+                    (c.ready, c.restarts, c.since, c.exit) = (false, c.restarts + 1, now, Some(2));
                 }
                 Phase::Running if !bad && !job && !c.ready && age >= 500 => c.ready = true,
                 _ => continue,
@@ -329,6 +394,7 @@ impl FakeNode {
                 let mut s = me.state.lock().unwrap();
                 if !s.off {
                     s.live(me.world.now(), me.broken);
+                    s.traffic(me.world.now());
                 }
             }
         });

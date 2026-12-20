@@ -3,6 +3,7 @@
 //!
 //! The rule behind every line: *not found out* is never reported as *gone*.
 pub mod git;
+pub mod state;
 pub mod trust;
 
 use git::{Entry, Failed, HEAD, Mirror, SEEN, is_commit};

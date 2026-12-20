@@ -1,6 +1,6 @@
 # core, build 2: changes that stop themselves
 
-Status: planned in detail, 2026-12-19. Corrected by `LESSONS1.md` before work starts.
+Status: built 2026-12-20 except section 6, see `CUT2.md`. Section 10 says what was run. Where the code decides something else than this text, section 12 says so.
 
 After build 1 a commit reaches reality. After build 2 a *bad* commit does not get far: rollouts go back by themselves, changes reach installations group by group, plans appear on pull requests, and losing data takes a signature.
 
@@ -124,3 +124,19 @@ Three installations on one machine, `dev`, `eu`, `us`, each with its own core an
 **Never cut:** tests 2, 3 and 5.
 
 Size: 9,000–12,000 lines including tests *(estimate)*.
+
+## 12. Decided while building
+
+| Text above | What the code does | Why |
+|---|---|---|
+| a step adds copies, moves traffic, holds | after the last step the remaining copies are replaced in batches, then the watch begins | at 100% there is nothing left to split |
+| a new version does not end the watch | it waits until the watch has ended. `kermanich rollout skip` ends it | otherwise the old version is replaced by one that nobody has judged |
+| only a fresh, complete value continues | with fewer than 100 requests the hold lasts three times as long, then healthy copies are enough, and the rollout says so | a service that nobody calls could never be changed |
+| – | nobody knows how *either* version does: a person is asked, after one hour it goes back | a fault of the numbers is not a fault of the version |
+| – | without `checks`, 1% failed requests is the limit | a rollout without any limit judges nothing |
+| a rejected version is never tried again | a version that differs only in its secrets counts as the same, unless the secrets were the only difference | rotation would try it again |
+| – | only copies that started *again* speak against a version. New ones, after scaling or because a node is emptied, do not | 127 of 1,000 simulated worlds rejected a good version |
+| – | a version that could not be tested, because no copy could be started, is tried three times | the cause was elsewhere |
+| one commit per finished step | the same, with names of everything outside made from run and step | a repeated step finds what it made |
+| an installation writes to the run's branch | each installation has its own branch per run and signs its commits. A foreign or unsigned file counts as missing | a push right for the repository is not a right to decide |
+| the repository | its address has to be written the same way in every installation | it is part of the name of a run |

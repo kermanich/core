@@ -52,6 +52,9 @@ fn watching_ends_up_with_what_is_there() {
         assert_eq!(shop.copies.map(|c| c.0 == c.1), Some(true));
         assert!(!shop.uses.is_empty());
 
+        // The first version becomes the stable one. That is the last write.
+        sleep_ms(30_000).await;
+        while rx.try_recv().is_ok() {}
         // Nothing happens, so nothing is said and nothing is written.
         let before = s.core().db.view().revision();
         sleep_ms(600_000).await;

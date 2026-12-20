@@ -1,0 +1,12 @@
+kind: TargetSet
+name: web
+spec:
+  package: packages/web
+  groups:
+    - {name: canary, targets: [targets/dev]}
+    - {name: early, targets: [targets/eu]}
+    - {name: rest, targets: [targets/us]}
+---
+kind: Promotion
+name: web
+spec: {targets: TargetSet/web, watch: 1m, deadline: 15m}

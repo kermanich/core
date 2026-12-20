@@ -8,6 +8,7 @@ use crate::{
     compile::assignment,
     courier::PlacementFile,
     db::{CopyRow, Db, NodeRow, View, VolumeRow, WriteError},
+    health::Book,
     network,
     nodes::{self, MachineRow},
     traffic::{self, Routes},
@@ -20,6 +21,7 @@ use kermanich_proto::{
         CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, PROTOCOL, PROTOCOL_MAX,
         Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
     },
+    numbers::ProxyState,
     tls::PublicKey,
     wire::Link,
 };
@@ -40,6 +42,7 @@ pub struct Nodes {
     /// Objects that a driver should look at again.
     wake: mpsc::UnboundedSender<Id>,
     pub usage: Mutex<History>,
+    pub health: Mutex<Book>,
     /// When each node was heard last, also those that are not connected now.
     heard: Mutex<BTreeMap<Id, u64>>,
     /// Questions to neighbours that nobody has answered yet.
@@ -58,6 +61,11 @@ pub struct Live {
     sent_edges: Vec<(u64, Routes)>,
     served: Option<Routes>,
     refused: Option<String>,
+    /// What it has confirmed about services is true for the store up to here.
+    confirmed: u64,
+    /// Why it could not do what it was told about services.
+    services_refused: Option<String>,
+    pub proxy: Option<ProxyState>,
     sessions: BTreeMap<Id, mpsc::Sender<SessionEvent>>,
 }
 impl Nodes {
@@ -67,6 +75,7 @@ impl Nodes {
             live: Mutex::default(),
             wake,
             usage: Mutex::default(),
+            health: Mutex::default(),
             heard: Mutex::default(),
             questions: Mutex::default(),
             cores: Mutex::default(),
@@ -138,6 +147,13 @@ impl Nodes {
         let refused = live.values().find_map(|l| l.refused.clone());
         (served.map(|s| s.get(id).cloned().unwrap_or_default()), refused)
     }
+    /// Have all connected nodes confirmed the services as the store had them at this revision? With it:
+    /// why one of them could not.
+    pub fn confirmed(&self, revision: u64) -> (bool, Option<String>) {
+        let live = self.live.lock().unwrap();
+        let why = live.values().find_map(|l| Some(format!("{}: {}", l.name, l.services_refused.as_ref()?)));
+        (!live.is_empty() && live.values().all(|l| l.confirmed >= revision), why)
+    }
     /// Opens logs or a command in a copy. Dropping the receiver does not end it: send `Close`.
     pub async fn open(
         &self,
@@ -202,6 +218,8 @@ struct Conversation {
     network: Option<NetworkState>,
     protocol: u32,
     applied: u64,
+    /// Newest revision at which the services were the same as in `services`.
+    same_until: u64,
 }
 type Over = String;
 fn gone<T>(_: mpsc::error::SendError<T>) -> Over {
@@ -325,6 +343,9 @@ impl Links {
                 sent_edges: vec![],
                 served: None,
                 refused: None,
+                confirmed: 0,
+                services_refused: None,
+                proxy: None,
                 sessions: BTreeMap::new(),
             },
         );
@@ -347,6 +368,7 @@ impl Links {
             network: None,
             protocol,
             applied: 0,
+            same_until: 0,
         };
         let result = async {
             let v = self.db.view();
@@ -521,7 +543,14 @@ impl Conversation {
             self.services = Some(new.clone());
             self.send(ToNode::Services(new)).await?;
         }
+        self.same_until = v.revision();
+        self.confirm();
         Ok(())
+    }
+    fn confirm(&self) {
+        if self.services.as_ref().is_some_and(|s| self.applied >= s.revision) {
+            self.links.nodes.with(&self.node, self.connection, |l| l.confirmed = self.same_until);
+        }
     }
     async fn network(&mut self, v: &View) -> Result<(), Over> {
         if self.protocol < 2 {
@@ -569,6 +598,10 @@ impl Conversation {
             FromNode::Applied { services, edge, .. } => {
                 let more = services > self.applied;
                 self.applied = self.applied.max(services);
+                if more {
+                    nodes.with(&self.node, self.connection, |l| l.services_refused = None);
+                }
+                self.confirm();
                 let routes = nodes.with(&self.node, self.connection, |l| {
                     let last = l.sent_edges.iter().rposition(|(r, _)| *r <= edge)?;
                     l.refused = None;
@@ -607,11 +640,19 @@ impl Conversation {
                 }
                 Ok(false)
             }
-            FromNode::ServicesRefused { .. }
-            | FromNode::NetworkRefused { .. }
-            | FromNode::Proxy(_)
-            | FromNode::Numbers(_)
-            | FromNode::SendWhole(_) => Ok(false),
+            FromNode::ServicesRefused { why, .. } => {
+                nodes.with(&self.node, self.connection, |l| l.services_refused = Some(why));
+                Ok(false)
+            }
+            FromNode::Proxy(p) => {
+                nodes.with(&self.node, self.connection, |l| l.proxy = Some(p));
+                Ok(false)
+            }
+            FromNode::Numbers(n) => {
+                nodes.health.lock().unwrap().add(&self.node, *n, self.links.db.world.now());
+                Ok(false)
+            }
+            FromNode::NetworkRefused { .. } | FromNode::SendWhole(_) => Ok(false),
             FromNode::Seen { question, seen, .. } => {
                 if let Some(q) = nodes.questions.lock().unwrap().get(&question) {
                     let _ = q.try_send(seen);

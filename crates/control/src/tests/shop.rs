@@ -292,7 +292,7 @@ impl Shop {
         let ops = self.core().db.view().rows::<OpRow>("");
         let mut done = vec![];
         for op in ops.into_iter().filter(|o| o.kind == OpKind::Permit { at: None }) {
-            self.core().ask(Request::Allow { id: op.id, plan_hash: op.plan }).await.unwrap();
+            self.core().approve(&op.id).await.unwrap();
             done.push(format!("{} {}", op.label, op.step));
         }
         done
@@ -350,8 +350,8 @@ fn the_shop_from_a_commit() {
         s.settles(180).await;
         let why = s.why("Service/shop").await;
         println!("{why:#?}");
-        assert!(why[0].cause.contains("the rollout has stopped") && why[0].next.contains("commit"));
-        assert!(why.iter().any(|w| w.cause.contains("no such command: broken")));
+        assert!(why[0].cause.contains("was rejected") && why[0].next.contains("commit"));
+        assert!(why[0].cause.contains("no such command: broken"));
         assert_eq!(s.node.ready("Service/shop"), new);
         edit(&mut s.files, SHOP, "args: [broken]", "args: [serve]");
         s.commit().await.unwrap();

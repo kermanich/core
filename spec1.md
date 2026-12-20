@@ -16,7 +16,7 @@ Status: built, 2026-12-19. Numbers marked *(estimate)* are ours.
 
 | Missing | Until then |
 |---|---|
-| Signed approval | an operation that loses data needs `kermanich allow <id>` typed on the core's machine. A merge alone never does it |
+| Signed approval | an operation that loses data needs `kermanich approve <id>`: a signature of an approver (since build 2, build 1 had `allow`). A merge alone never does it |
 | Version split | a new version replaces copies in batches, first copy alone for one minute. On failure the rollout **stops** and keeps the old copies. Going back by itself comes in build 2 |
 | Roles | one administrator, reached through a Unix socket that only their group can open. No network port |
 
@@ -122,7 +122,7 @@ $ kermanich plan targets/dev
 ~ Config/switches        version 4 -> 5   packages/shop/config.yaml:7  exact
     ~ payByInvoice       false -> true
 - Volume/old-cache       LOSES DATA, can be undone for 7 days          exact
-    waits for: kermanich allow op-7f3a
+    waits for: kermanich approve op-7f3a
 4 changes, 1 needs a person. Nothing was changed.
 ```
 
@@ -190,7 +190,7 @@ kermanich history <kind>/<name>      audit entries
 kermanich logs | exec | port-forward <kind>/<name>
 kermanich run Job/<name> [--set key=value]
 kermanich secret set Secret/<name> --key <key>
-kermanich allow <operation>          after showing exactly what will be lost
+kermanich approve <operation>        signs after showing exactly what will be lost
 kermanich answer <question> <choice>
 kermanich fmt <folder> [--check]
 kermanich undelete <kind>/<name>     while it can be undone
@@ -248,7 +248,7 @@ kermanich id                         a new permanent ID
 7. Stop core, OpenBao and engines for 10 minutes, and kill one shop copy meanwhile. It restarts by itself.
 8. Cut the power of the VM and boot it with the core disabled. All programs start again. Requests may fail during the boot.
 9. Break a file, empty the folder, remove the folder, bring it back. **The database is still the same one, with its order.**
-10. Remove `Postgres/orders` from Git. It waits. `kermanich allow` deletes it.
+10. Remove `Postgres/orders` from Git. It waits. `kermanich approve` deletes it.
 11. Search every log, the store, plans and core dumps for the planted secret. Zero hits.
 12. A second run of everything without changes performs zero writes.
 

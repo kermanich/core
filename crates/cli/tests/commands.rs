@@ -107,11 +107,28 @@ fn answer(q: &Request) -> Result<Reply, Fault> {
         Request::Answer { question, choice } if question == "q-1" && choice == "look-again" => {
             Ok(Reply::Done("noted".into()))
         }
+        Request::Approval { .. } => {
+            let lost = kermanich_proto::approval::Lost {
+                object: Id::from_parts(1, 1),
+                kind: "Postgres".into(),
+                name: "orders\u{1b}[1m".into(),
+                what: "the database. There will be no backup".into(),
+            };
+            let c = kermanich_proto::approval::Content {
+                installation: "i-1".into(),
+                operation: "op-7f3a".into(),
+                plan_hash: "p".into(),
+                lost: vec![lost],
+                not_before: 1,
+                not_after: 2,
+            };
+            Ok(Reply::Approval(c.encode()))
+        }
         Request::Operation { .. } => Ok(Reply::Operation(Box::new(operation()))),
         Request::Why { .. } => {
             Ok(Reply::Why(vec![WhyLine { what: "a".into(), cause: "b".into(), next: "c".into() }]))
         }
-        Request::SetSecret { .. } | Request::Allow { .. } | Request::Sync { .. } | Request::Run { .. } => {
+        Request::SetSecret { .. } | Request::Approve { .. } | Request::Sync { .. } | Request::Run { .. } => {
             Ok(Reply::Done("done".into()))
         }
         Request::Exec { input, .. } => {
@@ -156,7 +173,7 @@ fn out(o: &Output) -> (i32, String, String) {
 fn commands_and_exit_codes() {
     let c = core("codes");
     for (args, code, want) in [
-        ("status", 0, "kermanich allow op-7f3a\n"),
+        ("status", 0, "kermanich approve op-7f3a\n"),
         ("status --json", 0, "\"settled\": true"),
         ("get Postgres/orders -n /shop", 0, "detached"),
         ("get postgres/orders --json", 0, "\"state\": \"detached\""),
@@ -169,14 +186,14 @@ fn commands_and_exit_codes() {
         ("sync", 0, "done"),
         ("answer q-1 look-again", 0, "noted"),
         ("answer q-1 other", 1, "extend it"),
-        ("answer op-7f3a", 1, "kermanich allow op-7f3a"),
-        ("allow q-1 --yes", 1, "kermanich answer q-1"),
+        ("answer op-7f3a", 1, "kermanich approve op-7f3a"),
+        ("cancel op-1", 1, "extend it"),
         ("exec Postgres/orders -- false", 42, ""),
         ("run Postgres/orders", 1, "is no Job"),
         ("history Postgres/orders", 1, "next: extend it"),
         ("plan", 1, "Usage"),
         ("unknown", 1, "unrecognized"),
-        ("--help", 0, "Permit an operation"),
+        ("--help", 0, "Sign that something"),
     ] {
         let (is, stdout, stderr) = out(&run(&c.folder, args, None));
         assert_eq!(is, code, "{args}: {stdout}{stderr}");
@@ -263,15 +280,42 @@ fn a_secret_value_goes_to_the_core_and_nowhere_else() {
 }
 
 #[test]
-fn allow_shows_the_loss_and_wants_a_person() {
-    let c = core("allow");
-    let permitted = || c.seen.lock().unwrap().iter().any(|q| matches!(q, Request::Allow { .. }));
-    let (code, _, stderr) = out(&run(&c.folder, "allow op-7f3a", Some("Postgres/orders\n")));
-    assert!(code == 1 && stderr.contains("nobody is here") && !permitted(), "{stderr}");
-    let (code, _, stderr) = out(&run(&c.folder, "allow op-7f3a --yes", None));
-    assert!(code == 0 && stderr.contains("loses the database") && !stderr.contains('\u{1b}'), "{stderr}");
-    let seen = c.seen.lock().unwrap();
-    assert!(matches!(seen.last(), Some(Request::Allow { plan_hash, .. }) if plan_hash == "what was shown"));
+fn approve_shows_what_is_signed_and_wants_a_person() {
+    let c = core("approve");
+    let sent = || c.seen.lock().unwrap().iter().any(|q| matches!(q, Request::Approve { .. }));
+    let key = c.folder.join("key");
+    let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).status();
+    assert!(made.unwrap().success());
+    let key = key.display().to_string();
+    let (code, _, stderr) = out(&run(&c.folder, &format!("approve op-7f3a --key {key}"), Some("orders\n")));
+    assert!(code == 1 && stderr.contains("nobody is here") && !sent(), "{stderr}");
+    // The core answers with something else than what was asked for.
+    let (code, _, stderr) = out(&run(&c.folder, &format!("approve op-0 --yes --key {key}"), None));
+    assert!(code == 1 && stderr.contains("gave op-7f3a instead") && !sent(), "{stderr}");
+
+    let (code, _, stderr) = out(&run(&c.folder, &format!("approve op-7f3a --yes --key {key}"), None));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("the database") && stderr.contains("Postgres/orders"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'));
+    let last = || {
+        let seen = c.seen.lock().unwrap();
+        let Some(Request::Approve { content, signature }) = seen.last() else { panic!("{seen:?}") };
+        kermanich_sign::verify(content, kermanich_proto::approval::NAMESPACE, signature).unwrap().line()
+    };
+    let public = std::fs::read_to_string(key.clone() + ".pub").unwrap();
+    assert!(public.starts_with(&last()));
+
+    // The key on another machine: print, sign there, bring the signature back.
+    let (_, content, _) = out(&run(&c.folder, "approve op-7f3a --print", None));
+    let content = content.trim();
+    let away = folder("approve-away");
+    let (code, signature, stderr) = out(&run(&away, &format!("sign {content} --yes --key {key}"), None));
+    assert!(code == 0 && stderr.contains("Postgres/orders"), "{stderr}");
+    let o = out(&run(&c.folder, &format!("approve op-7f3a --content {content}"), Some(&signature)));
+    assert_eq!(o.0, 0, "{o:?}");
+    assert!(public.starts_with(&last()));
+    let cut = &content[..content.len() - 4];
+    assert_eq!(out(&run(&away, &format!("sign {cut} --yes --key {key}"), None)).0, 1);
 }
 
 #[test]
@@ -283,7 +327,7 @@ fn errors_are_quick_when_the_core_is_away_or_hangs() {
         assert!(code == 1 && t.elapsed() < Duration::from_secs(2), "{args}: {code} after {:?}", t.elapsed());
         stderr
     };
-    for a in ["status", "get", "sync", "why Service/x", "logs Service/x -n /a", "allow op-1 --yes"] {
+    for a in ["status", "get", "sync", "why Service/x", "logs Service/x -n /a", "approve op-1 --yes"] {
         let e = timed(a);
         assert!(e.contains("next: systemctl status kermanich-core"), "{a}: {e}");
     }

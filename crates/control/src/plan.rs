@@ -4,7 +4,7 @@
 //! with the condition that nothing it looked at has changed. So there is one code path, and what
 //! is applied is what would have been shown.
 use crate::{
-    builtin::{config, is_workload, job, policy, stateful},
+    builtin::{config, is_workload, job, policy, recipe, stateful},
     cloud,
     compile::{domain, may},
     db::{
@@ -259,6 +259,7 @@ impl Planner {
                 _ => {}
             }
         }
+        let names = named(&wanted);
         for (d, o) in &wanted {
             let Some(old) = v.named(&o.namespace, &o.label()) else {
                 if let (Some(name), Some(a)) = (&d.adopt, &account) {
@@ -287,7 +288,7 @@ impl Planner {
                     line.certainty = l.certainty;
                 }
                 lines.push(line);
-                lines.extend(self.waiting(v, o, &wanted));
+                lines.extend(self.waiting(v, o, &names));
                 lines.extend(more);
                 acts.push(Act::Create(o.clone(), None));
                 continue;
@@ -354,8 +355,7 @@ impl Planner {
         // Gone from a complete set of files: that is an order. Nothing else is.
         let mut deletes = Vec::new();
         for old in v.of_target(&t.id) {
-            let stays =
-                wanted.iter().any(|(_, o)| (&o.namespace, o.label()) == (&old.namespace, old.label()));
+            let stays = names.contains_key(&(&old.namespace, old.label()));
             if stays || old.owner.is_some() || old.state == State::Retiring {
                 continue;
             }
@@ -451,9 +451,8 @@ impl Planner {
         wanted: &[(&Desired, Object)],
         bad: &mut Mistakes,
     ) {
-        let find = |ns: &Id, label: &str| {
-            wanted.iter().map(|w| &w.1).find(|o| o.namespace == *ns && o.label() == label)
-        };
+        let names = named(wanted);
+        let find = |ns: &Id, label: &str| names.get(&(ns, label.to_owned())).copied();
         let mut hosts: BTreeMap<(String, String), String> = BTreeMap::new();
         for r in v.of_kind("Route").iter().filter(|r| r.origin.target.as_ref() != Some(&t.id)) {
             for h in claims(r) {
@@ -567,10 +566,10 @@ impl Planner {
     }
 
     /// What a new object waits for, as a line of its own.
-    fn waiting(&self, v: &View, o: &Object, wanted: &[(&Desired, Object)]) -> Option<PlanLine> {
+    fn waiting(&self, v: &View, o: &Object, wanted: &HashMap<(&Id, String), &Object>) -> Option<PlanLine> {
         let new = |label: &String| {
             let there = v.named(&o.namespace, label).is_some();
-            !there && wanted.iter().any(|(_, w)| w.namespace == o.namespace && w.label() == *label)
+            !there && wanted.contains_key(&(&o.namespace, label.clone()))
         };
         let slow = |l: &String| !l.starts_with("Config/") && !l.starts_with("Entry/");
         let names: BTreeSet<String> =
@@ -827,6 +826,10 @@ impl Planner {
     }
 }
 
+/// The wanted objects by namespace and label.
+fn named<'a>(wanted: &'a [(&Desired, Object)]) -> HashMap<(&'a Id, String), &'a Object> {
+    wanted.iter().map(|(_, o)| ((&o.namespace, o.label()), o)).collect()
+}
 fn detail(o: &Object, plan: &str) -> Value {
     let (f, p) = (format!("{}:{}", o.origin.file, o.origin.line), plan);
     Value::map([("from", f.into()), ("commit", o.origin.commit.as_str().into()), ("plan", p.into())])
@@ -936,6 +939,9 @@ fn check(d: &Desired, bad: &mut Mistakes) -> Option<Value> {
         }
     }
     match d.kind.as_str() {
+        "Workflow" | "TargetSet" | "Service" => {
+            recipe::problems(&o, &d.spec).into_iter().for_each(|(p, w)| bad.at(d, &p, w));
+        }
         "Config" => config::problems(&o).into_iter().for_each(|(p, w)| bad.at(d, &p, w)),
         "Job" => {
             if let Some(Err(why)) = job::schedule(&o) {

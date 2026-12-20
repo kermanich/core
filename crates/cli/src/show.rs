@@ -212,7 +212,7 @@ pub fn is_question(o: &Operation) -> bool {
     o.state.starts_with("Question")
 }
 fn permit(o: &Operation) -> String {
-    format!("kermanich {} {}", if is_question(o) { "answer" } else { "allow" }, clean(&o.id))
+    format!("kermanich {} {}", if is_question(o) { "answer" } else { "approve" }, clean(&o.id))
 }
 pub fn plan(x: &Plan, p: &Paint) -> String {
     let mut rows: Vec<(String, String, String)> = Vec::new();
@@ -405,7 +405,7 @@ mod tests {
             "    ~ values.payByInvoice ",
             "false -> true",
             "LOSES DATA, can be undone",
-            "    waits for: kermanich allow op-7f3a\n",
+            "    waits for: kermanich approve op-7f3a\n",
             "3 changes, 1 needs a person. Nothing was changed.\n",
         ] {
             assert!(t.contains(want), "{want} not in\n{t}");

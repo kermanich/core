@@ -2,10 +2,11 @@
 //!
 //! All of it is made anew for each term and dropped with it, so nothing that an earlier leader
 //! remembered can act later. Its writes carry the term, and the store refuses them from then on.
-use crate::members;
+use crate::{members, others::others};
 use kermanich_control::{
     api::Api,
     builtin::{self, Context},
+    clock,
     cloud::{budget::Budgets, lend, sweep},
     courier::{PlacementFile, Socket},
     db::Db,
@@ -14,6 +15,7 @@ use kermanich_control::{
     link::{Links, Nodes},
     loss,
     plan::Planner,
+    promote::Promoter,
     sync::Syncer,
     world::World,
 };
@@ -41,6 +43,9 @@ struct Parts {
     driver: Arc<Driver>,
     engines: Arc<Engines>,
     syncer: Arc<Syncer>,
+    context: Context,
+    /// Only the leader speaks to other installations.
+    promoter: Option<Arc<Promoter>>,
     wakes: tokio::sync::mpsc::UnboundedReceiver<kermanich_model::Id>,
 }
 
@@ -69,12 +74,20 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &at.installation));
     let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
     let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
-    let api = Arc::new(Api { c, planner, syncer: syncer.clone() });
+    let promoter = match term {
+        None => None,
+        Some(_) => {
+            let (alone, exchange, pins) = others(&at.etc, &at.data, &at.installation, &db)?;
+            Some(Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone)))
+        }
+    };
+    let context = c.clone();
+    let api = Arc::new(Api { c, planner, syncer: syncer.clone(), promoter: promoter.clone() });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
     let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
-    Ok(Parts { crown, driver, engines, syncer, wakes })
+    Ok(Parts { crown, driver, engines, syncer, context, promoter, wakes })
 }
 /// Answers questions from what this member has, and cannot change anything.
 pub fn reader(store: &DiskStore, at: &Places) -> Result<Arc<Api>, String> {
@@ -106,6 +119,9 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                     eprintln!("core: the watch over nodes ended: {}", r.err().map_or_else(String::new, |e| e.to_string()));
                 }
                 () = async { p.syncer.run().await } => {}
+                () = clock::run(p.context.clone()) => {}
+                () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
+                () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}
                 _ = strays => {}
                 () = tell_cores(store, &p.crown) => {}
                 _ = leading.wait_for(|l| l.me != Some(term)) => {}

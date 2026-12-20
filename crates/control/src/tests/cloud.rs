@@ -106,7 +106,8 @@ async fn person(c: &Core, cloud: &Cloud, replaced: &Mutex<BTreeSet<Id>>) {
                     continue;
                 }
                 cloud.permit_loss(&o.id);
-                Request::Allow { id: op.id, plan_hash: op.plan }
+                let _ = tokio::time::timeout(Duration::from_secs(5), c.approve(&op.id)).await;
+                continue;
             }
             OpKind::Question { answer: None, code, .. } => {
                 let mine = || {

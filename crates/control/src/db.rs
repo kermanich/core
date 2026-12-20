@@ -11,6 +11,8 @@ use crate::{
 use kermanich_model::{Id, Object, PlanLine, State, Value};
 use kermanich_proto::{
     Fault,
+    approval::{Approver, Lost},
+    change::{Asked, ClaimKind},
     client::AuditEntry,
     engine::{Call, Connection, DoneStep},
     node::{Assignment, Hello, Mount, Phase, VolumeIs, VolumeWant},
@@ -31,6 +33,9 @@ use std::{
 const OBJECTS: Table = "objects";
 const BY_NAME: Table = "by_name";
 const BY_OWNER: Table = "by_owner";
+/// The same as `by_owner`, the other way round.
+const OWNED_BY: Table = "owned_by";
+const OPERATIONS_OF: Table = "operations_of";
 const BY_KIND: Table = "by_kind";
 const BY_TARGET: Table = "by_target";
 const USED_BY: Table = "used_by";
@@ -47,9 +52,13 @@ pub trait Row: Serialize + DeserializeOwned {
     const TABLE: Table;
     fn key(&self) -> String;
     fn rev(&mut self) -> &mut u64;
+    /// A second key under which it can be found.
+    fn index(&self) -> Option<(Table, String)> {
+        None
+    }
 }
 macro_rules! row {
-    ($t:ty, $table:expr, $s:ident => $key:expr) => {
+    ($t:ty, $table:expr, $s:ident => $key:expr $(, $index:expr => $by:expr)?) => {
         impl Row for $t {
             const TABLE: Table = $table;
             fn key(&$s) -> String {
@@ -58,9 +67,14 @@ macro_rules! row {
             fn rev(&mut self) -> &mut u64 {
                 &mut self.rev
             }
+            $(fn index(&$s) -> Option<(Table, String)> {
+                Some(($index, $by))
+            })?
         }
     };
 }
+
+pub use crate::rollout::RolloutRow;
 
 /// What the core itself remembers about driving one object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +98,9 @@ pub struct Work {
     pub expected: Vec<PlanLine>,
     /// This version of the spec cannot work.
     pub failed: Option<(u64, Fault)>,
+    /// The last version of the spec that was reached.
+    #[serde(default)]
+    pub settled: u64,
 }
 row!(Work, "work", self => self.object.to_string());
 impl Work {
@@ -100,6 +117,7 @@ impl Work {
             connection: None,
             expected: vec![],
             failed: None,
+            settled: 0,
         }
     }
     /// A new spec or a delete starts a new operation.
@@ -142,11 +160,19 @@ pub enum OpKind {
     Permit {
         at: Option<u64>,
     },
+    /// An operation that loses nothing.
+    Plain,
     Question {
         code: String,
         question: String,
         answers: Vec<String>,
         answer: Option<String>,
+    },
+    /// Held by a person for a time. Blocks nothing else, and is respected by everything.
+    Claim {
+        kind: ClaimKind,
+        value: u32,
+        until: u64,
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,10 +188,54 @@ pub struct OpRow {
     pub reason: String,
     pub kind: OpKind,
     pub created: u64,
-    /// A person asked for this operation of the definition. It starts with the permit.
+    /// Somebody asked for this operation of the definition. It begins when it is its turn.
     pub operation: bool,
+    #[serde(default)]
+    pub asked: Asked,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub phase: kermanich_proto::change::Phase,
+    #[serde(default)]
+    pub ended: u64,
+    #[serde(default)]
+    pub result: String,
+    /// As it is signed.
+    #[serde(default)]
+    pub lost: Vec<Lost>,
+    #[serde(default)]
+    pub signed_by: Vec<String>,
+    /// The step that it permits has happened.
+    #[serde(default)]
+    pub used: bool,
 }
-row!(OpRow, "operations", self => self.id.clone());
+row!(OpRow, "operations", self => self.id.clone(), OPERATIONS_OF => format!("{}/{}", self.object, self.id));
+/// One that is over, by the time of its end.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DoneRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub op: OpRow,
+}
+row!(DoneRow, "operations_done", self => format!("{:015}-{}", self.op.ended, self.op.id));
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApproverRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub approver: Approver,
+}
+row!(ApproverRow, "approvers", self => self.approver.name.clone());
+/// A signature that has counted. It stays for ever.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsedRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub key: String,
+    pub at: u64,
+    pub operation: String,
+    pub by: String,
+}
+row!(UsedRow, "used_signatures", self => self.key.clone());
 /// The same question about the same object always has the same ID.
 pub fn op_id(object: &Id, step: &str, plan: &str) -> String {
     format!("op-{}", &Value::List(vec![object.as_str().into(), step.into(), plan.into()]).digest()[..8])
@@ -354,6 +424,47 @@ pub struct RunRow {
 }
 row!(RunRow, "runs", self => format!("{}/{}", self.job, self.id));
 
+row!(crate::rollout::RolloutRow, "rollouts", self => self.object.clone());
+row!(crate::runs::WorkflowRow, "workflow_runs", self => if self.ended == 0 {
+    format!("open/{}", self.id)
+} else {
+    format!("done/{}/{:015}-{}", self.object, self.ended, self.id)
+});
+/// A branch of the state repository, for an installation that has none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExchangeRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub branch: String,
+    pub number: u64,
+    pub files: kermanich_proto::exchange::Files,
+    pub time: u64,
+}
+row!(ExchangeRow, "exchange", self => self.branch.clone());
+/// Since when the targets of a request are healthy without a break.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WatchRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub key: String,
+    pub since: u64,
+}
+row!(WatchRow, "watches", self => self.key.clone());
+/// The last run of a `Promotion`, for its status.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromotedRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub object: String,
+    pub run: String,
+    pub home: String,
+    pub phase: kermanich_proto::change::Phase,
+    pub step: String,
+    pub text: String,
+}
+row!(PromotedRow, "promoted", self => self.object.clone());
+row!(crate::scale::ScaleRow, "scales", self => self.object.clone());
+
 // ---- reading ----
 
 /// A row that exists but cannot be read must never look like a missing one, so this ends the program.
@@ -389,7 +500,7 @@ impl View {
         };
         self.0.scan(T::TABLE, prefix, None, ALL).into_iter().map(read).collect()
     }
-    fn plain<T: DeserializeOwned>(&self, table: Table, key: &str) -> Option<T> {
+    pub fn plain<T: DeserializeOwned>(&self, table: Table, key: &str) -> Option<T> {
         self.0.get(table, key).map(|e| decode(table, key, &e.value))
     }
     /// The last part of all keys with this prefix.
@@ -436,13 +547,8 @@ impl View {
     }
     pub fn owners(&self, child: &Object) -> Vec<Id> {
         let mut out: Vec<Id> = child.owner.iter().cloned().collect();
-        for o in self.in_namespace(&child.namespace) {
-            if Some(&o.id) != child.owner.as_ref()
-                && self.0.get(BY_OWNER, &format!("{}/{}", o.id, child.id)).is_some()
-            {
-                out.push(o.id);
-            }
-        }
+        let all = self.ids(OWNED_BY, &format!("{}/", child.id));
+        out.extend(all.into_iter().filter(|o| Some(o) != child.owner.as_ref()));
         out
     }
     pub fn users(&self, o: &Object) -> Vec<Object> {
@@ -484,7 +590,8 @@ impl View {
         self.rows::<NamespaceRow>("").into_iter().find(|n| n.path == path)
     }
     pub fn operations(&self, object: &Id) -> Vec<OpRow> {
-        self.rows::<OpRow>("").into_iter().filter(|o| o.object == *object).collect()
+        let ids = self.tails(OPERATIONS_OF, &format!("{object}/"));
+        ids.iter().filter_map(|i| self.row(i)).collect()
     }
     /// Copies on this node that are not over, exactly. Quick, because the node's row in `room` names
     /// them. `None`: written by build 1, which did not.
@@ -500,12 +607,30 @@ impl View {
     }
     pub fn permits(&self, object: &Id) -> Vec<Permit> {
         let permit = |o: OpRow| match o.kind {
-            OpKind::Permit { at: Some(at) } => {
-                Some(Permit { object: o.object, step: o.step, plan: o.plan, at })
-            }
+            OpKind::Permit { at: Some(at) } => Some(Permit {
+                object: o.object,
+                step: o.step,
+                plan: o.plan,
+                at,
+                used: o.used,
+                loses: o.loses,
+                asked: o.operation,
+            }),
             _ => None,
         };
         self.operations(object).into_iter().filter_map(permit).collect()
+    }
+    /// Tells this installation from every other one. It is part of what people sign.
+    pub fn identity(&self) -> Option<String> {
+        self.plain("meta", "identity")
+    }
+    /// What people hold on this object now, with a number for `Scale`.
+    pub fn claims(&self, object: &Id, now: u64) -> Vec<(ClaimKind, u32)> {
+        let claim = |o: OpRow| match o.kind {
+            OpKind::Claim { kind, value, until } if until > now => Some((kind, value)),
+            _ => None,
+        };
+        self.operations(object).into_iter().filter_map(claim).collect()
     }
     pub fn delete_counts(&self, target: &str, now: u64) -> DeleteCounts {
         let rows: Vec<DeleteRow> = self.rows(&format!("{target}/"));
@@ -661,6 +786,34 @@ impl Db {
             urgent: false,
         }
     }
+    /// Adds what a store from build 1 does not have yet. Run it before anything else looks.
+    pub async fn upgrade(&self) -> Result<(), WriteError> {
+        const FORMAT: (Table, &str, u32) = ("meta", "format", 2);
+        loop {
+            let v = self.view();
+            if v.plain::<u32>(FORMAT.0, FORMAT.1).is_some_and(|f| f >= FORMAT.2) {
+                return Ok(());
+            }
+            let mut tx = self.tx("core");
+            tx.urgent = true;
+            tx.require(FORMAT.0, FORMAT.1, v.0.get(FORMAT.0, FORMAT.1).map_or(0, |e| e.revision));
+            tx.write(FORMAT.0, FORMAT.1, &FORMAT.2);
+            let (a, b) = (self.world.id(), self.world.id());
+            tx.write("meta", "identity", &format!("{a}-{b}"));
+            for k in v.tails(BY_OWNER, "") {
+                if let Some((owner, child)) = k.split_once('/') {
+                    tx.write(OWNED_BY, &format!("{child}/{owner}"), &());
+                }
+            }
+            for op in v.rows::<OpRow>("") {
+                tx.write(OPERATIONS_OF, &format!("{}/{}", op.object, op.id), &());
+            }
+            match self.commit(tx).await {
+                Err(WriteError::Conflict(_)) => {}
+                r => return r.map(drop),
+            }
+        }
+    }
     /// Writes everything or nothing. A batch without writes costs nothing.
     pub async fn commit(&self, tx: Tx) -> Result<u64, WriteError> {
         if tx.writes.is_empty() {
@@ -701,11 +854,20 @@ pub struct Tx {
     pub urgent: bool,
 }
 impl Tx {
+    /// Different at each call of this program.
+    pub fn number(&self) -> u64 {
+        self.counter.fetch_add(1, Ordering::Relaxed)
+    }
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty()
     }
     fn require(&mut self, table: Table, key: &str, rev: u64) {
         self.conditions.entry(Key::new(table, key)).or_insert(rev);
+    }
+    /// The time at which this program lived, for deadlines of runs.
+    pub fn alive(&mut self) {
+        let now = self.now;
+        self.write("meta", "alive", &now);
     }
     fn write<T: Serialize>(&mut self, table: Table, key: &str, t: &T) {
         self.writes.insert(Key::new(table, key), Some(encode(t)));
@@ -724,10 +886,16 @@ impl Tx {
     pub fn put<T: Row>(&mut self, mut t: T) {
         self.expect(&mut t);
         self.write(T::TABLE, &t.key(), &t);
+        if let Some((table, key)) = t.index() {
+            self.write(table, &key, &());
+        }
     }
     pub fn drop_row<T: Row>(&mut self, mut t: T) {
         self.expect(&mut t);
         self.erase(T::TABLE, &t.key());
+        if let Some((table, key)) = t.index() {
+            self.erase(table, &key);
+        }
     }
 
     pub fn audit(&mut self, o: Option<&Object>, what: &str, detail: Value) {
@@ -785,11 +953,19 @@ impl Tx {
         }
         for op in view.operations(id) {
             self.erase(OpRow::TABLE, &op.id);
+            self.erase(OPERATIONS_OF, &format!("{id}/{}", op.id));
+        }
+        for c in view.child_ids(id) {
+            self.erase(OWNED_BY, &format!("{c}/{id}"));
+        }
+        for p in view.ids(OWNED_BY, &format!("{id}/")) {
+            self.erase(BY_OWNER, &format!("{p}/{id}"));
+            self.erase(OWNED_BY, &format!("{id}/{p}"));
         }
         for s in view.rows::<StrayRow>(&format!("{id}/")) {
             self.erase(StrayRow::TABLE, &s.key());
         }
-        for table in [Work::TABLE, TimerRow::TABLE, DetachedRow::TABLE] {
+        for table in [Work::TABLE, TimerRow::TABLE, DetachedRow::TABLE, "rollouts", "scales", "promoted"] {
             if view.0.get(table, id.as_str()).is_some() {
                 self.erase(table, id.as_str());
             }
@@ -811,9 +987,11 @@ impl Tx {
 
     pub fn link_child(&mut self, owner: &Id, child: &Id) {
         self.write(BY_OWNER, &format!("{owner}/{child}"), &());
+        self.write(OWNED_BY, &format!("{child}/{owner}"), &());
     }
     pub fn unlink_child(&mut self, owner: &Id, child: &Id) {
         self.erase(BY_OWNER, &format!("{owner}/{child}"));
+        self.erase(OWNED_BY, &format!("{child}/{owner}"));
     }
     pub fn add_copy(&mut self, c: CopyRow) {
         self.require(COPY_OF, c.id.as_str(), 0);
@@ -832,9 +1010,9 @@ impl Tx {
         self.write(RUN_KEYS, &key, &r.id);
         self.put(r);
     }
-    /// The key stays for `once:`, so that it never starts a second run.
+    /// Where something else names the cause, the key stays, so that it never starts a second run.
     pub fn drop_run(&mut self, r: RunRow) {
-        if !r.cause.starts_with("once:") {
+        if r.cause.starts_with("at:") || r.cause.starts_with("by:") {
             self.erase(RUN_KEYS, &format!("{}/{}", r.job, r.cause));
         }
         self.drop_row(r);
@@ -882,6 +1060,7 @@ fn index(o: &Object) -> BTreeSet<(Table, String)> {
     ]);
     if let Some(p) = &o.owner {
         out.insert((BY_OWNER, format!("{p}/{}", o.id)));
+        out.insert((OWNED_BY, format!("{}/{p}", o.id)));
     }
     for (_, r) in refs::uses(&o.kind, &o.spec) {
         out.insert((USED_BY, format!("{}/{r}/{}", o.namespace, o.id)));
@@ -931,7 +1110,8 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             }
             out
         }
-        "runs" | "volumes" | "strays" => first(),
+        "runs" | "volumes" | "strays" | "rollouts" | "scales" | "promoted" => first(),
+        "operations_of" if t.deleted => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
         // What waits for room may get some, and what ran there may have to move.
         "machines" => {

@@ -25,13 +25,19 @@ pub struct Declared<'a> {
     /// `--expect` was given, and the plan somebody saw did not contain this.
     pub surprise: bool,
 }
-/// What `kermanich allow` writes.
+/// What a signature becomes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permit {
     pub object: Id,
     pub step: String,
     pub plan: String,
     pub at: u64,
+    /// Its step has happened, and it permits no second one.
+    pub used: bool,
+    /// What was signed.
+    pub loses: Vec<String>,
+    /// For an operation that somebody asked for, and not for a step of a plan.
+    pub asked: bool,
 }
 /// Deletes ordered for one target within the last hour, and how many objects it had before them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,7 +74,7 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
     let mine = |p: &&Permit| {
         p.object == *call.object && p.plan == call.plan && p.at <= now && now - p.at < PERMIT_MS
     };
-    if call.loss.is_loss() && !permits.iter().filter(mine).any(|p| p.step == call.step) {
+    if call.loss.is_loss() && !permits.iter().filter(mine).any(|p| p.step == call.step && !p.used) {
         return Verdict::NeedsPerson(match call.loss {
             Loss::Named(what) => format!("this loses {what}"),
             _ => "this may lose data".into(),
@@ -103,7 +109,11 @@ mod tests {
             step: step.into(),
             plan: plan.into(),
             at,
+            used: false,
+            loses: vec![],
+            asked: false,
         };
+        let used = |p: Permit| Permit { used: true, ..p };
         // (permit, names this step, names only the plan and object)
         let permits = [
             (vec![], false, false),
@@ -114,6 +124,7 @@ mod tests {
             (vec![permit(&b, "drop", "p", now)], false, false),
             (vec![permit(&a, "other", "p", now)], false, true),
             (vec![permit(&a, "drop", "q", now)], false, false),
+            (vec![used(permit(&a, "drop", "p", now))], false, true),
             (vec![permit(&b, "drop", "p", now), permit(&a, "drop", "p", now)], true, true),
         ];
         let counts =
@@ -159,7 +170,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen, 4 * 4 * 3 * 2 * 2 * 9 * 6);
+        assert_eq!(seen, 4 * 4 * 3 * 2 * 2 * 10 * 6);
     }
 
     #[test]

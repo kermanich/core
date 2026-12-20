@@ -121,9 +121,17 @@ impl Files for Disk {
         File::open(dir)?.sync_all()
     }
     fn lock(&self, p: &Path) -> io::Result<Box<dyn Any + Send + Sync>> {
+        /// A program that is being started has a copy of every open file for a moment. Closing ours
+        /// would leave the lock to that copy, so it is given up by name.
+        struct Held(File);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
         let f = File::create(p)?;
         f.try_lock().map_err(io::Error::from)?;
-        Ok(Box::new(f))
+        Ok(Box::new(Held(f)))
     }
     fn free(&self, p: &Path) -> Option<f64> {
         let s = rustix::fs::statvfs(p).ok()?;

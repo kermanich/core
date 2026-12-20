@@ -1,15 +1,17 @@
 //! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
+mod approve;
 mod cloud;
 mod cluster;
 mod doctor;
 mod local;
+mod operate;
 mod show;
 mod status;
 mod terminal;
 
 use clap::{Args, Parser, Subcommand};
 use kermanich_model::{Id, Value};
-use kermanich_proto::client::{Listed, Operation, Plan, Reply, Request};
+use kermanich_proto::client::{Listed, Plan, Reply, Request};
 use kermanich_proto::node::SessionEvent;
 use kermanich_proto::secrets::Hidden;
 use kermanich_proto::{Fault, web, wire};
@@ -153,13 +155,29 @@ enum What {
     /// Values that a person supplies.
     #[command(subcommand)]
     Secret(SecretCommand),
-    /// Permit an operation that loses data, after showing what is lost.
-    Allow {
-        operation: String,
-        /// Do not ask.
+    /// Sign that something may be lost, after showing what.
+    Approve(approve::Approve),
+    /// Sign on the machine with the key, without a core. Prints the signature.
+    Sign(approve::Sign),
+    /// People who may approve losses.
+    #[command(subcommand)]
+    Approver(approve::ApproverCommand),
+    /// What was asked for, what waits and what is held.
+    Operations {
+        id: Option<String>,
+        /// Also those that are over.
         #[arg(long)]
-        yes: bool,
+        all: bool,
     },
+    /// End a claim, or an operation that has not begun.
+    Cancel { id: String },
+    /// Hold something for a while: pause, freeze, hold or scale.
+    Claim(operate::Claim),
+    /// Decide about the rollout of a Service.
+    #[command(subcommand)]
+    Rollout(operate::RolloutCommand),
+    #[command(subcommand)]
+    Workflow(operate::WorkflowCommand),
     /// Answer a question of the installation. Without a choice it shows the question.
     Answer { question: String, choice: Option<String> },
     /// Bring back an object that was deleted and can still be undone.
@@ -518,7 +536,14 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             let keys = read_values(keys, exact)?;
             done(ask(Request::SetSecret { namespace, name, keys }, 30.0).await?)
         }
-        What::Allow { operation, yes } => allow(operation, yes, &done).await,
+        What::Approve(a) => approve::approve(a).await,
+        What::Sign(s) => approve::sign(&s),
+        What::Approver(c) => approve::approver(c, json).await,
+        What::Operations { id, all } => operate::operations(id, all, json).await,
+        What::Cancel { id } => operate::cancel(id).await,
+        What::Claim(c) => operate::claim(c).await,
+        What::Rollout(c) => operate::rollout(c).await,
+        What::Workflow(c) => operate::workflow(c, json).await,
         What::Answer { question, choice: Some(choice) } => {
             done(ask(Request::Answer { question, choice }, SHORT).await?)
         }
@@ -528,7 +553,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                     Ok((format!("{}: {}\n", clean(&o.object), clean(&o.state)), 3))
                 }
                 Reply::Operation(_) => {
-                    Err(usage(format!("{id} needs a permit")).fix(format!("kermanich allow {id}")))
+                    Err(usage(format!("{id} needs a signature")).fix(format!("kermanich approve {id}")))
                 }
                 _ => Err(unexpected()),
             }
@@ -654,37 +679,6 @@ fn read_values(keys: Vec<String>, exact: bool) -> Result<Vec<(String, Hidden)>, 
     Ok(vec![(key, Hidden::new(std::mem::take(&mut *b)))])
 }
 
-async fn allow(id: String, yes: bool, done: &(dyn Fn(Reply) -> Out + Sync)) -> Out {
-    let Reply::Operation(o) = ask(Request::Operation { id: id.clone() }, SHORT).await? else {
-        return Err(unexpected());
-    };
-    if show::is_question(&o) {
-        return Err(usage(format!("{id} is a question")).fix(format!("kermanich answer {id}")));
-    }
-    eprint!("{}", losses(&o));
-    if !yes {
-        if !io::stdin().is_terminal() {
-            return Err(usage("nobody is here to confirm").fix("use a terminal, or --yes"));
-        }
-        eprint!("Type `{}` to permit this: ", clean(&o.object));
-        let mut l = String::new();
-        io::stdin().read_line(&mut l).map_err(|e| usage(e.to_string()))?;
-        if l.trim() != o.object {
-            return Err(usage("not confirmed. Nothing was changed"));
-        }
-    }
-    // The hash of what was shown: if it is something else by now, the core refuses.
-    done(ask(Request::Allow { id, plan_hash: o.plan_hash }, SHORT).await?)
-}
-fn losses(o: &Operation) -> String {
-    let mut t = format!("{}: {} ({})\n", clean(&o.object), clean(&o.step), clean(&o.state));
-    if o.loses.is_empty() {
-        t += "  it does not say what is lost, so count on everything\n";
-    }
-    o.loses.iter().for_each(|l| t += &format!("  loses {}\n", clean(l)));
-    t
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,7 +695,14 @@ mod tests {
             "kermanich exec -it Service/shop -n /shop -- sh",
             "kermanich ui --end",
             "kermanich secret set Secret/x -n /shop --key k",
-            "kermanich allow op-1 --yes",
+            "kermanich approve op-1 op-2 --yes --key /x",
+            "kermanich sign abc",
+            "kermanich approver add ann /x.pub --software -n /shop",
+            "kermanich claim hold Volume/x --for 2h --reason because",
+            "kermanich rollout back Service/shop -n /shop",
+            "kermanich workflow run Workflow/release --set v=1",
+            "kermanich operations --all",
+            "kermanich cancel op-1",
             "kermanich source accept abc --target targets/dev",
         ] {
             assert!(Cli::try_parse_from(ok.split(' ')).is_ok(), "{ok}");

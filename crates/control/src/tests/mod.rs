@@ -1,11 +1,14 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
+mod changes;
 mod cloud;
 mod cluster;
 mod console;
 mod contract;
 mod jobs;
 mod node;
+mod promotion;
+mod scale;
 mod shop;
 
 use crate::{
@@ -15,8 +18,10 @@ use crate::{
     db::Db,
     driver::{Driver, Protection},
     engines::Engines,
+    exchange::{NoPins, OwnStore, Pins},
     link::{Links, Nodes},
     plan::{From, Planner, Refusal},
+    promote::Promoter,
     sources::{Applied, Look, Sources},
     sync::Syncer,
     world::World,
@@ -24,8 +29,10 @@ use crate::{
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
+    approval::Approver,
     client::{Plan, Reply, Request},
     engine::Engine,
+    exchange::Exchange,
     secrets,
 };
 use kermanich_store::{Batch, Commit, MemoryStore, Snapshot, Store, TooOld};
@@ -47,7 +54,7 @@ pub fn paused<F: Future>(f: F) -> F::Output {
 
 /// A store that stops working at one chosen write, just before or just after it.
 pub struct Fuse {
-    store: MemoryStore,
+    store: Arc<dyn Store>,
     /// Writes left before the end.
     left: AtomicI64,
     /// The last write still lands, but nobody hears so.
@@ -120,6 +127,7 @@ impl Sources for FakeSources {
     }
 }
 
+type Others = (Arc<dyn Exchange>, Arc<dyn Pins>, Arc<dyn Sources>);
 /// What survives a crash.
 #[derive(Clone)]
 pub struct Machine {
@@ -130,8 +138,13 @@ pub struct Machine {
     pub remote: Option<std::path::PathBuf>,
     pub courier: Arc<FakeCourier>,
     pub sources: Arc<FakeSources>,
+    pub installation: String,
+    /// State repository and the repositories with pins.
+    pub others: Option<Others>,
     pub off: Vec<Protection>,
     pub commits: Arc<AtomicU64>,
+    /// Instead of `store`, for measurements.
+    pub disk: Option<Arc<dyn Store>>,
 }
 /// One life of the program.
 pub struct Core {
@@ -151,14 +164,17 @@ impl Machine {
             remote: None,
             courier: Arc::default(),
             sources: Arc::default(),
+            installation: "e2e".into(),
+            others: None,
             off: vec![],
             commits: Arc::default(),
+            disk: None,
         }
     }
     /// Starts the program. It dies at write number `fuse`.
     pub fn start(&self, fuse: i64, after: bool) -> Core {
         let fuse = Arc::new(Fuse {
-            store: self.store.clone(),
+            store: self.disk.clone().unwrap_or_else(|| Arc::new(self.store.clone())),
             left: AtomicI64::new(fuse),
             after: AtomicBool::new(after),
             blown: AtomicBool::new(false),
@@ -168,7 +184,7 @@ impl Machine {
         let (nodes, wakes) = Nodes::new();
         let c = Context {
             db: db.clone(),
-            installation: "e2e".into(),
+            installation: self.installation.clone(),
             nodes: nodes.clone(),
             courier: self.courier.clone(),
             up_since: self.world.now(),
@@ -179,15 +195,35 @@ impl Machine {
         self.remote.iter().for_each(|p| engines.remote(p));
         let engines = Arc::new(engines);
         let placements = Arc::new(PlacementFile::new(None));
-        let planner = Arc::new(Planner::new(db.clone(), engines.clone(), "e2e"));
-        let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), self.sources.clone()));
-        let mut driver = Driver::new(db.clone(), engines, "e2e", placements.clone());
+        let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &self.installation));
+        let own = OwnStore { db: db.clone(), me: self.installation.clone() };
+        let (exchange, pins, sources) =
+            self.others.clone().unwrap_or_else(|| (Arc::new(own), Arc::new(NoPins), self.sources.clone()));
+        let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), sources));
+        let mut driver = Driver::new(db.clone(), engines, &self.installation, placements.clone());
         driver.off = self.off.clone();
         let mut tasks = JoinSet::new();
         tasks.spawn(async move { drop(Arc::new(driver).run(wakes).await) });
-        let links =
-            Links { db: db.clone(), nodes, placements, installation: "e2e".into(), history: String::new() };
-        Core { api: Arc::new(Api { c, planner: planner.clone(), syncer }), db, planner, links, fuse, tasks }
+        tasks.spawn(crate::clock::run(c.clone()));
+        let alone = self.others.is_none();
+        let promoter = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
+        tasks.spawn(crate::clock::run_workflows(c.clone(), Some(promoter.clone())));
+        tasks.spawn(crate::clock::promote(promoter.clone()));
+        let links = Links {
+            db: db.clone(),
+            nodes,
+            placements,
+            installation: self.installation.clone(),
+            history: String::new(),
+        };
+        Core {
+            api: Arc::new(Api { c, planner: planner.clone(), syncer, promoter: Some(promoter) }),
+            db,
+            planner,
+            links,
+            fuse,
+            tasks,
+        }
     }
     pub fn run(&self) -> Core {
         self.start(i64::MAX, false)
@@ -210,6 +246,22 @@ impl Core {
         let (tx, _rx) = mpsc::channel(100);
         self.api.answer("test", r, &tx).await
     }
+    /// Signs with a software key, as a person would with `kermanich approve`.
+    pub async fn approve(&self, id: &str) -> Result<Reply, Fault> {
+        let key = approver_key();
+        if self.db.view().rows::<crate::db::ApproverRow>("").is_empty() {
+            let a = Approver {
+                name: "ann".into(),
+                key: kermanich_sign::Public::from_key(&key).line(),
+                namespaces: vec!["/".into()],
+                hardware: false,
+            };
+            self.api.add_approver("root", a).await?;
+        }
+        let Reply::Approval(content) = self.ask(Request::Approval { id: id.into() }).await? else { panic!() };
+        let signature = kermanich_sign::sign(&content, kermanich_proto::approval::NAMESPACE, &key);
+        self.ask(Request::Approve { content, signature }).await
+    }
     pub async fn status(&self) -> Value {
         match self.ask(Request::Status).await {
             Ok(Reply::Status(v)) => v,
@@ -219,6 +271,9 @@ impl Core {
     pub async fn settled(&self) -> bool {
         self.status().await.get("settled") == Some(&Value::Bool(true))
     }
+}
+pub fn approver_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[9; 32])
 }
 pub fn from(target: &str) -> From {
     From { repository: String::new(), folder: target.into(), commit: "c".into(), by: String::new() }

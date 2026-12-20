@@ -330,6 +330,22 @@ fn one_version_only_is_replaced_and_a_job_says_what_it_needs() {
     });
 }
 
+/// Found on AWS: a machine that came as a replacement stayed nearly empty for five minutes.
+#[test]
+fn a_new_machine_is_used_at_once() {
+    paused(async {
+        let mut w = World4::new(5, 3).await;
+        w.power_off(2);
+        w.until(90, "lost", || w.state(2) == NodeState::Lost).await;
+        w.apply(&program("Service", "big", "web", WEB).replace("100Mi", "6Gi")).await;
+        w.until(60, "two fit", || w.on("Service/big").len() == 2).await;
+        sleep_ms(3_600_000).await;
+        assert!(w.why("Service/big").contains("no room"), "{}", w.why("Service/big"));
+        w.power_on(2);
+        w.until(45, "the third", || w.on("Service/big").len() == 3).await;
+    });
+}
+
 /// What an old picture of the world must not do.
 #[test]
 fn nothing_moves_without_a_proof() {

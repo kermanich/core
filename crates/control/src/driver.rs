@@ -35,6 +35,10 @@ use tokio::{
     task::JoinSet,
 };
 
+/// The longest pause of something that waits for room. To look costs nothing, and a new machine must not stay
+/// empty for minutes. Kubernetes 1218fe6f, pkg/scheduler/backend/queue, pauses for at most 10 s and is woken by
+/// a new node.
+const ROOM_MS: u64 = 30_000;
 /// A reading is good for this long if nothing happened since.
 const FRESH_MS: u64 = 30_000;
 /// After this time a token may have been forgotten on the other side.
@@ -1026,7 +1030,11 @@ impl Driver {
             }
             let failures = r.timer.as_ref().map_or(0, |t| t.failures) + 1;
             if let Some(f) = &fault {
-                next = Pause::After(pause(&self.db.world, failures.max(i.attempt)));
+                let mut ms = pause(&self.db.world, failures.max(i.attempt));
+                if f.code == "NoRoom" {
+                    ms = ms.min(self.db.world.spread(ROOM_MS, 20));
+                }
+                next = Pause::After(ms);
                 let fix = if f.fix.is_empty() { "nothing to do: it is tried again" } else { &f.fix };
                 r.ready(now, Answer::No, &f.code, &f.text, fix);
             }

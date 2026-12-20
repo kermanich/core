@@ -9,6 +9,13 @@ use zeroize::Zeroizing;
 
 const COURIER: &str = r#"
 path "secrets/data/*" { capabilities = ["create", "read"] }
+path "identity-ca/sign/workload" { capabilities = ["update"] }
+path "identity-ca/cert/ca" { capabilities = ["read"] }
+"#;
+/// The courier decides who gets what. OpenBao only checks the form.
+const MEMBERS: &str = r#"
+path "sys/storage/raft/configuration" { capabilities = ["read"] }
+path "sys/storage/raft/remove-peer" { capabilities = ["update"] }
 "#;
 const DESTROY: &str = r#"
 path "secrets/metadata/*" { capabilities = ["delete"] }
@@ -45,7 +52,12 @@ pub async fn initialize(bao: &Bao) -> Result<Birth, Fault> {
 }
 
 /// Mounts, limits, policies and login. Every step can be repeated.
-pub async fn configure(bao: &Bao, birth: &Birth, courier_public_pem: &str) -> Result<(), Fault> {
+pub async fn configure(
+    bao: &Bao,
+    birth: &Birth,
+    courier_public_pem: &str,
+    installation: &str,
+) -> Result<(), Fault> {
     let token = Hidden::new(birth.root_token.as_bytes().to_vec());
     let call = async |method: &str, path: &str, body: Json| {
         let a = bao.json(method, path, Some(&token), &body).await?;
@@ -69,7 +81,26 @@ pub async fn configure(bao: &Bao, birth: &Birth, courier_public_pem: &str) -> Re
     if set["data"]["max_versions"] != 1 || set["data"]["cas_required"] != true {
         return Err(odd("OpenBao did not keep the limits for versions"));
     }
-    for (name, policy) in [("courier", COURIER), ("destroy", DESTROY)] {
+    if !mounts["data"]["identity-ca/"].is_object() {
+        let lives = json!({"max_lease_ttl": "87600h"});
+        call("POST", "sys/mounts/identity-ca", json!({"type": "pki", "config": lives})).await?;
+    }
+    let known: Json = bao.json("GET", "identity-ca/cert/ca", Some(&token), &Json::Null).await?.read()?;
+    if known["data"]["certificate"].as_str().is_none_or(str::is_empty) {
+        // Five years, because nothing replaces it yet. The design has six months.
+        let root = json!({"common_name": format!("{installation} workloads"), "key_type": "ec", "key_bits": 256,
+            "ttl": "43800h", "issuer_name": "first", "uri_sans": format!("spiffe://{}", trust_domain(installation))});
+        call("POST", "identity-ca/root/generate/internal", root).await?;
+    }
+    let role = json!({
+        "key_type": "ec", "key_bits": 256, "ttl": "24h", "max_ttl": "24h", "not_before_duration": "60s",
+        "allowed_uri_sans": format!("spiffe://{}/w/*", trust_domain(installation)), "allow_any_name": true,
+        "enforce_hostnames": false, "cn_validations": ["disabled"], "allow_ip_sans": false,
+        "use_csr_common_name": false, "use_csr_sans": false, "no_store": true, "server_flag": true,
+        "client_flag": true, "key_usage": ["DigitalSignature"], "basic_constraints_valid_for_non_ca": true,
+    });
+    call("POST", "identity-ca/roles/workload", role).await?;
+    for (name, policy) in [("courier", COURIER), ("destroy", DESTROY), ("members", MEMBERS)] {
         call("PUT", &format!("sys/policies/acl/{name}"), json!({"policy": policy})).await?;
     }
     let logins: Json = call("GET", "sys/auth", Json::Null).await?.read()?;
@@ -78,7 +109,7 @@ pub async fn configure(bao: &Bao, birth: &Birth, courier_public_pem: &str) -> Re
     }
     let keys = json!({"jwt_validation_pubkeys": [courier_public_pem], "jwt_supported_algs": ["EdDSA"]});
     call("POST", "auth/hosts/config", keys).await?;
-    for (name, lives) in [("courier", "24h"), ("destroy", "1m")] {
+    for (name, lives) in [("courier", "24h"), ("destroy", "1m"), ("members", "1m")] {
         let role = json!({
             "role_type": "jwt", "user_claim": "sub", "bound_audiences": ["openbao"], "bound_subject": name,
             "token_type": "batch", "token_ttl": lives, "token_max_ttl": lives, "token_policies": [name],
@@ -87,6 +118,11 @@ pub async fn configure(bao: &Bao, birth: &Birth, courier_public_pem: &str) -> Re
         call("POST", &format!("auth/hosts/role/{name}"), role).await?;
     }
     Ok(())
+}
+
+/// The first part of every name of a workload.
+pub fn trust_domain(installation: &str) -> String {
+    format!("{installation}.internal")
 }
 
 /// The last step. Afterwards only three of the five recovery shares can make a new root token.
@@ -109,7 +145,22 @@ pub struct Config<'a> {
     pub socket_owner: (&'a str, &'a str),
     pub port: u16,
     pub audit: [&'a str; 2],
+    /// With more than one machine.
+    pub cluster: Option<Cluster<'a>>,
 }
+/// OpenBao on several machines. Only who has the key to `certificate` may connect, so nobody without the
+/// kit of a member gets as far as a login.
+pub struct Cluster<'a> {
+    pub node: &'a str,
+    pub address: std::net::Ipv4Addr,
+    /// Members that a new one asks. Empty on the first.
+    pub join: &'a [std::net::Ipv4Addr],
+    /// Trusted as it is: one certificate for all members.
+    pub certificate: &'a str,
+    pub key: &'a str,
+}
+/// Name in that certificate.
+pub const CLUSTER_NAME: &str = "openbao.kermanich.internal";
 impl Config<'_> {
     pub fn text(&self) -> String {
         let Config {
@@ -120,13 +171,31 @@ impl Config<'_> {
             socket_owner: (user, group),
             port,
             audit: [one, two],
+            cluster: more,
         } = self;
         let cluster = port + 1;
+        let (mut id, mut at, mut scheme, mut tls) =
+            ("1", "127.0.0.1".to_owned(), "http", "  tls_disable = true\n".to_owned());
+        let mut join = String::new();
+        if let Some(Cluster { node, address, join: l, certificate, key }) = more {
+            (id, at, scheme) = (node, address.to_string(), "https");
+            tls = format!(
+                "  tls_cert_file = \"{certificate}\"\n  tls_key_file = \"{key}\"\n  tls_client_ca_file = \"{certificate}\"\n  \
+                 tls_require_and_verify_client_cert = true\n  tls_min_version = \"tls13\"\n"
+            );
+            for a in *l {
+                join += &format!(
+                    "  retry_join {{\n    leader_api_addr = \"https://{a}:{port}\"\n    leader_tls_servername = \"{CLUSTER_NAME}\"\n    \
+                     leader_ca_cert_file = \"{certificate}\"\n    leader_client_cert_file = \"{certificate}\"\n    \
+                     leader_client_key_file = \"{key}\"\n  }}\n"
+                );
+            }
+        }
         format!(
             r#"# Written by `kermanich setup`.
 cluster_name = "kermanich"
-cluster_addr = "https://127.0.0.1:{cluster}"
-api_addr = "http://127.0.0.1:{port}"
+cluster_addr = "https://{at}:{cluster}"
+api_addr = "{scheme}://{at}:{port}"
 ui = false
 raw_storage_endpoint = false
 seal "static" {{
@@ -135,8 +204,8 @@ seal "static" {{
 }}
 storage "raft" {{
   path = "{folder}"
-  node_id = "1"
-}}
+  node_id = "{id}"
+{join}}}
 listener "unix" {{
   address = "{socket}"
   socket_mode = "{socket_mode}"
@@ -144,9 +213,8 @@ listener "unix" {{
   socket_group = "{group}"
 }}
 listener "tcp" {{
-  address = "127.0.0.1:{port}"
-  tls_disable = true
-}}
+  address = "{at}:{port}"
+{tls}}}
 audit "file" "one" {{
   options {{ file_path = "{one}" }}
 }}

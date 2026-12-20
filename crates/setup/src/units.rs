@@ -61,14 +61,22 @@ WantedBy=multi-user.target
 }
 
 pub fn all() -> Vec<Unit> {
+    all_of(false)
+}
+/// `cluster`: OpenBao talks to the ones on other machines.
+pub fn all_of(cluster: bool) -> Vec<Unit> {
+    let (network, up) = match cluster {
+        true => ("", "network-online.target "),
+        // A network of its own with nothing in it: the Unix socket is the only way in.
+        false => ("PrivateNetwork=yes\n", ""),
+    };
     let local = "systemd-tmpfiles-setup.service";
     vec![
         unit(
             "openbao",
             "openbao/bao",
             "OpenBao, the store for secret values of kermanich",
-            local,
-            // A network of its own with nothing in it: the Unix socket is the only way in.
+            &format!("{up}{local}"),
             &format!(
                 "Type=notify
 User=openbao
@@ -81,8 +89,7 @@ StateDirectory=openbao
 StateDirectoryMode=0700
 LogsDirectory=openbao
 LogsDirectoryMode=0700
-PrivateNetwork=yes
-LimitNOFILE=65536
+{network}LimitNOFILE=65536
 MemoryMax=512M
 {NO_SWAP}{CLOSED}# For the owner of its socket. Without a capability it can only give what it may give anyway.
 SystemCallFilter=@chown

@@ -30,6 +30,9 @@ pub struct Places {
     pub data: PathBuf,
     pub etc: PathBuf,
     pub installation: String,
+    /// What the courier of this machine decides from. One for the whole program, so that an older picture
+    /// never replaces a newer one.
+    pub placements: Arc<PlacementFile>,
     pub budgets: Budgets,
 }
 /// What the doors need of the one who leads.
@@ -67,9 +70,7 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     engines.lend.from(Arc::new(lend::Socket(at.run.join("broker.sock"))), world.clone());
     engines.set_budgets(at.budgets.clone());
     let engines = Arc::new(engines);
-    // Only the leader writes the table. The courier of another member has no say meanwhile.
-    let table = term.map(|_| at.data.join("placements.cbor"));
-    let placements = Arc::new(PlacementFile::new(table));
+    let placements = at.placements.clone();
     placements.update(&db.view()).map_err(|e| format!("cannot write the placement table: {e}"))?;
     let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &at.installation));
     let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
@@ -89,6 +90,26 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
     Ok(Parts { crown, driver, engines, syncer, context, promoter, wakes })
 }
+/// Every member keeps the table, because a node may ask the courier on any of their machines. The leader
+/// writes it before it needs a delivery. The others follow a moment later, and a node asks again.
+pub async fn keep_placements(store: DiskStore, at: Places) {
+    use kermanich_store::Store as _;
+    let mut last = 0;
+    loop {
+        let now = store.snapshot();
+        if now.revision() != last {
+            last = now.revision();
+            let (placements, view) = (at.placements.clone(), kermanich_control::db::View::of(now));
+            let done = tokio::task::spawn_blocking(move || placements.update(&view)).await;
+            if let Ok(Err(e)) = done {
+                eprintln!("core: cannot write the placement table: {e}");
+                last = 0;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 /// Answers questions from what this member has, and cannot change anything.
 pub fn reader(store: &DiskStore, at: &Places) -> Result<Arc<Api>, String> {
     build(store, at, None).map(|p| p.crown.api.clone())

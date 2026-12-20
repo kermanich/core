@@ -7,6 +7,7 @@ mod local;
 mod operate;
 mod show;
 mod status;
+mod store;
 mod terminal;
 
 use clap::{Args, Parser, Subcommand};
@@ -57,6 +58,15 @@ enum What {
         /// Repository to trust, with all of its `targets/`. Can be repeated.
         #[arg(long = "source")]
         sources: Vec<String>,
+        /// Address under which other machines reach this one. Needed for more than one.
+        #[arg(long)]
+        address: Option<std::net::Ipv4Addr>,
+        /// Token from `kermanich member add`: this machine joins the others.
+        #[arg(long, requires = "kit")]
+        member: Option<String>,
+        /// File from `kermanich member kit`.
+        #[arg(long)]
+        kit: Option<PathBuf>,
     },
     /// What is applied, what waits and what is broken.
     Status {
@@ -106,7 +116,13 @@ enum What {
     /// Describe a kind or one of its fields, such as Service.rollout.
     Explain { path: String },
     /// Why an object is not ready, and what to do.
-    Why(Named),
+    Why {
+        #[command(flatten)]
+        object: Named,
+        /// Instead: whether it may connect to this one, such as Service/shop.
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Who changed an object, and when.
     History {
         #[command(flatten)]
@@ -194,6 +210,12 @@ enum What {
     Node(cluster::NodeCommand),
     #[command(subcommand)]
     Member(cluster::MemberCommand),
+    /// Who may do what.
+    #[command(subcommand)]
+    Role(cluster::RoleCommand),
+    /// Repairs of the store on this machine, while its core does not run.
+    #[command(subcommand)]
+    Store(store::StoreCommand),
     /// Sign in to the web console: prints a link that works once.
     Ui {
         /// End your sessions instead. As root: those of everybody.
@@ -358,8 +380,15 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         _ => Err(unexpected()),
     };
     match what {
-        What::Setup { from, installation, sources } => {
-            let o = kermanich_setup::Options { from, installation, sources };
+        What::Setup { from, installation, sources, address, member, kit } => {
+            let member = match member {
+                Some(t) => Some(
+                    kermanich_proto::cluster::MemberToken::read(&t)
+                        .ok_or(usage("this is not a token from `kermanich member add`"))?,
+                ),
+                None => None,
+            };
+            let o = kermanich_setup::Options { from, installation, sources, address, member, kit };
             kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
             text(String::new())
         }
@@ -419,9 +448,13 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             let path = rest.map_or_else(|| kind(k), |r| format!("{}.{r}", kind(k)));
             done(ask(Request::Explain { path }, SHORT).await?)
         }
-        What::Why(o) => {
-            let (namespace, label) = o.find().await?;
-            match ask(Request::Why { namespace, label: label.clone() }, SHORT).await? {
+        What::Why { object, to } => {
+            let (namespace, label) = object.find().await?;
+            let q = match to {
+                Some(to) => Request::Reach { namespace, from: label.clone(), to },
+                None => Request::Why { namespace, label: label.clone() },
+            };
+            match ask(q, SHORT).await? {
                 Reply::Why(l) if json => text(format!("{:#}\n", serde_json::json!(l))),
                 Reply::Why(l) if l.is_empty() => text(format!("{label} is as described\n")),
                 Reply::Why(l) => {
@@ -568,6 +601,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         }
         What::Node(c) => cluster::nodes(c, json).await,
         What::Member(c) => cluster::members(c, json).await,
+        What::Role(c) => cluster::roles(c, json).await,
+        What::Store(c) => store::run(c),
         What::Source(SourceCommand::Accept { commit, target }) => {
             done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)
         }

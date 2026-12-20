@@ -7,12 +7,19 @@ use crate::{
     members::{self, Here},
     name_of, on_behalf,
 };
-use kermanich_control::{api::Api, nodes};
+use kermanich_control::{
+    api::Api,
+    courier::{Courier, Socket},
+    nodes, people,
+};
+use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
     client::{Input, Reply, Request},
     cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
+    join::JoinToken,
     node::{CoreAt, FromNode, ToNode},
+    secrets,
     tls::{Accepted, Answerer, Dialer, PublicKey, Purpose},
     wire::{self, Link},
 };
@@ -128,13 +135,34 @@ impl Doors {
                     kermanich_control::world::World::real(),
                 )
                 .view();
-                if nodes::by_key(&v, &key).is_some_and(|m| m.blocked.is_none())
-                    && let Ok(c) = UnixStream::connect(self.at.run.join("courier.sock")).await
-                {
-                    splice(s, c).await;
-                }
+                let Some(m) = nodes::by_key(&v, &key).filter(|m| m.blocked.is_none()) else { return };
+                let Ok((a, b)) = UnixStream::pair() else { return };
+                let work = async {
+                    self.courier(b, &m.node).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                };
+                tokio::select! { () = splice(s, a) => {}, () = work => {} }
             }
             Purpose::Member => {}
+        }
+    }
+
+    /// The courier takes our word for who asks, so a node gets only what belongs to it. Everything else
+    /// that the courier does for the core stays closed.
+    async fn courier(&self, s: UnixStream, node: &Id) {
+        let Some((mut s, q)) = wire::question::<secrets::Request>(s).await else { return };
+        if !own_question(&q, node) {
+            return wire::refuse(s, Fault::new("NotAllowed", "a node may not ask this")).await;
+        }
+        let mut c = match UnixStream::connect(self.at.run.join("courier.sock")).await {
+            Ok(c) => c,
+            Err(e) => {
+                let f = Fault::new("Unreachable", format!("the courier does not answer: {e}"));
+                return wire::refuse(s, f).await;
+            }
+        };
+        if wire::send(&mut c, &q).await.is_ok() {
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut c).await;
         }
     }
 
@@ -187,6 +215,17 @@ impl Doors {
             Ok(x) => x,
             Err(f) => return wire::refuse(s, f).await,
         };
+        if matches!(q, Request::Cluster(ClusterRequest::Content)) {
+            let store = self.store.clone();
+            let found = tokio::task::spawn_blocking(move || store.content()).await;
+            let found = found.unwrap_or_else(|e| Err(e.to_string()));
+            return wire::answer(s, |_, _: mpsc::Receiver<Input>| async {
+                let (revision, hash) = found.map_err(|e| Fault::new("Damaged", e))?;
+                let (member, hash) = (self.here.name.clone(), format!("{hash:032x}"));
+                Ok(Reply::Cluster(ClusterReply::Content { member, revision, hash }))
+            })
+            .await;
+        }
         let end = tokio::time::Instant::now() + PATIENCE;
         loop {
             let now = self.crown.borrow().clone();
@@ -259,6 +298,7 @@ impl Doors {
             let work = async {
                 match q {
                     Request::Cluster(q) if about_members(&q) => {
+                        people::check(&c.links.db.view(), &name, &Request::Cluster(q.clone()))?;
                         self.members(c, &name, q).await.map(Reply::Cluster)
                     }
                     q => ask(&c.api, &name, q, early, more).await,
@@ -288,21 +328,33 @@ impl Doors {
             ClusterRequest::AddMember { name } => {
                 if self.here.address.is_none() {
                     let f = Fault::new("NoAddress", "this machine has no address for other members");
-                    return Err(f.fix(
-                        "write `name` and `address` to /etc/kermanich/member.yaml and restart the core",
-                    ));
+                    return Err(f.fix("kermanich setup --address <an address that the others reach>"));
                 }
                 if find(&name).is_ok() {
                     return Err(Fault::new("NameTaken", format!("there is a member {name} already")));
                 }
-                let mut secret = Ok(String::new());
+                let (mut secret, mut node) = (Ok(String::new()), Err(Fault::new("Bug", "")));
                 change(db, who, |v, tx| {
                     secret = nodes::token(v, tx, &name, BTreeMap::new(), true);
+                    node = nodes::token(v, tx, &name, BTreeMap::new(), false);
                 })
                 .await?;
+                // Without it the name belongs to a node already, which stays one.
+                let node = node.ok().map(|secret| JoinToken {
+                    cores: members::cores(&self.store.members()),
+                    name: name.clone(),
+                    secret,
+                });
+                let node =
+                    node.map(|t| t.write()).transpose().map_err(|e| Fault::new("Bug", e.to_string()))?;
                 let cores = members::cores(&self.store.members());
-                let t =
-                    MemberToken { cores, installation: self.at.installation.clone(), name, secret: secret? };
+                let t = MemberToken {
+                    cores,
+                    installation: self.at.installation.clone(),
+                    name,
+                    secret: secret?,
+                    node,
+                };
                 return t.write().map(ClusterReply::Token).map_err(|e| Fault::new("Bug", e.to_string()));
             }
             ClusterRequest::JoinMember(j) => {
@@ -316,8 +368,28 @@ impl Doors {
                 return Ok(ClusterReply::Joined { installation: self.at.installation.clone(), members });
             }
             ClusterRequest::RetireMember { name } => {
-                let id = find(&name)?.id;
-                self.store.retire_members(&[id]).await.map_err(no)?;
+                // An address: the store has forgotten the machine already, and OpenBao has not.
+                let address = match name.parse::<std::net::Ipv4Addr>() {
+                    Ok(a) if !self.store.members().iter().any(|m| m.place.address.starts_with(&name)) => a,
+                    _ => {
+                        let m = find(&name)?;
+                        self.store.retire_members(&[m.id]).await.map_err(no)?;
+                        match m.place.address.parse() {
+                            Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
+                            _ => std::net::Ipv4Addr::LOCALHOST,
+                        }
+                    }
+                };
+                // Members on one machine, as in tests, have no OpenBao each.
+                if !address.is_loopback() {
+                    let q = secrets::Request::RetireMember { address: address.to_string() };
+                    let done = Courier::ask(&Socket(self.at.run.join("courier.sock")), q).await;
+                    done.map_err(|f| {
+                        let text =
+                            format!("the store counts without it now, but OpenBao does not: {}", f.text);
+                        Fault::new(&f.code, text).fix(format!("kermanich member retire {address}"))
+                    })?;
+                }
             }
             ClusterRequest::HandOver => self.store.hand_over().await.map_err(no)?,
             _ => {}
@@ -332,6 +404,10 @@ impl Doors {
         };
         Ok(ClusterReply::Members(self.store.members().into_iter().map(view).collect()))
     }
+}
+fn own_question(q: &secrets::Request, me: &Id) -> bool {
+    use secrets::Request::{Certificate, Envelope, NodeKey};
+    matches!(q, Envelope { node, .. } | Certificate { node, .. } | NodeKey { node, .. } if node == me)
 }
 fn about_members(q: &ClusterRequest) -> bool {
     use ClusterRequest::{AddMember, HandOver, JoinMember, Members, RetireMember};

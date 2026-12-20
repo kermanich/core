@@ -10,6 +10,7 @@ use crate::{
 use kermanich_model::{Object, State};
 use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, NodeView},
+    engine::{Again, Call, Effect, Outcome, Perform},
     network::End,
     node::{JoinAnswer, JoinRequest, JoinToken, Phase},
     tls::SecretKey,
@@ -282,6 +283,9 @@ fn a_node_dies_and_comes_back() {
         );
         w.ready(1, "Service/web").await;
 
+        // Its copy with a disk goes on if the machine was only out of reach.
+        let db = w.core().db.view().copies(&w.object("StatefulService/db").id);
+        assert!(db.iter().all(|c| c.stop.is_none()) && db.iter().any(|c| !c.ready), "{db:?}");
         w.power_on(1);
         w.until(30, "back", || w.state(1) == NodeState::Ready).await;
         w.ready(60, "StatefulService/db").await;
@@ -582,6 +586,29 @@ spec:
         let own =
             n.allows.iter().any(|x| x.from == id("StatefulService/c") && x.to == x.from && x.port.is_none());
         assert!(own, "copies of one program reach each other");
+        let name = |n: &str, to: &str| {
+            format!("---\nkind: Domain\nname: {n}\nspec: {{dnsName: A.corp.example, to: {to}}}\n")
+        };
+        w.apply(&(all.clone() + policy + &name("first", "Service/a"))).await;
+        w.ready(60, "Domain/first").await;
+        sleep_ms(1_000).await;
+        w.apply(&(all.clone() + policy + &name("first", "Service/a") + &name("second", "Service/b"))).await;
+        sleep_ms(60_000).await;
+        assert!(!w.object("Domain/second").is_ready(), "two want one name");
+        let alias: Vec<_> = net(0).names.into_iter().filter(|n| n.name == "a.corp.example").collect();
+        assert_eq!(alias.len(), 1);
+        let a = w.object("Service/a").status.get("address").and_then(Value::as_text).unwrap().to_owned();
+        assert_eq!(alias[0].addresses[0].to_string(), a);
+        // People can ask for the same.
+        let ask = async |from: &str, to: &str| {
+            let q = Request::Reach { namespace: "/x".into(), from: from.into(), to: to.into() };
+            match w.core().ask(q).await.unwrap() {
+                Reply::Why(l) => l[0].what.clone(),
+                r => panic!("{r:?}"),
+            }
+        };
+        assert_eq!(ask("Service/a", "Service/b").await, "Service/a reaches Service/b");
+        assert_eq!(ask("Service/b", "/x/Service/a").await, "Service/b does not reach /x/Service/a");
         // The policy goes, and so does the closed door.
         w.apply(&all).await;
         w.until(60, "open again", || !net(0).enforce).await;
@@ -648,6 +675,125 @@ fn a_token_admits_one_machine_once() {
         let JoinAnswer::Accepted(a) = ask(&s, &one, "10.0.0.0/8").await else { panic!() };
         assert_eq!((a.name.as_str(), a.address.octets()), ("n9", [100, 64, 2, 1]));
         assert!(refused(ask(&s, &two, "10.0.0.0/8").await));
+    });
+}
+
+/// Growing from one machine to three is worth nothing if everything stays on the first.
+#[test]
+fn copies_move_to_new_machines_one_at_a_time() {
+    paused(async {
+        let mut w = World4::new(11, 1).await;
+        w.apply(&(program("Service", "web", "web", WEB) + &program("StatefulService", "db", "db", DB))).await;
+        w.ready(200, "Service/web").await;
+        w.ready(200, "StatefulService/db").await;
+        assert_eq!(w.on("Service/web"), [0, 0, 0]);
+        w.add(2);
+        w.add(3);
+        let all: Vec<FakeNode> = w.nodes.iter().map(|n| n.0.clone()).collect();
+        let seen = Arc::new(Mutex::new((3, 0)));
+        let (l, mut watcher) = (seen.clone(), JoinSet::new());
+        watcher.spawn(async move {
+            loop {
+                sleep_ms(100).await;
+                let up = all.iter().map(|n| n.ready("Service/web").len()).sum::<usize>();
+                let mut l = l.lock().unwrap();
+                *l = (l.0.min(up), l.1.max(up));
+            }
+        });
+        // Not at once: a machine that has just come may go again.
+        sleep_ms(300_000).await;
+        assert_eq!(w.on("Service/web"), [0, 0, 0]);
+        w.until(1_800, "spread", || w.on("Service/web") == [0, 1, 2]).await;
+        assert_eq!(*seen.lock().unwrap(), (3, 4), "never fewer, and one more at most");
+        // Then it is quiet, and what has a disk has not moved.
+        let started = || w.nodes.iter().map(|n| n.0.see(|s| s.started)).sum::<usize>();
+        let before = started();
+        sleep_ms(3_600_000).await;
+        assert_eq!((started(), w.on("StatefulService/db")), (before, vec![0, 0, 0]));
+        w.fine();
+    });
+}
+
+#[test]
+fn a_member_token_admits_one_key() {
+    paused(async {
+        let w = World4::new(9, 1).await;
+        let db = &w.core().db;
+        let mut tx = db.tx("test");
+        let secret = nodes::token(&db.view(), &mut tx, "m2", BTreeMap::new(), true).unwrap();
+        db.commit(tx).await.unwrap();
+        let (one, two) = (SecretKey::fresh().public(), SecretKey::fresh().public());
+        let show = async |name: &str, key| {
+            let mut tx = db.tx("test");
+            let r = nodes::use_member_token(&db.view(), &mut tx, &secret, name, key);
+            db.commit(tx).await.unwrap();
+            r.is_ok()
+        };
+        assert!(!show("m3", &one).await);
+        assert!(show("m2", &one).await && show("m2", &one).await);
+        assert!(!show("m2", &two).await, "somebody else has seen the token");
+        // It admits a member, not a node.
+        let facts = db.view().rows::<NodeRow>("")[0].hello.clone();
+        let q = JoinRequest { secret: secret.clone(), name: "m2".into(), facts, routes: vec![] };
+        let a = nodes::join(&db.view(), &mut db.tx("test"), &q, &one, "e2e", &[]);
+        assert!(matches!(a, JoinAnswer::Refused { .. }));
+    });
+}
+
+/// The controllers look before they ask for a copy. This is what stands behind them when the picture
+/// was old.
+#[test]
+fn a_place_that_is_taken_is_refused() {
+    paused(async {
+        let w = World4::new(10, 2).await;
+        let disk = "---\nkind: Volume\nname: data\nspec: {size: 1Gi}\n";
+        let uses = "  uses: [{ref: Volume/data, at: /data}]\n";
+        w.apply(
+            &(program("StatefulService", "db", "db", "") + disk + &program("Service", "one", "one", uses)),
+        )
+        .await;
+        w.ready(120, "StatefulService/db").await;
+        w.ready(120, "Service/one").await;
+        let (db, c) = (&w.core().db, &w.core().api.c);
+        let again = async |label: &str| {
+            let o = w.object(label);
+            let old = db.view().copies(&o.id).remove(0);
+            let p = Perform {
+                subject: crate::driver::subject(
+                    &db.view(),
+                    &o,
+                    &db.view().row::<crate::db::Work>(o.id.as_str()).unwrap(),
+                    "e2e",
+                    None,
+                    db.world.now(),
+                ),
+                call: Call {
+                    step: "copy".into(),
+                    effect: Effect::Create,
+                    again: Again::Token,
+                    target: None,
+                    loss: kermanich_model::Loss::Nothing,
+                    longest_seconds: 1,
+                    request: Value::Null,
+                },
+                token: Id::from_parts(db.world.now(), 7).to_string(),
+                fresh_name: String::new(),
+                attempt: 1,
+            };
+            let s = place::Start {
+                version: &old.version,
+                count: 1,
+                run: None,
+                env: vec![],
+                deadline_seconds: None,
+            };
+            match place::start_as(c, &p, s, old.slot.clone(), None, |_, _| Ok(())).await {
+                Outcome::Refused { fault, .. } => fault.code,
+                o => panic!("{o:?}"),
+            }
+        };
+        assert_eq!(again("StatefulService/db").await, "NumberInUse");
+        assert_eq!(again("Service/one").await, "VolumeInUse");
     });
 }
 
@@ -746,4 +892,30 @@ async fn place_all(c: &Context, o: &Object) {
     let s = place::Start { version: &version, count: 10, run: None, env: vec![], deadline_seconds: None };
     let r = place::start(c, &p, s, |_, _| Ok(())).await;
     assert!(matches!(r, Outcome::Done { .. }), "{r:?}");
+}
+
+#[test]
+fn certificates_carry_one_name() {
+    paused(async {
+        let w = World4::new(8, 1).await;
+        let with = |identity: &str| {
+            program("Service", "a", "a", "")
+                .replace("  pod:\n", &format!("  pod:\n    identity: {identity}\n"))
+        };
+        let who = || {
+            let l = w.core().links.placements.now().copies;
+            l.into_iter().map(|c| c.identity).collect::<BTreeSet<_>>()
+        };
+        w.apply(&(with("{certificate: true}") + &program("Service", "b", "b", ""))).await;
+        w.ready(120, "Service/a").await;
+        w.ready(120, "Service/b").await;
+        // A program that did not ask for one is not in the table at all.
+        assert_eq!(who(), [Some(w.object("Service/a").id)].into());
+        let shared = with("{certificate: true, as: Identity/shared}");
+        w.apply(&shared).await;
+        sleep_ms(30_000).await;
+        assert_eq!(who(), [Some(w.object("Service/a").id)].into(), "nothing changes before it exists");
+        w.apply(&(shared + "---\nkind: Identity\nname: shared\nspec: {}\n")).await;
+        w.until(120, "the other name", || who() == [Some(w.object("Identity/shared").id)].into()).await;
+    });
 }

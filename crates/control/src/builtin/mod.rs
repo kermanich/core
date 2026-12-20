@@ -2,6 +2,8 @@
 //! store knows, `next` is a pure function that names one step, and `perform` writes rows.
 pub mod config;
 pub mod cron;
+pub mod domain;
+pub mod identity;
 pub mod job;
 pub mod per_node;
 pub mod place;
@@ -51,6 +53,8 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("NetworkPolicy", Arc::new(Local { c: c.clone(), k: policy::Policies }));
     engines.local("Job", Arc::new(Local { c: c.clone(), k: job::Jobs }));
     engines.local("Config", Arc::new(Local { c: c.clone(), k: config::Configs }));
+    engines.local("Identity", Arc::new(Local { c: c.clone(), k: identity::Identities }));
+    engines.local("Domain", Arc::new(Local { c: c.clone(), k: domain::Domains }));
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
     engines.local("Route", Arc::new(Local { c: c.clone(), k: route::Routes }));
     engines.local("Secret", Arc::new(Local { c: c.clone(), k: secret::Secrets }));

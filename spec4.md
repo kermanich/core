@@ -1,6 +1,6 @@
 # core, build 4: three machines, no single point of failure
 
-Status: scope, interfaces and final test are fixed, 2026-12-19. Details follow from `LESSONS3.md`.
+Status: built, 2026-12-20, except for what [`CUT4.md`](CUT4.md) lists. Section 13 says where the program differs from this text. The results of the final test are in `e2e/build4/README.md`.
 
 ## 1. Scope
 
@@ -120,3 +120,40 @@ Three VMs, each store member and worker:
 **Never cut:** final tests 2, 3, 5 and 8.
 
 Size: 9,000–12,000 lines including tests *(estimate)*.
+
+## 13. As built
+
+**Store** (`crates/store`)
+- Every batch goes through the log with its conditions, which are decided when it is applied, by all members alike. The revision is the number of the record, so revisions have gaps.
+- "A leader with a full disk hands over first" holds for a leader that other members can replace. A single one still takes deletes and status.
+- Replacing a member: the new one is added first and learns, then `member retire` takes the old one out. Two that learn become voters together, so that there are never two or four for long.
+- A failed flush stops the member for good. It is opened again from the log.
+- `kermanich member check` reads everything that a member has and prints one hash, to compare members by hand.
+- `store skip` and `store recover` need no signature yet.
+
+**The leader**
+- Everything that acts (driver, syncer, links to nodes) is made anew for each term. What is left of an older term cannot write: the store refuses its number.
+- Every member answers people. It passes the question on, and answers questions that only read by itself when there has been no leader for 8 s.
+- Each member keeps the courier's table from its own copy of the store, so a node may ask any courier.
+
+**Nodes and placing**
+- One third is counted over the whole cluster, not per zone.
+- The scheduler samples 100 machines that fit. Measured: 10,000 copies on 500 nodes in 0.7 s with commits, on an M4.
+
+**People**
+- `kermanich role grant|revoke|list`. A person is a login on the machines of the core. Without any grant, every member of the group `kermanich` may do everything, as in build 1. The first grant ends that and only root can give it.
+- Setting a secret needs `operator`. `exec` needs `owner`.
+
+**Setup of a further machine**
+- `kermanich member add <name>` prints a token; `kermanich member kit <file>` writes the keys; `kermanich setup --address … --kit … --member …` on the new machine uses both; then a person compares the fingerprint: `kermanich node accept`.
+
+**Prior art read**
+
+| Source | Taken | Different, and why |
+|---|---|---|
+| openraft `949610b8` (0.10.2): `openraft/src/storage/v2`, its simulated tests | the order of flush and callback, membership as joint change | our own log file, because the format of build 1 stays; our own simulator with faults of the disk |
+| etcd-io/website `d9d123fa`: `content/en/docs/v3.5/learning/design-learner.md` | a new member learns first and does not count, so a wrong address or an overloaded leader costs nothing | two that learn become voters together, and by themselves. etcd leaves that to the operator |
+| etcd-io/etcd `2288f747`: `Documentation/postmortems/v3.5-data-inconsistency.md` | the number of the last applied record is written in the same transaction as its effect; content is compared all the time, at the same record | compared by default every 10,000 records. etcd's check was an option that nobody switched on, and passed when the question failed |
+| (both etcd texts) | | read after the store was written, as a check. Nothing had to change |
+| Kubernetes `1218fe6f`: `pkg/controller/nodelifecycle/node_lifecycle_controller.go` | nothing moves when many are silent; clocks start again when the controller was blind | the neighbours are asked before a node counts as lost |
+| OpenBao 2.7.4 `d4c90227aed1`: raft storage, PKI | `retry_join`, `static` seal, roles that fix the name | the courier checks the placement before it asks for a signature |

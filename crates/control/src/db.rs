@@ -357,6 +357,12 @@ pub struct CopyRow {
     /// Copies of a `StatefulService` only.
     #[serde(default)]
     pub slot: Option<Slot>,
+    /// Whose name its certificates carry.
+    #[serde(default)]
+    pub identity: Option<Id>,
+    /// A node with fewer copies of this workload is there, so this one is replaced.
+    #[serde(default)]
+    pub moving: bool,
 }
 /// What stays when a numbered copy starts again or moves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

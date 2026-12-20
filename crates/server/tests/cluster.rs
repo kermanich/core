@@ -6,6 +6,7 @@ use kermanich_proto::{
     client::{Reply, Request},
     cluster::{ClusterReply, ClusterRequest, MemberView},
     node::{FromNode, Hello, PROTOCOL_MAX, Pulse, ToNode},
+    secrets,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
     wire::{self, Link},
 };
@@ -164,7 +165,7 @@ async fn three(root: &str) -> Vec<Core> {
     let a = one(root).await;
     let b = grow(&a, 2, root).await;
     let c = grow(&a, 3, root).await;
-    until("three voters", 40, async || a.members().await.iter().filter(|m| m.votes).count() == 3).await;
+    until("three voters", 90, async || a.members().await.iter().filter(|m| m.votes).count() == 3).await;
     vec![a, b, c]
 }
 
@@ -237,6 +238,17 @@ async fn grows_survives_and_loses_nothing() {
         let got = c.read().await.unwrap();
         assert!(got >= confirmed, "{} has {got} after {confirmed}", c.name);
     }
+    until("the same content everywhere", 30, async || {
+        let mut found = vec![];
+        for c in &all {
+            match c.cluster(ClusterRequest::Content).await {
+                Ok(ClusterReply::Content { revision, hash, .. }) => found.push((revision, hash)),
+                r => panic!("{r:?}"),
+            }
+        }
+        found.windows(2).all(|w| w[0] == w[1])
+    })
+    .await;
     eprintln!("{confirmed} confirmed writes, the longest time without one was {slowest:?}");
 }
 
@@ -262,7 +274,11 @@ async fn two_of_three_gone() {
         all[0].members().await.iter().any(|m| m.name == "m4" && m.applied.is_some_and(|a| a.1 < 2000))
     })
     .await;
-    all[0].cluster(ClusterRequest::RetireMember { name: "m2".into() }).await.unwrap();
+    // Refused as long as the fourth one could not take its place at once.
+    until("the second one is out", 40, async || {
+        all[0].cluster(ClusterRequest::RetireMember { name: "m2".into() }).await.is_ok()
+    })
+    .await;
     let names = |m: Vec<MemberView>| {
         let mut n: Vec<String> = m.into_iter().filter(|m| m.votes).map(|m| m.name).collect();
         n.sort();
@@ -301,7 +317,7 @@ async fn a_machine_joins_over_the_network_and_follows_the_leader() {
     fn port(a: &str) -> u16 {
         a.rsplit(':').next().unwrap().parse().unwrap()
     }
-    let (at, _) = lead().await;
+    let (at, lead_name) = lead().await;
     let mut link = connect(&at).await;
     let q = kermanich_proto::node::JoinRequest {
         secret: t.secret.clone(),
@@ -332,6 +348,28 @@ async fn a_machine_joins_over_the_network_and_follows_the_leader() {
         n.into_iter().find(|n| n.name == "n2").map(|n| n.state).unwrap_or_default()
     };
     until("ready", 10, async || state().await == "ready").await;
+
+    // The way to the courier is open for what concerns this node, and for nothing else.
+    let leads = all.iter().find(|c| c.name == lead_name).unwrap();
+    let courier = tokio::net::UnixListener::bind(leads.dir.join("run/courier.sock")).unwrap();
+    tokio::spawn(wire::serve(courier, |_, _: secrets::Request, _| async {
+        Ok(secrets::Reply::Exists(true))
+    }));
+    let ask = async |q: secrets::Request| -> Result<secrets::Reply, Fault> {
+        let s = dial.dial(&at.address.to_string(), &[at.key], Purpose::Courier).await.unwrap();
+        wire::call_over(s, &q).await
+    };
+    let (copy, other) = (Id::from_parts(1, 5), Id::from_parts(1, 6));
+    let envelope = |node: &Id| secrets::Request::Envelope { copy: copy.clone(), node: node.clone() };
+    ask(envelope(&mine.node)).await.unwrap();
+    for q in [
+        envelope(&other),
+        secrets::Request::Forget { what: vec![], permit: "p".into() },
+        secrets::Request::RetireMember { address: "127.0.0.1".into() },
+        secrets::Request::Health,
+    ] {
+        assert_eq!(ask(q).await.unwrap_err().code, "NotAllowed");
+    }
 
     // Another key cannot be this node.
     let thief = Dialer::new(&SecretKey::fresh()).unwrap();

@@ -194,6 +194,7 @@ pub fn picture(v: &View, installation: &str, now: u64) -> NetworkState {
         let name = format!("{}.{}", s.name, traffic::names(v, &o, installation)[0]);
         names.push(NameEntry { name, addresses: vec![s.address] });
     }
+    names.extend(crate::builtin::domain::names(v));
     names.sort_by(|a, b| a.name.cmp(&b.name));
     let enforce = enforced(v);
     NetworkState {

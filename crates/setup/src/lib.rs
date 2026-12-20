@@ -3,6 +3,7 @@
 //!
 //! A key or a value that exists is never made again: a new one would make the old data unreadable.
 mod files;
+pub mod member;
 pub mod units;
 
 use files::*;
@@ -11,7 +12,7 @@ use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
 use kermanich_courier::login::{LoginKey, Session};
 use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
 use kermanich_model::{Id, Value};
-use kermanich_proto::{Fault, secrets, wire};
+use kermanich_proto::{Fault, cluster::MemberToken, secrets, wire};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ const PROGRAMS: [&str; 7] = [
     "kermanich-engine-postgres",
     "kermanich-ui",
 ];
-const PACKAGES: [&str; 12] = [
+const PACKAGES: [&str; 13] = [
     "ca-certificates",
     "conntrack",
     "crun",
@@ -57,6 +58,7 @@ const PACKAGES: [&str; 12] = [
     "nftables",
     "openssh-client",
     "thin-provisioning-tools",
+    "wireguard-tools",
     "xfsprogs",
 ];
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
@@ -81,6 +83,12 @@ pub struct Options {
     pub installation: Option<String>,
     /// Repositories to trust, with all of their `targets/`.
     pub sources: Vec<String>,
+    /// Where other machines reach this one, to have more than one.
+    pub address: Option<std::net::Ipv4Addr>,
+    /// What `kermanich member add` printed: this machine joins an installation that exists.
+    pub member: Option<MemberToken>,
+    /// File from `kermanich member kit`, which comes with it.
+    pub kit: Option<PathBuf>,
 }
 
 fn fault(text: impl Into<String>) -> Fault {
@@ -89,7 +97,13 @@ fn fault(text: impl Into<String>) -> Fault {
 type Done = Result<(), Fault>;
 
 pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
-    let mut s = Setup { o, say, restart: vec![] };
+    let mut s = Setup { o, say, restart: vec![], here: None };
+    if let Some(t) = &s.o.member {
+        s.o.installation = Some(t.installation.clone());
+        if s.o.address.is_none() || s.o.kit.is_none() {
+            return Err(fault("a new member needs `--address` and `--kit`"));
+        }
+    }
     s.machine()?;
     let _lock = alone()?;
     let programs = s.programs_to_copy()?;
@@ -97,10 +111,12 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     s.packages()?;
     s.users()?;
     s.folders()?;
+    s.member()?;
     s.programs(programs)?;
     s.sources()?;
     s.units()?;
     s.openbao().await?;
+    s.node()?;
     s.start().await
 }
 
@@ -119,6 +135,7 @@ struct Setup<'a> {
     say: &'a mut (dyn FnMut(String) + Send),
     /// Units whose program, unit file or settings changed.
     restart: Vec<&'static str>,
+    here: Option<member::Here>,
 }
 
 impl Setup<'_> {
@@ -213,6 +230,7 @@ impl Setup<'_> {
         }
         let host: String =
             fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_lowercase();
+        let host = self.o.member.as_ref().map_or(host, |t| t.name.clone());
         let host = host
             .split('.')
             .next()
@@ -429,7 +447,7 @@ impl Setup<'_> {
     fn units(&mut self) -> Done {
         let folder = Path::new("/etc/systemd/system");
         let mut reload = false;
-        for u in units::all() {
+        for u in units::all_of(self.here.is_some()) {
             let file = format!("{}.service", u.name);
             if write(&folder.join(&file), u.text.as_bytes(), "root", "root", 0o644)? {
                 reload = true;
@@ -477,6 +495,7 @@ impl Setup<'_> {
             socket_owner: ("openbao", "openbao"),
             port: 8200,
             audit: AUDIT,
+            cluster: self.here.as_ref().map(member::Here::cluster),
         };
         if write(Path::new("/etc/openbao/openbao.hcl"), config.text().as_bytes(), "root", "openbao", 0o640)? {
             self.restarts("openbao");
@@ -484,7 +503,14 @@ impl Setup<'_> {
         }
         self.enable("openbao")?;
         let bao = Bao::new(SOCKET);
-        let mut health = wait_for(&bao, &[Health::NotInitialized, Health::Active], 60).await?;
+        if self.here.as_ref().is_some_and(|h| !h.friends.is_empty()) {
+            // It brings nothing of its own. The others send it everything, in encrypted form.
+            wait_for(&bao, &[Health::Standby, Health::Active], 180).await?;
+            let key = LoginKey::load(Path::new(LOGIN)).map_err(|e| fault(format!("{LOGIN}: {e}")))?;
+            return Session::new(key).token(&bao).await.map(|_| ());
+        }
+        let mut health =
+            wait_for(&bao, &[Health::NotInitialized, Health::Active, Health::Standby], 60).await?;
         if health == Health::Active && Path::new(ASKED).exists() && !Path::new(BIRTH).exists() {
             // Interrupted before the keys were written down. Nobody has ever had access to this
             // OpenBao, so nothing can be in it. It is moved away and not deleted all the same.
@@ -522,7 +548,7 @@ impl Setup<'_> {
             serde_json::from_slice(&birth).map_err(|_| fault(format!("{BIRTH} is damaged")))?;
         // Written after everything is configured, so from then on the root token may be revoked already.
         if !Path::new(RECOVERY).exists() {
-            bootstrap::configure(&bao, &birth, &key.public_pem()).await?;
+            bootstrap::configure(&bao, &birth, &key.public_pem(), &member::installation()?.0).await?;
             self.recovery_file(&birth)?;
         }
         bootstrap::revoke_root(&bao, &birth).await?;

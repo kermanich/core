@@ -4,6 +4,7 @@ use crate::{
     compile::compile,
     db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunRow, RunState, SourceRow, Tx, View, WriteError},
     driver::drop_stale,
+    people::Rights,
     plan::{From, Planner},
     promote::Promoter,
     rollout::{RolloutRow, Stage},
@@ -17,6 +18,7 @@ use kermanich_model::{Answer, Field, Id, Object, State, Type, Value};
 use kermanich_proto::{
     Fault,
     client::{CopyUsage, Files, Input, Listed, NodeUsage, Point, Reply, Request, Usage},
+    cluster,
     engine::Outcome,
     node::{Role, SessionEvent, SessionOrder, WINDOW, cost},
     secrets::{self, Hidden},
@@ -83,6 +85,7 @@ impl Api {
         more: mpsc::Receiver<Input>,
     ) -> Answered {
         let v = self.db().view();
+        crate::people::check(&v, who, &r)?;
         match r {
             Request::Status => Ok(Reply::Status(self.status(&v))),
             Request::Plan { files, target } => {
@@ -102,6 +105,7 @@ impl Api {
                 self.syncer.accept(who, &target, &commit).await.map(Reply::Done)
             }
             Request::List { kind, namespace } => {
+                let rights = Rights::of(&v, who);
                 let all = match &kind {
                     Some(k) => v.of_kind(k),
                     None => v.all_objects(),
@@ -109,6 +113,7 @@ impl Api {
                 let mut objects: Vec<Listed> = all
                     .into_iter()
                     .map(|object| Listed { namespace: v.path(&object.namespace), object })
+                    .filter(|l| rights.may(cluster::Role::Viewer, &l.namespace))
                     .filter(|l| namespace.as_ref().is_none_or(|n| l.namespace == *n))
                     .collect();
                 objects
@@ -128,6 +133,33 @@ impl Api {
             }
             Request::Why { namespace, label } => {
                 Ok(Reply::Why(why(&v, &self.find(&v, &namespace, &label)?, self.db().world.now())))
+            }
+            Request::Reach { namespace, from, to } => {
+                let a = self.find(&v, &namespace, &from)?;
+                let parts: Vec<&str> = to.rsplitn(3, '/').collect();
+                let b = match parts[..] {
+                    [name, kind, path] if path.starts_with('/') => {
+                        self.find(&v, path, &format!("{kind}/{name}"))?
+                    }
+                    _ => self.find(&v, &namespace, &to)?,
+                };
+                let line = |what: String, cause: String, next: String| kermanich_proto::client::WhyLine {
+                    what,
+                    cause,
+                    next,
+                };
+                let ways = match crate::network::explain(&v, &a, &b, self.db().world.now()) {
+                    Ok(l) => l
+                        .into_iter()
+                        .map(|w| line(format!("{from} reaches {to}"), w, String::new()))
+                        .collect(),
+                    Err(why) => vec![line(
+                        format!("{from} does not reach {to}"),
+                        why,
+                        format!("add `- {{ref: {to}}}` to `uses` of {from}, or a NetworkPolicy"),
+                    )],
+                };
+                Ok(Reply::Why(ways))
             }
             Request::History { namespace, label, limit } => {
                 let o = self.find(&v, &namespace, &label)?;
@@ -191,6 +223,9 @@ impl Api {
             Request::WorkflowRuns { of } => self.workflow_runs(&v, of),
             Request::Cloud(r) => self.cloud(r).await.map(Reply::Cloud),
             Request::Cluster(q) => {
+                if let Some(r) = crate::people::answer(self.db(), who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
             }
             Request::Watch => watch(self.db(), early).await,
@@ -251,6 +286,7 @@ impl Api {
         };
         match kermanich_file::load(target, &mut get) {
             kermanich_file::Read::Complete(l) => {
+                Rights::of(&self.db().view(), who).need(cluster::Role::Developer, &l.target.namespace)?;
                 Ok((l, From { folder: target.trim_matches('/').into(), by: who.into(), ..From::default() }))
             }
             kermanich_file::Read::Broken(e) => Err(crate::plan::Refusal::Files(e).into()),

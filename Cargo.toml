@@ -9,6 +9,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 # The sdk is checked out next to this repository.
 kermanich-model = { path = "../sdk/crates/model" }
 kermanich-file = { path = "../sdk/crates/file" }

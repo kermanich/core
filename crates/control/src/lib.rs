@@ -17,6 +17,7 @@ pub mod loss;
 pub mod network;
 pub mod nodes;
 pub mod operations;
+pub mod people;
 pub mod plan;
 pub mod promote;
 pub mod refs;

@@ -52,7 +52,7 @@ load_check() {
 step1() {
     local t=$SECONDS
     mkdir -p /etc/kermanich
-    echo 'plainHttpRegistries: ["host.lima.internal:5555"]' > /etc/kermanich/node.yaml
+    echo "plainHttpRegistries: [\"${IMAGE%%/*}\"]" > /etc/kermanich/node.yaml
     # Only for this test: setup brings everything that it needs itself.
     command -v git >/dev/null || { apt-get -qq update; apt-get -qqy install git; } >/dev/null 2>&1
     git init -q --bare -b main $REPO
@@ -148,6 +148,8 @@ step9() {
     load_stop; load_check "9 broken, empty, removed, returned"
 }
 step10() {
+    # Before the database goes: without it the newest version fails, and may go back to one without this secret.
+    check "11 the program has the planted secret" grep -rqsF "$(cat /root/marker)" /run/kermanich-node
     sed -i '/ref: Postgres/d' $WORK/packages/shop/shop.yaml
     rm $WORK/packages/shop/database.yaml
     # `migrate` had only this one in `uses`.
@@ -182,7 +184,6 @@ step11() {
     echo "$control-file" > /var/lib/kermanich/control
     check "11 the search works in files" found "$control-file"
     rm /var/lib/kermanich/control; sync
-    check "11 the program has the planted secret" bash -c "grep -rqsF '$n' /run/kermanich-node"
     nowhere() { ! found "$n"; }
     check "11 the planted secret is nowhere" nowhere
 }

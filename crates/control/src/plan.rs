@@ -517,6 +517,12 @@ impl Planner {
                         bad.at(d, &path, text);
                     }
                 }
+                "Domain" => {
+                    let n = o.spec.get("dnsName").and_then(Value::as_text).unwrap_or_default();
+                    if !crate::builtin::domain::valid(n.trim_end_matches('.')) {
+                        bad.at(d, "spec.dnsName", "is no full name such as orders.internal.example");
+                    }
+                }
                 "Route" => {
                     for c in claims(o) {
                         if let Some(by) = hosts.get(&c) {

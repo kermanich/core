@@ -141,7 +141,10 @@ impl Syncer {
                 say(
                     "HistoryChanged",
                     format!("the commit {} does not follow the applied one. Nothing was changed", l.seen),
-                    &format!("look at the history, then `kermanich source accept {}`", l.seen),
+                    &format!(
+                        "look at the history, then `kermanich source accept --target {} {}`",
+                        l.folder, l.seen
+                    ),
                 );
             }
             Found::Unreachable(why) => {

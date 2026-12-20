@@ -252,6 +252,7 @@ impl Sim {
     fn look(&mut self) {
         for _ in 0..5 {
             let seen = Seen {
+                crowded: None,
                 row: self.row.clone(),
                 rev: 0,
                 facts: self.facts(),

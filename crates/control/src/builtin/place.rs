@@ -29,7 +29,7 @@ pub struct Copy {
     /// Number of a copy that keeps its name.
     #[serde(default)]
     pub number: Option<u32>,
-    /// Its node is being emptied, so it has to go elsewhere.
+    /// Its node is being emptied, or another one has fewer copies, so it has to go elsewhere.
     #[serde(default)]
     pub away: bool,
     #[serde(default)]
@@ -38,7 +38,7 @@ pub struct Copy {
 impl Copy {
     pub fn all(v: &View, o: &Id, now: u64) -> Vec<Copy> {
         let of = |c: &CopyRow| Copy {
-            away: v.row::<MachineRow>(c.node.as_str()).is_some_and(|m| m.draining(now)),
+            away: c.moving || v.row::<MachineRow>(c.node.as_str()).is_some_and(|m| m.draining(now)),
             ..Copy::from(c)
         };
         v.copies(o).iter().map(of).collect()
@@ -159,6 +159,10 @@ pub async fn start_as(
                 disks.push(d);
             }
         }
+        let identity = match crate::compile::identity(v, o) {
+            Ok(i) => i.filter(|_| t.template.certificate),
+            Err(_) => return Err(refused("NoIdentity", "the Identity that it acts as does not exist")),
+        };
         let count = if disks.is_empty() { s.count } else { 1 };
         let chosen = {
             let mut loads = c.db.loads();
@@ -232,6 +236,8 @@ pub async fn start_as(
                 deadline_seconds: s.deadline_seconds,
                 lost: false,
                 slot: slot.clone(),
+                identity: identity.clone(),
+                moving: false,
             });
         }
         if stored.is_none() {

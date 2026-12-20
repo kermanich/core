@@ -998,6 +998,13 @@ impl DiskStore {
     pub fn id(&self) -> u64 {
         self.0.shared.id
     }
+    /// Reads everything again and compares it with the sums kept meanwhile. Gives the revision and one
+    /// number for the whole content. Takes a while: call it outside of the async threads.
+    pub fn content(&self) -> Result<(u64, u128), String> {
+        let v = self.0.shared.view();
+        crate::state::check(&*v)?;
+        Ok((v.revision(), crate::state::whole(v.sums())))
+    }
     /// Who leads. Work that must run once runs only while `me` is there, with its term in every batch.
     pub fn leading(&self) -> watch::Receiver<Leading> {
         self.0.leading.clone()

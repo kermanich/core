@@ -7,6 +7,7 @@ mod console;
 mod contract;
 mod jobs;
 mod node;
+mod people;
 mod promotion;
 mod scale;
 mod shop;

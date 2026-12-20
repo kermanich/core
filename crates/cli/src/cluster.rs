@@ -9,7 +9,7 @@ use kermanich_model::units;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, MemberView, NodeView},
+    cluster::{ClusterReply, ClusterRequest, MemberView, NodeView, Role},
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -63,12 +63,62 @@ pub enum MemberCommand {
     Add {
         name: String,
     },
+    /// Write a file with the keys that a new member needs. Whoever has it and a disk reads every secret.
+    Kit {
+        file: std::path::PathBuf,
+    },
     /// Take a member out for good.
     Retire {
         name: String,
     },
+    /// Read everything that the member on this machine has, and print its revision and one hash of it.
+    Check,
     /// Let another member lead, before work on this machine.
     HandOver,
+}
+/// A person is a login on the machines of the core. Root may do everything.
+#[derive(Subcommand)]
+pub enum RoleCommand {
+    List,
+    /// Give a role in a namespace and everything below it. The first one ends the rule that every member
+    /// of the group `kermanich` may do everything.
+    Grant {
+        person: String,
+        /// viewer, developer (changes what runs), operator (permits, drains) or owner (roles, exec)
+        role: String,
+        #[arg(short, long, default_value = "/")]
+        namespace: String,
+    },
+    Revoke {
+        person: String,
+        #[arg(short, long, default_value = "/")]
+        namespace: String,
+    },
+}
+pub async fn roles(c: RoleCommand, json: bool) -> Out {
+    let q = match c {
+        RoleCommand::List => ClusterRequest::Grants,
+        RoleCommand::Grant { person, role, namespace } => {
+            let role = Role::ALL.iter().find(|r| r.0 == role).map(|r| r.1);
+            let role = role.ok_or_else(|| usage("a role is viewer, developer, operator or owner"))?;
+            ClusterRequest::Grant { person, namespace: crate::path(&namespace), role }
+        }
+        RoleCommand::Revoke { person, namespace } => {
+            ClusterRequest::Ungrant { person, namespace: crate::path(&namespace) }
+        }
+    };
+    let ClusterReply::Grants(all) = cluster(q).await? else { return Err(unexpected()) };
+    if json {
+        return Ok((format!("{:#}\n", serde_json::to_value(&all).map_err(|e| usage(e.to_string()))?), 0));
+    }
+    if all.is_empty() {
+        return Ok(("No roles yet: every member of the group `kermanich` may do everything.\n".into(), 0));
+    }
+    let mut rows = vec![["PERSON", "ROLE", "NAMESPACE", "BY"].map(str::to_owned).to_vec()];
+    rows.extend(
+        all.iter().map(|g| vec![clean(&g.person), g.role.name().into(), clean(&g.namespace), clean(&g.by)]),
+    );
+    Ok((table(&rows), 0))
 }
 
 fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
@@ -160,15 +210,25 @@ pub async fn members(c: MemberCommand, json: bool) -> Out {
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
                 false => (
-                    format!("Run this on the machine within 15 minutes:\n\n  kermanich setup --member {t}\n"),
+                    format!(
+                        "Write the keys with `sudo kermanich member kit <file>` and carry the file over. Then run \
+                         this on the machine within 15 minutes:\n\n  kermanich setup --address <its address> \
+                         --kit <file> --member {t}\n"
+                    ),
                     0,
                 ),
             });
         }
+        MemberCommand::Kit { file } => {
+            kermanich_setup::member::write_kit(&file)?;
+            return Ok((format!("{}: delete it once the machine has joined\n", file.display()), 0));
+        }
         MemberCommand::Retire { name } => ClusterRequest::RetireMember { name },
+        MemberCommand::Check => ClusterRequest::Content,
         MemberCommand::HandOver => ClusterRequest::HandOver,
     };
     match cluster(q).await? {
+        ClusterReply::Content { member, revision, hash } => Ok((format!("{member} {revision} {hash}\n"), 0)),
         ClusterReply::Members(all) if json => Ok((format!("{:#}\n", serde_json::json!(all)), 0)),
         ClusterReply::Members(all) => Ok((show_members(&all), 0)),
         _ => Err(unexpected()),

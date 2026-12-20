@@ -10,8 +10,9 @@ use super::{
     refused, retiring, set, wait, write,
 };
 use crate::{
-    compile::compile,
+    compile::{Compiled, compile},
     db::{CopyRow, RunState, View},
+    loads::Need,
     rollout::{self, Amount, Copies, Facts, Known, Report, RolloutRow, Rules, STARTS, Say, Stage},
     traffic,
 };
@@ -52,6 +53,9 @@ pub struct Seen {
     /// Versions that can still be started.
     templates: Vec<String>,
     names: Vec<String>,
+    /// A copy that would stand better on another node.
+    #[serde(default)]
+    crowded: Option<Id>,
 }
 
 impl Controller for Services {
@@ -103,6 +107,17 @@ impl Controller for Services {
                     let which = ids(r.get("copies"));
                     write(c, |v, tx| {
                         place::stop(v, tx, &which, text("why"));
+                        Ok(())
+                    })
+                    .await
+                }
+                // From now on it is replaced like a copy whose node is being emptied.
+                "move" => {
+                    let id = Id::parse(text("copy"));
+                    write(c, |v, tx| {
+                        if let Some(x) = id.as_ref().and_then(|i| v.copy(i)).filter(|x| x.stop.is_none()) {
+                            tx.put(CopyRow { moving: true, ..x });
+                        }
                         Ok(())
                     })
                     .await
@@ -296,7 +311,9 @@ fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         paused: has(ClaimKind::Pause),
         frozen: has(ClaimKind::Freeze),
     };
+    let calm = row.run.is_none() && !facts.frozen && !facts.rules.one_only;
     Seen {
+        crowded: compiled.ok().filter(|_| calm).and_then(|t| crowded(c, o, &copies, &t)),
         rev: row.rev,
         row,
         facts,
@@ -418,6 +435,22 @@ pub async fn give_address(c: &Context, id: &Id) -> Outcome {
     .await
 }
 
+/// How long a copy stays where it is before it may move for a better spread.
+const STAY_MS: u64 = 600_000;
+/// The youngest copy on the node that has too many. Only when all is calm: spreading is never worth a
+/// second change at the same time.
+fn crowded(c: &Context, o: &Object, copies: &[Copy], t: &Compiled) -> Option<Id> {
+    let now = c.db.world.now();
+    let calm = |x: &Copy| x.live() && x.ready && !x.away && x.ready_since + STAY_MS <= now;
+    if copies.len() < 2 || !t.writes.is_empty() || !copies.iter().all(calm) {
+        return None;
+    }
+    let need = Need { cpu_milli: t.cpu_milli, memory: t.memory, node: None, workload: &o.id, avoid: &[] };
+    let node = c.db.loads().crowded(&need, now)?;
+    let there = copies.iter().filter(|x| x.node.as_ref() == Some(&node) && x.version == t.template.version);
+    there.max_by_key(|x| &x.id).map(|x| x.id.clone())
+}
+
 fn list(c: &[&Copy]) -> Value {
     Value::List(c.iter().map(|c| c.id.as_str().into()).collect())
 }
@@ -513,7 +546,10 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
                 None => wait(60, text),
             }
         }
-        Say::Calm => settled(300),
+        Say::Calm => match &seen.crowded {
+            Some(id) => change("move", Value::map([("copy", id.as_str().into())])),
+            None => settled(300),
+        },
     }
 }
 fn settled(recheck_seconds: u32) -> Step {
@@ -537,7 +573,7 @@ fn several(seen: &Seen, live: &[&Copy]) -> Option<Step> {
         let all = mine(v);
         if all.len() > *n && (all.iter().any(|c| c.away) || seen.writes) {
             if let Moved::Stop(go) = moved(&all, *n) {
-                return Some(stop(&go, "its node is being emptied"));
+                return Some(stop(&go, "another node takes its place"));
             }
         } else if all.len() > *n {
             return Some(stop(&surplus(all, *n), "the other version takes its place"));
@@ -592,7 +628,7 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
             return Some(stop(&surplus(new.clone(), want), "fewer copies are wanted"));
         }
         if let Moved::Stop(go) = moved(&new, want) {
-            return Some(stop(&go, "its node is being emptied"));
+            return Some(stop(&go, "another node takes its place"));
         }
         // One that does not get ready must not keep the others from going on.
         if old.is_empty() && new.iter().all(|c| !c.away || c.ready) {

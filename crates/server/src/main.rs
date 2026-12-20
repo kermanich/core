@@ -5,7 +5,7 @@ mod leader;
 mod members;
 mod others;
 use doors::Doors;
-use kermanich_control::{cloud::budget::Budgets, world::World};
+use kermanich_control::{cloud::budget::Budgets, courier::PlacementFile, world::World};
 use kermanich_proto::{
     Fault,
     client::Request,
@@ -19,6 +19,7 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{net::UnixListener, sync::watch};
@@ -95,7 +96,8 @@ async fn run() -> Result<(), String> {
         }
     }));
     let node = listen(&run.join("node.sock"), 0o600)?;
-    let at = Places { run, data, etc, installation, budgets };
+    let placements = Arc::new(PlacementFile::new(Some(data.join("placements.cbor"))));
+    let at = Places { run, data, etc, installation, placements, budgets };
     eprintln!(
         "core: listening in {}, the store is at revision {}",
         at.run.display(),
@@ -105,6 +107,7 @@ async fn run() -> Result<(), String> {
     let (crown, seen) = watch::channel(None);
     let all = Doors { store: store.clone(), crown: seen, at: at.clone(), here: here.clone() };
     tokio::spawn(give_memory_back(store.clone()));
+    tokio::spawn(leader::keep_placements(store.clone(), at.clone()));
     let end = tokio::select! {
         why = leader::reign(&store, &at, crown) => Err(why),
         why = all.clone().sockets(client, node) => Err(why),

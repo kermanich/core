@@ -193,6 +193,7 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         Ok(x) => x,
         Err(p) => return wrong(p.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
     };
+    identity(v, o)?;
     let path = v.path(&o.namespace);
     let mut containers = Vec::new();
     let (mut mounts, mut writes) = (Vec::new(), Vec::new());
@@ -382,11 +383,11 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         volumes: mounts,
         secrets: secrets.into_iter().collect(),
         grace_seconds: grace.div_ceil(1000) as u32,
-        needs: vec![],
+        needs: pod.identity.certificate.then(|| "certificates".into()).into_iter().collect(),
         name: None,
         lasting_address: None,
         host: None,
-        certificate: false,
+        certificate: pod.identity.certificate,
     };
     let size = wire::encode(&template).map_or(usize::MAX, |b| b.len());
     if size > 8 << 20 {
@@ -414,6 +415,21 @@ fn check(k: &pod::Check, ports: &[node::Port]) -> node::Check {
         timeout_ms: ms(&k.timeout, 2_000),
         failures: k.failures.unwrap_or(3),
         within_ms: ms(&k.within, 120_000),
+    }
+}
+
+/// Whose name the certificates of its copies carry, if they get any.
+pub fn identity(v: &View, o: &Object) -> Result<Option<Id>, Blocked> {
+    let want = |k: &str| o.spec.get("pod").and_then(|p| p.get("identity")).and_then(|i| i.get(k)).cloned();
+    if want("certificate") != Some(Value::Bool(true)) {
+        return Ok(None);
+    }
+    let Some(to) = want("as").and_then(|a| a.as_text().map(str::to_owned)) else {
+        return Ok(Some(o.id.clone()));
+    };
+    match v.named(&o.namespace, &to) {
+        Some(i) if i.kind == "Identity" && i.state != State::Retiring => Ok(Some(i.id)),
+        _ => wait(format!("{to} does not exist")),
     }
 }
 

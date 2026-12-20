@@ -60,6 +60,7 @@ impl World {
             socket_owner: (&user, &group),
             port,
             audit: [&p("audit1.log"), &p("audit2.log")],
+            cluster: None,
         };
         std::fs::write(dir.join("bao.hcl"), text.text()).unwrap();
         let child = start(&dir);
@@ -71,11 +72,11 @@ impl World {
         let birth = initialize(&bao).await.unwrap();
         wait_for(&bao, &[Health::Active], 20).await.unwrap();
         // An interrupted setup does it again.
-        configure(&bao, &birth, &key.public_pem()).await.unwrap();
-        configure(&bao, &birth, &key.public_pem()).await.unwrap();
+        configure(&bao, &birth, &key.public_pem(), "laptop").await.unwrap();
+        configure(&bao, &birth, &key.public_pem(), "laptop").await.unwrap();
         revoke_root(&bao, &birth).await.unwrap();
         revoke_root(&bao, &birth).await.unwrap();
-        assert!(configure(&bao, &birth, &key.public_pem()).await.is_err());
+        assert!(configure(&bao, &birth, &key.public_pem(), "laptop").await.is_err());
         let c = Arc::new(Courier {
             installation: "laptop".into(),
             bao,
@@ -153,7 +154,10 @@ async fn versions_never_change_and_go_only_where_they_may() {
     // Who may ask what.
     let (node, copy) = (id(20), id(30));
     let envelope = || Request::Envelope { copy: copy.clone(), node: node.clone() };
-    for who in [Caller::Core, Caller::Engine, Caller::Nobody] {
+    // The core asks for nodes on other machines. Only the node can open the answer.
+    let said = c.answer(Caller::Core, 600, envelope()).await.unwrap_err().text;
+    assert!(!said.contains("may not ask this"), "{said}");
+    for who in [Caller::Engine, Caller::Nobody] {
         assert_eq!(code(c.answer(who, 600, envelope()).await), "NotAllowed");
     }
     for q in [
@@ -204,7 +208,12 @@ async fn versions_never_change_and_go_only_where_they_may() {
     let (secret, public) = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::gen_keypair();
     let public = hpke::Serializable::to_bytes(&public).to_vec();
     assert_eq!(code(c.answer(root, 0, envelope()).await), "NotAllowed");
-    let placed = PlacedCopy { copy: copy.clone(), node: node.clone(), secrets: vec![version(1), version(2)] };
+    let placed = PlacedCopy {
+        copy: copy.clone(),
+        node: node.clone(),
+        secrets: vec![version(1), version(2)],
+        identity: None,
+    };
     let table = Placements { copies: vec![placed], uses: vec![(id(9), version(1))], ..Placements::default() };
     w.place(&table);
     assert_eq!(code(c.answer(root, 0, envelope()).await), "NoNodeKey");
@@ -337,4 +346,45 @@ async fn another_key_cannot_log_in() {
         let a = w.c.bao.call(method, &path, Some(&token), body()).await.unwrap();
         assert_eq!(a.status, 403, "{method} {path}: {}", a.complaint());
     }
+}
+
+#[tokio::test]
+async fn certificates_name_the_workload_of_the_table() {
+    let Some(w) = World::new("certs").await else { return };
+    let (copy, node, who) = (id(10), id(11), id(12));
+    let mut placed =
+        PlacedCopy { copy: copy.clone(), node: node.clone(), secrets: vec![], identity: Some(who.clone()) };
+    w.place(&Placements { revision: 1, copies: vec![placed.clone()], uses: vec![] });
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    // It claims to be somebody else, in every way that a request can.
+    let mut p = rcgen::CertificateParams::new(vec!["orders.example.com".into()]).unwrap();
+    p.distinguished_name.push(rcgen::DnType::CommonName, "admin");
+    p.subject_alt_names.push(rcgen::SanType::URI("spiffe://laptop.internal/w/other".try_into().unwrap()));
+    let csr = p.serialize_request(&key).unwrap().der().to_vec();
+    let ask = |node: &Id| Request::Certificate { copy: copy.clone(), node: node.clone(), csr: csr.clone() };
+    let Reply::Certificate(c) = w.c.answer(Caller::Root, 0, ask(&node)).await.unwrap() else { panic!() };
+    assert!((c.until - c.from).abs_diff(24 * 3_600_000) < 120_000, "{c:?}");
+    let shown = |pem: &str| {
+        let f = w.dir.join("shown.pem");
+        std::fs::write(&f, pem).unwrap();
+        let o =
+            std::process::Command::new("openssl").args(["x509", "-noout", "-text", "-in"]).arg(&f).output();
+        String::from_utf8(o.unwrap().stdout).unwrap()
+    };
+    let text = shown(&c.chain);
+    assert!(text.contains(&format!("URI:spiffe://laptop.internal/w/{who}")), "{text}");
+    for no in ["other", "admin", "example.com", "DNS:"] {
+        assert!(!text.contains(no), "{no}: {text}");
+    }
+    assert!(shown(&c.ca).contains("CA:TRUE"));
+    // Not on another node, not for a copy without the right, and not for anybody but a node.
+    assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&id(99))).await), "NotAllowed");
+    w.core(ask(&node)).await.unwrap();
+    assert_eq!(code(w.core(ask(&id(99))).await), "NotAllowed");
+    assert_eq!(code(w.c.answer(Caller::Engine, 600, ask(&node)).await), "NotAllowed");
+    placed.identity = None;
+    w.place(&Placements { revision: 2, copies: vec![placed], uses: vec![] });
+    assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&node)).await), "NotAllowed");
+    // The only member cannot be removed, and an address that nobody has is no mistake.
+    assert!(matches!(w.core(Request::RetireMember { address: "10.0.0.9".into() }).await, Ok(Reply::Ok)));
 }

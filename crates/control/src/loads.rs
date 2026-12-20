@@ -167,6 +167,14 @@ impl Loads {
         best.map(|b| b.1.clone())
             .ok_or_else(|| if why.is_empty() { "the node with its disk is not known".into() } else { why })
     }
+    /// A node that has at least two copies more of this workload than the one that another copy would get.
+    /// Moving one from there makes it better, and the next look finds less to do.
+    pub fn crowded(&self, need: &Need, now: u64) -> Option<Id> {
+        let of = |id: &Id| self.nodes.get(id).and_then(|l| l.of.get(need.workload)).copied().unwrap_or(0);
+        let (most, node) = self.nodes.keys().map(|id| (of(id), id)).max()?;
+        let better = self.choose(need, &[], 0, now).ok().filter(|_| most >= 2)?;
+        (of(&better) + 2 <= most).then(|| node.clone())
+    }
     pub fn begin(&mut self, nodes: &[Id]) {
         self.busy.extend(nodes.iter().cloned());
     }

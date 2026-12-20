@@ -56,6 +56,31 @@ fn batch(writes: Vec<Write>) -> Batch {
 }
 const TABLES: [&str; 3] = ["a", "ab", "objects"];
 
+/// Programs that are started inherit every open file until they begin to run.
+#[test]
+fn a_lock_is_free_although_programs_are_started() {
+    use crate::files::{Disk, Files};
+    let dir = Dir::new("lock");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::process::Command::new("/usr/bin/true").status().unwrap();
+                }
+            });
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut r = Ok(());
+        while r.is_ok() && std::time::Instant::now() < end {
+            r = Disk.lock(&dir.join("lock")).map(drop);
+        }
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        r.unwrap();
+    });
+}
+
 #[tokio::test]
 async fn behaves_like_the_store_in_memory() {
     for seed in 0..4 {
@@ -454,6 +479,64 @@ async fn a_state_that_differs_is_found_and_built_again() {
     s.close().await;
     let s = DiskStore::open(&dir, roomy()).await.unwrap();
     assert_eq!(&*s.snapshot().get("a", "3").unwrap().value, b"good");
+}
+
+#[tokio::test]
+async fn an_old_leader_writes_nothing() {
+    let dir = Dir::new("term");
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
+    let term = s.leading().borrow().me.unwrap();
+    let of = |term, v: &[u8]| Batch { term: Some(term), ..batch(vec![put("a", "x", v)]) };
+    s.commit(of(term, b"first")).await.unwrap();
+    s.close().await;
+    // Every start is a new term.
+    let s = DiskStore::open(&dir, roomy()).await.unwrap();
+    let new = s.leading().borrow().me.unwrap();
+    assert!(new > term);
+    assert_eq!(s.commit(of(term, b"late")).await, Err(CommitError::OldTerm));
+    assert_eq!(&*s.snapshot().get("a", "x").unwrap().value, b"first");
+    s.commit(of(new, b"second")).await.unwrap();
+}
+
+#[tokio::test]
+async fn leaves_out_one_record() {
+    let dir = Dir::new("skip");
+    // The state file stays behind, so the record is applied once more at the next start.
+    let o = || Options { state_every: Duration::from_secs(3600), ..roomy() };
+    let s = DiskStore::open(&dir, o()).await.unwrap();
+    s.commit(batch(vec![put("a", "x", b"good")])).await.unwrap();
+    let bad = s.commit(batch(vec![put("a", "x", b"bad")])).await.unwrap();
+    assert!(skip(&dir, &o(), bad).is_err(), "not while it runs");
+    std::mem::forget(s.snapshot());
+    s.close().await;
+    skip(&dir, &o(), bad).unwrap();
+    skip(&dir, &o(), bad).unwrap();
+    std::fs::remove_file(dir.join("state.redb")).unwrap();
+    let s = DiskStore::open(&dir, o()).await.unwrap();
+    assert_eq!(&*s.snapshot().get("a", "x").unwrap().value, b"good");
+    s.commit(batch(vec![put("a", "y", b"on")])).await.unwrap();
+}
+
+#[tokio::test]
+async fn one_goes_on_alone_under_another_history() {
+    let dir = Dir::new("recover");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    for i in 0..400 {
+        s.commit(batch(vec![put("a", &i.to_string(), b"v")])).await.unwrap();
+    }
+    let (id, history, last) = (s.id(), s.history(), s.snapshot().revision());
+    assert!(recover(&dir, &small()).is_err(), "not while it runs");
+    s.close().await;
+    let r = recover(&dir, &small()).unwrap();
+    assert!(r.last >= last && r.gone.is_empty() && r.time > 0, "{r:?}");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    assert!(s.id() != id && s.history() != history);
+    assert_eq!(s.snapshot().scan("a", "", None, usize::MAX).len(), 400);
+    s.commit(batch(vec![put("a", "new", b"v")])).await.unwrap();
+    s.content().unwrap();
+    s.close().await;
+    let empty = Dir::new("recover-nothing");
+    assert!(recover(&empty, &small()).is_err());
 }
 
 /// Not a test of its own: `killed_at_random_moments` runs it as another process and kills it.

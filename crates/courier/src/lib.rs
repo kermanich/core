@@ -70,7 +70,9 @@ impl Courier {
     pub async fn answer(&self, who: Caller, uid: u32, q: Request) -> Result<Reply, Fault> {
         let allowed = match q {
             Request::NodeKey { .. } | Request::Envelope { .. } | Request::Certificate { .. } => {
-                who == Caller::Root
+                // From the node on this machine, or from the core for a node elsewhere, whose key it has
+                // checked. Only the node itself can open the answer.
+                matches!(who, Caller::Root | Caller::Core)
             }
             Request::Use { .. } => who == Caller::Engine,
             Request::Health => matches!(who, Caller::Core | Caller::Root),
@@ -84,9 +86,8 @@ impl Courier {
             Request::Store { what, keys } => self.store(uid, &what, keys).await,
             Request::Use { what, for_object } => self.use_by(uid, &what, &for_object).await,
             Request::Envelope { copy, node } => self.envelope(uid, &copy, &node).await,
-            Request::Certificate { .. } => {
-                Err(Fault::new("NotAvailable", "this courier gives no certificates yet"))
-            }
+            Request::Certificate { copy, node, csr } => self.certificate(uid, &copy, &node, &csr).await,
+            Request::RetireMember { address } => self.retire_member(uid, &address).await,
             Request::NodeKey { node, public } => self.node_key(uid, &node, &public),
             Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,
             Request::Exists { what } => {
@@ -275,6 +276,60 @@ impl Courier {
         Ok(Reply::Envelope(Sealed { encapsulated: part.to_bytes().to_vec(), ciphertext, bound_to }))
     }
 
+    /// The name comes from the placement table. OpenBao would accept any, and none.
+    async fn certificate(&self, uid: u32, copy: &Id, node: &Id, csr: &[u8]) -> Result<Reply, Fault> {
+        let p = self.placements()?;
+        let placed = p.copies.iter().find(|c| c.copy == *copy && c.node == *node);
+        let who = placed.and_then(|c| c.identity.clone());
+        let who = who.ok_or_else(|| refused("this copy has no certificate on this node"))?;
+        let name = format!("spiffe://{}/w/{who}", bootstrap::trust_domain(&self.installation));
+        let f = [("copy", copy.to_string()), ("node", node.to_string()), ("name", name.clone())];
+        self.log("Certificate", uid, &f)?;
+        let body = serde_json::json!({
+            "csr": pem("CERTIFICATE REQUEST", csr), "common_name": who.as_str(), "uri_sans": name,
+            "exclude_cn_from_sans": true, "format": "pem",
+        });
+        let body = Hidden::new(body.to_string().into_bytes());
+        let a = self.with_token("POST", "identity-ca/sign/workload", &body).await?;
+        if !a.ok() {
+            return Err(odd(format!("OpenBao did not sign the certificate: {}", a.complaint())));
+        }
+        let a: serde_json::Value = a.read()?;
+        let text =
+            |k: &str| a["data"][k].as_str().filter(|s| !s.is_empty()).map(|s| s.trim().to_owned() + "\n");
+        let (Some(chain), Some(ca), Some(until)) =
+            (text("certificate"), text("issuing_ca"), a["data"]["expiration"].as_u64())
+        else {
+            return Err(odd("OpenBao gave an incomplete certificate"));
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let from = now.as_millis() as u64;
+        Ok(Reply::Certificate(Certificate { chain, ca, from, until: until * 1000 }))
+    }
+    /// Nothing to do when no member has this address: a repetition, or a machine without OpenBao.
+    async fn retire_member(&self, uid: u32, address: &str) -> Result<Reply, Fault> {
+        let token = self.session.key.log_in(&self.bao, "members").await?;
+        let none = Hidden::new(vec![]);
+        let a = self.bao.call("GET", "sys/storage/raft/configuration", Some(&token), none).await?;
+        if !a.ok() {
+            return Err(odd(format!("OpenBao does not name its members: {}", a.complaint())));
+        }
+        let a: serde_json::Value = a.read()?;
+        let all = a["data"]["config"]["servers"].as_array().cloned().unwrap_or_default();
+        let here = |s: &&serde_json::Value| {
+            s["address"].as_str().and_then(|a| a.rsplit_once(':')).is_some_and(|(host, _)| host == address)
+        };
+        for id in all.iter().filter(here).filter_map(|s| s["node_id"].as_str()) {
+            self.log("RetireMember", uid, &[("address", address.into()), ("member", id.into())])?;
+            let q = serde_json::json!({"server_id": id});
+            let a = self.bao.json("POST", "sys/storage/raft/remove-peer", Some(&token), &q).await?;
+            if !a.ok() {
+                return Err(odd(format!("OpenBao did not remove {id}: {}", a.complaint())));
+            }
+        }
+        Ok(Reply::Ok)
+    }
+
     fn known_key(&self, node: &Id) -> Result<Option<Vec<u8>>, Fault> {
         match std::fs::read(self.nodes.join(node.as_str())) {
             Ok(b) if b.len() == 32 => Ok(Some(b)),
@@ -322,6 +377,12 @@ impl Courier {
     }
 }
 
+fn pem(what: &str, der: &[u8]) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let text = STANDARD.encode(der);
+    let lines: Vec<&str> = text.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    format!("-----BEGIN {what}-----\n{}\n-----END {what}-----\n", lines.join("\n"))
+}
 fn check_names<'a>(keys: impl Iterator<Item = &'a String>) -> Result<(), Fault> {
     let mut seen = BTreeSet::new();
     for k in keys {

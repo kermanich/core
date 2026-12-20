@@ -40,7 +40,7 @@ setup() { # installation, address of the Git server
     install -m 644 "$HERE/registry.py" "$HERE/load.py" /usr/local/lib/
     systemctl is-active -q e2e-registry || systemd-run -q --unit e2e-registry python3 /usr/local/lib/registry.py $BIN/web 5555
     "$BIN/kermanich" setup --from "$BIN" --installation "$1" --source "ssh://git@$2/srv/git/shop.git" || return 1
-    local folders=targets/$1; [ "$1" = dev ] && folders="targets/dev, targets/dev-data"
+    local folders="targets/$1, targets/$1-data"
     local owner; owner=$(stat -c %U /var/lib/kermanich)
     chown -R "$owner" $KEYS
     cat > /etc/kermanich/sources.yaml <<Y
@@ -82,7 +82,11 @@ version() { # how, version
 data() {
     git -C $WORK pull -q --rebase origin main
     case $1 in
-        on) cp -r "$HERE/repo/targets/dev-data" $WORK/targets/ ;;
+        on) # A target of its own for each installation.
+            local id; case $2 in dev) id=9 ;; eu) id=a ;; *) id=b ;; esac
+            mkdir -p "$WORK/targets/$2-data"
+            sed "s/^installation: .*/installation: $2/; s/^\(target: .*\).$/\1$id/" "$HERE/repo/targets/dev-data/target.yaml" > "$WORK/targets/$2-data/target.yaml"
+            cp "$HERE/repo/packages/data/data.yaml" $WORK/packages/data/ ;;
         off) printf 'kind: Config\nname: left\nspec: {values: {a: b}}\n' > $WORK/packages/data/data.yaml ;;
     esac
     push "Data $1"

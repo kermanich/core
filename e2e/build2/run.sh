@@ -105,21 +105,23 @@ t4() { # The home goes away in the middle, and another one finishes.
     moved() { r=$(newest $other); [ "$(cut -d' ' -f2 <<<"$r")" != "$home" ]; }
     check "4 another one takes over" until_ok 1200 moved; say "      $(newest $other)"
     root "$home" systemctl start kermanich-core
-    r=$(run_for "$before" 1500)
-    check "4 the run is done: $r" grep -q ' Done ' <<<"$r"
+    # A core that has just started knows the older runs first: ask for this one, and ask both.
+    ended() { local n; for n in "$home" "$other"; do newest "$n" | grep -q "^$i .* Done " || return 1; done; }
+    check "4 run $i is done, also for $home" until_ok 1500 ended; say "      $(newest "$home")"
     check "4 every pin is the new commit" is "$(pins)" "$c $c $c"
     check "4 each pin was raised once" is "$(on dev git_log | grep -c "${c:0:8}")" 3
 }
-t5() { # Losing data takes the right signature, once.
-    on dev data on >/dev/null
-    both() { [ "$(root dev kermanich get Postgres -n /data --json | grep -c '"Ready"')" -ge 2 ] && ! root dev kermanich status | grep -q '^Postgres/'; }
+t5() { # Losing data takes the right signature, once. AT: the installation that has the databases.
+    local AT=${AT:-dev}
+    waiting() { root $AT kermanich status | grep -o 'kermanich approve op-[a-z0-9]*' | awk '{print $3}' | sort -u; }
+    on dev data on $AT >/dev/null
+    both() { [ "$(root $AT kermanich get Postgres -n /data --json | grep -c '"Ready"')" -ge 2 ] && ! root $AT kermanich status | grep -q '^Postgres/' && [ -z "$(waiting)" ]; }
     check "5 two databases" until_ok 300 both
     on dev data off >/dev/null
-    waiting() { root dev kermanich status | grep -o 'kermanich approve op-[a-z0-9]*' | awk '{print $3}' | sort -u; }
     two() { [ "$(waiting | wc -l)" -ge 2 ]; }
     check "5 both wait for a person" until_ok 180 two
     sleep 60; check "5 without a signature nothing goes" two
-    check "5 one signature for one loss, once" on dev signatures
+    check "5 one signature for one loss, once" on $AT signatures
 }
 down() { local n; for n in "${NAMES[@]}"; do limactl delete -f "$(vm "$n")"; done; }
 case ${1:-} in

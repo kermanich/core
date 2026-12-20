@@ -10,4 +10,26 @@ The control plane: store, plans, deletion gate, Git sync and the command line. A
 - [`spec4.md`](spec4.md): build 4
 - [`spec5.md`](spec5.md): build 5
 
+## Several installations (build 2)
+
+`/etc/kermanich/state.yaml`, readable for the core, the same list in each installation:
+
+```yaml
+repository: ssh://git@git.example/state.git    # where installations tell each other how runs go
+key: /etc/kermanich/git/key                    # may push there
+installations:                                 # public line of /var/lib/kermanich/state.key.pub of each
+  dev: "ssh-ed25519 AAAA…"
+  eu: "ssh-ed25519 AAAA…"
+commits:                                       # repositories in which the core may raise a pin
+  - {repository: "ssh://git@git.example/shop.git", branch: main, key: /etc/kermanich/git/key}
+github:                                        # only for plans on pull requests
+  app: "12345"
+  key: /etc/kermanich/github.pem
+  repositories: [{name: acme/shop, repository: "https://github.com/acme/shop.git"}]
+```
+
+Write the address of a repository the same way everywhere. Every installation listed here may take over a run when its home is silent for 10 minutes, so list only those that you trust. [`e2e/build2/repo`](e2e/build2/repo) has a `TargetSet` and a `Promotion` that work.
+
+To let data go: `kermanich approver add <name> <key.pub>`, then `kermanich approve op-…`. If the key is on another machine: `approve op-… --print` here, `kermanich sign <content>` there, and `approve op-… --content <content>` here with the signature on standard input.
+
 Licence: Apache-2.0.

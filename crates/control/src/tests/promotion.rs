@@ -544,3 +544,34 @@ fn a_good_version_goes_round_and_a_broken_one_stops() {
         let _ = START;
     });
 }
+#[test]
+fn where_each_version_is() {
+    use kermanich_proto::look::{Question, Told as Answer};
+    run(async {
+        let t = Three::new(2);
+        sleep_ms(60_000).await;
+        let good = t.hub.lock().unwrap().version(false);
+        assert!(t.until(60, |t| t.pins().iter().all(|p| *p == good)).await);
+        assert!(t.until(10, |t| t.hub.lock().unwrap().finished.len() == 1).await);
+        let bad = t.hub.lock().unwrap().version(true);
+        assert!(t.until(60, |t| t.hub.lock().unwrap().stopped.len() == 1).await);
+        sleep_ms(120_000).await;
+        for core in &t.cores {
+            let core = &core.as_ref().unwrap().0;
+            let Ok(Reply::Look(Answer::Versions(v))) = core.ask(Request::Look(Question::Versions)).await
+            else {
+                panic!()
+            };
+            let names: Vec<&str> = v.installations.iter().map(|i| i.name.as_str()).collect();
+            let mut want = NAMES.to_vec();
+            want.sort_unstable();
+            assert_eq!(names, want);
+            assert!(v.installations.iter().all(|i| i.told > 0 && !i.targets.is_empty()), "{v:?}");
+            let p = &v.promotions[0];
+            assert_eq!((p.trouble.as_str(), p.newest.as_str(), p.groups.len()), ("", bad.as_str(), 3));
+            let pins: Vec<&str> = p.pins.values().map(String::as_str).collect();
+            assert_eq!(pins.iter().filter(|c| **c == bad).count(), 1, "{p:?}");
+            assert_eq!(pins.iter().filter(|c| **c == good).count(), 2, "{p:?}");
+        }
+    });
+}

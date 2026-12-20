@@ -35,6 +35,8 @@ pub struct State {
     pub requests: (u64, u64),
     /// The proxy does not come up.
     pub no_numbers: bool,
+    /// Reports versions without a copy here too, as the proxy of a real node does.
+    pub counts_all: bool,
     /// Addresses of copies begin here.
     base: u32,
     pub talks: BTreeMap<Id, Talk>,
@@ -247,7 +249,12 @@ impl State {
             for p in s.ports.iter().filter(|p| p.protocol == "http") {
                 let mut by: BTreeMap<String, (u64, &str, bool)> = BTreeMap::new();
                 for t in &p.targets {
-                    let Some(c) = self.copies.get(&t.copy) else { continue };
+                    let Some(c) = self.copies.get(&t.copy) else {
+                        if self.counts_all {
+                            by.entry(t.version.clone()).or_insert((0, "", true));
+                        }
+                        continue;
+                    };
                     let kind = c.a.containers.iter().find_map(|x| x.args.as_ref()?.first());
                     let e = by.entry(t.version.clone()).or_insert((0, "", true));
                     let weight = s.split.iter().find(|x| x.version == t.version).map(|x| u64::from(x.weight));

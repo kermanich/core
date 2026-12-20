@@ -769,6 +769,19 @@ impl Promoter {
             let _ = self.c.db.commit(tx).await;
         }
     }
+    /// What every installation said last about its targets, and when. Only from branches that their
+    /// owner signed.
+    pub fn told(&self) -> Vec<(String, u64, Vec<TargetStatus>)> {
+        let mut all = vec![];
+        for (k, b) in self.known.lock().unwrap().iter() {
+            let Some(name) = k.strip_prefix("installation/") else { continue };
+            let status: Option<Status> = b.files.get("status.yaml").and_then(|f| parse("status.yaml", f));
+            if let Some(s) = status.filter(|_| b.by.as_deref() == Some(name)) {
+                all.push((name.to_owned(), b.time, s.targets));
+            }
+        }
+        all
+    }
     pub fn views(&self, of: Option<&str>) -> Vec<RunView> {
         let mut all: Vec<RunFile> =
             self.runs().into_values().filter(|r| of.is_none_or(|o| r.what == o)).collect();

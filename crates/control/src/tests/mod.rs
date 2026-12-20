@@ -6,6 +6,8 @@ mod cluster;
 mod console;
 mod contract;
 mod jobs;
+mod live;
+mod look;
 mod node;
 mod people;
 mod promotion;

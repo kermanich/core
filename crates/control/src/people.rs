@@ -7,6 +7,7 @@ use kermanich_proto::{
     cloud::CloudRequest,
     cluster::{ClusterReply, ClusterRequest, GrantView, KeyView, Role},
     join::JoinToken,
+    look::Question,
     node::CoreAt,
     tls::PublicKey,
 };
@@ -179,6 +180,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         | Request::History { namespace, .. }
         | Request::Logs { namespace, .. }
         | Request::Runs { namespace, .. } => (Viewer, namespace.clone()),
+        Request::Look(Question::Rollouts { of }) => (Viewer, of.as_ref().map_or_else(root, |o| o.0.clone())),
+        Request::Look(Question::Network { namespace, .. }) => (Viewer, namespace.clone()),
+        Request::Look(Question::Versions | Question::Pulls | Question::Machine { .. }) => (Viewer, root()),
         Request::Usage { of } => (Viewer, of.as_ref().map_or_else(root, |o| o.0.clone())),
         Request::WorkflowRuns { of } => (Viewer, of.as_ref().map_or_else(root, |o| o.0.clone())),
         Request::Operation { id } | Request::Approval { id } => (Viewer, of_operation(id)),

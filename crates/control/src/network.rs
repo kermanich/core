@@ -44,7 +44,7 @@ fn behind(v: &View, o: &Object, seen: &mut BTreeSet<Id>, out: &mut BTreeSet<(Id,
     // An add-on is reached through the parts it consists of.
     v.children(&o.id).iter().for_each(|c| behind(v, c, seen, out));
 }
-fn targets(v: &View, namespace: &Id, label: &str) -> BTreeSet<(Id, Option<u16>, bool)> {
+pub(crate) fn targets(v: &View, namespace: &Id, label: &str) -> BTreeSet<(Id, Option<u16>, bool)> {
     let mut out = BTreeSet::new();
     if let Some(o) = v.named(namespace, label) {
         behind(v, &o, &mut BTreeSet::new(), &mut out);

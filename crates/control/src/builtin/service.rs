@@ -41,10 +41,10 @@ pub struct Services;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Seen {
-    row: RolloutRow,
+    pub(crate) row: RolloutRow,
     /// Of the row, because it is not part of its content.
     rev: u64,
-    facts: Facts,
+    pub(crate) facts: Facts,
     /// Nothing can start now, and why: the rest is kept as it is.
     blocked: Option<(String, bool)>,
     copies: Vec<Copy>,
@@ -235,7 +235,8 @@ pub fn bounds(o: &Object) -> Option<(u32, u32)> {
     let n = |k| o.spec.get(k).and_then(Value::as_int).map(|i| i as u32);
     Some((n("scale.min")?, n("scale.max")?))
 }
-fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
+/// Everything that a decision about this service needs. Changes nothing.
+pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let compiled = compile(v, o, &c.installation);
     let writes = compiled.as_ref().is_ok_and(|c| !c.writes.is_empty());
     let wanted_version = compiled
@@ -264,7 +265,7 @@ fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let reports = match &row.run {
         Some(r) => {
             let both = [Some(&r.to), r.from.as_ref()].into_iter().flatten();
-            both.map(|k| (k.version.clone(), reports(c, o, &k.version, r.since, now))).collect()
+            both.map(|k| (k.version.clone(), reports(c, o, &k.version, (r.started, r.since), now))).collect()
         }
         None => BTreeMap::new(),
     };
@@ -393,7 +394,7 @@ fn limits(o: &Object) -> Vec<(Measure, u64)> {
     }
     out
 }
-fn reports(c: &Context, o: &Object, version: &str, since: u64, now: u64) -> Vec<Report> {
+fn reports(c: &Context, o: &Object, version: &str, (started, since): (u64, u64), now: u64) -> Vec<Report> {
     let nodes = c.nodes.each(|id, _| id.clone());
     let book = c.nodes.health.lock().unwrap();
     let report = |(measure, limit)| {
@@ -406,9 +407,11 @@ fn reports(c: &Context, o: &Object, version: &str, since: u64, now: u64) -> Vec<
             max_age_ms: MAX_AGE_MS,
             min_events,
         };
-        let whole = q(now.saturating_sub(since).clamp(30_000, 900_000), MIN_REQUESTS);
+        // What the version did in an earlier try says nothing about this one.
+        let run = now.saturating_sub(started);
+        let whole = q(now.saturating_sub(since).clamp(30_000, 900_000).min(run), MIN_REQUESTS);
         let answer = book.ask(&whole, &nodes, now);
-        let early = book.ask(&q(60_000, EARLY_REQUESTS), &nodes, now);
+        let early = book.ask(&q(run.min(60_000), EARLY_REQUESTS), &nodes, now);
         Report { measure, limit, quiet: answer.is_quiet(&whole), answer, early }
     };
     limits(o).into_iter().map(report).collect()

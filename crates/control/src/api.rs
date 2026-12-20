@@ -229,6 +229,7 @@ impl Api {
                 }
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
             }
+            Request::Look(q) => self.look(&v, q).await.map(Reply::Look),
             Request::Watch => watch(self.db(), early).await,
             Request::Activity { before, limit } => {
                 let before = if before == 0 { self.db().world.now() + 1 } else { before };

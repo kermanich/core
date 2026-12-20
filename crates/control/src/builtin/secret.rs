@@ -17,6 +17,8 @@ pub struct Seen {
     exists: Option<bool>,
     /// Copies that still exist and were given any version. One on a node that does not answer counts.
     holders: u64,
+    /// What `keepFor` names, while it still exists. A disk in the trash does.
+    kept_for: Option<String>,
 }
 
 pub fn recipes(o: &Object) -> Vec<(String, Recipe)> {
@@ -51,10 +53,13 @@ impl Controller for Secrets {
             let has = |c: &CopyRow| !c.is_over() && c.secrets.iter().any(|x| x.secret == s.object.id);
             let holders = c.db.view().rows::<CopyRow>("").iter().filter(|c| has(c)).count() as u64;
             if v == 0 || retiring(s) {
-                return Ok(Seen { exists: None, holders });
+                let o = &s.object;
+                let label = o.spec.get("keepFor").and_then(Value::as_text).filter(|l| *l != o.label());
+                let kept_for = label.filter(|l| c.db.view().named(&o.namespace, l).is_some());
+                return Ok(Seen { exists: None, holders, kept_for: kept_for.map(str::to_owned) });
             }
             match c.courier.ask(Request::Exists { what: what(&s.object, v) }).await {
-                Ok(Reply::Exists(e)) => Ok(Seen { exists: Some(e), holders }),
+                Ok(Reply::Exists(e)) => Ok(Seen { exists: Some(e), holders, kept_for: None }),
                 Ok(_) => Err(Reading::CannotTell { why: "the courier gave a strange answer".into() }),
                 Err(f) => Err(Reading::CannotTell { why: format!("secrets cannot be checked: {}", f.text) }),
             }
@@ -62,8 +67,14 @@ impl Controller for Secrets {
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         let holders = seen.holders as i64;
+        let kept = retiring(s) && seen.kept_for.is_some();
         let mut n = decide(s, &seen);
         set(&mut n.status, "holders", holders.into());
+        if kept {
+            set(&mut n.status, "state", "Kept".into());
+        } else if let Value::Map(m) = &mut n.status {
+            m.remove("state");
+        }
         n
     }
     fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
@@ -97,6 +108,10 @@ fn decide(s: &Subject, seen: &Seen) -> Next {
     let generated = o.spec.get("source.generate").is_some();
     let step = match () {
         () if retiring(s) && (top == 0 || s.done.iter().any(|d| d.step == "destroy")) => Step::Gone,
+        () if retiring(s) && seen.kept_for.is_some() => super::wait(
+            60,
+            format!("it is kept as long as {} exists", seen.kept_for.as_deref().unwrap_or("")),
+        ),
         () if retiring(s) => {
             // A value that may simply be made again is no loss.
             let again = o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue") && generated;

@@ -102,7 +102,12 @@ impl Engine for Postgres {
         };
         let want = [
             child("Volume", "pg-data", yaml("  size: 10Gi\n  keepAfterDelete: 30m\n"), true),
-            child("Secret", "pg-admin", secret("  access: [{to: Service/pg}]\n"), true),
+            child(
+                "Secret",
+                "pg-admin",
+                secret("  access: [{to: Service/pg}]\n  keepFor: Volume/pg-data\n"),
+                true,
+            ),
             child("Service", "pg", yaml(service), true),
             child("Secret", &format!("{}-app", o.name), secret(""), false),
         ];
@@ -464,9 +469,52 @@ fn removing_a_database_waits_for_a_person() {
         sleep_ms(20 * 60_000).await;
         assert!(at(&s).contains(&"Trashed".to_owned()), "destroying asks once more");
         assert_eq!(s.allow().await, ["Volume/pg-data destroy"]);
+        assert_eq!(s.state("Secret/pg-admin"), Some(State::Retiring), "its password goes after it");
         s.until(180, "the disk goes", async || s.state("Volume/pg-data").is_none()).await;
+        // Nothing is lost with it, but two of nine objects within an hour are many.
+        // The secret looks once a minute whether the disk is gone.
+        sleep_ms(90_000).await;
+        assert_eq!(s.allow().await, ["Secret/pg-admin destroy"]);
+        s.until(180, "then its password", async || s.state("Secret/pg-admin").is_none()).await;
         assert!(at(&s).contains(&"Destroyed".to_owned()));
         s.settles(60).await;
+        s.fine();
+    });
+}
+
+/// The old disk takes only the old password of the administrator.
+#[test]
+fn a_database_that_comes_back_still_has_its_password() {
+    paused(async {
+        let mut s = Shop::new(4);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let admin = |s: &Shop| {
+            let v = s.core().db.view();
+            let o = v.of_kind("Secret").into_iter().find(|o| o.name == "pg-admin").unwrap();
+            (o.id.clone(), crate::courier::version(&o), o.state)
+        };
+        let before = admin(&s);
+        let all = s.files.clone();
+        s.files.remove("packages/shop/database.yaml");
+        edit(&mut s.files, SHOP, "    - {ref: Postgres/orders, as: DB}\n", "");
+        let text = String::from_utf8(s.files[SHOP].clone()).unwrap();
+        let rest: Vec<&str> = text.split("---\n").filter(|d| !d.contains("name: migrate")).collect();
+        s.files.insert(SHOP.into(), rest.join("---\n").into());
+        s.commit().await.unwrap();
+        sleep_ms(60_000).await;
+        assert_eq!(s.allow().await, ["Postgres/orders drop-database"]);
+        s.until(180, "it goes", async || s.state("Postgres/orders").is_none()).await;
+        // Once while the disk waits for its permit, once while it is in the trash.
+        s.settles(180).await;
+        assert_eq!(admin(&s), (before.0.clone(), before.1, State::Retiring));
+        assert_eq!(s.allow().await, ["Volume/pg-data trash"]);
+        s.settles(180).await;
+        sleep_ms(5 * 60_000).await;
+        s.files = all;
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        assert_eq!(admin(&s), before);
         s.fine();
     });
 }

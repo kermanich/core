@@ -703,8 +703,9 @@ impl Api {
             };
             return runs.map(|k| k.version.as_str()) == wanted.as_deref();
         }
-        // The disk is only kept for a while.
-        if o.state == State::Retiring && o.status.get("state").and_then(Value::as_text) == Some("Trashed") {
+        // The disk is only kept for a while, and its secret with it.
+        let state = o.status.get("state").and_then(Value::as_text);
+        if o.state == State::Retiring && matches!(state, Some("Trashed" | "Kept")) {
             return true;
         }
         let Some(c) =

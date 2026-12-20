@@ -2,7 +2,9 @@
 use crate::{
     builtin::{Context, job, secret, service, set},
     compile::compile,
-    db::{CopyRow, Db, NodeRow, OpKind, OpRow, RunRow, RunState, SourceRow, Tx, View, WriteError},
+    db::{
+        CopyRow, Db, NamespaceRow, NodeRow, OpKind, OpRow, RunRow, RunState, SourceRow, Tx, View, WriteError,
+    },
     driver::drop_stale,
     people::Rights,
     plan::{From, Planner},
@@ -288,7 +290,15 @@ impl Api {
         };
         match kermanich_file::load(target, &mut get) {
             kermanich_file::Read::Complete(l) => {
-                Rights::of(&self.db().view(), who).need(cluster::Role::Developer, &l.target.namespace)?;
+                // The files name their target by its ID and may move it. So the places count where it is now,
+                // not only those that the files write.
+                let (v, t) = (self.db().view(), &l.target);
+                let stored = v.rows::<NamespaceRow>("").into_iter();
+                let its = stored.filter(|n| n.target == t.id);
+                let rights = Rights::of(&v, who);
+                for path in its.map(|n| n.path).chain([t.namespace.clone()]) {
+                    rights.need(cluster::Role::Developer, &path)?;
+                }
                 Ok((l, From { folder: target.trim_matches('/').into(), by: who.into(), ..From::default() }))
             }
             kermanich_file::Read::Broken(e) => Err(crate::plan::Refusal::Files(e).into()),

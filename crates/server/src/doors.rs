@@ -13,7 +13,7 @@ use kermanich_control::{
     link::FIRST,
     nodes, people,
 };
-use kermanich_model::Id;
+use kermanich_model::{Id, Value};
 use kermanich_proto::{
     Fault,
     client::{Input, Reply, Request},
@@ -290,7 +290,9 @@ impl Doors {
             })
             .await;
         }
-        let end = tokio::time::Instant::now() + PATIENCE;
+        // Whoever asks for the status wants to know now that nobody leads.
+        let patience = if matches!(q, Request::Status) { LEADER } else { PATIENCE };
+        let end = tokio::time::Instant::now() + patience;
         loop {
             let now = self.crown.borrow().clone();
             if let Some(c) = now {
@@ -334,8 +336,14 @@ impl Doors {
         }
         match leader::reader(&self.store, &self.at) {
             Ok(api) => {
+                let members = matches!(q, Request::Cluster(ClusterRequest::Members));
                 wire::answer(s, |early, more| async move {
-                    let r = ask(&api, &name, q, early, more).await;
+                    let r = match members {
+                        true => people::check(&self.view(), &name, &q)
+                            .map(|()| Reply::Cluster(ClusterReply::Members(self.known_members()))),
+                        false => ask(&api, &name, q, early, more).await,
+                    };
+                    let r = r.map(without_leader);
                     // Reading works on what this member has. Anything else says why it does not.
                     r.map_err(|f| match f.code.as_str() {
                         "NotLeader" | "Unclear" => Fault::new(
@@ -424,8 +432,11 @@ impl Doors {
             ClusterRequest::JoinMember(j) => {
                 let JoinMember { secret, id, name, address, key } = *j;
                 let mut allowed = Ok(false);
-                change(db, who, |v, tx| allowed = nodes::use_member_token(v, tx, &secret, &name, &key))
-                    .await?;
+                let member = self.store.members().iter().any(|m| m.place.key == key);
+                change(db, who, |v, tx| {
+                    allowed = nodes::use_member_token(v, tx, &secret, &name, &key, member);
+                })
+                .await?;
                 allowed?;
                 self.store.add_member(id, Place { name, address, key }).await.map_err(no)?;
                 let members = self.store.members().iter().map(|m| m.place.key).collect();
@@ -437,6 +448,11 @@ impl Doors {
                     Ok(a) if !self.store.members().iter().any(|m| m.place.address.starts_with(&name)) => a,
                     _ => {
                         let m = find(&name)?;
+                        // First, so that it cannot come back if we stop in between.
+                        change(db, who, |v, tx| {
+                            nodes::forget_member_tokens(v, tx, &name, &m.place.key);
+                        })
+                        .await?;
                         self.store.retire_members(&[m.id]).await.map_err(no)?;
                         match m.place.address.parse() {
                             Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
@@ -458,6 +474,9 @@ impl Doors {
             ClusterRequest::HandOver => self.store.hand_over().await.map_err(no)?,
             _ => {}
         }
+        Ok(ClusterReply::Members(self.known_members()))
+    }
+    fn known_members(&self) -> Vec<MemberView> {
         let view = |m: kermanich_store::MemberState| MemberView {
             name: m.place.name,
             id: m.id,
@@ -466,7 +485,37 @@ impl Doors {
             votes: m.voter,
             applied: m.applied.map(|(r, ago)| (r, ago.as_millis() as u64)),
         };
-        Ok(ClusterReply::Members(self.store.members().into_iter().map(view).collect()))
+        self.store.members().into_iter().map(view).collect()
+    }
+}
+/// What was true when somebody led must not look as if it were true now.
+fn without_leader(r: Reply) -> Reply {
+    match r {
+        Reply::Status(Value::Map(mut m)) => {
+            m.insert("settled".into(), false.into());
+            let mut notes = match m.remove("notes") {
+                Some(Value::List(l)) => l,
+                _ => vec![],
+            };
+            let text = "no core leads: more than half of the members are missing. All of this is old, and nothing \
+                        can be changed. Programs go on";
+            notes.insert(0, text.into());
+            m.insert("notes".into(), Value::List(notes));
+            Reply::Status(Value::Map(m))
+        }
+        Reply::Cluster(ClusterReply::Nodes(mut l)) => {
+            for n in l.iter_mut().filter(|n| !matches!(n.state.as_str(), "joining" | "dead")) {
+                n.why = format!("no core leads, so nobody knows. It was {} before", n.state);
+                n.state = "unknown".into();
+            }
+            Reply::Cluster(ClusterReply::Nodes(l))
+        }
+        // The last vote still names the one that led before.
+        Reply::Cluster(ClusterReply::Members(mut l)) => {
+            l.iter_mut().for_each(|m| m.leads = false);
+            Reply::Cluster(ClusterReply::Members(l))
+        }
+        r => r,
     }
 }
 fn own_question(q: &secrets::Request, me: &Id) -> bool {

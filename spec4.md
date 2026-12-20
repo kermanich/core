@@ -133,7 +133,9 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 
 **The leader**
 - Everything that acts (driver, syncer, links to nodes) is made anew for each term. What is left of an older term cannot write: the store refuses its number.
-- Every member answers people. It passes the question on, and answers questions that only read by itself when there has been no leader for 8 s.
+- Every member answers people. It passes the question on, and answers questions that only read by itself when there has been no leader for 8 s (`status`: 1 s). These answers say that nobody leads: nodes are `unknown`, nothing is `settled`.
+- Taking a member out deletes the token that let it in. The others listen to the newest list of members, not to everyone who was ever one.
+- A target belongs to the namespace where it is stored, not to the one that the applied files name: changing or planning it needs `developer` in both.
 - Each member keeps the courier's table from its own copy of the store, so a node may ask any courier.
 
 **Nodes and placing**

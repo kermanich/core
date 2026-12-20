@@ -32,10 +32,15 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 - **Between two refreshes of the courier's table**, a copy that was just moved may get its secret a moment later than its start.
 - **A leader whose own courier or OpenBao is down** waits with new secrets until it leads no longer.
 - **A mistake that two of three members share** is the truth for the store. The comparison finds a member that differs, not a wrong majority.
+- **`/etc/kermanich/join` stays** on a machine that was taken out. Its token opens nothing any more.
 - **redb panics on some files after `kill -9`.** It is caught, and the state is built again from the log.
+
+- **A request may fail in the first 3 s after a machine lost its power**, when the edge of another one still sends it there. It is not tried again at another copy.
+- **A node with a deleted disk stays in the list** for the 7 days for which the disk is kept, also when the machine is gone. Nobody can shorten that.
 
 ## Not tested
 
+- 200 random faults on three machines: 85 ran (see `e2e/build4/README.md`), and not with the last state of the programs.
 - More than three real members, more than three real nodes. Five members and 500 nodes were simulated.
 - A real power cut. Killing a VM loses what the guest had not flushed, and the Mac's own disk cache stays.
 - Members on different CPU types or program versions.

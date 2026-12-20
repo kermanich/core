@@ -354,12 +354,15 @@ pub fn use_member_token(
     secret: &str,
     name: &str,
     key: &PublicKey,
+    member: bool,
 ) -> Result<bool, Fault> {
     let no = |why: &str| Fault::new("BadToken", why);
     let t = v.row::<TokenRow>(&hash(secret)).filter(|t| t.member && t.name == name);
     let t = t.ok_or_else(|| no("this token is not known here, or belongs to another name"))?;
     match &t.used {
-        Some(k) if k == key => Ok(false),
+        // Its answer may have been lost. Later only a member may ask again.
+        Some(k) if k == key && (member || t.until > tx.now) => Ok(false),
+        Some(k) if k == key => Err(no("this token is too old. Make a new one with `kermanich member add`")),
         Some(_) => Err(no("another machine has used this token")),
         None if t.until <= tx.now => {
             Err(no("this token is too old. Make a new one with `kermanich member add`"))
@@ -370,6 +373,12 @@ pub fn use_member_token(
             Ok(true)
         }
     }
+}
+/// What once let this machine in must not let it in again.
+pub fn forget_member_tokens(v: &View, tx: &mut Tx, name: &str, key: &PublicKey) {
+    let its = |t: &TokenRow| t.member && (t.name == name || t.used == Some(*key));
+    v.rows::<TokenRow>("").into_iter().filter(its).for_each(|t| tx.drop_row(t));
+    tx.audit(None, "a member is taken out", Value::map([("name", name.into())]));
 }
 fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fault> {
     let waiting = v.rows::<TokenRow>("").into_iter().filter(|t| !t.member && t.name == name);
@@ -453,11 +462,17 @@ fn confirm_dead(v: &View, tx: &mut Tx, name: &str, boot: &str, reason: &str, who
 fn remove(v: &View, tx: &mut Tx, name: &str) -> Result<(), Fault> {
     let m = named(v, name)?;
     let mut left: Vec<String> = on(v, &m.node).iter().map(|c| label(v, &c.workload)).collect();
-    left.extend(volumes_on(v, &m.node).iter().map(|i| label(v, i)));
+    let disks: Vec<String> = volumes_on(v, &m.node).iter().map(|i| label(v, i)).collect();
+    // Draining moves copies, but no disks.
+    let fix = match left.is_empty() {
+        false => format!("`kermanich node drain {name}`"),
+        true => "a disk goes when its object is deleted and the days for which it is kept are over".into(),
+    };
+    left.extend(disks);
     left.dedup();
     if !left.is_empty() {
         let text = format!("{name} still has {}", left.join(", "));
-        return Err(Fault::new("NotEmpty", text).fix(format!("`kermanich node drain {name}`")));
+        return Err(Fault::new("NotEmpty", text).fix(fix));
     }
     if let Some(n) = v.row::<NodeRow>(m.node.as_str()) {
         tx.drop_row(n);

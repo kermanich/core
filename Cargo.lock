@@ -1024,6 +1024,7 @@ dependencies = [
  "ring",
  "rustls",
  "serde",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

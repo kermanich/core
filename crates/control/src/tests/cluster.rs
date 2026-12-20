@@ -725,7 +725,7 @@ fn a_member_token_admits_one_key() {
         let (one, two) = (SecretKey::fresh().public(), SecretKey::fresh().public());
         let show = async |name: &str, key| {
             let mut tx = db.tx("test");
-            let r = nodes::use_member_token(&db.view(), &mut tx, &secret, name, key);
+            let r = nodes::use_member_token(&db.view(), &mut tx, &secret, name, key, false);
             db.commit(tx).await.unwrap();
             r.is_ok()
         };
@@ -737,6 +737,17 @@ fn a_member_token_admits_one_key() {
         let q = JoinRequest { secret: secret.clone(), name: "m2".into(), facts, routes: vec![] };
         let a = nodes::join(&db.view(), &mut db.tx("test"), &q, &one, "e2e", &[]);
         assert!(matches!(a, JoinAnswer::Refused { .. }));
+        // Later only a member may ask again, and one that was taken out is none.
+        sleep_ms(16 * 60_000).await;
+        assert!(!show("m2", &one).await);
+        let late = |member| {
+            nodes::use_member_token(&db.view(), &mut db.tx("test"), &secret, "m2", &one, member).is_ok()
+        };
+        assert!(late(true));
+        let mut tx = db.tx("test");
+        nodes::forget_member_tokens(&db.view(), &mut tx, "m2", &one);
+        db.commit(tx).await.unwrap();
+        assert!(!late(true));
     });
 }
 

@@ -226,17 +226,10 @@ async fn prepare(t: &mut Test, i: usize) {
 hostnamectl set-hostname m{i}
 grep -q ' m{i}$' /etc/hosts || echo '127.0.1.1 m{i}' >> /etc/hosts
 install -m 755 {tool} /usr/local/bin/kerm-e2e
-cat > /etc/systemd/system/test-address.service <<U
-[Unit]
-After=systemd-networkd.service
-Before=network-online.target
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/bash -c 'until ip addr replace {a}/24 dev eth0; do sleep 0.2; done'
-[Install]
-WantedBy=multi-user.target
-U
+# As a real server has it. An address that networkd does not know goes away when it starts again.
+d=/etc/systemd/network/10-netplan-eth0.network.d; mkdir -p $d
+printf '[Network]\nAddress={a}/24\n' > $d/address.conf
+networkctl reload; networkctl reconfigure eth0
 cat > /etc/systemd/system/test-registry.service <<U
 [Service]
 ExecStart=/usr/local/bin/kerm-e2e registry
@@ -245,7 +238,7 @@ Restart=always
 WantedBy=multi-user.target
 U
 systemctl daemon-reload
-systemctl enable --now test-address test-registry 2>/dev/null
+systemctl enable --now test-registry 2>/dev/null
 mkdir -p /etc/kermanich /root/from
 cp {programs}/kermanich* /root/from/
 printf 'plainHttpRegistries: ["127.0.0.1:5555"]\naddress: {a}\n' > /etc/kermanich/node.yaml
@@ -480,8 +473,19 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
             _ => ("kill", on(i, &format!("systemctl kill -s KILL {PROGRAMS}")).await),
         };
         *down.lock().unwrap() = None;
-        let whole = until(240, async || healthy(others[0], 3).await).await;
+        // A node that falls silent counts as ready for 15 s more, so an answer right now may be old.
+        // After every other fault the next one comes at once: then two of them overlap.
+        let sure = round % 2 == 0 || round == rounds;
+        if sure {
+            sleep(Duration::from_secs(16)).await;
+        }
+        let whole = until(240, async || {
+            healthy(others[0], 3).await?;
+            if sure { healthy(i, 3).await } else { Ok(String::new()) }
+        });
+        let whole = whole.await;
         let h = heard(&others, &from).await;
+        let sure = if sure { "whole" } else { "perhaps whole" };
         let line = match &h {
             Ok(h) => {
                 gaps.push(h.gap);
@@ -492,7 +496,7 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
         };
         let load = load().await;
         t.say(format!(
-            "{round:3} {name} m{i} {:.0} s: whole {whole:?}; {line}; load {load}",
+            "{round:3} {name} m{i} {:.0} s: {sure} {whole:?}; {line}; load {load}",
             hold.as_secs_f32()
         ));
         if let Err(e) = r.and(whole.clone()).and(h.map(|_| String::new())) {
@@ -599,14 +603,12 @@ async fn volumes(t: &mut Test) {
     t.check("3 the shop has three copies again", full.await);
     // Long enough for the minute after which a numbered copy may ask for a proof.
     sleep(Duration::from_secs(90)).await;
-    let r = fetch(1, &at, "/value", None).await;
-    t.check(
-        &format!("5 {name} does not answer with an empty disk"),
-        match r {
-            Err(e) if e.contains("NO ANSWER") => Ok(e),
-            x => Err(format!("{x:?}")),
-        },
-    );
+    // "Nobody leads just now" says nothing about the disk, so that is asked again.
+    let r = until(20, async || match fetch(1, &at, "/value", None).await {
+        Err(e) if e.contains("NO ANSWER") => Ok(e),
+        x => Err(format!("{x:?}")),
+    });
+    t.check(&format!("5 {name} does not answer with an empty disk"), r.await);
     let why = on(1, "kermanich why StatefulService/disks -n /shop").await.unwrap_or_default();
     t.say(format!("why: {}", why.trim().replace('\n', "\n         ")));
     let r = if why.contains("confirm-dead") || why.contains("lost") { Ok(String::new()) } else { Err(why) };
@@ -685,7 +687,12 @@ async fn drain(t: &mut Test) {
 async fn replace(t: &mut Test) {
     let from = clocks(&[1, 2]).await;
     t.check("4 m3 is thrown away", lima(120, &["delete", "-f", &vm(3)]).await.map(|_| String::new()));
-    t.check("4 the node m3 is forgotten", on(1, "kermanich node remove m3 2>&1").await);
+    // A numbered copy had its disk there, and a deleted disk is kept for 7 days.
+    let r = match on(1, "kermanich node remove m3 2>&1").await {
+        Err(e) if e.contains("still has Volume/") => Ok(e),
+        r => Err(format!("{r:?}")),
+    };
+    t.check("4 the machine with a disk that is kept is not forgotten", r);
     machines(t, &[4]).await;
     let folder = on(1, "tar -C /srv -cz shop.git | base64 -w0").await.unwrap_or_default();
     let line = format!("rm -rf /srv/shop.git; echo {} | base64 -d | tar -C /srv -xz", folder.trim());
@@ -748,18 +755,21 @@ async fn people(t: &mut Test) {
     if !ok {
         return;
     }
-    t.check("people: a key without a role opens nothing", refused(far("status").await, "NotAllowed"));
+    t.check(
+        "people: a key without a role opens nothing",
+        refused(far("status").await, "this needs the role"),
+    );
     let r = on(1, "kermanich role grant ann viewer -n /").await;
     t.check("people: ann gets a role", r);
     t.check("people: ann sees the cluster from elsewhere", far("node list").await);
     let r = far("node label m1 x=1").await;
-    t.check("people: and may not change it", refused(r, "NotAllowed"));
-    let r = on(1, "kermanich role grant ann operator -n /").await.map(|_| ());
+    t.check("people: and may not change it", refused(r, "this needs the role"));
+    let r = on(1, "kermanich role grant ann owner -n /").await.map(|_| ());
     let r = match r {
         Ok(()) => far("node label m1 x=1").await,
         Err(e) => Err(e),
     };
-    t.check("people: an operator may", r);
+    t.check("people: an owner may", r);
     let r = async {
         on(1, "rm -rf /root/admin; kermanich key administrator /root/admin").await?;
         let files = on(1, "tar -C /root -c admin | base64 -w0").await?;

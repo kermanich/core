@@ -150,6 +150,34 @@ fn a_role_reaches_as_far_as_its_namespace() {
     });
 }
 
+/// Files name a target by its ID, and the ID is no secret.
+#[test]
+fn a_target_stays_with_those_who_may_change_it() {
+    paused(async {
+        let c = Machine::new(1).run();
+        let ask = async |who: &str, q: Request| {
+            let (tx, _rx) = mpsc::channel(16);
+            c.api.answer(who, q, &tx).await.map_err(|f| f.code)
+        };
+        let bank = "01k9x3m7q2v8r4t6w0y1z5abcd";
+        let apply = |to: &str| Request::Apply { files: files(to, bank), target: "t".into(), expect: None };
+        ask("root", apply("/bank")).await.unwrap();
+        for (person, namespace) in [("dev", "/shop"), ("both", "/shop"), ("both", "/bank")] {
+            let (person, namespace) = (person.into(), namespace.into());
+            let g = ClusterRequest::Grant { person, namespace, role: Role::Developer };
+            ask("root", Request::Cluster(g)).await.unwrap();
+        }
+        let get = |n: &str| Request::Get { namespace: n.into(), label: "Secret/s".into() };
+        let plan = Request::Plan { files: files("/shop", bank), target: "t".into() };
+        assert_eq!(ask("dev", plan).await.unwrap_err(), "NotAllowed");
+        assert_eq!(ask("dev", apply("/shop")).await.unwrap_err(), "NotAllowed");
+        ask("root", get("/bank")).await.unwrap();
+        // Whoever may change both may move it.
+        ask("both", apply("/shop")).await.unwrap();
+        ask("dev", get("/shop")).await.unwrap();
+    });
+}
+
 #[test]
 fn a_key_is_a_person_from_elsewhere() {
     use kermanich_proto::tls::SecretKey;

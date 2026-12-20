@@ -4,11 +4,15 @@ use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, MemberView},
+    cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
     node::{FromNode, Hello, PROTOCOL_MAX, Pulse, ToNode},
     secrets,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
     wire::{self, Link},
+};
+use kermanich_store::{
+    Place, Room,
+    net::{Answer, Ask, Envelope, Status, Tls, Wires},
 };
 use std::{
     collections::BTreeMap,
@@ -151,6 +155,9 @@ async fn one(root: &str) -> Core {
     until("the first write", 20, async || a.write(1).await.is_ok()).await;
     a
 }
+fn key_of(c: &Core) -> PublicKey {
+    SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap().public()
+}
 async fn grow(a: &Core, i: u16, root: &str) -> Core {
     let mut b = Core::new(root, i);
     let ClusterReply::Token(t) = a.cluster(ClusterRequest::AddMember { name: b.name.clone() }).await.unwrap()
@@ -256,6 +263,7 @@ async fn grows_survives_and_loses_nothing() {
 async fn two_of_three_gone() {
     let mut all = three("kcb").await;
     all[0].write(7).await.unwrap();
+    let m2 = all[0].members().await.into_iter().find(|m| m.name == "m2").unwrap().id;
     // Two of them are enough for a confirmed write, and the third follows a moment later.
     sleep(Duration::from_secs(1)).await;
     all[0].kill();
@@ -264,6 +272,16 @@ async fn two_of_three_gone() {
     until("an answer without a leader", 30, async || all[2].read().await.is_ok_and(|n| n == 7)).await;
     let f = all[2].write(8).await.unwrap_err();
     assert_eq!(f.code, "NoLeader", "{f:?}");
+    // What it shows does not look as if it were true now.
+    let started = Instant::now();
+    let Reply::Status(s) = all[2].ask(Request::Status, Duration::from_secs(5)).await.unwrap() else {
+        panic!()
+    };
+    assert!(started.elapsed() < Duration::from_millis(1700), "the command line waits 1.8 s");
+    assert_eq!(s.get("settled"), Some(&false.into()));
+    assert!(format!("{s:?}").contains("no core leads"), "{s:?}");
+    let m = all[2].members().await;
+    assert_eq!((m.len(), m.iter().any(|m| m.leads)), (3, false));
     all[0].start();
     until("a majority again", 30, async || all[2].write(9).await.is_ok()).await;
     // A member that is gone for good is replaced. Its name is free again afterwards.
@@ -286,6 +304,33 @@ async fn two_of_three_gone() {
     };
     assert_eq!(names(all[0].members().await), ["m1", "m3", "m4"]);
     d.write(10).await.unwrap();
+    // Its key opens nothing any more, neither the store nor the way in.
+    let members = all[0].members().await;
+    let to = members.iter().find(|m| m.name == "m1").unwrap();
+    let place = Place { name: to.name.clone(), address: to.address.clone(), key: PublicKey([0; 32]) };
+    let says = async |c: &Core, from: u64| {
+        let key = SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap();
+        let place = Place { key: key_of(&all[0]), ..place.clone() };
+        let status = Status { id: from, applied: 0, room: Room::Enough, digests: vec![], places: vec![] };
+        let e = Envelope { from, to: to.id, history: None, ask: Ask::Status(status) };
+        Tls::new(&key).unwrap().ask(&place, e).await.unwrap()
+    };
+    let m3 = members.iter().find(|m| m.name == "m3").unwrap().id;
+    assert!(matches!(says(&all[2], m3).await, Answer::Status(_)));
+    for from in [m2, 99] {
+        assert!(matches!(says(&all[1], from).await, Answer::Refused(_)));
+    }
+    let token = fs::read_to_string(all[1].dir.join("etc/join")).unwrap();
+    let old = JoinMember {
+        secret: MemberToken::read(&token).unwrap().secret,
+        id: 99,
+        name: "m2".into(),
+        address: "127.0.0.1:1".into(),
+        key: key_of(&all[1]),
+    };
+    let f = all[0].cluster(ClusterRequest::JoinMember(Box::new(old))).await.unwrap_err();
+    assert_eq!(f.code, "BadToken", "{f:?}");
+
     // It comes back and has no say, and nobody follows it.
     all[1].start();
     sleep(Duration::from_secs(4)).await;

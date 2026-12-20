@@ -105,6 +105,24 @@ struct Seen {
     at: Instant,
     status: Status,
 }
+/// The newest list of members that another member had. One that was away learns from it who may talk to it.
+/// It must not add up over time: then a member that was taken out would be listened to for ever.
+#[derive(Default)]
+struct Told {
+    at: u64,
+    places: Vec<Place>,
+}
+impl Told {
+    fn hear(&mut self, s: &Status) {
+        if s.applied >= self.at {
+            (self.at, self.places) = (s.applied, s.places.clone());
+        }
+    }
+    /// Our own list counts as soon as it is as new.
+    fn knows(&self, key: &PublicKey, own: u64) -> bool {
+        self.at > own && self.places.iter().any(|p| p.key == *key)
+    }
+}
 struct Incoming {
     /// What became of it is an answer for this leader only: for an earlier one it may have been refused.
     vote: Vote,
@@ -118,8 +136,7 @@ struct Incoming {
 pub struct Peers {
     shared: Arc<Shared>,
     seen: Mutex<BTreeMap<u64, Seen>>,
-    /// Members that a member told us about.
-    told: Mutex<BTreeSet<Place>>,
+    told: Mutex<Told>,
     incoming: tokio::sync::Mutex<Option<Incoming>>,
     /// Why another member did not want to talk, the last time that it refused.
     refusals: Mutex<BTreeMap<u64, String>>,
@@ -152,9 +169,7 @@ impl Peers {
         }
     }
     fn note(&self, s: Status) {
-        let mut told = self.told.lock().unwrap();
-        told.extend(s.places.iter().cloned());
-        drop(told);
+        self.told.lock().unwrap().hear(&s);
         self.seen.lock().unwrap().insert(s.id, Seen { at: Instant::now(), status: s });
     }
 }
@@ -273,7 +288,7 @@ impl Inner {
         let applied = self.shared.applied().map(|x| x.1).unwrap_or_default();
         let known = m.nodes().chain(applied.nodes()).any(|(_, p)| p.key == *key);
         known
-            || self.peers.told.lock().unwrap().iter().any(|p| p.key == *key)
+            || self.peers.told.lock().unwrap().knows(key, self.shared.view().revision())
             // What it copied first may be a list from before it was added.
             || (m.get_node(&self.shared.id).is_none() && self.shared.friends.contains(key))
     }
@@ -777,4 +792,30 @@ async fn talk(
         });
     }
     writer.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_that_was_taken_out_is_not_known_for_ever() {
+        let key = |n| PublicKey([n; 32]);
+        let status = |applied, keys: &[u8]| {
+            let place = |n: &u8| Place { name: format!("m{n}"), address: "127.0.0.1:1".into(), key: key(*n) };
+            let places = keys.iter().map(place).collect();
+            Status { id: 1, applied, room: Room::Enough, digests: vec![], places }
+        };
+        let mut t = Told::default();
+        t.hear(&status(10, &[1, 2, 3]));
+        assert!(t.knows(&key(2), 5));
+        assert!(!t.knows(&key(9), 5));
+        t.hear(&status(20, &[1, 3, 4]));
+        assert!(!t.knows(&key(2), 5) && t.knows(&key(4), 5));
+        // Somebody who is behind changes nothing.
+        t.hear(&status(10, &[1, 2, 3]));
+        assert!(!t.knows(&key(2), 5) && t.knows(&key(4), 5));
+        // The own list is as new, so only that counts.
+        assert!(!t.knows(&key(4), 20));
+    }
 }

@@ -1,15 +1,54 @@
 //! Who may do what.
 use super::*;
-use crate::people::{KeyRow, by_key};
+use crate::people::{GrantRow, KeyRow, by_key};
 use kermanich_proto::{
-    client::Request,
+    client::{Reply, Request},
     cluster::{ClusterRequest, Role},
+    look::{Question, Told},
 };
 
 const TWO: &str = "kind: Secret\nname: s\nspec: {source: {import: {keys: [k]}}}\n";
 fn files(namespace: &str, id: &str) -> Vec<(String, Vec<u8>)> {
     let head = format!("target: {id}\ninstallation: e2e\nnamespace: {namespace}\n");
     vec![("t/target.yaml".into(), head.into()), ("t/all.yaml".into(), TWO.into())]
+}
+
+/// The console asks this before it commits with its own credentials.
+#[test]
+fn one_place_without_the_role_is_enough_for_a_no() {
+    paused(async {
+        let c = Machine::new(1).run();
+        let ask = async |who: &str, places: &[&str]| {
+            let namespaces = places.iter().map(|p| p.to_string()).collect();
+            let q = Request::Look(Question::MayDeploy { namespaces });
+            let (tx, _rx) = mpsc::channel(16);
+            let r = c.api.answer(who, q, &tx).await.map_err(|f| f.code);
+            r.map(|r| assert!(matches!(r, Reply::Look(Told::Allowed)), "{r:?}"))
+        };
+        let yes = Ok(());
+        let no = Err("NotAllowed".to_owned());
+        // Without any role everybody goes on as before.
+        assert_eq!(ask("dev (ui)", &["/shop"]).await, yes);
+        let mut tx = c.db.tx("root");
+        for (person, role) in [("dev", Role::Developer), ("eve", Role::Viewer)] {
+            tx.put(GrantRow {
+                rev: 0,
+                person: person.into(),
+                namespace: "/shop".into(),
+                role,
+                by: "root".into(),
+                since: 0,
+            });
+        }
+        c.db.commit(tx).await.unwrap();
+        assert_eq!(ask("dev (ui)", &["/shop", "/shop/web"]).await, yes);
+        assert_eq!(ask("dev (ui)", &["/shop", "/ops"]).await, no);
+        assert_eq!(ask("dev (ui)", &["/"]).await, no);
+        assert_eq!(ask("dev (ui)", &[]).await, no, "nothing known is not a yes");
+        assert_eq!(ask("eve (ui)", &["/shop"]).await, no);
+        assert_eq!(ask("stranger (ui)", &["/shop"]).await, no);
+        assert_eq!(ask("kermanich-ui", &["/shop"]).await, no);
+    });
 }
 
 #[test]

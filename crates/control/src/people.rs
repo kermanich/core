@@ -180,6 +180,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         | Request::History { namespace, .. }
         | Request::Logs { namespace, .. }
         | Request::Runs { namespace, .. } => (Viewer, namespace.clone()),
+        // Several places, so `check` looks at them.
+        Request::Look(Question::MayDeploy { .. }) => return None,
         Request::Look(Question::Rollouts { of }) => (Viewer, of.as_ref().map_or_else(root, |o| o.0.clone())),
         Request::Look(Question::Network { namespace, .. }) => (Viewer, namespace.clone()),
         Request::Look(Question::Versions | Question::Pulls | Question::Machine { .. }) => (Viewer, root()),
@@ -247,6 +249,13 @@ pub fn check(v: &View, who: &str, q: &Request) -> Result<(), Fault> {
             Some(l) if l.iter().all(|g| g.role < Role::Developer) => rights.need(Role::Developer, "/"),
             _ => Ok(()),
         };
+    }
+    if let Request::Look(Question::MayDeploy { namespaces }) = q {
+        // Nothing named means nothing known, and that is not a yes.
+        if namespaces.is_empty() {
+            return rights.need(Role::Developer, "/");
+        }
+        return namespaces.iter().try_for_each(|n| rights.need(Role::Developer, n));
     }
     match needs(v, q) {
         Some((role, namespace)) => rights.need(role, &namespace),

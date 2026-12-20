@@ -55,6 +55,8 @@ impl Api {
                 Told::Network(ways(v, &o, self.db().world.now()))
             }
             Question::Machine { name } => Told::Machine(on_machine(v, &name)),
+            // `people::check` has refused already whoever may not.
+            Question::MayDeploy { .. } => Told::Allowed,
             Question::Pulls => {
                 let one = |r: PullRow| PullView {
                     repository: r.repository,

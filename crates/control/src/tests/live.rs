@@ -108,8 +108,9 @@ impl Live {
                     return "no such role".into();
                 };
                 let mut tx = self.core.db.tx("root");
+                let old = self.core.db.view().row::<crate::people::GrantRow>(&format!("{person}{namespace}"));
                 tx.put(crate::people::GrantRow {
-                    rev: 0,
+                    rev: old.map_or(0, |g| g.rev),
                     person: person.into(),
                     namespace: namespace.into(),
                     role: *role,

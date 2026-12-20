@@ -439,8 +439,18 @@ impl Api {
             }
         }
         copies.retain(|c| copy.is_some() || !c.is_over() && c.phase.is_some());
+        // The output of a job that has ended can still be read, but nothing can be started in it.
+        copies.retain(|c| talk.is_none() || !c.is_finished());
+        // A machine without power leaves its connection open for a long time, and nothing answers on it.
+        let silent = |v: &View, node: &Id| {
+            v.row::<crate::nodes::MachineRow>(node.as_str()).is_some_and(|m| {
+                matches!(m.state, crate::nodes::NodeState::Silent | crate::nodes::NodeState::Lost)
+            })
+        };
         // For logs the copy in trouble is the interesting one, for a command one that works.
-        copies.sort_by_key(|c| (c.serves() == talk.is_none(), std::cmp::Reverse(c.created)));
+        copies.sort_by_key(|c| {
+            (silent(v, &c.node), c.is_finished(), c.serves() == talk.is_none(), std::cmp::Reverse(c.created))
+        });
         let c = copies.first().ok_or_else(|| not_found(format!("{} has no running copy", o.label())))?;
         let main = || {
             let t = v.template(&c.workload, &c.version)?;
@@ -452,6 +462,9 @@ impl Api {
             Fault::new("NodeOffline", "the node of this copy is not connected")
                 .fix("look at `kermanich status`")
         };
+        if silent(v, &c.node) {
+            return Err(offline());
+        }
         let mut events =
             self.c.nodes.open(&c.node, &id, order(c.id.clone(), container)).await.ok_or_else(offline)?;
         let _close = Close { api: self, node: c.node.clone(), id: id.clone() };
@@ -488,7 +501,17 @@ impl Api {
         };
         let show = async {
             let mut passed = 0;
-            while let Some(e) = events.recv().await {
+            loop {
+                let next = tokio::select! {
+                    e = events.recv() => e,
+                    () = crate::world::sleep_ms(5_000) => {
+                        if silent(&self.db().view(), &c.node) {
+                            return Err(offline());
+                        }
+                        continue;
+                    }
+                };
+                let Some(e) = next else { break };
                 match e {
                     SessionEvent::Ended { .. } => return Ok(Reply::Session(e)),
                     SessionEvent::Taken(n) => {

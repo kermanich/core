@@ -54,7 +54,13 @@ pub struct Seen {
     runs: Vec<Run>,
     /// The key in `runOnce` has been used.
     once: bool,
+    /// It writes to disks, and an ended copy would keep the next one from them.
+    #[serde(default)]
+    disks: bool,
 }
+/// How long the output of the last run can be read. Kubernetes 1218fe6f keeps the pods of the last runs
+/// (`failedJobsHistoryLimit`, pkg/controller/cronjob); here it is one copy, which no longer takes any room.
+const SHOWN_MS: u64 = 24 * 3_600_000;
 /// Kept between turns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,7 +100,8 @@ impl Controller for Jobs {
                 version: compile(&v, o, &c.installation)
                     .map(|c| c.template.version)
                     .map_err(|b| (b.text, b.later)),
-                copies: v.copies(&o.id).iter().map(Copy::from).collect(),
+                copies: Copy::all(&v, &o.id, s.now),
+                disks: o.spec.get("volumes").and_then(Value::as_map).is_some_and(|m| !m.is_empty()),
                 runs: v.runs(&o.id).into_iter().map(Run::from).collect(),
                 once: text(o, "runOnce").is_some_and(|k| v.run_of(&o.id, &format!("once:{k}")).is_some()),
             })
@@ -164,7 +171,13 @@ fn decide(s: &Subject, seen: &Seen, plan: &mut Plan) -> Step {
     }
     // Copies whose result is written down.
     let current = |c: &&Copy| !active.iter().any(|r| c.run.as_ref() == Some(&(r.id.clone(), r.attempt)));
-    let old: Vec<&Copy> = seen.copies.iter().filter(current).collect();
+    let mut old: Vec<&Copy> = seen.copies.iter().filter(current).collect();
+    let shown = (old.iter().copied().filter(|c| c.live() && c.finished && !c.away && !seen.disks))
+        .filter(|c| now < c.id.millis() + SHOWN_MS)
+        .max_by_key(|c| c.id.clone());
+    if let Some(s) = shown {
+        old.retain(|c| c.id != s.id);
+    }
     if old.iter().any(|c| c.over) {
         return change("clear", Value::Null);
     }
@@ -230,6 +243,10 @@ fn decide(s: &Subject, seen: &Seen, plan: &mut Plan) -> Step {
     }
 }
 
+fn unreachable(c: &Copy) -> String {
+    let text = "It may still run there, so it does not start again. Once the machine is off for sure";
+    format!("{}. {text}: `kermanich node confirm-dead`", c.text)
+}
 /// One step of one active run.
 fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
     let copy = seen.copies.iter().find(|c| c.run.as_ref() == Some(&(r.id.clone(), r.attempt)));
@@ -263,7 +280,7 @@ fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
     };
     let ended = c.finished || c.over;
     if c.stopping && !c.over {
-        return wait(60, "waits until the copy has stopped");
+        return wait(60, if c.lost() { unreachable(c) } else { "waits until the copy has stopped".into() });
     }
     if !ended {
         // The node ends it at the deadline, without us. This is for the case that it did not.
@@ -271,7 +288,13 @@ fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
             let which = Value::List(vec![c.id.as_str().into()]);
             return run_step("stop", r, &[("copies", which), ("why", why.into())]);
         }
-        let why = if c.ready { "it is running".into() } else { c.trouble() };
+        let why = if c.ready {
+            "it is running".into()
+        } else if c.lost() {
+            unreachable(c)
+        } else {
+            c.trouble()
+        };
         return wait(((end.max(now) - now) / 1000 + 60).min(3600), format!("attempt {}: {why}", r.attempt));
     }
     match c.exit_code {

@@ -313,7 +313,7 @@ fn the_shop_from_a_commit() {
         s.settles(300).await;
         assert_eq!(s.node.ready("Service/shop").len(), 3);
         assert_eq!(s.node.ready("Service/uploads").len(), 1);
-        let migrated = || s.node.see(|n| n.ended.iter().filter(|e| e.1 == "Job/migrate").count());
+        let migrated = || s.node.see(|n| n.done("Job/migrate"));
         sleep_ms(5_000).await;
         assert_eq!(migrated(), 1);
         s.fine();
@@ -553,9 +553,10 @@ fn killed_during_changes() {
             s.fine();
             assert_eq!(s.node.ready("Service/shop").len(), 3, "seed {seed}");
             assert_eq!(s.node.ready("Service/uploads").len(), 1);
-            let runs = s.node.see(|n| n.ended.iter().filter(|e| e.1 == "Job/migrate").count());
+            let runs = s.node.see(|n| n.done("Job/migrate"));
             assert_eq!(runs, 1, "seed {seed}");
-            assert_eq!(s.node.see(|n| n.copies.len()), 5, "nothing is left over");
+            // The fifth is the migration, kept for its output.
+            assert_eq!(s.node.see(|n| n.copies.len()), 6, "nothing is left over");
         });
     }
 }

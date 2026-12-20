@@ -69,6 +69,10 @@ impl Copy {
     pub fn live(&self) -> bool {
         !self.over && !self.stopping
     }
+    /// On a machine that nobody reaches. It may still run there.
+    pub fn lost(&self) -> bool {
+        self.reason == "NodeLost" && !self.over
+    }
     /// Why it does not serve, in words.
     pub fn trouble(&self) -> String {
         match (self.reason.as_str(), self.text.as_str()) {
@@ -263,8 +267,8 @@ fn room(v: &View, node: &Id) -> (u64, u64, u64) {
     let Some(n) = v.row::<NodeRow>(node.as_str()) else { return (0, 0, 0) };
     let here = v.placed(node);
     (
-        n.hello.cpu_milli.saturating_sub(here.iter().map(|c| c.cpu_milli).sum()),
-        n.hello.memory_bytes.saturating_sub(here.iter().map(|c| c.memory).sum()),
+        n.hello.cpu_milli.saturating_sub(here.iter().map(|c| c.takes().0).sum()),
+        n.hello.memory_bytes.saturating_sub(here.iter().map(|c| c.takes().1).sum()),
         u64::from(n.hello.slots).saturating_sub(here.len() as u64),
     )
 }

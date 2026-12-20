@@ -114,7 +114,8 @@ impl Loads {
                 }
             }
         }
-        if let Some(c) = row.filter(|c| !c.is_over()) {
+        if let Some(mut c) = row.filter(|c| !c.is_over()) {
+            (c.cpu_milli, c.memory) = c.takes();
             let l = self.nodes.entry(c.node.clone()).or_default();
             l.cpu_milli += c.cpu_milli;
             l.memory += c.memory;

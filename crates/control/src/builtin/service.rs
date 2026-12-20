@@ -534,7 +534,14 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
         };
     }
     let (want, ready) = (seen.facts.want, live.iter().filter(|c| c.ready).count());
-    let first = || live.iter().find(|c| !c.ready).map_or_else(String::new, |c| format!(": {}", c.trouble()));
+    let first = || {
+        let on_lost = || seen.copies.iter().find(|c| c.lost()).map(|c| format!(": {}", c.trouble()));
+        live.iter()
+            .find(|c| !c.ready)
+            .map(|c| format!(": {}", c.trouble()))
+            .or_else(on_lost)
+            .unwrap_or_default()
+    };
     match say {
         Say::Job(job, cause) => {
             change("job", Value::map([("job", job.as_str().into()), ("cause", cause.as_str().into())]))
@@ -664,7 +671,10 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
             return Some(stop(&go, "its version was rejected"));
         }
     }
-    let may = startable(seen, target) && !(one_only && stopping > 0);
+    // A copy on a lost machine may still run there. One of the same version may start all the same: never two
+    // versions is what was asked for. It has no disk, or it would not be among those that stop (`loss::leave`).
+    let held = seen.copies.iter().any(|c| !c.live() && !(c.lost() && c.version == target));
+    let may = startable(seen, target) && !(one_only && held);
     if old.is_empty() {
         if new.len() < want {
             return may.then(|| start(target, want - new.len()));

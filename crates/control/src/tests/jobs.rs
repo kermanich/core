@@ -5,7 +5,7 @@ use crate::{
     world::sleep_ms,
 };
 use kermanich_model::State;
-use kermanich_proto::node::SessionEvent;
+use kermanich_proto::node::{Phase, SessionEvent};
 
 const MINUTE: u64 = 60_000;
 
@@ -104,7 +104,10 @@ fn attempts_and_overlap() {
             let mut seen = 0;
             for _ in 0..30 * 60 {
                 sleep_ms(1000).await;
-                seen = seen.max(s.node.see(|n| n.copies.values().filter(|c| !c.stop).count()));
+                seen = seen
+                    .max(s.node.see(|n| {
+                        n.copies.values().filter(|c| !c.stop && c.phase != Phase::Finished).count()
+                    }));
             }
             let all = runs(&s);
             let ok = all.iter().filter(|r| r.state == RunState::Succeeded).count();
@@ -198,6 +201,58 @@ fn logs_and_commands() {
         }
         let audit = s.core().db.view().audit();
         assert!(audit.iter().any(|a| a.what == "command run inside"));
+    });
+}
+
+/// Found with a real program: the output of a job was gone in the moment in which it ended.
+#[test]
+fn the_output_of_the_last_run_stays_for_a_day() {
+    paused(async {
+        let s = Shop::new(7);
+        let apply = async |files: Tree| {
+            let (files, target) = (files.into_iter().collect(), "targets/dev".to_owned());
+            s.core().ask(Request::Apply { files, target, expect: None }).await.unwrap();
+        };
+        // Two of them do not fit on the node at once.
+        let big = |spec: &str| {
+            let mut t = job(spec, "[work]");
+            for x in t.values_mut() {
+                *x = String::from_utf8(x.clone()).unwrap().replace("64Mi", "5Gi").into();
+            }
+            t
+        };
+        apply(big("  runOnce: a\n")).await;
+        s.settles(60).await;
+        let logs = async || {
+            let (tx, mut rx) = mpsc::channel(100);
+            let r = Request::Logs {
+                namespace: "/shop".into(),
+                label: "Job/j".into(),
+                container: None,
+                copy: None,
+                tail: 10,
+                follow: false,
+            };
+            s.core().api.answer("test", r, &tx).await?;
+            Ok::<_, kermanich_proto::Fault>(matches!(
+                rx.try_recv(),
+                Ok(Reply::Session(SessionEvent::Output { .. }))
+            ))
+        };
+        sleep_ms(MINUTE).await;
+        assert!(logs().await.unwrap());
+        let kept = || s.core().db.view().copies(&s.core().db.view().named(&target_id(), "Job/j").unwrap().id);
+        let first = kept();
+        assert!(first.len() == 1 && first[0].is_finished());
+        // Only the last one, and it does not keep the next one from starting.
+        apply(big("  runOnce: b\n")).await;
+        s.until(60, "the second run", async || {
+            kept().len() == 1 && kept()[0].id != first[0].id && kept()[0].is_finished()
+        })
+        .await;
+        sleep_ms(25 * 60 * MINUTE).await;
+        assert!(kept().is_empty());
+        assert_eq!(logs().await.unwrap_err().code, "NotFound");
     });
 }
 

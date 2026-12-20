@@ -430,7 +430,7 @@ async fn answer(s: &Shop, answer: &str) -> usize {
     mine.len()
 }
 fn migrations(s: &Shop) -> usize {
-    s.node.see(|n| n.ended.iter().filter(|e| e.1 == "Job/migrate").count())
+    s.node.see(|n| n.done("Job/migrate"))
 }
 async fn with_release(seed: u64) -> Shop {
     let mut s = Shop::new(seed);

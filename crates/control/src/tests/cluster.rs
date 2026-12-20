@@ -296,6 +296,40 @@ fn a_node_dies_and_comes_back() {
     });
 }
 
+/// Found with a real cluster: it waited for ever for the copy on the dead machine.
+#[test]
+fn one_version_only_is_replaced_and_a_job_says_what_it_needs() {
+    paused(async {
+        let mut w = World4::new(4, 3).await;
+        w.apply(
+            &(program("Service", "one", "web", "  oneVersionOnly: true\n")
+                + &program("Job", "long", "web", "  runOnce: a\n")
+                    .replace("args: [web]", "args: [sleep, \"3000\"]")
+                    .replace("  ports: [{name: web, port: 80, to: web}]\n", "")),
+        )
+        .await;
+        w.ready(120, "Service/one").await;
+        let i = w.on("Service/one")[0];
+        w.power_off(i);
+        w.until(60, "lost", || w.state(i) == NodeState::Lost).await;
+        w.until(30, "replaced", || w.on("Service/one").iter().any(|n| *n != i)).await;
+        w.ready(60, "Service/one").await;
+        w.power_on(i);
+        w.until(60, "back", || w.state(i) == NodeState::Ready).await;
+        w.until(60, "one again", || w.on("Service/one").len() == 1).await;
+
+        w.until(120, "the job runs", || w.on("Job/long").len() == 1).await;
+        let j = w.on("Job/long")[0];
+        w.power_off(j);
+        w.until(150, "lost", || w.state(j) == NodeState::Lost).await;
+        sleep_ms(5_000).await;
+        assert!(w.why("Job/long").contains("confirm-dead"), "{}", w.why("Job/long"));
+        let name = format!("n{}", j + 1);
+        w.ask(ClusterRequest::ConfirmDead { name, boot: "b".into(), reason: "burnt".into() }).await.unwrap();
+        w.until(120, "a second attempt", || w.on("Job/long").iter().any(|n| *n != j)).await;
+    });
+}
+
 /// What an old picture of the world must not do.
 #[test]
 fn nothing_moves_without_a_proof() {

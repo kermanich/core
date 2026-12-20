@@ -67,6 +67,11 @@ fn args_of(a: &Assignment) -> Vec<String> {
     a.containers.iter().flat_map(|x| x.args.iter().flatten().cloned()).collect()
 }
 impl State {
+    /// How many copies of a job have ended. The last one is still there, for its output.
+    pub fn done(&self, label: &str) -> usize {
+        self.ended.iter().filter(|e| e.1 == label).count()
+            + self.copies.values().filter(|c| c.a.workload == label && c.phase == Phase::Finished).count()
+    }
     fn tell(&mut self, id: &Id, now: u64) {
         let c = &self.copies[id];
         let reason = if c.restarts > 0 && !c.ready { "CheckFailed" } else { "" };

@@ -35,7 +35,7 @@ pub(crate) fn placements(v: &View) -> Placements {
     let mut copies: Vec<PlacedCopy> = v
         .rows::<CopyRow>("")
         .into_iter()
-        .filter(|c| !c.is_over() && (!c.secrets.is_empty() || c.identity.is_some()))
+        .filter(|c| !c.is_over() && !c.is_finished() && (!c.secrets.is_empty() || c.identity.is_some()))
         .map(|c| PlacedCopy { copy: c.id, node: c.node, secrets: c.secrets, identity: c.identity })
         .collect();
     copies.sort_by(|a, b| a.copy.cmp(&b.copy));

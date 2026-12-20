@@ -52,7 +52,9 @@ impl Controller for Secrets {
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
             let v = version(&s.object);
-            let has = |c: &CopyRow| !c.is_over() && c.secrets.iter().any(|x| x.secret == s.object.id);
+            let has = |c: &CopyRow| {
+                !c.is_over() && !c.is_finished() && c.secrets.iter().any(|x| x.secret == s.object.id)
+            };
             let holders = c.db.view().rows::<CopyRow>("").iter().filter(|c| has(c)).count() as u64;
             if v == 0 || retiring(s) {
                 let o = &s.object;

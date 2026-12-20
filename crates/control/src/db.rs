@@ -389,6 +389,14 @@ impl CopyRow {
     pub fn is_over(&self) -> bool {
         self.phase == Some(Phase::Gone) || self.lost
     }
+    /// A job that has ended. Only its output is still there: it takes no room and needs no secret.
+    pub fn is_finished(&self) -> bool {
+        self.phase == Some(Phase::Finished)
+    }
+    /// CPU and memory that it holds on its node. Every count of free room uses this.
+    pub fn takes(&self) -> (u64, u64) {
+        if self.is_over() || self.is_finished() { (0, 0) } else { (self.cpu_milli, self.memory) }
+    }
     pub fn serves(&self) -> bool {
         self.stop.is_none() && self.phase == Some(Phase::Running) && self.ready && self.address.is_some()
     }
@@ -1141,7 +1149,9 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
         // Secrets count the copies that hold them.
         "copies" => {
             let mut out = first();
-            if let Some(c) = view.row::<CopyRow>(&k.key).filter(|c| c.is_over() || c.phase.is_none()) {
+            if let Some(c) =
+                view.row::<CopyRow>(&k.key).filter(|c| c.is_over() || c.is_finished() || c.phase.is_none())
+            {
                 out.extend(c.secrets.into_iter().map(|s| s.secret));
             }
             out

@@ -168,7 +168,8 @@ fn peer(m: &MachineRow, h: &Hello, lasting: Vec<std::net::Ipv4Addr>) -> Option<P
 }
 /// The same for all nodes; `for_node` takes out what one does not need.
 pub fn picture(v: &View, installation: &str, now: u64) -> NetworkState {
-    let copies: Vec<CopyRow> = v.rows::<CopyRow>("").into_iter().filter(|c| !c.is_over()).collect();
+    let copies: Vec<CopyRow> =
+        v.rows::<CopyRow>("").into_iter().filter(|c| !c.is_over() && !c.is_finished()).collect();
     let hellos: BTreeMap<Id, Hello> =
         v.rows::<NodeRow>("").into_iter().map(|n| (n.hello.node.clone(), n.hello)).collect();
     let mut lasting: BTreeMap<&Id, Vec<std::net::Ipv4Addr>> = BTreeMap::new();

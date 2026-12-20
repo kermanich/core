@@ -153,12 +153,14 @@ LimitNOFILE=65536
             "kermanich-node",
             "kermanich node agent: runs the containers of this machine",
             &format!("network-online.target {local}"),
-            // Containers live in control groups of their own and outlive the agent.
+            // Containers live in control groups of their own and outlive the agent. Without a limit glibc
+            // keeps memory in a pool for each of many threads.
             &format!(
                 "ExecStart={LIB}/kermanich-node
 KillMode=process
 OOMScoreAdjust=-900
 MemoryMin=64M
+Environment=MALLOC_ARENA_MAX=2
 CPUWeight=1000
 LimitNOFILE=1048576
 LimitCORE=0

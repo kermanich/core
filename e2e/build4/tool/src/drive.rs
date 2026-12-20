@@ -56,6 +56,18 @@ async fn lima(seconds: u64, args: &[&str]) -> Result<String, String> {
     run_for(seconds, Command::new("limactl").args(["--tty=false"]).args(args)).await
 }
 
+/// Several of us share a Mac. `KERM_VM_START` names a program that waits until there is memory for these VMs.
+async fn start(machines: &[usize]) -> Result<String, String> {
+    let names: Vec<String> = machines.iter().map(|i| vm(*i)).collect();
+    if let Some(p) = std::env::var_os("KERM_VM_START") {
+        return run_for(1800, Command::new(p).args(&names)).await;
+    }
+    for n in &names {
+        lima(300, &["start", n]).await?;
+    }
+    Ok(String::new())
+}
+
 #[derive(Default)]
 struct Test {
     failed: i32,
@@ -183,21 +195,20 @@ async fn clocks(machines: &[usize]) -> Vec<u64> {
 
 // ---- making the machines ----
 
-async fn machine(t: &mut Test, i: usize) {
-    let name = vm(i);
-    let r = lima(
-        300,
-        &["clone", "kerm-base", &name, "--memory", "3", "--cpus", "4", "--network", "lima:user-v2"],
-    )
-    .await;
-    t.check(&format!("clone {name}"), r.map(|_| String::new()));
-    t.check(&format!("start {name}"), lima(400, &["start", &name]).await.map(|_| String::new()));
-    prepare(t, i).await;
+async fn machines(t: &mut Test, which: &[usize]) {
+    for i in which {
+        let name = vm(*i);
+        let clone =
+            ["clone", "kerm-base", &name, "--memory", "3", "--cpus", "4", "--network", "lima:user-v2"];
+        t.check(&format!("clone {name}"), lima(300, &clone).await.map(|_| String::new()));
+    }
+    t.check(&format!("start {which:?}"), start(which).await.map(|_| String::new()));
+    for i in which {
+        prepare(t, *i).await;
+    }
 }
 async fn up(t: &mut Test) {
-    for i in VMS {
-        machine(t, i).await;
-    }
+    machines(t, &VMS).await;
     for i in VMS {
         for j in VMS {
             t.check(
@@ -379,16 +390,45 @@ const PROGRAMS: &str = "kermanich-core openbao kermanich-courier kermanich-node"
 async fn boot(i: usize) -> Result<String, String> {
     until(120, async || on_for(10, i, "true").await).await
 }
+/// What the writer wrote last, as machine `i` shows it.
+async fn label(i: usize) -> Result<Option<u64>, String> {
+    let l = json(i, "kermanich node list --json").await?;
+    let m = l.as_array().and_then(|l| l.iter().find(|n| n["name"] == "m1"));
+    Ok(m.and_then(|m| m["labels"]["n"].as_str()?.parse().ok()))
+}
+/// How busy this Mac is: VMs without CPU look like broken ones.
+async fn load() -> String {
+    let o = tokio::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().await;
+    let o = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    o.split(' ').nth(1).unwrap_or("?").to_owned()
+}
+/// Whether a program grows over time.
+async fn memory(t: &Test) {
+    for i in VMS {
+        let line = "for p in kermanich-core kermanich-node kermanich-courier openbao kermanich-ui; do \
+            echo -n \"$p $(ps -o rss= -C $p | sort -n | tail -1 | awk '{print int($1/1024)}')  \"; done";
+        t.say(format!("m{i} uses MiB: {}", on(i, line).await.unwrap_or_else(|e| e).trim()));
+    }
+}
 async fn faults(t: &mut Test, rounds: u64, seed: u64) {
     let mut rng = fastrand::Rng::with_seed(seed);
     t.say(format!("{rounds} faults, seed {seed}"));
-    let confirmed = Arc::new(AtomicU64::new(1));
+    // Counting goes on where an earlier part ended. Its high number would hide a change that is lost now.
+    let before = match label(1).await {
+        Ok(n) => n.unwrap_or(0),
+        Err(e) => {
+            t.check("2 the last change is readable before the faults", Err(e));
+            return;
+        }
+    };
+    let confirmed = Arc::new(AtomicU64::new(before));
+    memory(t).await;
     let (down, stop) = (Arc::new(Mutex::new(None::<usize>)), Arc::new(AtomicBool::new(false)));
     // A label is the register. Every change that somebody was told is done has to be there at the end.
     let writer = {
         let (confirmed, down, stop) = (confirmed.clone(), down.clone(), stop.clone());
         tokio::spawn(async move {
-            let mut n = 1;
+            let mut n = before;
             let mut waits = Duration::ZERO;
             let mut since = Instant::now();
             while !stop.load(SeqCst) {
@@ -419,7 +459,7 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
             0 | 1 => {
                 let mut r = lima(60, &["stop", "-f", &vm(i)]).await;
                 sleep(hold / 2).await;
-                r = r.and(lima(300, &["start", &vm(i)]).await);
+                r = r.and(start(&[i]).await);
                 ("power cut", r)
             }
             2..=4 => {
@@ -450,7 +490,11 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
             }
             Err(e) => e.clone(),
         };
-        t.say(format!("{round:3} {name} m{i} {:.0} s: whole {whole:?}; {line}", hold.as_secs_f32()));
+        let load = load().await;
+        t.say(format!(
+            "{round:3} {name} m{i} {:.0} s: whole {whole:?}; {line}; load {load}",
+            hold.as_secs_f32()
+        ));
         if let Err(e) = r.and(whole.clone()).and(h.map(|_| String::new())) {
             t.check(&format!("2 round {round}, {name} of m{i}"), Err(e));
             if until(300, async || healthy(others[0], 3).await).await.is_err() {
@@ -473,19 +517,20 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
          {last} confirmed changes, longest time without one {:.1} s",
         bad + good, mid(&gaps), most(&gaps), mid(&back), most(&back), slowest.as_secs_f32()
     ));
+    for i in VMS {
+        // Then the kernel drops new connections, and nobody is to blame but the size of its table.
+        let full = on(i, "journalctl -k --no-pager | grep -c 'table full' || true").await;
+        t.say(format!("m{i}: lines `table full` in the kernel's log: {}", full.unwrap_or_else(|e| e).trim()));
+    }
+    memory(t).await;
     let gap = most(&gaps);
     t.check(
         "2 the shop never was silent for 5 s",
         if gap < 5.0 { Ok(String::new()) } else { Err(format!("{gap} s")) },
     );
     for i in VMS {
-        let l = json(i, "kermanich node list --json").await;
-        let n = l.ok().and_then(|l| {
-            let m = l.as_array()?.iter().find(|n| n["name"] == "m1")?.clone();
-            m["labels"]["n"].as_str()?.parse::<u64>().ok()
-        });
-        let r = match n {
-            Some(n) if n >= last => Ok(format!("{n} of {last}")),
+        let r = match label(i).await.ok().flatten() {
+            Some(n) if last > before && n >= last => Ok(format!("{n} of {last}")),
             n => Err(format!("{n:?} of {last}")),
         };
         t.check(&format!("2 no confirmed change is lost, seen from m{i}"), r);
@@ -566,7 +611,7 @@ async fn volumes(t: &mut Test) {
     t.say(format!("why: {}", why.trim().replace('\n', "\n         ")));
     let r = if why.contains("confirm-dead") || why.contains("lost") { Ok(String::new()) } else { Err(why) };
     t.check("5 why says what is missing", r);
-    t.check(&format!("5 m{i} is on again"), lima(300, &["start", &vm(i)]).await.map(|_| String::new()));
+    t.check(&format!("5 m{i} is on again"), start(&[i]).await.map(|_| String::new()));
     t.check("5 everything is whole again", until(300, async || healthy(1, 3).await).await);
     let r = fetch(1, &at, "/value", None).await;
     let right = r.as_ref().is_ok_and(|x| x.trim() == name);
@@ -597,9 +642,7 @@ async fn minority(t: &mut Test, minutes: u64) {
         }
         Err(e) => _ = t.check("3 programs on the third go on", Err(e)),
     }
-    for i in [1, 2] {
-        t.check(&format!("3 m{i} is on"), lima(300, &["start", &vm(i)]).await.map(|_| String::new()));
-    }
+    t.check("3 both are on", start(&[1, 2]).await.map(|_| String::new()));
     t.check("3 everything recovers without a person", until(300, async || healthy(3, 3).await).await);
 }
 async fn power(t: &mut Test) {
@@ -608,11 +651,8 @@ async fn power(t: &mut Test) {
         t.check("7 off", o.await.unwrap().map(|_| String::new()));
     }
     sleep(Duration::from_secs(10)).await;
-    let start = |i| tokio::spawn(async move { lima(300, &["start", &vm(i)]).await });
     let since = Instant::now();
-    for o in VMS.map(start) {
-        t.check("7 on", o.await.unwrap().map(|_| String::new()));
-    }
+    t.check("7 on", start(&VMS).await.map(|_| String::new()));
     t.check("7 everything is back without a person", until(300, async || healthy(1, 3).await).await);
     let s = since.elapsed().as_secs_f32();
     t.check("7 within 5 minutes", if s < 300.0 { Ok(format!("{s:.0} s")) } else { Err(format!("{s:.0} s")) });
@@ -623,12 +663,16 @@ async fn drain(t: &mut Test) {
     let from = clocks(&VMS).await;
     // A numbered copy with its own disk cannot leave, so for this test there are none.
     publish(t, &VMS, "rm targets/dev/disks.yaml").await;
+    // Root adds the first approver. This key is only a file, so it has to be said.
+    let key = "[ -e /root/approver ] || { ssh-keygen -q -t ed25519 -N '' -f /root/approver && \
+               kermanich approver add root /root/approver.pub --software; }";
+    t.check("4 somebody may approve", on(1, key).await.map(|_| String::new()));
     let gone = until(120, async || {
-        let ops = on(1, "kermanich status | grep -o 'kermanich allow [a-z0-9-]*' | cut -d' ' -f3")
+        let ops = on(1, "kermanich status | grep -o 'kermanich approve [a-z0-9-]*' | cut -d' ' -f3")
             .await
             .unwrap_or_default();
         for op in ops.split_whitespace() {
-            let _ = on(1, &format!("kermanich allow {op} --yes")).await;
+            let _ = on(1, &format!("kermanich approve {op} --yes --key /root/approver")).await;
         }
         healthy(1, 3).await
     });
@@ -642,7 +686,7 @@ async fn replace(t: &mut Test) {
     let from = clocks(&[1, 2]).await;
     t.check("4 m3 is thrown away", lima(120, &["delete", "-f", &vm(3)]).await.map(|_| String::new()));
     t.check("4 the node m3 is forgotten", on(1, "kermanich node remove m3 2>&1").await);
-    machine(t, 4).await;
+    machines(t, &[4]).await;
     let folder = on(1, "tar -C /srv -cz shop.git | base64 -w0").await.unwrap_or_default();
     let line = format!("rm -rf /srv/shop.git; echo {} | base64 -d | tar -C /srv -xz", folder.trim());
     t.check("4 the repository on m4", on(4, &line).await);
@@ -676,6 +720,75 @@ async fn policy(t: &mut Test) {
     t.check("6 why explains it", if says { why } else { Err(format!("{why:?}")) });
 }
 
+/// A person on machine 2, as if no core ran there: only the network and a key lead to one.
+async fn people(t: &mut Test) {
+    let far = async |line: &str| {
+        let line = format!("mount -t tmpfs none /run && HOME=/root/far kermanich {line}");
+        on(2, &format!("unshare --mount sh -c '{line}'")).await
+    };
+    let refused = |r: Result<String, String>, code: &str| match r {
+        Err(e) if e.contains(code) => Ok(String::new()),
+        r => Err(format!("{r:?}")),
+    };
+    let r = async {
+        on(2, "rm -rf /root/far; mkdir /root/far").await?;
+        let word = |t: &str, after: &str| {
+            let rest = t.split(after).nth(1)?;
+            rest.split_whitespace().next().map(str::to_owned)
+        };
+        let key = far("key new").await?;
+        let key = word(&key, "<login> ").ok_or(key)?;
+        let t = on(1, &format!("kermanich key add ann {key}")).await?;
+        let t = word(&t, "key use ").ok_or(t)?;
+        far(&format!("key use {t}")).await
+    };
+    let r = r.await;
+    let ok = r.is_ok();
+    t.check("people: a key is added", r);
+    if !ok {
+        return;
+    }
+    t.check("people: a key without a role opens nothing", refused(far("status").await, "NotAllowed"));
+    let r = on(1, "kermanich role grant ann viewer -n /").await;
+    t.check("people: ann gets a role", r);
+    t.check("people: ann sees the cluster from elsewhere", far("node list").await);
+    let r = far("node label m1 x=1").await;
+    t.check("people: and may not change it", refused(r, "NotAllowed"));
+    let r = on(1, "kermanich role grant ann operator -n /").await.map(|_| ());
+    let r = match r {
+        Ok(()) => far("node label m1 x=1").await,
+        Err(e) => Err(e),
+    };
+    t.check("people: an operator may", r);
+    let r = async {
+        on(1, "rm -rf /root/admin; kermanich key administrator /root/admin").await?;
+        let files = on(1, "tar -C /root -c admin | base64 -w0").await?;
+        on(2, &format!("rm -rf /root/admin; echo {} | base64 -d | tar -C /root -x", files.trim())).await?;
+        let line =
+            "mount -t tmpfs none /run && KERMANICH_REMOTE=/root/admin kermanich role grant ann owner -n /";
+        on(2, &format!("unshare --mount sh -c '{line}'")).await?;
+        on(3, "kermanich status | grep 'administrator key'").await
+    };
+    let r = r.await;
+    t.check("people: the administrator key may do everything, and everybody sees it", r);
+    let r = async {
+        let l = json(1, "kermanich key list --json").await?;
+        let ann = l.as_array().and_then(|l| l.iter().find(|k| k["person"] == "ann")).unwrap_or(&Value::Null);
+        let print = ann["fingerprint"].as_str().ok_or_else(|| l.to_string())?.to_owned();
+        on(1, &format!("kermanich key remove {print}")).await
+    };
+    let r = r.await;
+    t.check("people: the key is taken back", r);
+    let r = match far("node list").await {
+        Err(e) => Ok(e),
+        Ok(x) => Err(x),
+    };
+    t.check("people: and opens nothing any more", r);
+    // Without a role everybody in the group may do everything again, as the next phases expect.
+    let r = on(1, "kermanich role revoke ann -n /").await;
+    t.check("people: the roles are gone", r.map(|_| String::new()));
+}
+
 pub async fn run(what: &[&str]) -> i32 {
     let mut t = Test { failed: 0, since: Some(Instant::now()) };
     let mut what = what.iter();
@@ -707,6 +820,7 @@ pub async fn run(what: &[&str]) -> i32 {
             "drain" => drain(&mut t).await,
             "replace" => replace(&mut t).await,
             "policy" => policy(&mut t).await,
+            "people" => people(&mut t).await,
             "down" => {
                 for i in [1, 2, 3, 4] {
                     let _ = lima(120, &["delete", "-f", &vm(i)]).await;

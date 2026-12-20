@@ -17,8 +17,8 @@ use kermanich_proto::{
     Fault,
     change::{Asked, AskedFrom, ClaimKind, Phase, RunView, Step},
     exchange::{
-        Ask, Branch, Exchange, Files, RequestFile, ResultFile, RunFile, Status, TargetStatus, Written,
-        installation_branch, run_branch,
+        Ask, Branch, Exchange, Files, PlanFile, RequestFile, ResultFile, RunFile, Status, TargetStatus,
+        Written, installation_branch, run_branch,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -180,6 +180,8 @@ pub struct Promoter {
     pub alone: bool,
     /// Our state as of a revision of the store. To work it out takes time with ten thousand objects.
     state: Mutex<(u64, Vec<TargetStatus>)>,
+    /// Plans of pull requests for the others, by file. `None`: not known yet after a start.
+    plans: Mutex<Option<Files>>,
     /// Why the exchange cannot be reached.
     pub trouble: Mutex<Option<String>>,
     one: tokio::sync::Mutex<()>,
@@ -221,10 +223,29 @@ impl Promoter {
             known: Mutex::default(),
             alone,
             state: Mutex::default(),
+            plans: Mutex::default(),
             trouble: Mutex::default(),
             one: Default::default(),
             unsure: AtomicBool::new(false),
         }
+    }
+    /// What the next writing gives to the others.
+    pub fn plans(&self, files: BTreeMap<String, PlanFile>) {
+        *self.plans.lock().unwrap() = Some(files.into_iter().map(|(k, f)| (k, yaml(&f))).collect());
+    }
+    /// Only what an installation says about itself.
+    pub fn plan_of(&self, installation: &str, file: &str) -> Option<PlanFile> {
+        let text = if installation == self.me() {
+            self.plans.lock().unwrap().as_ref()?.get(file)?.clone()
+        } else {
+            let known = self.known.lock().unwrap();
+            let b = known.get(&installation_branch(installation))?;
+            if b.by.as_deref() != Some(installation) {
+                return None;
+            }
+            b.files.get(file)?.clone()
+        };
+        parse::<PlanFile>(file, &text).filter(|p| p.installation == installation)
     }
     fn me(&self) -> &str {
         &self.c.installation
@@ -342,6 +363,10 @@ impl Promoter {
             let run = k.strip_prefix("results/").and_then(|k| k.split('/').next());
             run.and_then(|r| runs.get(r)).is_none_or(|r| !stopped(r.phase))
         });
+        if let Some(plans) = self.plans.lock().unwrap().clone() {
+            files.retain(|k, _| !k.starts_with("plans/"));
+            files.extend(plans);
+        }
         let status = Status { installation: self.me().into(), targets: self.targets() };
         files.insert("status.yaml".into(), yaml(&status));
         if files != old {

@@ -881,6 +881,9 @@ impl Report {
             (Measure::Errors, Some(v)) => {
                 format!("{} of its requests fail, the limit is {}", percent(v), percent(self.limit))
             }
+            (Measure::Time, Some(v)) if v >= u32::MAX.into() => {
+                format!("5 of 100 requests take longer than can be counted, the limit is {} ms", self.limit)
+            }
             (Measure::Time, Some(v)) => {
                 format!("95 of 100 requests take up to {v} ms, the limit is {} ms", self.limit)
             }

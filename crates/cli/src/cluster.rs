@@ -129,7 +129,7 @@ fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
     };
     all.iter().map(pair).collect()
 }
-async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
+pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
     match ask(Request::Cluster(q), 30.0).await? {
         Reply::Cluster(r) => Ok(r),
         _ => Err(unexpected()),

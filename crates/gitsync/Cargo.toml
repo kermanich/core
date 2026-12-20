@@ -14,5 +14,9 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 tokio.workspace = true
 sha2.workspace = true
+[dev-dependencies]
+kermanich-github = { workspace = true, features = ["sim"] }
+kermanich-store.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

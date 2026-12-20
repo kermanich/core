@@ -7,11 +7,11 @@ use crate::{
     world::sleep_ms,
 };
 use kermanich_file::FileError;
-use kermanich_model::Value;
-use kermanich_proto::Fault;
+use kermanich_model::{PlanLine, Value};
+use kermanich_proto::{BoxFuture, Fault};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const EVERY_MS: u64 = 30_000;
@@ -31,16 +31,48 @@ pub struct SourceNow {
 }
 type Folder = (String, String);
 
+/// Knows which plan people saw for a commit.
+pub trait Expect: Send + Sync {
+    /// `None`: the commit came without a pull request. An error: it cannot be found out now, and the
+    /// commit waits.
+    fn of<'a>(
+        &'a self,
+        repository: &'a str,
+        folder: &'a str,
+        commit: &'a str,
+        applied: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<String>, Fault>>;
+}
+
 pub struct Syncer {
     pub db: Db,
     pub planner: Arc<Planner>,
     pub sources: Arc<dyn Sources>,
     now: Mutex<BTreeMap<Folder, SourceNow>>,
     one: tokio::sync::Mutex<()>,
+    expect: OnceLock<Arc<dyn Expect>>,
+    applied: Mutex<BTreeMap<Folder, Vec<PlanLine>>>,
 }
 impl Syncer {
     pub fn new(db: Db, planner: Arc<Planner>, sources: Arc<dyn Sources>) -> Syncer {
-        Syncer { db, planner, sources, now: Mutex::default(), one: Default::default() }
+        Syncer {
+            db,
+            planner,
+            sources,
+            now: Mutex::default(),
+            one: Default::default(),
+            expect: OnceLock::new(),
+            applied: Mutex::default(),
+        }
+    }
+    /// Asked before every apply from now on.
+    pub fn ask(&self, e: Arc<dyn Expect>) {
+        let _ = self.expect.set(e);
+    }
+    /// What the last apply changed, as long as this core runs.
+    pub fn applied(&self, repository: &str, folder: &str) -> Vec<PlanLine> {
+        let all = self.applied.lock().unwrap();
+        all.get(&(repository.to_owned(), folder.to_owned())).cloned().unwrap_or_default()
     }
     pub async fn run(&self) {
         loop {
@@ -102,8 +134,25 @@ impl Syncer {
                     commit: l.seen.clone(),
                     by: String::new(),
                 };
-                match self.planner.apply(files, &from, None).await {
-                    Ok(_) => say("Applied", String::new(), ""),
+                let before = row().map(|r| r.commit);
+                let seen = match self.expect.get() {
+                    Some(e) => e.of(&l.repository, &l.folder, &l.seen, before.as_deref()).await,
+                    None => Ok(None),
+                };
+                let seen = match seen {
+                    Ok(x) => x,
+                    Err(f) => {
+                        let text = format!("nobody can say whether this commit was reviewed: {}", f.text);
+                        say("Waits", text, "it is tried again. `kermanich apply` works without GitHub");
+                        return s;
+                    }
+                };
+                match self.planner.apply(files, &from, seen.as_deref()).await {
+                    Ok(p) => {
+                        let key = (l.repository.clone(), l.folder.clone());
+                        self.applied.lock().unwrap().insert(key, p.lines);
+                        say("Applied", String::new(), "");
+                    }
                     Err(Refusal::Files(errors)) => {
                         say(
                             "Held",

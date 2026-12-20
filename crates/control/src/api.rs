@@ -86,6 +86,7 @@ impl Api {
     ) -> Answered {
         let v = self.db().view();
         crate::people::check(&v, who, &r)?;
+        crate::people::note(self.db(), who).await?;
         match r {
             Request::Status => Ok(Reply::Status(self.status(&v))),
             Request::Plan { files, target } => {
@@ -223,7 +224,7 @@ impl Api {
             Request::WorkflowRuns { of } => self.workflow_runs(&v, of),
             Request::Cloud(r) => self.cloud(r).await.map(Reply::Cloud),
             Request::Cluster(q) => {
-                if let Some(r) = crate::people::answer(self.db(), who, &q).await {
+                if let Some(r) = crate::people::answer(self.db(), self.c.nodes.cores(), who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
@@ -623,7 +624,7 @@ impl Api {
             })
             .collect();
         let live = self.c.nodes.each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len()));
-        let mut notes = Vec::new();
+        let mut notes = crate::people::alerts(v, self.db().world.now());
         let nodes: Vec<Value> = v
             .rows::<NodeRow>("")
             .iter()

@@ -133,6 +133,11 @@ impl Planner {
         Ok(d.plan)
     }
 
+    /// A plan that people saw before this core was started.
+    pub fn remember(&self, hash: &str, risky: BTreeSet<String>) {
+        self.seen.lock().unwrap().insert(hash.into(), risky);
+    }
+
     pub async fn apply(&self, l: &Loaded, from: &From, expect: Option<&str>) -> Result<Plan, Refusal> {
         let _one = self.lock.lock().await;
         for _ in 0..20 {
@@ -840,7 +845,7 @@ fn detail(o: &Object, plan: &str) -> Value {
     let (f, p) = (format!("{}:{}", o.origin.file, o.origin.line), plan);
     Value::map([("from", f.into()), ("commit", o.origin.commit.as_str().into()), ("plan", p.into())])
 }
-fn risky(l: &PlanLine) -> bool {
+pub fn risky(l: &PlanLine) -> bool {
     matches!(l.action, Action::Delete | Action::Replace) || l.loss.is_loss()
 }
 /// Equal plans for equal states have equal hashes, whoever makes them and from which commit.

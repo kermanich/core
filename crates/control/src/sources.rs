@@ -49,6 +49,26 @@ pub trait Sources: Send + Sync {
     fn source<'a>(&'a self, _: &'a Wanted) -> BoxFuture<'a, Result<Source, Fault>> {
         Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })
     }
+    /// What this branch would change once it is merged: only folders that differ from what is there
+    /// now. An error with the code `Conflict` is a fact about the branch, any other means that nobody
+    /// knows, also when the branch is not at `commit` any more.
+    fn proposed<'a>(
+        &'a self,
+        _repository: &'a str,
+        _branch: &'a str,
+        _commit: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Look>, Fault>> {
+        Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })
+    }
+    /// Whether `new` is `old` or follows it.
+    fn contains<'a>(
+        &'a self,
+        _repository: &'a str,
+        _old: &'a str,
+        _new: &'a str,
+    ) -> BoxFuture<'a, Result<bool, Fault>> {
+        Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })
+    }
     /// Newest first.
     fn commits<'a>(&'a self, _: &'a Wanted, _limit: usize) -> BoxFuture<'a, Result<Vec<Commit>, Fault>> {
         Box::pin(async { Err(Fault::new("NotHere", "there are no repositories")) })

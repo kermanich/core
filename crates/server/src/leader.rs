@@ -2,7 +2,7 @@
 //!
 //! All of it is made anew for each term and dropped with it, so nothing that an earlier leader
 //! remembered can act later. Its writes carry the term, and the store refuses them from then on.
-use crate::{members, others::others};
+use crate::{github, members, others::others};
 use kermanich_control::{
     api::Api,
     builtin::{self, Context},
@@ -49,6 +49,7 @@ struct Parts {
     context: Context,
     /// Only the leader speaks to other installations.
     promoter: Option<Arc<Promoter>>,
+    github: Option<github::Work>,
     wakes: tokio::sync::mpsc::UnboundedReceiver<kermanich_model::Id>,
 }
 
@@ -75,11 +76,16 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &at.installation));
     let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
     let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
+    let mut hub_work = None;
     let promoter = match term {
         None => None,
         Some(_) => {
-            let (alone, exchange, pins) = others(&at.etc, &at.data, &at.installation, &db)?;
-            Some(Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone)))
+            let hub = github::read(&at.etc, &db, &at.installation)?;
+            let opens = hub.as_ref().map(|h| h.opens());
+            let (alone, exchange, pins) = others(&at.etc, &at.data, &at.installation, &db, opens)?;
+            let p = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
+            hub_work = hub.map(|h| h.join(&c, &syncer, &p)).transpose()?;
+            Some(p)
         }
     };
     let context = c.clone();
@@ -88,7 +94,7 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let history = store.history().map_or_else(String::new, |h| h.to_string());
     let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
-    Ok(Parts { crown, driver, engines, syncer, context, promoter, wakes })
+    Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, wakes })
 }
 /// Every member keeps the table, because a node may ask the courier on any of their machines. The leader
 /// writes it before it needs a delivery. The others follow a moment later, and a node asks again.
@@ -140,6 +146,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                     eprintln!("core: the watch over nodes ended: {}", r.err().map_or_else(String::new, |e| e.to_string()));
                 }
                 () = async { p.syncer.run().await } => {}
+                () = async { match p.github { Some(w) => w.run().await, None => std::future::pending().await } } => {}
                 () = clock::run(p.context.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
                 () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}

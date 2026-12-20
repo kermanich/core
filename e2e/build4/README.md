@@ -13,6 +13,7 @@ tool/target/release/kerm-e2e drive <phase>…  # single phases, with KERM_OUT=<f
 | `up one grow` | 1: from one machine to three while 10 requests a second must not fail |
 | `disks` | adds numbered copies with a disk each |
 | `policy` | 6: an unlisted connection is refused, and `why` says so |
+| `people` | a person on another machine with a key: nothing without a role, then what the role allows, then nothing |
 | `spread` | 1: copies move to the new machines by themselves, after 10 minutes |
 | `volumes` | 5: a copy with a disk on a dead machine does not start elsewhere with an empty one |
 | `minority 10` | 3: two of three off for 10 minutes |

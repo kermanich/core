@@ -84,6 +84,10 @@ impl Book {
             let why = if missing.is_empty() { "no node has sent numbers yet".into() } else { missing };
             return a(State::Failed, None, why);
         }
+        if q.measure == Measure::Time && all.requests >= q.min_events && timed(&all) < q.min_events {
+            let why = format!("the time of only {} requests is known", timed(&all));
+            return a(State::NoData, None, why);
+        }
         if all.requests < q.min_events {
             return a(
                 State::NoData,
@@ -113,9 +117,13 @@ impl Book {
         a(State::Value, Some(value), String::new())
     }
 }
+/// Requests whose time is known. The proxy counts it later than the requests themselves.
+fn timed(s: &Sum) -> u64 {
+    s.millis.get(&u32::MAX).copied().unwrap_or(0)
+}
 /// Upper bound for 95 of 100 requests.
 fn slowest(s: &Sum) -> u64 {
-    let most = (s.requests * 95).div_ceil(100);
+    let most = (timed(s) * 95).div_ceil(100);
     s.millis.iter().find(|(_, n)| **n >= most).map_or(u32::MAX.into(), |(ms, _)| u64::from(*ms))
 }
 /// What one node counted for one version, over all ports of the service.
@@ -170,7 +178,7 @@ mod tests {
             since,
             requests,
             errors,
-            millis: vec![(10, requests / 2), (100, requests)],
+            millis: vec![(10, requests / 2), (100, requests), (u32::MAX, requests)],
             ..HttpCounts::default()
         };
         version(at, Measured::Known(http))
@@ -195,6 +203,24 @@ mod tests {
             max_age_ms: 20_000,
             min_events: 100,
         }
+    }
+    /// Seen on the first real machines: 25 of 100 requests had no time yet, and a good version went back.
+    #[test]
+    fn a_time_that_comes_later_is_not_slow() {
+        let node = [Id::from_parts(1, 7)];
+        let q = Question { reporters: 1, ..question(Measure::Time) };
+        let ask = |requests, quick, timed| {
+            let mut book = Book::default();
+            let millis = vec![(10, quick), (u32::MAX, timed)];
+            let c = HttpCounts { since: 950_000, requests, millis, ..HttpCounts::default() };
+            book.add(&node[0], version(999_000, Measured::Known(c)), 1_000_000);
+            let a = book.ask(&q, &node, 1_000_000);
+            (a.state, a.value)
+        };
+        assert_eq!(ask(400, 300, 300), (State::Value, Some(10)));
+        assert_eq!(ask(400, 200, 300), (State::Value, Some(u32::MAX.into())), "some really are slow");
+        assert_eq!(ask(400, 99, 99), (State::NoData, None));
+        assert_eq!(ask(400, 0, 0), (State::NoData, None));
     }
     #[test]
     fn five_answers() {

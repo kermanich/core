@@ -13,6 +13,8 @@ const LOCAL: Duration = Duration::from_secs(60);
 pub const HEAD: &str = "refs/kermanich/head";
 /// The branch that a person looked at last. Nothing is ever applied from it.
 pub const SEEN: &str = "refs/kermanich/seen";
+/// The branch of a pull request.
+pub const PROPOSED: &str = "refs/kermanich/proposed";
 
 #[derive(Debug)]
 pub struct Failed {
@@ -257,6 +259,30 @@ impl Mirror {
             Err(e) if e.code == Some(1) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+    /// A commit that only this mirror has: `new` merged into `old`. `None`: they do not fit together.
+    pub async fn merged(&self, old: &str, new: &str) -> Result<Option<String>, Failed> {
+        if self.follows(old, new).await? {
+            return Ok(Some(new.into()));
+        }
+        if self.follows(new, old).await? {
+            return Ok(Some(old.into()));
+        }
+        let tree = match self.text(&["merge-tree", "--write-tree", "--no-messages", old, new]).await {
+            Ok(t) => t,
+            Err(e) if e.code == Some(1) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let args = ["commit-tree", &tree, "-p", old, "-p", new, "-m", "what a merge would give"];
+        let who = [
+            ("GIT_AUTHOR_NAME", "kermanich"),
+            ("GIT_AUTHOR_EMAIL", "kermanich@localhost"),
+            ("GIT_COMMITTER_NAME", "kermanich"),
+            ("GIT_COMMITTER_EMAIL", "kermanich@localhost"),
+        ];
+        let out = self.run_with(&args, None, LOCAL, &who).await?;
+        let c = String::from_utf8_lossy(&out).trim().to_owned();
+        if is_commit(&c) { Ok(Some(c)) } else { Err(failed("git made no commit")) }
     }
     /// Hash of a folder's content, or `None` when the commit has no such folder.
     pub async fn tree(&self, commit: &str, path: &str) -> Result<Option<String>, Failed> {

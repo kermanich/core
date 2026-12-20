@@ -1,7 +1,8 @@
 #!/bin/bash
 # The end-to-end test of build 2: three installations `dev`, `eu` and `us`, each on its own VM, with
 # repositories on a fourth role that `us` plays. Needs Lima and the programs for Linux in $OUT.
-#   run.sh up          makes the machines and installs everything
+#   run.sh up          makes the machines
+#   run.sh install     installs everything
 #   run.sh test [t1 …] runs the tests
 #   run.sh down        deletes the machines
 set -uo pipefail
@@ -15,7 +16,7 @@ check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; f
 vm() { case $1 in dev) echo $PREFIX-1 ;; eu) echo $PREFIX-2 ;; us) echo $PREFIX-3 ;; esac; }
 on() { local m; m=$(vm "$1"); shift; limactl shell --workdir / "$m" -- sudo bash /opt/e2e/inside.sh "$@"; }
 root() { local m; m=$(vm "$1"); shift; limactl shell --workdir / "$m" -- sudo "$@"; }
-address() { root "$1" ip -4 -o addr show lima0 | grep -o 'inet [0-9.]*' | cut -d' ' -f2; }
+address() { root "$1" ip -4 -o addr show eth0 | grep -o 'inet [0-9.]*' | cut -d' ' -f2; }
 until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 3; done; }
 is() { [ "$1" = "$2" ]; }
 
@@ -24,18 +25,22 @@ copy() { # what the machines need, through standard input: the shared folder may
     tar -C "$OUT" -cf - . | root "$1" bash -c 'mkdir -p /opt/e2e/bin && tar -C /opt/e2e/bin --no-same-owner -xf -'
 }
 up() {
-    local n m
+    local n m all=()
     for n in "${NAMES[@]}"; do
-        m=$(vm "$n")
-        limactl clone --tty=false --cpus=3 --memory=3 --network=lima:user-v2 "$BASE" "$m" && limactl start --tty=false "$m" || exit 1
-        copy "$n"
+        m=$(vm "$n"); all+=("$m")
+        limactl clone --tty=false --cpus=3 --memory=${MEMORY:-2} --network=lima:user-v2 "$BASE" "$m" || exit 1
     done
-    local git; git=$(address us)
+    # START may be a program that first waits for room on this computer.
+    if [ -n "${START:-}" ]; then "$START" "${all[@]}"; else for m in "${all[@]}"; do limactl start --tty=false "$m"; done; fi
+}
+install() {
+    local n git; git=$(address us); [ -n "$git" ] || { fail "us has no address"; return; }
+    for n in "${NAMES[@]}"; do copy "$n"; check "tools in $n" on "$n" tools || return; done
     for n in "${NAMES[@]}"; do on "$n" git_key "$n"; done | on us git_server
     for n in "${NAMES[@]}"; do check "setup of $n" on "$n" setup "$n" "$git"; done
     local keys; keys=$(for n in "${NAMES[@]}"; do echo "  $n: $(on "$n" public)"; done)
-    for n in "${NAMES[@]}"; do on "$n" state "$git" <<<"$keys"; done
-    on dev first_commit "$git"
+    for n in "${NAMES[@]}"; do check "state file of $n" on "$n" state "$git" <<<"$keys"; done
+    on dev has_commit "$git" || check "the first commit" on dev first_commit "$git"
     for n in "${NAMES[@]}"; do check "the first version runs in $n" until_ok 300 on "$n" serves 1; done
 }
 # Newest run as `id home phase open-step number-of-steps`.
@@ -44,7 +49,7 @@ import json, sys
 l = json.load(sys.stdin)
 if l:
     r = l[-1]; o = [s["id"] for s in r["steps"] if s["phase"] == "Running"]
-    print(r["id"], r["home"], r["phase"], (o or ["-"])[0].replace(" ", "-"), len(r["steps"]))'; }
+    print(r["id"], r["home"], r["phase"], (o or ["-"])[0].replace(" ", "-"), len(r["steps"]))' 2>/dev/null; }
 run_for() { # waits for a run that is not $1 and has ended; prints it
     local end=$((SECONDS + $2)) r
     while [ $SECONDS -lt $end ]; do
@@ -83,15 +88,17 @@ t2() { # Five bad versions stop at dev.
     done
 }
 t4() { # The home goes away in the middle, and another one finishes.
-    local before c r home step other i; before=$(newest dev | cut -d' ' -f1); c=$(on dev version good 30)
+    local before c r home step other i found=""; before=$(newest dev | cut -d' ' -f1); c=$(on dev version good ${V4:-30})
     for i in $(seq 200); do
         r=$(newest dev); read -r i home _ step _ <<<"$r"
         case "$i $home $step" in
             "$before "*) ;;
-            *" dev watch-early" | *" dev watch-rest" | *" eu watch-canary" | *" eu watch-rest" | *" us watch-canary" | *" us watch-early") break ;;
+            *" dev watch-early" | *" dev watch-rest" | *" eu watch-canary" | *" eu watch-rest" | *" us watch-canary" | *" us watch-early") found=1; break ;;
         esac
+        [[ "$i" != "$before" && "$r" == *" Failed "* ]] && break
         sleep 3
     done
+    [ -n "$found" ] || { fail "4 no moment to stop the home: $r"; return; }
     say "      $home decides run $i, which is at $step. It is stopped now"
     root "$home" systemctl stop kermanich-core
     other=dev; [ "$home" = dev ] && other=eu
@@ -105,7 +112,7 @@ t4() { # The home goes away in the middle, and another one finishes.
 }
 t5() { # Losing data takes the right signature, once.
     on dev data on >/dev/null
-    both() { [ "$(root dev kermanich get Postgres -n /data --json | grep -c '"Ready"')" -ge 2 ] && root dev kermanich status | grep -qv 'Postgres'; }
+    both() { [ "$(root dev kermanich get Postgres -n /data --json | grep -c '"Ready"')" -ge 2 ] && ! root dev kermanich status | grep -q '^Postgres/'; }
     check "5 two databases" until_ok 300 both
     on dev data off >/dev/null
     waiting() { root dev kermanich status | grep -o 'kermanich approve op-[a-z0-9]*' | awk '{print $3}' | sort -u; }
@@ -117,11 +124,12 @@ t5() { # Losing data takes the right signature, once.
 down() { local n; for n in "${NAMES[@]}"; do limactl delete -f "$(vm "$n")"; done; }
 case ${1:-} in
     up) up ;;
+    install) install ;;
     copy) for n in "${NAMES[@]}"; do copy "$n"; done ;;
     down) down ;;
     test) shift; [ $# -gt 0 ] || set -- t1 t2 t4 t5; for t in "$@"; do "$t"; done ;;
     on) shift; on "$@" ;;
-    *) sed -n 2,8p "$0"; exit 2 ;;
+    *) sed -n 2,9p "$0"; exit 2 ;;
 esac
 say "$FAILED failed"
 exit $FAILED

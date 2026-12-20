@@ -6,7 +6,8 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 
 | Part | State |
 |---|---|
-| OpenID Connect, administrator key in the recovery kit, alert on its use | not built. People are logins of the machines. Roles exist (`kermanich role`) |
+| OpenID Connect | not built. People are logins of the machines, or have a key (`kermanich key`) that the log notes once an hour when it is used. Roles exist (`kermanich role`) |
+| Administrator key inside the recovery kit | it is a folder of its own (`kermanich key administrator <folder>`) that a person puts beside the kit. Its use is an alert in `status` and the console for a week; nothing is sent to anybody |
 | Signatures for `store skip` and `store recover` | not built. Both say what may be lost and want `--yes`; whoever may write the files may run them |
 | Recovery kit typed back as three shares | not built. The kit for a new member is one file that a person carries. Whoever has it and a disk reads every secret |
 | TPM | not built, neither for the seal key nor for a node's key. Both are files |
@@ -25,6 +26,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 - **The core vouches for nodes.** A node on another machine reaches the courier through the core, which checks its key and lets it ask only for itself. On one machine the courier saw by itself that root asks. An attacker who controls a core could now register a key for a node that does not exist yet.
 - **One login key and one certificate for all three couriers and OpenBao members.** A stolen machine means new keys on all of them, by hand.
 - **The root of the workload certificates lives 5 years** and nothing renews it yet.
+- **A key of a person is a file** on their machine, without a password and without an end. `kermanich key remove` ends it.
 - **Roles and the console.** The console reads once for everybody who is signed in, so a narrow role hides nothing from them there. What they change is checked.
 - **A developer may write `access` in files.** The role `owner` is asked for `exec` and roles, not for a changed `access`.
 - **Between two refreshes of the courier's table**, a copy that was just moved may get its secret a moment later than its start.

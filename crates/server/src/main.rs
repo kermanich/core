@@ -1,6 +1,7 @@
 //! `kermanich-core`: the store, the plans and the controllers behind two sockets. No options;
 //! paths come from the environment.
 mod doors;
+mod github;
 mod leader;
 mod members;
 mod others;

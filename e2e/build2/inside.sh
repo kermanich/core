@@ -12,9 +12,13 @@ until_ok() {
     until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done
 }
 
+tools() {
+    command -v git python3 curl openssl ssh-keygen >/dev/null && return
+    { apt-get -qq update && apt-get -qqy install git python3 curl openssl openssh-client; } >/dev/null 2>&1
+    command -v git python3 curl openssl ssh-keygen >/dev/null
+}
 # The machine with the repositories, reached over SSH like a Git server somewhere.
 git_server() {
-    command -v git >/dev/null || { apt-get -qq update; apt-get -qqy install git; } >/dev/null 2>&1
     id git >/dev/null 2>&1 || useradd -m -s "$(command -v git-shell)" git
     install -d -o git -g git -m 700 /home/git/.ssh
     cat > /home/git/.ssh/authorized_keys
@@ -31,23 +35,24 @@ git_key() {
     cat $KEYS/key.pub
 }
 setup() { # installation, address of the Git server
-    command -v git >/dev/null || { apt-get -qq update; apt-get -qqy install git; } >/dev/null 2>&1
     ssh-keyscan -t ed25519 "$2" 2>/dev/null > $KEYS/known_hosts; [ -s $KEYS/known_hosts ] || return 1
     echo 'plainHttpRegistries: ["127.0.0.1:5555"]' > /etc/kermanich/node.yaml
     install -m 644 "$HERE/registry.py" "$HERE/load.py" /usr/local/lib/
     systemctl is-active -q e2e-registry || systemd-run -q --unit e2e-registry python3 /usr/local/lib/registry.py $BIN/web 5555
     "$BIN/kermanich" setup --from "$BIN" --installation "$1" --source "ssh://git@$2/srv/git/shop.git" || return 1
+    local folders=targets/$1; [ "$1" = dev ] && folders="targets/dev, targets/dev-data"
     local owner; owner=$(stat -c %U /var/lib/kermanich)
     chown -R "$owner" $KEYS
     cat > /etc/kermanich/sources.yaml <<Y
 sources:
-  - {repository: "ssh://git@$2/srv/git/shop.git", branch: main, folders: [targets], key: $KEYS/key}
+  - {repository: "ssh://git@$2/srv/git/shop.git", branch: main, folders: [$folders], key: $KEYS/key}
 Y
     chmod 644 /etc/kermanich/sources.yaml
     until_ok 60 test -s /var/lib/kermanich/state.key.pub
 }
 public() { cat /var/lib/kermanich/state.key.pub; }
 state() { # address of the Git server, then the `installations` on standard input
+    [ -n "$1" ] || return 1
     { echo "repository: ssh://git@$1/srv/git/state.git"; echo "key: $KEYS/key"; echo "installations:"; cat
       echo "commits:"; echo "  - {repository: \"ssh://git@$1/srv/git/shop.git\", branch: main, key: $KEYS/key}"
     } > /etc/kermanich/state.yaml
@@ -67,6 +72,7 @@ first_commit() { # address of the Git server
     rm -rf $WORK/targets/dev-data
     push "The first version"
 }
+has_commit() { [ -d $WORK ] && git -C $WORK rev-parse -q --verify HEAD >/dev/null; }
 push() { git -C $WORK add -A && git -C $WORK commit -qm "$1" && git -C $WORK push -q origin main && git -C $WORK rev-parse HEAD; }
 version() { # how, version
     git -C $WORK pull -q --rebase origin main
@@ -99,7 +105,7 @@ signatures() {
     ready() { k get Postgres/"$1" -n /data >/dev/null 2>&1; }
     [ -e /root/approver ] || ssh-keygen -q -t ed25519 -N '' -f /root/approver
     [ -e /root/stranger ] || ssh-keygen -q -t ed25519 -N '' -f /root/stranger
-    k approver add root /root/approver.pub --software || no "the first approver was refused"
+    k approver list | grep -q "^root " || k approver add root /root/approver.pub --software || no "the first approver was refused"
     ops=$(k status | grep -o 'kermanich approve op-[a-z0-9]*' | awk '{print $3}' | sort -u); read -r a b _ <<<"$(echo $ops)"
     ca=$(k approve "$a" --print | tail -1); cb=$(k approve "$b" --print | tail -1)
     k approve "$a" --yes --key /root/stranger && no "somebody unknown could approve"

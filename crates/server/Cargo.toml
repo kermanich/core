@@ -8,6 +8,7 @@ publish.workspace = true
 kermanich-control.workspace = true
 kermanich-store.workspace = true
 kermanich-gitsync.workspace = true
+kermanich-github.workspace = true
 kermanich-proto.workspace = true
 kermanich-sign.workspace = true
 kermanich-types.workspace = true
@@ -19,5 +20,6 @@ libc = "0.2"
 [lints]
 workspace = true
 [dev-dependencies]
+ring.workspace = true
 fastrand = "2"
 serde_json = "1"

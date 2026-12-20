@@ -1,5 +1,6 @@
 //! Who may do what.
 use super::*;
+use crate::people::{KeyRow, by_key};
 use kermanich_proto::{
     client::Request,
     cluster::{ClusterRequest, Role},
@@ -107,5 +108,79 @@ fn a_role_reaches_as_far_as_its_namespace() {
         assert_eq!(ask("ann", take("ann", "/")).await.unwrap_err().code, "NotAllowed");
         ask("root", take("ann", "/")).await.unwrap();
         ask("stranger", get("/shop")).await.unwrap();
+    });
+}
+
+#[test]
+fn a_key_is_a_person_from_elsewhere() {
+    use kermanich_proto::tls::SecretKey;
+    paused(async {
+        let c = Machine::new(2).run();
+        let ask = async |who: &str, q: ClusterRequest| {
+            let (tx, _rx) = mpsc::channel(16);
+            match c.api.answer(who, Request::Cluster(q), &tx).await {
+                Ok(Reply::Cluster(r)) => Ok(r),
+                Ok(r) => panic!("{r:?}"),
+                Err(f) => Err(f.code),
+            }
+        };
+        let key = SecretKey::fresh().public();
+        let add = |person: &str| ClusterRequest::AddKey { person: person.into(), key };
+        assert_eq!(ask("root", add("ann")).await.unwrap_err(), "NoAddress");
+        c.links.nodes.set_cores(vec![kermanich_proto::node::CoreAt {
+            address: "10.0.0.1:14610".parse().unwrap(),
+            key: SecretKey::fresh().public(),
+        }]);
+        for bad in ["", "ann (key)", "a b", "../x"] {
+            assert_eq!(ask("root", add(bad)).await.unwrap_err(), "BadName");
+        }
+        assert_eq!(by_key(&c.db.view(), &key), None);
+        ask("root", add("ann")).await.unwrap();
+        assert_eq!(ask("root", add("eve")).await.unwrap_err(), "KeyTaken");
+        let ann = by_key(&c.db.view(), &key).unwrap();
+        // No roles yet: that opens everything to people here, and nothing to anybody else.
+        ask("eve", ClusterRequest::Nodes).await.unwrap();
+        assert_eq!(ask(&ann, ClusterRequest::Nodes).await.unwrap_err(), "NotAllowed");
+        // Whoever calls a key `root` has not made it root.
+        assert_eq!(ask("root (key)", ClusterRequest::Nodes).await.unwrap_err(), "NotAllowed");
+        let g = ClusterRequest::Grant { person: "ann".into(), namespace: "/".into(), role: Role::Viewer };
+        ask("root", g).await.unwrap();
+        ask(&ann, ClusterRequest::Nodes).await.unwrap();
+        assert_eq!(ask(&ann, add("eve")).await.unwrap_err(), "NotAllowed");
+        // Its use is in the log, once an hour.
+        for _ in 0..3 {
+            ask(&ann, ClusterRequest::Nodes).await.unwrap();
+        }
+        let log = || c.db.view().activity(u64::MAX, 100);
+        let used = |l: Vec<_>| {
+            l.iter()
+                .filter(|e: &&kermanich_proto::client::AuditEntry| e.what == "signed in with a key")
+                .count()
+        };
+        assert_eq!(used(log()), 1);
+        // An hour later.
+        let mut row = c.db.view().row::<KeyRow>(&key.fingerprint()).unwrap();
+        row.used -= 3_600_000;
+        let mut tx = c.db.tx("test");
+        tx.put(row);
+        c.db.commit(tx).await.unwrap();
+        ask(&ann, ClusterRequest::Nodes).await.unwrap();
+        assert_eq!(used(log()), 2);
+        // The key for emergencies needs no role, only root makes one, and its use is an alert.
+        let last = SecretKey::fresh().public();
+        let add = ClusterRequest::AddKey { person: "administrator".into(), key: last };
+        let g = ClusterRequest::Grant { person: "eve".into(), namespace: "/".into(), role: Role::Owner };
+        ask("root", g).await.unwrap();
+        assert_eq!(ask("eve", add.clone()).await.unwrap_err(), "NotAllowed");
+        ask("root", add).await.unwrap();
+        assert_eq!(ask("administrator", ClusterRequest::Nodes).await.unwrap_err(), "NotAllowed", "a login");
+        let alerts = || crate::people::alerts(&c.db.view(), c.db.world.now());
+        assert_eq!(alerts(), [""; 0]);
+        let admin = by_key(&c.db.view(), &last).unwrap();
+        ask(&admin, ClusterRequest::Nodes).await.unwrap();
+        assert!(alerts()[0].contains("administrator key was used"), "{:?}", alerts());
+
+        ask("root", ClusterRequest::RemoveKey { fingerprint: key.fingerprint() }).await.unwrap();
+        assert_eq!(by_key(&c.db.view(), &key), None);
     });
 }

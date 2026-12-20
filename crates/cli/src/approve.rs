@@ -69,6 +69,14 @@ fn done(r: Reply) -> Result<String, Fault> {
         _ => Err(unexpected()),
     }
 }
+/// Signed content names its operation. Whoever typed another one means something else.
+fn belongs(content: &[u8], typed: &[String]) -> Result<(), Fault> {
+    let is = Content::decode(content).map_err(usage)?.operation;
+    if typed.iter().any(|t| *t != is) {
+        return Err(usage(format!("this content belongs to {}. Nothing was approved", clean(&is))));
+    }
+    Ok(())
+}
 async fn content_of(id: &str) -> Result<Vec<u8>, Fault> {
     match ask(Request::Approval { id: id.into() }, SHORT).await? {
         Reply::Approval(b) => Ok(b),
@@ -81,6 +89,7 @@ pub async fn approve(a: Approve) -> Out {
         let mut signature = String::new();
         io::stdin().take(16 << 10).read_to_string(&mut signature).map_err(|e| usage(e.to_string()))?;
         let content = decode(c)?;
+        belongs(&content, &a.operations)?;
         return Ok((done(ask(Request::Approve { content, signature }, SHORT).await?)?, 0));
     }
     let mut all = vec![];
@@ -202,4 +211,26 @@ pub async fn approver(c: ApproverCommand, json: bool) -> Out {
         ApproverCommand::Remove { name } => ask(Request::RemoveApprover { name }, SHORT).await?,
     };
     Ok((done(r)?, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn content_for_another_operation_is_not_sent() {
+        let c = Content {
+            installation: "i".into(),
+            operation: "op-a".into(),
+            plan_hash: "p".into(),
+            lost: vec![],
+            not_before: 1,
+            not_after: 2,
+        };
+        assert!(belongs(&c.encode(), &["op-a".into()]).is_ok());
+        for typed in [vec!["op-b".to_owned()], vec!["op-a".into(), "op-b".into()]] {
+            let e = belongs(&c.encode(), &typed).unwrap_err();
+            assert!(format!("{e:?}").contains("belongs to op-a"), "{e:?}");
+        }
+        assert!(belongs(b"x", &["op-a".into()]).is_err());
+    }
 }

@@ -244,6 +244,15 @@ impl Sim {
             sha
         })
     }
+    /// The top of the branch is this commit of a real repository.
+    pub fn top(&self, repo: &str, pull: u64, commit: &str) {
+        self.with(|s| s.pull(repo, pull)["head"]["sha"] = json!(commit));
+    }
+    /// Merged as this commit of a real repository.
+    pub fn merge_as(&self, repo: &str, pull: u64, commit: &str) {
+        self.merge(repo, pull);
+        self.with(|s| s.pull(repo, pull)["merge_commit_sha"] = json!(commit));
+    }
     /// A comment by a person.
     pub fn comment(&self, repo: &str, pull: u64, text: &str) {
         self.with(|s| {

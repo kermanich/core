@@ -3,7 +3,7 @@ use kermanich_control::{
     db::Db,
     exchange::{NoPins, OwnStore, Pins},
 };
-use kermanich_gitsync::state::{Config, GitExchange, GitPins, own_key, read_config};
+use kermanich_gitsync::state::{Config, GitExchange, GitPins, PullRequests, own_key, read_config};
 use kermanich_proto::exchange::Exchange;
 use kermanich_sign::Public;
 use std::{fs, io, path::Path, sync::Arc};
@@ -11,7 +11,13 @@ use std::{fs, io, path::Path, sync::Arc};
 pub type Others = (bool, Arc<dyn Exchange>, Arc<dyn Pins>);
 /// The state repository and the repositories with pins. A file that cannot be read stops the start:
 /// to go on alone would mean to begin a run that another installation has begun already.
-pub fn others(etc: &Path, data: &Path, me: &str, db: &Db) -> Result<Others, String> {
+pub fn others(
+    etc: &Path,
+    data: &Path,
+    me: &str,
+    db: &Db,
+    opens: Option<Arc<dyn PullRequests>>,
+) -> Result<Others, String> {
     let file = etc.join("state.yaml");
     let name = file.display().to_string();
     let c = match fs::read(&file) {
@@ -44,7 +50,7 @@ pub fn others(etc: &Path, data: &Path, me: &str, db: &Db) -> Result<Others, Stri
     };
     let pins: Arc<dyn Pins> = match c.commits.is_empty() {
         true => Arc::new(NoPins),
-        false => Arc::new(GitPins::new(&data.join("pins"), &c.commits, me, key, None)),
+        false => Arc::new(GitPins::new(&data.join("pins"), &c.commits, me, key, opens)),
     };
     Ok((c.state.is_none(), exchange, pins))
 }
@@ -62,7 +68,7 @@ mod tests {
         fs::create_dir_all(&etc).unwrap();
         fs::create_dir_all(&data).unwrap();
         let db = Db::new(Arc::new(kermanich_store::MemoryStore::default()), World::simulated(1, 1));
-        let ask = || others(&etc, &data, "eu", &db).map(|o| o.0);
+        let ask = || others(&etc, &data, "eu", &db, None).map(|o| o.0);
 
         fs::write(etc.join("join"), "x").unwrap();
         // Nobody to talk to: it may lead.

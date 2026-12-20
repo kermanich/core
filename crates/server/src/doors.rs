@@ -114,6 +114,10 @@ impl Doors {
             never = others => never,
         }
     }
+    fn view(&self) -> kermanich_control::db::View {
+        let world = kermanich_control::world::World::real();
+        kermanich_control::db::Db::new(Arc::new(self.store.clone()), world).view()
+    }
     async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose) {
         match what {
             Purpose::Node => self.node(Link::new(s), Some(key)).await,
@@ -130,12 +134,9 @@ impl Doors {
                 tokio::select! { () = splice(s, a) => {}, () = work => {} }
             }
             Purpose::Courier => {
-                let v = kermanich_control::db::Db::new(
-                    Arc::new(self.store.clone()),
-                    kermanich_control::world::World::real(),
-                )
-                .view();
-                let Some(m) = nodes::by_key(&v, &key).filter(|m| m.blocked.is_none()) else { return };
+                let Some(m) = nodes::by_key(&self.view(), &key).filter(|m| m.blocked.is_none()) else {
+                    return;
+                };
                 let Ok((a, b)) = UnixStream::pair() else { return };
                 let work = async {
                     self.courier(b, &m.node).await;
@@ -207,8 +208,14 @@ impl Doors {
                 Request::Cluster(ClusterRequest::JoinMember(ref j)) if j.key == key => {
                     Ok(("a new member".into(), q))
                 }
-                _ => Err(Fault::new("NotAllowed", "nobody here knows this key")
-                    .fix("sign in on one of the machines of the core")),
+                Request::As { .. } => {
+                    Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
+                }
+                q => match people::by_key(&self.view(), &key) {
+                    Some(name) => Ok((name, q)),
+                    None => Err(Fault::new("NotAllowed", format!("nobody here knows the key {key}"))
+                        .fix("kermanich key add <login> <key>, on one of the machines of the core")),
+                },
             },
         };
         let (name, q) = match checked {
@@ -216,6 +223,9 @@ impl Doors {
             Err(f) => return wire::refuse(s, f).await,
         };
         if matches!(q, Request::Cluster(ClusterRequest::Content)) {
+            if let Err(f) = people::check(&self.view(), &name, &q) {
+                return wire::refuse(s, f).await;
+            }
             let store = self.store.clone();
             let found = tokio::task::spawn_blocking(move || store.content()).await;
             let found = found.unwrap_or_else(|e| Err(e.to_string()));

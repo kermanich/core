@@ -1,6 +1,6 @@
 # core, build 2: changes that stop themselves
 
-Status: built 2026-12-20 except section 6, see `CUT2.md`. Section 10 says what was run. Where the code decides something else than this text, section 12 says so.
+Status: built 2026-12-20, see `CUT2.md` for what is missing. Section 6 has only met a simulated GitHub. Section 10 is what has to be run on machines, and `e2e/build2` does it. Where the code decides something else than this text, section 12 says so.
 
 After build 1 a commit reaches reality. After build 2 a *bad* commit does not get far: rollouts go back by themselves, changes reach installations group by group, plans appear on pull requests, and losing data takes a signature.
 
@@ -97,7 +97,9 @@ A final backup is taken first where the type can do it. Build 2 has no type that
 | [GitHub: best practices for the REST API](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api) | limits, waiting, no parallel writes | – |
 | Our prototype: `gitops.rs`, `rollout.rs` | home takeover, seven rollout rules | – |
 
-**Read before coding:** Atlantis and Terraform's public documentation on speculative plans, for plans that became old while waiting. Terraform core from 1.6 on stays closed for us.
+| Atlantis `4e777771`: `server/events/working_dir.go:52-118` | plan what the branch will look like after the merge (`CheckoutMerge`), and look again whether the base moved (`MergeAgain`) | there, merging first is a setting and the apply comes before the merge. Here it is the only way, the merge orders the apply, and a plan that got worse since then waits |
+
+Terraform core from 1.6 on stays closed for us.
 
 ## 10. End-to-end test
 
@@ -140,3 +142,6 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 | one commit per finished step | the same, with names of everything outside made from run and step | a repeated step finds what it made |
 | an installation writes to the run's branch | each installation has its own branch per run and signs its commits. A foreign or unsigned file counts as missing | a push right for the repository is not a right to decide |
 | the repository | its address has to be written the same way in every installation | it is part of the name of a run |
+| a pull request is planned as it is | it is merged into the branch in our own mirror first, and that is planned. A conflict fails the check | the plan has to show what the merge button does |
+| plan got worse: replace and delete wait | compared with the plan that people saw. Two pull requests that arrive at once were never seen together, so then every delete waits. A commit without a pull request is applied as before | who may push has decided |
+| GitHub unreachable: merges wait | the same. The target says `Waits` and why | nobody can tell whether it was reviewed |

@@ -5,7 +5,10 @@ use kermanich_proto::{
     Fault,
     client::Request,
     cloud::CloudRequest,
-    cluster::{ClusterReply, ClusterRequest, GrantView, Role},
+    cluster::{ClusterReply, ClusterRequest, GrantView, KeyView, Role},
+    join::JoinToken,
+    node::CoreAt,
+    tls::PublicKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,13 +32,79 @@ impl Row for GrantRow {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeyRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub key: PublicKey,
+    pub person: String,
+    pub by: String,
+    pub since: u64,
+    pub used: u64,
+}
+impl Row for KeyRow {
+    const TABLE: &'static str = "person_keys";
+    fn key(&self) -> String {
+        self.key.fingerprint()
+    }
+    fn rev(&mut self) -> &mut u64 {
+        &mut self.rev
+    }
+}
+const BY_KEY: &str = " (key)";
+/// The name of a person who has proven this key over the network.
+pub fn by_key(v: &View, key: &PublicKey) -> Option<String> {
+    v.row::<KeyRow>(&key.fingerprint()).map(|k| k.person + BY_KEY)
+}
+/// For emergencies: may do everything, without any role. Whoever uses it is seen by all.
+const ADMINISTRATOR: &str = "administrator";
+fn is_administrator(who: &str) -> bool {
+    who.strip_suffix(BY_KEY) == Some(ADMINISTRATOR)
+}
+const HOUR_MS: u64 = 3_600_000;
+const ALERT_MS: u64 = 7 * 24 * HOUR_MS;
+/// What `status` and the console tell everybody.
+pub fn alerts(v: &View, now: u64) -> Vec<String> {
+    let used = |k: &KeyRow| k.person == ADMINISTRATOR && k.used > 0 && now.saturating_sub(k.used) < ALERT_MS;
+    // Which of several keys it was is not known, so none is named.
+    let say = |k: KeyRow| {
+        let at = jiff::Timestamp::from_millisecond(k.used as i64).map(|t| format!("{t:.0}"));
+        format!(
+            "an administrator key was used at {}. If none of you did it: kermanich key list, then key remove",
+            at.unwrap_or_default()
+        )
+    };
+    v.rows::<KeyRow>("").into_iter().filter(used).map(say).collect()
+}
+/// The log says when somebody came over the network, once an hour.
+pub async fn note(db: &Db, who: &str) -> Result<(), Fault> {
+    let Some(person) = who.strip_suffix(BY_KEY) else { return Ok(()) };
+    let (v, mut tx) = (db.view(), db.tx(who));
+    for mut k in v.rows::<KeyRow>("").into_iter().filter(|k| k.person == person) {
+        if k.used + HOUR_MS <= tx.now {
+            k.used = tx.now;
+            tx.audit(None, "signed in with a key", Value::map([("person", person.into())]));
+            tx.put(k);
+            return match db.commit(tx).await {
+                // Somebody else notes the same, or nobody can write now. Reading goes on.
+                Ok(_) | Err(crate::db::WriteError::Conflict(_)) => Ok(()),
+                Err(e) => {
+                    eprintln!("core: {who} signed in, which could not be noted: {}", Fault::from(e).text);
+                    Ok(())
+                }
+            };
+        }
+    }
+    Ok(())
+}
+
 /// `/shop` covers `/shop` and `/shop/web`, not `/shopping`.
 fn covers(above: &str, path: &str) -> bool {
     above == "/" || path.strip_prefix(above).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 /// The console writes `alice (ui)`.
 fn login(who: &str) -> &str {
-    who.strip_suffix(" (ui)").unwrap_or(who)
+    who.strip_suffix(" (ui)").or(who.strip_suffix(BY_KEY)).unwrap_or(who)
 }
 
 /// What one person may do.
@@ -43,9 +112,13 @@ pub struct Rights(Option<Vec<GrantRow>>);
 impl Rights {
     pub fn of(v: &View, who: &str) -> Rights {
         let mut all = v.rows::<GrantRow>("");
+        if is_administrator(who) {
+            return Rights(None);
+        }
         // Whoever is root on a member can write its files anyway. Without any grant nothing has changed
         // since there were no roles: the group of the socket decides.
-        if login(who) == "root" || all.is_empty() {
+        // That never holds for somebody on another machine.
+        if !who.ends_with(BY_KEY) && (login(who) == "root" || all.is_empty()) {
             return Rights(None);
         }
         // The console looks at everything once, for all who are signed in there.
@@ -143,7 +216,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             ClusterRequest::Nodes
             | ClusterRequest::Members
             | ClusterRequest::Content
-            | ClusterRequest::Grants => (Viewer, root()),
+            | ClusterRequest::Grants
+            | ClusterRequest::Keys => (Viewer, root()),
             ClusterRequest::Drain { .. } | ClusterRequest::Undrain { .. } | ClusterRequest::HandOver => {
                 (Operator, root())
             }
@@ -155,7 +229,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::AddMember { .. }
             | ClusterRequest::RetireMember { .. }
             | ClusterRequest::Grant { .. }
-            | ClusterRequest::Ungrant { .. } => (Owner, root()),
+            | ClusterRequest::Ungrant { .. }
+            | ClusterRequest::AddKey { .. }
+            | ClusterRequest::RemoveKey { .. } => (Owner, root()),
         },
     })
 }
@@ -175,13 +251,34 @@ pub fn check(v: &View, who: &str, q: &Request) -> Result<(), Fault> {
 }
 
 /// `None`: not about grants.
-pub async fn answer(db: &Db, who: &str, q: &ClusterRequest) -> Option<Result<ClusterReply, Fault>> {
-    if !matches!(q, ClusterRequest::Grants | ClusterRequest::Grant { .. } | ClusterRequest::Ungrant { .. }) {
+pub async fn answer(
+    db: &Db,
+    cores: Vec<CoreAt>,
+    who: &str,
+    q: &ClusterRequest,
+) -> Option<Result<ClusterReply, Fault>> {
+    use ClusterRequest::{AddKey, Grant, Grants, Keys, RemoveKey, Ungrant};
+    if !matches!(q, Grants | Grant { .. } | Ungrant { .. } | Keys | AddKey { .. } | RemoveKey { .. }) {
         return None;
     }
-    Some(change(db, who, q).await)
+    if matches!(q, AddKey { .. }) && cores.is_empty() {
+        let f = Fault::new("NoAddress", "no member of the core listens on the network");
+        return Some(Err(f.fix("kermanich setup --address <an address that people reach>")));
+    }
+    Some(change(db, cores, who, q).await)
 }
-async fn change(db: &Db, who: &str, q: &ClusterRequest) -> Result<ClusterReply, Fault> {
+/// May begin and end the time in which roles count.
+fn first(who: &str) -> bool {
+    who == "root" || is_administrator(who)
+}
+fn plain(person: &str) -> Result<(), Fault> {
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "/()".contains(c);
+    match person.is_empty() || person.contains(odd) {
+        true => Err(Fault::new("BadName", "write the login of a person")),
+        false => Ok(()),
+    }
+}
+async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> Result<ClusterReply, Fault> {
     loop {
         let (v, mut tx) = (db.view(), db.tx(who));
         // Again here, so that a right that was just taken away is not used.
@@ -191,16 +288,13 @@ async fn change(db: &Db, who: &str, q: &ClusterRequest) -> Result<ClusterReply, 
         };
         match q {
             ClusterRequest::Grant { person, namespace, role } => {
-                let odd = |c: char| c.is_control() || c.is_whitespace() || c == '/';
-                if person.is_empty() || person.contains(odd) {
-                    return Err(Fault::new("BadName", "write the login of a person"));
-                }
+                plain(person)?;
                 let good = namespace == "/"
                     || namespace.strip_prefix('/').is_some_and(|n| n.split('/').all(|p| !p.is_empty()));
                 if !good {
                     return Err(Fault::new("BadName", "write a namespace such as /shop, or /"));
                 }
-                if login(who) != "root" && v.rows::<GrantRow>("").is_empty() {
+                if !first(who) && v.rows::<GrantRow>("").is_empty() {
                     let f = Fault::new(
                         "NotAllowed",
                         "the first grant ends the rule that everybody may do everything",
@@ -224,12 +318,35 @@ async fn change(db: &Db, who: &str, q: &ClusterRequest) -> Result<ClusterReply, 
                 let Some(g) = all.iter().find(|g| g.person == *person && g.namespace == *namespace) else {
                     return Err(Fault::new("NotFound", format!("{person} has no role in {namespace}")));
                 };
-                if all.len() == 1 && login(who) != "root" {
+                if all.len() == 1 && !first(who) {
                     let f = Fault::new("NotAllowed", "without any grant everybody may do everything again");
                     return Err(f.fix("do it as root"));
                 }
                 tx.audit(None, "role taken away", said(g.role.name(), person, namespace));
                 tx.drop_row(g.clone());
+            }
+            ClusterRequest::AddKey { person, key } => {
+                plain(person)?;
+                if person == ADMINISTRATOR && who != "root" {
+                    let f = Fault::new("NotAllowed", "only root on a member makes an administrator key");
+                    return Err(f.fix("sudo kermanich key administrator <folder>"));
+                }
+                if let Some(k) = v.row::<KeyRow>(&key.fingerprint()) {
+                    let f = Fault::new("KeyTaken", format!("this key belongs to {} already", k.person));
+                    return Err(f);
+                }
+                let d = [("person", person.as_str().into()), ("key", key.fingerprint().into())];
+                tx.audit(None, "key added", Value::map(d));
+                let (person, by, since) = (person.clone(), who.into(), tx.now);
+                tx.put(KeyRow { rev: 0, key: *key, person, by, since, used: 0 });
+            }
+            ClusterRequest::RemoveKey { fingerprint } => {
+                let Some(k) = v.row::<KeyRow>(fingerprint) else {
+                    return Err(Fault::new("NotFound", format!("there is no key {fingerprint}")));
+                };
+                let d = [("person", k.person.as_str().into()), ("key", fingerprint.as_str().into())];
+                tx.audit(None, "key taken away", Value::map(d));
+                tx.drop_row(k);
             }
             _ => {}
         }
@@ -238,6 +355,23 @@ async fn change(db: &Db, who: &str, q: &ClusterRequest) -> Result<ClusterReply, 
             Err(crate::db::WriteError::Conflict(_)) => crate::world::sleep_ms(5).await,
             Err(e) => return Err(e.into()),
         }
+    }
+    match q {
+        ClusterRequest::AddKey { .. } => {
+            let t = JoinToken { cores, name: String::new(), secret: String::new() };
+            return Ok(ClusterReply::Token(t.write().map_err(|e| Fault::new("Bug", e.to_string()))?));
+        }
+        ClusterRequest::Keys | ClusterRequest::RemoveKey { .. } => {
+            let show = |k: KeyRow| KeyView {
+                fingerprint: k.key.fingerprint(),
+                person: k.person,
+                by: k.by,
+                since: k.since,
+                used: k.used,
+            };
+            return Ok(ClusterReply::Keys(db.view().rows::<KeyRow>("").into_iter().map(show).collect()));
+        }
+        _ => {}
     }
     let show = |g: GrantRow| GrantView {
         person: g.person,

@@ -138,11 +138,15 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 
 **Nodes and placing**
 - One third is counted over the whole cluster, not per zone.
+- When a machine has at least two copies of a `Service` more than another that would fit, one copy moves, the new one first. All copies have to be ready for 10 minutes, with no rollout going on and nothing frozen. Copies with disks stay.
+- A node elsewhere reaches the courier through the leader, which lets only `Envelope`, `Certificate` and `NodeKey` through, with the node's own ID.
 - The scheduler samples 100 machines that fit. Measured: 10,000 copies on 500 nodes in 0.7 s with commits, on an M4.
 
 **People**
 - `kermanich role grant|revoke|list`. A person is a login on the machines of the core. Without any grant, every member of the group `kermanich` may do everything, as in build 1. The first grant ends that and only root can give it.
 - Setting a secret needs `operator`. `exec` needs `owner`.
+- From a machine outside, a person proves a key over TLS: `kermanich key new` there, `key add <login>` by an owner, `key use` there. A key without a role opens nothing, also when there are no grants at all.
+- `kermanich key administrator <folder>`, as root on a member, makes the key for emergencies: it needs no role and no working sign-in. `status` shows its use to everybody for a week.
 
 **Setup of a further machine**
 - `kermanich member add <name>` prints a token; `kermanich member kit <file>` writes the keys; `kermanich setup --address … --kit … --member …` on the new machine uses both; then a person compares the fingerprint: `kermanich node accept`.

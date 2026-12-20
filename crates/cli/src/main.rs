@@ -5,6 +5,7 @@ mod cluster;
 mod doctor;
 mod local;
 mod operate;
+mod remote;
 mod show;
 mod status;
 mod store;
@@ -213,6 +214,9 @@ enum What {
     /// Who may do what.
     #[command(subcommand)]
     Role(cluster::RoleCommand),
+    /// Use kermanich from another machine, with a key instead of a login there.
+    #[command(subcommand)]
+    Key(remote::KeyCommand),
     /// Repairs of the store on this machine, while its core does not run.
     #[command(subcommand)]
     Store(store::StoreCommand),
@@ -282,7 +286,13 @@ fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => return fail(&Fault::new("Internal", e.to_string()), cli.json),
     };
-    match rt.block_on(run(cli.what, cli.json, &paint)) {
+    let work = async {
+        remote::connect(&cli.what).await?;
+        run(cli.what, cli.json, &paint).await
+    };
+    let end = rt.block_on(work);
+    remote::clean_up();
+    match end {
         Ok((text, code)) => {
             let _ = io::stdout().write_all(text.as_bytes()).and_then(|()| io::stdout().flush());
             ExitCode::from(code)
@@ -306,6 +316,9 @@ fn usage(text: impl Into<String>) -> Fault {
 }
 
 fn sockets() -> PathBuf {
+    if let Some(p) = remote::SOCKETS.get() {
+        return p.clone();
+    }
     std::env::var_os("KERMANICH_RUN").map_or_else(|| "/run/kermanich".into(), PathBuf::from)
 }
 /// One question to the core. A core that is down is noticed at once, and one that hangs after `seconds`.
@@ -602,6 +615,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Node(c) => cluster::nodes(c, json).await,
         What::Member(c) => cluster::members(c, json).await,
         What::Role(c) => cluster::roles(c, json).await,
+        What::Key(c) => remote::keys(c, json).await,
         What::Store(c) => store::run(c),
         What::Source(SourceCommand::Accept { commit, target }) => {
             done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)

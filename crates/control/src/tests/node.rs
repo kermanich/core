@@ -263,10 +263,12 @@ impl State {
                     let key = (s.id.clone(), p.port, version.clone());
                     let c =
                         self.counts.entry(key).or_insert(HttpCounts { since: now, ..HttpCounts::default() });
+                    // As with Envoy: times are counted later than the requests.
+                    let timed = c.requests;
                     c.requests += n;
                     c.errors += bad;
-                    let fast = if kind == "slow" { 0 } else { c.requests };
-                    c.millis = vec![(50, fast), (10_000, c.requests)];
+                    let fast = if kind == "slow" { 0 } else { timed };
+                    c.millis = vec![(50, fast), (10_000, timed), (u32::MAX, timed)];
                     let http = if kind == "silent" || self.no_numbers {
                         Measured::Missing("no answer from the proxy".into())
                     } else {

@@ -9,4 +9,4 @@ export KERM_OUT=$1
 (cd "$here/tool" && cargo build --release --locked)
 t="$here/tool/target/release/kerm-e2e"
 "$t" drive down
-"$t" drive up one grow disks policy spread volumes minority 10 power faults "${2:-200}" "${3:-1}" drain replace && "$t" drive down
+"$t" drive up one grow disks policy people spread volumes minority 10 power faults "${2:-200}" "${3:-1}" drain replace && "$t" drive down

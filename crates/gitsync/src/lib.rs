@@ -6,7 +6,7 @@ pub mod git;
 pub mod state;
 pub mod trust;
 
-use git::{Entry, Failed, HEAD, Mirror, SEEN, is_commit};
+use git::{Entry, Failed, HEAD, Mirror, PROPOSED, SEEN, is_commit};
 use kermanich_control::sources::{Applied, Found, Look, Sources, Wanted};
 use kermanich_file::{FileError, Files, Read, parse};
 use kermanich_model::Value;
@@ -90,6 +90,26 @@ impl Sources for GitSources {
     fn source<'a>(&'a self, w: &'a Wanted) -> BoxFuture<'a, Result<Shown, Fault>> {
         Box::pin(self.show(w))
     }
+    fn proposed<'a>(
+        &'a self,
+        repository: &'a str,
+        branch: &'a str,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Look>, Fault>> {
+        Box::pin(self.after_merge(repository, branch, commit))
+    }
+    fn contains<'a>(
+        &'a self,
+        repository: &'a str,
+        old: &'a str,
+        new: &'a str,
+    ) -> BoxFuture<'a, Result<bool, Fault>> {
+        Box::pin(async move {
+            let (_, m) = self.named(repository)?;
+            let both = m.has(old).await.map_err(unreadable)? && m.has(new).await.map_err(unreadable)?;
+            Ok(both && (old == new || m.follows(old, new).await.map_err(unreadable)?))
+        })
+    }
     fn commits<'a>(&'a self, w: &'a Wanted, limit: usize) -> BoxFuture<'a, Result<Vec<Commit>, Fault>> {
         Box::pin(async move {
             let (_, m) = self.trusted(w)?;
@@ -108,6 +128,42 @@ impl Sources for GitSources {
 fn unreadable(e: Failed) -> Fault {
     Fault::new("Unreachable", format!("the repository cannot be read: {}", e.text))
         .fix("check the address and the network")
+}
+
+impl GitSources {
+    fn named(&self, repository: &str) -> Result<(Source, Mirror), Fault> {
+        let name = self.list.display().to_string();
+        let bad = |e: String| Fault::new("Unreadable", e);
+        let text = std::fs::read(&self.list).map_err(|e| bad(format!("cannot read {name}: {e}")))?;
+        let all = read_sources(&name, &text).map_err(bad)?;
+        let s = all.into_iter().find(|s| s.repository == repository);
+        let s = s.ok_or_else(|| Fault::new("NotTrusted", format!("{name} does not name {repository}")))?;
+        let m = Mirror::new(&self.mirrors, &s, self.max_repository);
+        Ok((s, m))
+    }
+    async fn after_merge(&self, repository: &str, branch: &str, commit: &str) -> Result<Vec<Look>, Fault> {
+        let (s, m) = self.named(repository)?;
+        if !branch_name(branch) {
+            return Err(Fault::new("BadBranch", "this is not the name of a branch"));
+        }
+        let _guard = self.one_at_a_time.lock().await;
+        let main = m.fetch().await.map_err(unreadable)?;
+        if m.fetch_branch(branch, PROPOSED).await.map_err(unreadable)? != commit {
+            return Err(Fault::new("Moved", "the branch is at another commit by now"));
+        }
+        let Some(new) = m.merged(&main, commit).await.map_err(unreadable)? else {
+            let text = format!("it cannot be merged into `{}` as it is now", s.branch);
+            return Err(Fault::new("Conflict", text).fix("bring the branch up to date"));
+        };
+        // As if everything that is in the branch now had been applied.
+        let mut applied = vec![];
+        for f in folders(&m, &s, &main).await.map_err(unreadable)? {
+            let repository = s.repository.clone();
+            applied.push(Applied { repository, folder: f, commit: main.clone(), accept: None });
+        }
+        let looks = looks(&m, &s, &new, &applied).await.map_err(unreadable)?;
+        Ok(looks.into_iter().filter(|l| !matches!(l.found, Found::Unchanged)).collect())
+    }
 }
 
 /// For people who look at files and want to change them. Reads the mirror only.
@@ -201,35 +257,41 @@ fn inside(path: &str, folder: &str) -> bool {
 }
 
 async fn repository(m: &Mirror, s: &Source, applied: &[Applied]) -> Vec<Look> {
-    let look = |folder: &str, seen: &str, found| Look {
-        repository: s.repository.clone(),
-        folder: folder.into(),
-        seen: seen.into(),
-        found,
-    };
-    let start = async {
+    let all = async {
         let head = m.fetch().await?;
-        let mut folders = BTreeSet::new();
-        for f in &s.folders {
-            for e in m.list(&head, f, true).await? {
-                if let Some(dir) = e.path.strip_suffix("/target.yaml") {
-                    folders.insert(dir.to_owned());
-                }
-            }
-        }
-        Ok::<_, Failed>((head, folders))
+        looks(m, s, &head, applied).await
     };
-    let (head, mut folders) = match start.await {
+    match all.await {
         Ok(x) => x,
         Err(e) => {
-            let gone = |f| look(f, "", Found::Unreachable(e.text.clone()));
+            let gone = |f: &str| Look {
+                repository: s.repository.clone(),
+                folder: f.into(),
+                seen: String::new(),
+                found: Found::Unreachable(e.text.clone()),
+            };
             // Without any target an empty folder name carries the bad news.
-            return match applied {
+            match applied {
                 [] => vec![gone("")],
                 _ => applied.iter().map(|a| gone(&a.folder)).collect(),
-            };
+            }
         }
-    };
+    }
+}
+/// Folders with a `target.yaml`.
+async fn folders(m: &Mirror, s: &Source, head: &str) -> Result<BTreeSet<String>, Failed> {
+    let mut folders = BTreeSet::new();
+    for f in &s.folders {
+        for e in m.list(head, f, true).await? {
+            if let Some(dir) = e.path.strip_suffix("/target.yaml") {
+                folders.insert(dir.to_owned());
+            }
+        }
+    }
+    Ok(folders)
+}
+async fn looks(m: &Mirror, s: &Source, head: &str, applied: &[Applied]) -> Result<Vec<Look>, Failed> {
+    let mut folders = folders(m, s, head).await?;
     // A `target.yaml` inside another target is a mistake that the outer target reports.
     let outer = folders.clone();
     folders.retain(|f| !outer.iter().any(|o| o != f && inside(f, o)));
@@ -237,10 +299,15 @@ async fn repository(m: &Mirror, s: &Source, applied: &[Applied]) -> Vec<Look> {
     let mut out = Vec::new();
     for f in &folders {
         let a = applied.iter().find(|a| a.folder == *f);
-        let found = target(m, &head, f, a).await;
-        out.push(look(f, &head, found.unwrap_or_else(|e| Found::Unreachable(e.text))));
+        let found = target(m, head, f, a).await;
+        out.push(Look {
+            repository: s.repository.clone(),
+            folder: f.clone(),
+            seen: head.into(),
+            found: found.unwrap_or_else(|e| Found::Unreachable(e.text)),
+        });
     }
-    out
+    Ok(out)
 }
 
 async fn target(m: &Mirror, head: &str, folder: &str, applied: Option<&Applied>) -> Result<Found, Failed> {

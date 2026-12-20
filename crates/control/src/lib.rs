@@ -20,6 +20,7 @@ pub mod operations;
 pub mod people;
 pub mod plan;
 pub mod promote;
+pub mod pulls;
 pub mod refs;
 pub mod remote;
 pub mod rollout;

@@ -224,6 +224,8 @@ pub struct ApproverRow {
     pub rev: u64,
     pub approver: Approver,
 }
+row!(crate::pulls::PullRow, "pulls", self => self.name());
+row!(crate::pulls::KeptRow, "github", self => "github".to_owned());
 row!(ApproverRow, "approvers", self => self.approver.name.clone());
 /// A signature that has counted. It stays for ever.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -663,8 +665,10 @@ impl View {
     /// the log can be long and the store only reads forwards.
     pub fn activity(&self, before: u64, limit: usize) -> Vec<AuditEntry> {
         let Some(oldest) = self.0.scan(AUDIT, "", None, 1).pop().map(|(k, _)| k) else { return vec![] };
+        // A caller may send any number. Keys have 15 digits, and the steps must get back to the oldest.
+        let before = before.min(999_999_999_999_999);
         let end = format!("{before:015}");
-        let mut step = 600_000;
+        let mut step: u64 = 600_000;
         loop {
             let start = format!("{:015}", before.saturating_sub(step));
             let mut last = std::collections::VecDeque::new();
@@ -692,7 +696,7 @@ impl View {
                 };
                 return last.iter().map(read).collect();
             }
-            step *= 6;
+            step = step.saturating_mul(6);
         }
     }
     pub fn audit(&self) -> Vec<AuditEntry> {

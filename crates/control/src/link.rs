@@ -154,7 +154,13 @@ impl Links {
             return Err(why);
         }
         let now = self.db.world.now();
-        let welcome = ToNode::Welcome { protocol: PROTOCOL, installation: self.installation.clone(), now };
+        let welcome = ToNode::Welcome {
+            protocol: PROTOCOL,
+            installation: self.installation.clone(),
+            now,
+            term: 0,
+            history: String::new(),
+        };
         link.out.send(welcome).await.map_err(gone)?;
         let held = match link.inn.recv().await {
             Some(FromNode::Holding(h)) => h,
@@ -376,7 +382,7 @@ impl Conversation {
                 nodes.with(&self.node, self.connection, |l| l.pulse = p);
                 Ok(false)
             }
-            FromNode::Applied { services, edge } => {
+            FromNode::Applied { services, edge, .. } => {
                 let more = services > self.applied;
                 self.applied = self.applied.max(services);
                 let routes = nodes.with(&self.node, self.connection, |l| {
@@ -417,7 +423,15 @@ impl Conversation {
                 }
                 Ok(false)
             }
-            FromNode::Hello(_) | FromNode::Holding(_) => Err("the node introduced itself twice".into()),
+            FromNode::ServicesRefused { .. }
+            | FromNode::NetworkRefused { .. }
+            | FromNode::Proxy(_)
+            | FromNode::Numbers(_)
+            | FromNode::SendWhole(_)
+            | FromNode::Seen { .. } => Ok(false),
+            FromNode::Hello(_) | FromNode::Holding(_) | FromNode::Join(_) => {
+                Err("the node introduced itself twice".into())
+            }
         }
     }
     fn wake(&self, routes: Vec<String>) {

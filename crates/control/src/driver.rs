@@ -157,6 +157,7 @@ pub fn subject(
         answers: answers(v, &o.id).into_iter().map(|(_, code, a)| (code, a)).collect(),
         operation: work.operation.clone(),
         now,
+        cloud: None,
         object: o.clone(),
     }
 }
@@ -792,7 +793,7 @@ impl Driver {
         // An earlier try may have worked. Being refused now does not prove that it did not.
         let clear = match outcome {
             Outcome::Done { .. } => true,
-            Outcome::Unclear { .. } => false,
+            Outcome::Unclear { .. } | Outcome::Working { .. } => false,
             // Steps of our own are one write: refused means that nothing happened.
             _ => i.attempt == 1 || b.local || !matches!(i.call.effect, Effect::Create | Effect::Run),
         };
@@ -844,6 +845,11 @@ impl Driver {
                     let s = (*after_seconds).clamp(1, 3600);
                     b.slow_down(&self.db.world, s);
                     next = Pause::After(u64::from(s) * 1000);
+                }
+                Outcome::Working { why, after_seconds } => {
+                    // It goes well, only slowly. The same call with the same token asks again.
+                    next = Pause::After(u64::from((*after_seconds).clamp(1, 600)) * 1000);
+                    r.ready(now, Answer::No, "Working", why, BY_ITSELF);
                 }
                 Outcome::Unclear { why } => {
                     fault =

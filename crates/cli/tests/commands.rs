@@ -38,6 +38,7 @@ fn operation() -> Operation {
         state: "waits".into(),
         question: String::new(),
         answers: vec![],
+        details: Default::default(),
     }
 }
 fn object(kind: &str, name: &str, namespace: &str, state: State) -> Listed {
@@ -101,12 +102,12 @@ fn answer(q: &Request) -> Result<Reply, Fault> {
         },
         Request::Operation { id } if id == "q-1" => {
             let state = "Question: what now? Answers: look-again, create-empty".into();
-            Ok(Reply::Operation(Operation { id: id.clone(), state, ..operation() }))
+            Ok(Reply::Operation(Box::new(Operation { id: id.clone(), state, ..operation() })))
         }
         Request::Answer { question, choice } if question == "q-1" && choice == "look-again" => {
             Ok(Reply::Done("noted".into()))
         }
-        Request::Operation { .. } => Ok(Reply::Operation(operation())),
+        Request::Operation { .. } => Ok(Reply::Operation(Box::new(operation()))),
         Request::Why { .. } => {
             Ok(Reply::Why(vec![WhyLine { what: "a".into(), cause: "b".into(), next: "c".into() }]))
         }

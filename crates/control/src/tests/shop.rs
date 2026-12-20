@@ -33,6 +33,7 @@ impl Engine for Postgres {
             classes: vec![],
             longest_call_seconds: 60,
             listing_delay_seconds: 0,
+            maturity: None,
         };
         Manifest {
             name: "postgres".into(),
@@ -40,6 +41,7 @@ impl Engine for Postgres {
             types: vec![t],
             child_kinds: ["Service", "Volume", "Secret"].map(Into::into).into(),
             needs_network: false,
+            in_cloud: false,
         }
     }
     fn check(&self, _: &kermanich_model::Object) -> Vec<Fault> {
@@ -47,8 +49,13 @@ impl Engine for Postgres {
     }
     fn next(&self, s: &Subject) -> Next {
         let o = &s.object;
-        let next =
-            |step, connection| Next { step, engine_state: Value::Null, status: Value::Null, connection };
+        let next = |step, connection| Next {
+            step,
+            engine_state: Value::Null,
+            status: Value::Null,
+            connection,
+            drift: vec![],
+        };
         let call = |step: &str, effect, loss| {
             Step::Call(Call {
                 step: step.into(),

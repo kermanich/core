@@ -70,6 +70,7 @@ impl<K: Controller> Engine for Local<K> {
             classes: vec![],
             longest_call_seconds: 0,
             listing_delay_seconds: 0,
+            maturity: None,
         };
         Manifest {
             name: "core".into(),
@@ -77,6 +78,7 @@ impl<K: Controller> Engine for Local<K> {
             types: vec![t],
             child_kinds: vec![],
             needs_network: false,
+            in_cloud: false,
         }
     }
     fn check(&self, _: &Object) -> Vec<Fault> {
@@ -129,6 +131,7 @@ pub fn next(s: &Subject, step: Step) -> Next {
         engine_state: s.object.engine_state.clone(),
         status: s.object.status.clone(),
         connection: None,
+        drift: vec![],
     }
 }
 pub fn wait(seconds: u64, why: impl Into<String>) -> Step {

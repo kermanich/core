@@ -395,6 +395,7 @@ mod tests {
             state: "waits".into(),
             question: String::new(),
             answers: vec![],
+            details: Default::default(),
         }];
         assert_eq!(plan_code(&x), 3);
         let t = plan(&x, &Paint(false));

@@ -61,6 +61,7 @@ pub fn operation(o: &OpRow) -> Operation {
         state,
         question,
         answers,
+        details: Default::default(),
     }
 }
 
@@ -162,7 +163,7 @@ impl Api {
             Request::Operation { id } => {
                 let op =
                     v.row::<OpRow>(&id).ok_or_else(|| not_found(format!("there is no operation {id}")))?;
-                Ok(Reply::Operation(operation(&op)))
+                Ok(Reply::Operation(Box::new(operation(&op))))
             }
             Request::Allow { id, plan_hash } => self.allow(who, &id, &plan_hash).await,
             Request::Answer { question, choice } => self.decide(who, &question, &choice).await,
@@ -194,6 +195,17 @@ impl Api {
             Request::As { .. } => {
                 Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
             }
+            Request::Approval { .. }
+            | Request::Approve { .. }
+            | Request::Approvers
+            | Request::AddApprover(_)
+            | Request::RemoveApprover { .. }
+            | Request::Operations { .. }
+            | Request::Claim { .. }
+            | Request::Cancel { .. }
+            | Request::Rollout { .. }
+            | Request::StartWorkflow { .. }
+            | Request::WorkflowRuns { .. } => Err(Fault::new("NotYet", "this core cannot do that yet")),
             Request::Watch => watch(self.db(), early).await,
             Request::Activity { before, limit } => {
                 let before = if before == 0 { self.db().world.now() + 1 } else { before };
@@ -827,10 +839,10 @@ fn explain(path: &str) -> Result<String, Fault> {
     };
     let mut f = &d.spec;
     for p in parts {
-        while let Type::List(inner) | Type::Map(inner) = &f.ty {
+        while let Type::List(inner) | Type::Map(inner) = f.shape() {
             f = inner;
         }
-        let next = if let Type::Object(m) = &f.ty { m.get(p) } else { None };
+        let next = if let Type::Object(m) = f.shape() { m.get(p) } else { None };
         f = next.ok_or_else(|| not_found(format!("{kind} has no field `{p}` there")))?;
     }
     let about = if std::ptr::eq(f, &d.spec) { &d.about } else { &f.about };
@@ -838,10 +850,10 @@ fn explain(path: &str) -> Result<String, Fault> {
     if !about.is_empty() {
         out += &format!("{about}\n");
     }
-    while let Type::List(inner) | Type::Map(inner) = &f.ty {
+    while let Type::List(inner) | Type::Map(inner) = f.shape() {
         f = inner;
     }
-    if let Type::Object(m) = &f.ty {
+    if let Type::Object(m) = f.shape() {
         let mut fields: Vec<_> = m.iter().collect();
         fields.sort_by_key(|(_, f)| f.order);
         for (k, f) in fields {
@@ -862,8 +874,9 @@ fn explain(path: &str) -> Result<String, Fault> {
     Ok(out)
 }
 fn type_name(f: &Field) -> String {
-    match &f.ty {
-        Type::Any => "any data".into(),
+    match f.shape() {
+        Type::Any | Type::Shared(_) => "any data".into(),
+        Type::Number => "number".into(),
         Type::Bool => "true or false".into(),
         Type::Int { min, max } if *max == i64::MAX => format!("number from {min}"),
         Type::Int { min, max } => format!("number from {min} to {max}"),

@@ -49,6 +49,8 @@ pub fn services(v: &View, installation: &str) -> Services {
                 copy: c.id.clone(),
                 address: c.address?,
                 port: *numbers[c.version.as_str()].get(to)?,
+                version: c.version.clone(),
+                node: None,
             })
         };
         let ports: Vec<ServicePort> = ports(o)
@@ -74,6 +76,8 @@ pub fn services(v: &View, installation: &str) -> Services {
             address,
             ports,
             no_targets_because,
+            split: vec![],
+            same_node_only: false,
         });
     }
     // A service without an address is too new to be called by anyone.

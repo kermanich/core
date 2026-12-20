@@ -369,6 +369,11 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         volumes: mounts,
         secrets: secrets.into_iter().collect(),
         grace_seconds: grace.div_ceil(1000) as u32,
+        needs: vec![],
+        name: None,
+        lasting_address: None,
+        host: None,
+        certificate: false,
     };
     let size = wire::encode(&template).map_or(usize::MAX, |b| b.len());
     if size > 8 << 20 {

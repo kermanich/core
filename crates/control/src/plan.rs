@@ -340,6 +340,7 @@ impl Planner {
                     state: "Planned".into(),
                     question: String::new(),
                     answers: vec![],
+                    details: Default::default(),
                 });
             }
             acts.push(Act::Delete(old));

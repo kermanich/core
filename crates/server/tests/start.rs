@@ -93,6 +93,11 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
         memory_bytes: 8 << 30,
         slots: 10,
         address: [100, 96, 0, 1].into(),
+        key: None,
+        features: vec![],
+        tunnel_key: String::new(),
+        endpoint: None,
+        packet_size: 0,
     };
     let assigned = async || {
         let s = tokio::net::UnixStream::connect(root.join("run/node.sock")).await.unwrap();

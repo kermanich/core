@@ -31,7 +31,7 @@ pub fn problems(o: &Object) -> Vec<(String, String)> {
         if references(f.get("data").unwrap_or(&Value::Null)) {
             out.push((
                 format!("spec.files.{n}"),
-                "`from` inside a file is not supported yet. It comes with build 2".into(),
+                "`from` inside a file is not supported yet. It comes with build 5".into(),
             ));
         }
     }

@@ -200,13 +200,13 @@ impl State {
                 }
             }
             ToNode::Refused { why } => self.wrong.push(why),
-            ToNode::Welcome { .. } | ToNode::Keep { .. } | ToNode::AllSent { .. } => {}
+            _ => {}
         }
     }
     fn applied(&mut self) {
         let services = self.services.as_ref().map_or(0, |s| s.revision);
         let edge = self.edge.as_ref().map_or(0, |e| e.revision);
-        self.out.push(FromNode::Applied { services, edge });
+        self.out.push(FromNode::Applied { services, edge, network: 0 });
     }
     /// What programs do by themselves, with the core or without it.
     fn live(&mut self, now: u64, broken: &str) {
@@ -312,6 +312,11 @@ impl FakeNode {
             memory_bytes: 8 << 30,
             slots: 252,
             address: Ipv4Addr::new(100, 96, 0, 1),
+            key: None,
+            features: vec![],
+            tunnel_key: String::new(),
+            endpoint: None,
+            packet_size: 0,
         };
         let now = self.world.now();
         let _ = l.out.send(FromNode::Hello(hello)).await;

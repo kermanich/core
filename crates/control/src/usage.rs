@@ -65,7 +65,7 @@ pub struct History {
 }
 impl History {
     pub fn add(&mut self, node: &Id, p: &Pulse, now: u64) {
-        for CopyUse { copy, cpu_usec, memory, out_of_memory, requests } in &p.copies {
+        for CopyUse { copy, cpu_usec, memory, out_of_memory, requests, .. } in &p.copies {
             let l = self.copies.entry(copy.clone()).or_default();
             l.out_of_memory = *out_of_memory;
             l.add(now, Counters { cpu_usec: *cpu_usec, requests: *requests }, *memory, 0);
@@ -91,7 +91,15 @@ impl History {
 mod tests {
     use super::*;
     fn pulse(copy: &Id, cpu_usec: u64, requests: Option<(u64, u64)>) -> Pulse {
-        let c = CopyUse { copy: copy.clone(), cpu_usec, memory: 4 << 20, out_of_memory: 1, requests };
+        let c = CopyUse {
+            copy: copy.clone(),
+            cpu_usec,
+            memory: 4 << 20,
+            out_of_memory: 1,
+            requests,
+            cpu_pressure: None,
+            memory_pressure: None,
+        };
         Pulse { cpu_usec, disk_size: 10 << 10, disk_free: 4 << 10, copies: vec![c], ..Pulse::default() }
     }
     #[test]

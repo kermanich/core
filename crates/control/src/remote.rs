@@ -96,6 +96,7 @@ impl Engine for Remote {
             types: vec![],
             child_kinds: vec![],
             needs_network: false,
+            in_cloud: false,
         })
     }
     fn check(&self, o: &Object) -> Vec<Fault> {
@@ -112,6 +113,7 @@ impl Engine for Remote {
             engine_state: s.object.engine_state.clone(),
             status: s.object.status.clone(),
             connection: None,
+            drift: vec![],
         })
     }
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {

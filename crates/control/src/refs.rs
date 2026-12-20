@@ -1,5 +1,5 @@
 //! Which objects a spec refers to. An entry in `access` gives a right and is not a dependency.
-use kermanich_model::{Field, Type, Value};
+use kermanich_model::{Field, Link, Type, Value};
 
 /// Path in the spec and reference text such as `Postgres/orders`, in a fixed order.
 pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
@@ -22,7 +22,13 @@ pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
     out
 }
 fn walk(f: &Field, v: &Value, at: &str, out: &mut Vec<(String, String)>) {
-    match (&f.ty, v) {
+    // Data of any shape, such as a policy, can hold links at any depth.
+    if f.links && (matches!(f.shape(), Type::Any) || Link::of(v).is_some()) {
+        let mut all = vec![];
+        kermanich_model::cloud::links(v, at, &mut all);
+        return out.extend(all.into_iter().map(|(p, l)| (p, l.from)));
+    }
+    match (f.shape(), v) {
         (Type::Ref(_), Value::Text(r)) => out.push((at.into(), r.clone())),
         (Type::List(f), Value::List(l)) => {
             l.iter().enumerate().for_each(|(i, x)| walk(f, x, &format!("{at}.{i}"), out));

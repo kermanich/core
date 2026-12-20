@@ -129,7 +129,8 @@ async fn who_has_no_key_says_nothing() {
     yes(stranger.write_if_unchanged("installation/dev", None, &f, "x").await);
     let eu = w.exchange("eu", &key("eu"));
     eu.changes("").await.unwrap();
-    assert_eq!(eu.read("installation/dev").await.unwrap().unwrap().by, None);
+    let b = eu.read("installation/dev").await.unwrap().unwrap();
+    assert_eq!((b.by, b.files.len()), (None, 0), "nobody reads what a stranger wrote");
 
     // A signature of dev under other words.
     let dev = w.exchange("dev", &key("dev"));
@@ -290,6 +291,43 @@ async fn pins_at_the_same_time() {
     let pins = w.pins("dev").read(&repository, "packages/shop", &folders, None).await.unwrap();
     assert!(pins.values().all(|p| p.commit.as_ref() == Some(&one)), "{pins:?}");
     assert_eq!(w.git("shop.git", &["rev-list", "--count", "main"]), "4");
+}
+/// Small in Git, large in memory.
+#[tokio::test]
+async fn nobody_makes_others_read_without_end() {
+    let w = World::new("large");
+    let many: Files = (0..1_001).map(|i| (format!("results/r/{i}.yaml"), b"x: 1\n".to_vec())).collect();
+    let (dev, eu) = (w.exchange("dev", &key("dev")), w.exchange("eu", &key("eu")));
+    let at = yes(dev.write_if_unchanged("installation/dev", None, &many, "x").await);
+    eu.changes("").await.unwrap();
+    let b = eu.read("installation/dev").await.unwrap().unwrap();
+    assert_eq!((b.by, b.files.len(), &b.at), (None, 0, &at));
+    // Its own branch is still read, or it would write over what it knew.
+    assert_eq!(dev.read("installation/dev").await.unwrap().unwrap().files.len(), 1_001);
+}
+/// Another installation asks for a commit, and the own settings want a pull request.
+#[tokio::test]
+async fn the_own_settings_decide_about_review() {
+    let w = World::new("policy");
+    let one = w.commit(&[("packages/shop/a.yaml", "a: 1\n"), ("targets/dev/target.yaml", &target("dev"))]);
+    let (repository, folders) = (w.address("shop"), ["targets/dev".to_owned()]);
+    let ask = || Raise {
+        repository: &repository,
+        package: "packages/shop",
+        folders: &folders,
+        commit: &one,
+        pull_request: false,
+        run: "r",
+    };
+    let _ = w.pins("dev").reviewed(vec![repository.clone()]).raise(ask()).await;
+    assert_eq!(w.git("shop.git", &["rev-parse", "main"]), one, "nothing was committed");
+    assert_eq!(w.pins("dev").raise(ask()).await.unwrap(), Raised::Yes);
+    assert_ne!(w.git("shop.git", &["rev-parse", "main"]), one);
+
+    let t = format!("commits: [{{repository: '{repository}', pullRequest: true}}]");
+    assert_eq!(read_config("f", t.as_bytes()).unwrap().reviewed, [repository.as_str()]);
+    let t = t.replace("true", "sometimes");
+    assert!(read_config("f", t.as_bytes()).unwrap_err().contains("true or false"));
 }
 #[tokio::test]
 async fn a_refused_pin_says_so() {

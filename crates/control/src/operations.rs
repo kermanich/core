@@ -366,7 +366,9 @@ fn about_approvers(tx: &mut Tx, step: &str, name: &str, what: &str, input: Value
     let id = new_id(tx, &nobody(), step);
     let asked = Asked { by: who.into(), from: AskedFrom::Person, reason: String::new() };
     tx.audit(None, step, Value::map([("name", name.into()), ("operation", id.as_str().into())]));
-    let l = Lost { object: nobody(), kind: "Approver".into(), name: name.into(), what: what.into() };
+    let namespace = "/".into();
+    let l =
+        Lost { object: nobody(), namespace, kind: "Approver".into(), name: name.into(), what: what.into() };
     tx.put(OpRow {
         rev: 0,
         id: id.clone(),
@@ -465,6 +467,11 @@ pub fn ask_with_id(
     Ok((id, waits))
 }
 
+/// What is lost, with the place where it is now.
+fn lost_now(v: &View, op: &OpRow) -> Vec<Lost> {
+    let place = |l: &Lost| v.object(&l.object).map_or_else(|| l.namespace.clone(), |o| v.path(&o.namespace));
+    op.lost.iter().map(|l| Lost { namespace: place(l), ..l.clone() }).collect()
+}
 fn content(v: &View, op: &OpRow, from: u64, to: u64) -> Result<Content, Fault> {
     let installation =
         v.identity().ok_or_else(|| Fault::new("NotYet", "this installation has no identity yet"))?;
@@ -472,7 +479,7 @@ fn content(v: &View, op: &OpRow, from: u64, to: u64) -> Result<Content, Fault> {
         installation,
         operation: op.id.clone(),
         plan_hash: op.plan.clone(),
-        lost: op.lost.clone(),
+        lost: lost_now(v, op),
         not_before: from,
         not_after: to,
     })
@@ -516,7 +523,7 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
     if c.plan_hash != op.plan || !is_current {
         return no("the plan has changed since this was signed".into());
     }
-    if c.lost != op.lost {
+    if c.lost != lost_now(v, &op) {
         return no("what is lost is not the same any more".into());
     }
     // Made before the question was asked, or for longer than one may look ahead.
@@ -527,8 +534,12 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
         return no("it is not valid now: sign again".into());
     }
     let path = o.as_ref().map_or_else(|| "/".into(), |o| v.path(&o.namespace));
-    if !by.namespaces.iter().any(|n| covers(n, &path)) {
-        return no(format!("{} may not approve in {path}", by.name));
+    let before = o.as_ref().and_then(|o| v.namespace(&o.namespace)).map(|n| n.formerly).unwrap_or_default();
+    for path in [path].iter().chain(&before) {
+        if !by.namespaces.iter().any(|n| covers(n, path)) {
+            let was = if before.contains(path) { ", where this was before" } else { "" };
+            return no(format!("{} may not approve in {path}{was}", by.name));
+        }
     }
 
     tx.put(UsedRow { rev: 0, key: used, at: tx.now, operation: op.id.clone(), by: by.name.clone() });
@@ -557,11 +568,12 @@ fn about_approvers_signed(v: &View, tx: &mut Tx, op: OpRow, by: &str) -> Result<
     if op.signed_by.iter().filter(|s| name(s) == by).count() > 1 {
         return Err(Fault::new("NotApproved", format!("{by} has signed this already")));
     }
-    let need = if op.step == "add-approver" {
-        all.iter().filter(|x| covers_all(&x.approver)).count().min(2)
-    } else {
-        1
-    };
+    // Taking one away that may approve everything needs as many as adding one. Otherwise a single
+    // person removes the others first, and then adds whom they like.
+    let who = op.input.as_text().unwrap_or_default();
+    let small =
+        op.step != "add-approver" && all.iter().any(|x| x.approver.name == who && !covers_all(&x.approver));
+    let need = if small { 1 } else { all.iter().filter(|x| covers_all(&x.approver)).count().min(2) };
     if op.signed_by.len() < need {
         let left = need - op.signed_by.len();
         let text = format!("{left} more signature is needed: kermanich approve {}", op.id);

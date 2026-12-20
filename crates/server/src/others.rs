@@ -50,7 +50,9 @@ pub fn others(
     };
     let pins: Arc<dyn Pins> = match c.commits.is_empty() {
         true => Arc::new(NoPins),
-        false => Arc::new(GitPins::new(&data.join("pins"), &c.commits, me, key, opens)),
+        false => Arc::new(
+            GitPins::new(&data.join("pins"), &c.commits, me, key, opens).reviewed(c.reviewed.clone()),
+        ),
     };
     Ok((c.state.is_none(), exchange, pins))
 }

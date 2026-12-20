@@ -253,7 +253,9 @@ pub fn lost(loss: &Loss, o: &Object) -> Vec<Lost> {
         Loss::Named(w) => format!("{w}. There will be no backup"),
         Loss::Data => "possibly all its data. There will be no backup".into(),
     };
-    vec![Lost { object: o.id.clone(), kind: o.kind.clone(), name: o.name.clone(), what }]
+    // Where it is now is filled in when somebody looks: see `operations::lost_now`.
+    let namespace = String::new();
+    vec![Lost { object: o.id.clone(), namespace, kind: o.kind.clone(), name: o.name.clone(), what }]
 }
 /// Orders a delete. Whether it may happen is decided later, by the gate, for every single step.
 pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: bool) {

@@ -23,7 +23,10 @@ installations:                                 # public line of /var/lib/kermani
   dev: "ssh-ed25519 AAAA…"
   eu: "ssh-ed25519 AAAA…"
 commits:                                       # repositories in which the core may raise a pin
-  - {repository: "ssh://git@git.example/shop.git", branch: main, key: /etc/kermanich/git/key}
+  - repository: "ssh://git@git.example/shop.git"
+    branch: main
+    key: /etc/kermanich/git/key
+    pullRequest: true                          # here only by pull request, whatever another installation asks
 github:                                        # only for plans on pull requests
   app: "12345"
   key: /etc/kermanich/github.pem
@@ -31,6 +34,8 @@ github:                                        # only for plans on pull requests
 ```
 
 Write the address of a repository the same way everywhere. Every installation listed here may take over a run when its home is silent for 10 minutes, so list only those that you trust. [`e2e/build2/repo`](e2e/build2/repo) has a `TargetSet` and a `Promotion` that work.
+
+Have three approvers for `/`: adding or removing one takes two signatures, so two people of whom one has lost the key can change nothing.
 
 To let data go: `kermanich approver add <name> <key.pub>`, then `kermanich approve op-…`. If the key is on another machine: `approve op-… --print` here, `kermanich sign <content>` there, and `approve op-… --content <content>` here with the signature on standard input.
 

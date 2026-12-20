@@ -9,4 +9,5 @@
 | The key of an installation in OpenBao | it is the file `/var/lib/kermanich/state.key`, mode 0600 |
 | Keys of the kind `sk-ecdsa` | refused. `sk-ed25519` and `ed25519` are read |
 | Removing branches of finished runs | they stay in the state repository |
+| Who may ask for a pin | `state.yaml` can demand a pull request for a repository (`pullRequest: true`), but cannot say which installation may start a promotion. The policy comes from the run, so also from an installation that was taken over |
 | Limits between installations that trust each other | every key listed in `state.yaml` may take over any run. A step is still carried out only by the installation that owns the target |

@@ -110,6 +110,7 @@ fn answer(q: &Request) -> Result<Reply, Fault> {
         Request::Approval { .. } => {
             let lost = kermanich_proto::approval::Lost {
                 object: Id::from_parts(1, 1),
+                namespace: "/shop".into(),
                 kind: "Postgres".into(),
                 name: "orders\u{1b}[1m".into(),
                 what: "the database. There will be no backup".into(),

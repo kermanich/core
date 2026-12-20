@@ -135,7 +135,9 @@ pub fn show(c: &Content) -> String {
         t += "  it does not say what is lost, so count on everything\n";
     }
     for l in &c.lost {
-        t += &format!("  {}/{}  {}\n    ID {}\n", clean(&l.kind), clean(&l.name), clean(&l.what), l.object);
+        let place = if l.namespace.is_empty() { "an unknown namespace".into() } else { clean(&l.namespace) };
+        t += &format!("  {}/{} in {place}  {}\n", clean(&l.kind), clean(&l.name), clean(&l.what));
+        t += &format!("    ID {}\n", l.object);
     }
     t + &format!("  valid until {}, once\n", time(c.not_after))
 }

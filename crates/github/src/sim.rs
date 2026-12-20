@@ -532,6 +532,10 @@ impl State {
                 let n = self.new_pull(&repo, &title, &head, &base, false, now);
                 (201, self.pull(&repo, n).clone())
             }
+            ("GET", ["commits", sha, "pulls"]) => {
+                let has = |p: &&Json| p["merge_commit_sha"] == *sha || p["head"]["sha"] == *sha;
+                (200, place.pulls.iter().filter(has).cloned().collect())
+            }
             ("GET", ["pulls", n]) => {
                 let found = place.pulls.iter().find(|p| is_number(&p["number"], n));
                 found.map_or(no(404, "Not Found"), |p| (200, p.clone()))

@@ -359,6 +359,33 @@ fn only_secrets_that_cannot_come_back_need_a_person() {
     });
 }
 
+/// Two ordinary commits must not do what one may not do.
+#[test]
+fn a_secret_stays_precious_when_a_field_says_otherwise() {
+    paused(async {
+        let m = Machine::new(16);
+        let c = m.run();
+        let mut t = one("Config");
+        t.remove("t/x.yaml");
+        for i in 0..12 {
+            let text = format!("kind: Config\nname: c{i}\nspec: {{empty: true}}\n");
+            t.insert(format!("t/c{i}.yaml"), text.into());
+        }
+        let mut with = t.clone();
+        let text = "kind: Secret\nname: keep\nspec:\n  source: {generate: {keys: {k: {password: 20}}}}\n";
+        with.insert("t/keep.yaml".into(), text.into());
+        c.apply(&with, "t").await.unwrap();
+        sleep_ms(10_000).await;
+        with.insert("t/keep.yaml".into(), format!("{text}  onLoss: reissue\n").into());
+        c.apply(&with, "t").await.unwrap();
+        sleep_ms(600_000).await;
+        let plan = c.apply(&t, "t").await.unwrap();
+        assert_eq!(plan.waits_for.len(), 1, "{plan:?}");
+        sleep_ms(60_000).await;
+        assert_eq!(m.courier.there.lock().unwrap().len(), 1);
+    });
+}
+
 /// 5. A copy counts until its node says that it is gone.
 #[test]
 fn secrets_know_how_many_copies_hold_them() {

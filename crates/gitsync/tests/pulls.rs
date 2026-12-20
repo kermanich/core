@@ -300,6 +300,43 @@ async fn what_the_review_did_not_show_waits_for_a_person() {
     assert!(op.reason.contains("did not contain this delete"), "{op:?}");
 }
 
+/// From a fork, or opened and merged while this core was down.
+#[tokio::test]
+async fn a_pull_request_that_nobody_planned_waits_with_its_deletes() {
+    for fork in [true, false] {
+        let p = Place::new(if fork { "fork" } else { "down" }).await;
+        let a = all(&p).await;
+        let o = &a[0];
+        let n = p.propose("change", &[("targets/dev/a.yaml", &config("first", "2"))], fork);
+        if fork {
+            o.tick().await;
+        }
+        p.merge("change", n, || std::fs::remove_file(p.root.join("work/targets/dev/b.yaml")).unwrap());
+        o.syncer.look().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(o.has("Config/second") && o.waits() == 1, "fork {fork}: {:?}", o.syncer.state());
+    }
+}
+/// Who may push without a pull request has decided.
+#[tokio::test]
+async fn a_delete_without_a_pull_request_is_applied() {
+    let p = Place::new("pushed").await;
+    let a = all(&p).await;
+    let o = &a[0];
+    std::fs::remove_file(p.root.join("work/targets/dev/b.yaml")).unwrap();
+    p.commit("away");
+    p.git("work", &["push", "-q", "origin", "main"]);
+    o.syncer.look().await;
+    for _ in 0..40 {
+        assert_eq!(o.waits(), 0);
+        if !o.has("Config/second") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("it is still there: {:?}", o.syncer.state());
+}
+
 #[tokio::test]
 async fn a_delete_that_everybody_saw_goes_through() {
     let p = Place::new("seen").await;

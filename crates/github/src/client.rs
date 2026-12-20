@@ -238,6 +238,15 @@ impl Client {
     pub async fn pull(&self, repo: &Repo, number: u64) -> Result<Pull, Fault> {
         self.get::<RawPull>(repo, self.url(repo, &format!("/pulls/{number}"))).await?.0.pull()
     }
+    /// Pull requests that brought this commit, or that contain it.
+    pub async fn pulls_of(&self, repo: &Repo, commit: &str) -> Result<Vec<Pull>, Fault> {
+        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Fault::new("Bug", "this is not the name of a commit"));
+        }
+        let all: Vec<RawPull> =
+            self.all(repo, &format!("/commits/{commit}/pulls?per_page=100"), |p| p).await?;
+        all.into_iter().map(RawPull::pull).collect()
+    }
     /// Only a clear "private" is private.
     pub async fn is_public(&self, repo: &Repo) -> Result<bool, Fault> {
         let r: RawRepo = self.get(repo, self.url(repo, "")).await?.0;

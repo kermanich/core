@@ -8,7 +8,7 @@ use crate::{
     db::{SourceRow, Tx, View, WriteError},
     plan::{From, Refusal, risky},
     promote::Promoter,
-    sources::Found,
+    sources::{Found, Wanted},
     sync::{Expect, Syncer},
     world::sleep_ms,
 };
@@ -31,6 +31,8 @@ const OLD_MS: u64 = 600_000;
 const TURN_MS: u64 = 180_000;
 /// How long we look at what came of a merge.
 const AFTER_MS: u64 = 3_600_000;
+/// Of one folder, between two applies.
+const MAX_COMMITS: usize = 50;
 const MAX_OPEN: usize = 50;
 
 #[derive(Clone, Debug)]
@@ -434,6 +436,37 @@ fn done(v: &View, s: &SourceRow, line: &str) -> bool {
     if verb == "delete" { o.is_none() } else { o.is_some_and(kermanich_model::Object::is_ready) }
 }
 
+impl Pulls {
+    /// Whether a pull request came in between that we never planned: from a fork, one too many, or
+    /// opened and merged while nobody looked. People may believe that they have seen its plan.
+    async fn unplanned(
+        &self,
+        r: &Repository,
+        folder: &str,
+        commit: &str,
+        applied: &str,
+        known: &[u64],
+    ) -> Result<bool, Fault> {
+        let sources = &self.syncer.sources;
+        let w = Wanted { repository: r.address.clone(), folder: folder.into(), ..Wanted::default() };
+        let all = sources.commits(&w, MAX_COMMITS).await?;
+        let mut new = 0;
+        for c in &all {
+            let ours = sources.contains(&r.address, &c.id, commit).await?;
+            if !ours || sources.contains(&r.address, &c.id, applied).await? {
+                continue;
+            }
+            new += 1;
+            let brought = self.client.pulls_of(&r.name, &c.id).await?;
+            if brought.iter().any(|p| p.merged && p.base == r.branch && !known.contains(&p.number)) {
+                return Ok(true);
+            }
+        }
+        // More than we look at: nobody knows what is in the rest.
+        Ok(new == MAX_COMMITS)
+    }
+}
+
 impl Expect for Pulls {
     /// The plan that people saw for what this commit brings.
     fn of<'a>(
@@ -445,7 +478,7 @@ impl Expect for Pulls {
     ) -> BoxFuture<'a, Result<Option<String>, Fault>> {
         Box::pin(async move {
             let Some(r) = self.repositories.iter().find(|r| r.address == address) else { return Ok(None) };
-            let mut seen = vec![];
+            let (mut seen, mut known) = (vec![], vec![]);
             for row in self.c.db.view().rows::<PullRow>(&format!("{}/", r.name)) {
                 let merge = match &row.merged {
                     Some(m) => Some(m.clone()),
@@ -456,6 +489,7 @@ impl Expect for Pulls {
                         .map(|p| p.merge_commit.filter(|_| p.merged))?,
                 };
                 let Some(merge) = merge else { continue };
+                known.push(row.number);
                 let sources = &self.syncer.sources;
                 let old = match applied {
                     Some(a) => sources.contains(address, &merge, a).await?,
@@ -470,6 +504,11 @@ impl Expect for Pulls {
                 }
                 // A target that nobody planned has changes that nobody saw.
                 seen.push(t.map(|t| t.hash.clone()).unwrap_or_default());
+            }
+            if let Some(applied) = applied
+                && self.unplanned(r, folder, commit, applied, &known).await?
+            {
+                seen.push(String::new());
             }
             Ok(match seen.as_slice() {
                 // A commit without a pull request: somebody who may push has decided.

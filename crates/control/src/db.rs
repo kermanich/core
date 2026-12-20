@@ -281,6 +281,10 @@ pub struct NamespaceRow {
     pub target: Id,
     /// No longer in the files. It goes with its last object.
     pub leaving: bool,
+    /// Paths that it had before. Who signs for a loss has to be allowed for them as well: a move is
+    /// an ordinary change and must not choose another approver.
+    #[serde(default)]
+    pub formerly: Vec<String>,
 }
 row!(NamespaceRow, "namespaces", self => self.id.to_string());
 

@@ -40,6 +40,9 @@ use tokio::sync::Mutex;
 const LOCAL: Duration = Duration::from_secs(60);
 const PUSH: Duration = Duration::from_secs(60);
 const MAX: u64 = 1 << 30;
+/// In one branch of another installation.
+const MAX_FILES: usize = 1_000;
+const MAX_SIZE: u64 = 32 << 20;
 const HEADS: &str = "refs/kermanich/state/";
 /// As `git commit -S` with SSH keys does it.
 const NAMESPACE: &str = "git";
@@ -50,6 +53,9 @@ pub struct Config {
     pub state: Option<Source>,
     pub installations: BTreeMap<String, Public>,
     pub commits: Vec<Source>,
+    /// Repositories in which this installation raises a pin only by a pull request, whatever the
+    /// installation says that asks for it.
+    pub reviewed: Vec<String>,
 }
 pub fn read_config(name: &str, text: &[u8]) -> Result<Config, String> {
     let docs = kermanich_file::parse(name, text).map_err(|e| e.to_string())?;
@@ -92,7 +98,13 @@ pub fn read_config(name: &str, text: &[u8]) -> Result<Config, String> {
         c.installations.insert(k.clone(), key);
     }
     for s in m.get("commits").and_then(Value::as_list).unwrap_or_default() {
-        c.commits.push(source(s)?);
+        let one = source(s)?;
+        match s.get("pullRequest").map(Value::as_bool) {
+            None | Some(Some(false)) => {}
+            Some(Some(true)) => c.reviewed.push(one.repository.clone()),
+            Some(None) => return Err(format!("{name}: `pullRequest` is true or false")),
+        }
+        c.commits.push(one);
     }
     Ok(c)
 }
@@ -277,7 +289,14 @@ impl GitExchange {
         let want = format!("+refs/heads/*:{HEADS}*");
         let args =
             ["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head", "--", &self.repository, &want];
-        self.m.run(&args, None, PUSH).await?;
+        tokio::select! {
+            r = self.m.run(&args, None, PUSH) => r.map(drop)?,
+            size = self.m.too_large() => {
+                // The mirror is only a copy.
+                let _ = std::fs::remove_dir_all(&self.m.dir);
+                return Err(crate::git::failed(format!("the state repository is larger than {} MiB", size >> 20)));
+            }
+        }
         // What was fetched, and not what was announced before: somebody may have been faster.
         self.heads(&["for-each-ref", "--format=%(objectname) %(refname)", HEADS]).await
     }
@@ -289,8 +308,15 @@ impl GitExchange {
         };
         let raw = self.m.run(&["cat-file", "commit", &at], None, LOCAL).await?;
         let (by, time) = signer(&String::from_utf8_lossy(&raw), &self.who);
+        // Whoever may push but has no key must not choose how much we read.
+        let nothing = Ok(Some(Branch { at: at.clone(), files: Files::new(), by: None, time }));
+        let Some(who) = &by else { return nothing };
         let list = self.m.list_all(&at).await?;
         let list: Vec<_> = list.into_iter().filter(|e| e.mode == "100644" && e.size < 4 << 20).collect();
+        let size: u64 = list.iter().map(|e| e.size).sum();
+        if (list.len() > MAX_FILES || size > MAX_SIZE) && *who != self.me {
+            return nothing;
+        }
         let texts = self.m.read(&list.iter().collect::<Vec<_>>()).await?;
         let files = list.into_iter().map(|e| e.path).zip(texts).collect();
         Ok(Some(Branch { at, files, by, time }))
@@ -371,6 +397,7 @@ pub struct GitPins {
     me: String,
     key: SigningKey,
     requests: Option<Arc<dyn PullRequests>>,
+    reviewed: Vec<String>,
 }
 impl GitPins {
     pub fn new(
@@ -385,7 +412,17 @@ impl GitPins {
             source: s.clone(),
             one: Mutex::default(),
         };
-        GitPins { places: sources.iter().map(place).collect(), me: me.into(), key, requests }
+        GitPins {
+            places: sources.iter().map(place).collect(),
+            me: me.into(),
+            key,
+            requests,
+            reviewed: vec![],
+        }
+    }
+    /// See `Config::reviewed`.
+    pub fn reviewed(self, reviewed: Vec<String>) -> GitPins {
+        GitPins { reviewed, ..self }
     }
     fn place(&self, repository: &str) -> Result<&Place, Fault> {
         self.places.iter().find(|p| p.source.repository == repository).ok_or_else(|| {
@@ -454,7 +491,7 @@ impl Place {
             let short = &r.commit[..8];
             let title = format!("{}: {} to {short} (run {})", g.me, r.package, r.run);
             let maker = Maker { m: &self.m, me: &g.me, key: &g.key };
-            if r.pull_request {
+            if r.pull_request || g.reviewed.iter().any(|x| x == r.repository) {
                 let branch = format!("kermanich/{}-{}", r.run, g.me);
                 return self.request(g, &maker, r, &head, &branch, files, &title).await;
             }

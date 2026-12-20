@@ -449,13 +449,19 @@ impl Planner {
                     Fault::new("Refused", text).fix("use an ID and a path of its own"),
                 ));
             }
-            let rev = all.iter().find(|n| n.id == *id).map_or(0, |n| n.rev);
+            let old = all.iter().find(|n| n.id == *id);
+            let rev = old.map_or(0, |n| n.rev);
+            let mut formerly = old.map(|n| n.formerly.clone()).unwrap_or_default();
+            if let Some(n) = old.filter(|n| n.path != *path && !formerly.contains(&n.path)) {
+                formerly.push(n.path.clone());
+            }
             out.push(NamespaceRow {
                 rev,
                 id: id.clone(),
                 path: path.clone(),
                 target: t.id.clone(),
                 leaving: false,
+                formerly,
             });
         }
         Ok(out)

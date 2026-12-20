@@ -9,6 +9,8 @@ set -uo pipefail
 cd "$(dirname "$0")"
 NAMES=(dev eu us) PREFIX=${PREFIX:-kerm-change} BASE=${BASE:-kerm-base} OUT=${OUT:?the folder with the programs}
 FAILED=0
+# A version that was sent back once is never tried again: take another number for a second run.
+GOOD=${GOOD:-2}
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 pass() { say "PASS  $*"; }
 fail() { say "FAIL  $*"; FAILED=$((FAILED + 1)); }
@@ -64,23 +66,23 @@ pins() { echo "$(on dev pin dev) $(on dev pin eu) $(on dev pin us)"; }
 t1() { # A good version by steps through all three, without a failed request.
     local n before c r
     for n in "${NAMES[@]}"; do on "$n" load 100; done; sleep 5
-    before=$(newest dev | cut -d' ' -f1); c=$(on dev version good 2)
+    before=$(newest dev | cut -d' ' -f1); c=$(on dev version good $GOOD)
     r=$(run_for "${before:-x}" 1500)
     check "1 the promotion is done: $r" grep -q ' Done ' <<<"$r"
     check "1 every pin is the new commit" is "$(pins)" "$c $c $c"
     for n in "${NAMES[@]}"; do
-        check "1 $n serves version 2" on "$n" serves 2
+        check "1 $n serves version $GOOD" on "$n" serves $GOOD
         r=$(on "$n" count); check "1 no request failed in $n: $r" grep -q '^[1-9][0-9]* 0$' <<<"$r"
     done
 }
 t2() { # Five bad versions stop at dev.
     local how n=10 before r good bad old; old=$(on dev pin eu)
-    for how in broken errors slow dies deaf; do
+    for how in ${BAD:-broken errors slow dies deaf}; do
         n=$((n + 1)); on dev load 100; for m in eu us; do on $m count >/dev/null 2>&1; done
         before=$(newest dev | cut -d' ' -f1); on dev version $how $n >/dev/null
         r=$(run_for "${before:-x}" 1200)
         check "2 $how: the run stops: $r" grep -q ' Failed ' <<<"$r"
-        check "2 $how: dev serves the old version" until_ok 60 on dev serves 2
+        check "2 $how: dev serves the old version" until_ok 60 on dev serves $GOOD
         read -r good bad < <(on dev count 2>/dev/null)
         check "2 $how: fewer than 10% failed: $bad of $((good + bad))" [ $((bad * 10)) -lt $((good + bad)) ]
         check "2 $how: eu and us never had it" is "$(pins | cut -d' ' -f2-)" "$old $old"

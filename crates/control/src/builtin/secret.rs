@@ -114,13 +114,16 @@ fn decide(s: &Subject, seen: &Seen) -> Next {
         ),
         () if retiring(s) => {
             // A value that may simply be made again is no loss.
-            let again = o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue") && generated;
+            let again = replaceable(o) && generated && o.engine_state.get("precious").is_none();
             let loss = if again { Loss::Nothing } else { Loss::Named("the secret value".into()) };
             call("destroy", Effect::Delete, loss, Value::Null)
         }
         () if supplied(o) > now => {
             let mut n = next(s, Step::Settled { recheck_seconds: 300 });
             set(&mut n.status, "version", (supplied(o) as i64).into());
+            if !replaceable(o) {
+                set(&mut n.engine_state, "precious", true.into());
+            }
             return n;
         }
         () if now == 0 && generated => match s.done.iter().any(|d| d.step == "generate") {
@@ -147,7 +150,7 @@ fn decide(s: &Subject, seen: &Seen) -> Next {
                 set(&mut n.status, "version", (top as i64).into());
                 return n;
             }
-            let always = o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue") && generated;
+            let always = replaceable(o) && generated;
             if always || s.answers.get("SecretLost").is_some_and(|a| a == "reissue") {
                 call(
                     "reissue",
@@ -172,7 +175,15 @@ fn decide(s: &Subject, seen: &Seen) -> Next {
         }
         () => Step::Settled { recheck_seconds: 300 },
     };
-    next(s, step)
+    let mut n = next(s, step);
+    // A value that could not be replaced once is not made worthless by changing a field later.
+    if !replaceable(o) {
+        set(&mut n.engine_state, "precious", true.into());
+    }
+    n
+}
+fn replaceable(o: &Object) -> bool {
+    o.spec.get("onLoss").and_then(Value::as_text) == Some("reissue")
 }
 /// Notes down that a version may exist from now on, before anything is written under it.
 pub async fn reserve(c: &Context, id: &Id, version: u64) -> Outcome {

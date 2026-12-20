@@ -271,6 +271,7 @@ fn signatures_that_do_not_count() {
         let good = fetch().await;
         let content = Content::decode(&good).unwrap();
         assert!(content.lost[0].what.contains("no backup"), "{content:?}");
+        assert_eq!(content.lost[0].namespace, "/shop");
         let other = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
         assert!(send(&good, NAMESPACE, &other).await.contains("no approver"));
         assert!(send(&good, "git", &key).await.contains("git"));
@@ -285,6 +286,7 @@ fn signatures_that_do_not_count() {
             (with(&|x| x.plan_hash = "0".into()), "plan has changed"),
             (with(&|x| x.lost[0].what = "nothing".into()), "what is lost"),
             (with(&|x| x.lost.clear()), "what is lost"),
+            (with(&|x| x.lost[0].namespace = "/other".into()), "what is lost"),
             (with(&|x| x.not_before = 0), "not possible"),
             (with(&|x| x.not_after += 1), "not possible"),
             (with(&|x| (x.not_before, x.not_after) = (x.not_before + 60_000, x.not_after)), "not valid now"),
@@ -328,6 +330,68 @@ fn signatures_that_do_not_count() {
         assert!(sign(&key).await.contains("signed this already"));
         assert_eq!(sign(&eve).await, "ok");
         assert_eq!(names(), ["ann", "bob", "eve", "max"]);
+
+        // Nobody gets rid of the others alone. One who may approve little goes with one signature.
+        c.api.remove_approver("root", "eve").await.unwrap();
+        assert_eq!(sign(&key).await, "ok");
+        assert_eq!(names(), ["ann", "bob", "eve", "max"]);
+        sleep_ms(1_000).await;
+        assert!(sign(&key).await.contains("signed this already"));
+        assert_eq!(sign(&max).await, "ok");
+        assert_eq!(names(), ["ann", "bob", "max"]);
+        c.api.remove_approver("root", "bob").await.unwrap();
+        assert_eq!(sign(&key).await, "ok");
+        assert_eq!(names(), ["ann", "max"]);
+    });
+}
+
+/// A move is an ordinary change. It must not choose who signs for what is lost afterwards.
+#[test]
+fn a_move_does_not_change_who_may_sign() {
+    paused(async {
+        let mut s = Shop::new(31);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let [all, small] = [8, 9].map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]));
+        for (name, key, place) in [("ann", &all, "/"), ("bob", &small, "/new")] {
+            let key = kermanich_sign::Public::from_key(key).line();
+            let (name, namespaces) = (name.into(), vec![place.into()]);
+            s.core()
+                .api
+                .add_approver("root", Approver { name, key, namespaces, hardware: false })
+                .await
+                .unwrap();
+        }
+        let waiting = |s: &Shop, label: &str| {
+            let all = s.core().db.view().rows::<OpRow>("");
+            all.into_iter().find(|o| o.kind == OpKind::Permit { at: None } && o.label.contains(label))
+        };
+        let send = async |s: &Shop, id: String, key: &ed25519_dalek::SigningKey| {
+            let Ok(Reply::Approval(b)) = s.core().ask(Request::Approval { id }).await else { panic!() };
+            let signature = kermanich_sign::sign(&b, NAMESPACE, key);
+            let place = Content::decode(&b).unwrap().lost.first().map(|l| l.namespace.clone());
+            (
+                s.core().ask(Request::Approve { content: b, signature }).await.map(drop).map_err(|f| f.text),
+                place,
+            )
+        };
+        send(&s, waiting(&s, "bob").unwrap().id, &all).await.0.unwrap();
+
+        let target = s.files.keys().find(|k| k.ends_with("/target.yaml")).unwrap().clone();
+        edit(&mut s.files, &target, "namespace: /shop", "namespace: /new");
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        s.files.remove("packages/shop/database.yaml");
+        edit(&mut s.files, SHOP, "    - {ref: Postgres/orders, as: DB}\n", "");
+        let text = String::from_utf8(s.files[SHOP].clone()).unwrap();
+        let rest: Vec<&str> = text.split("---\n").filter(|d| !d.contains("name: migrate")).collect();
+        s.files.insert(SHOP.into(), rest.join("---\n").into());
+        s.commit().await.unwrap();
+        s.until(120, "somebody is asked", async || waiting(&s, "orders").is_some()).await;
+        let (said, place) = send(&s, waiting(&s, "orders").unwrap().id, &small).await;
+        assert_eq!(place.as_deref(), Some("/new"));
+        assert!(said.as_ref().is_err_and(|t| t.contains("/shop, where this was before")), "{said:?}");
+        assert_eq!(send(&s, waiting(&s, "orders").unwrap().id, &all).await.0, Ok(()));
     });
 }
 

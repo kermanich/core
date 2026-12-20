@@ -23,7 +23,7 @@ pub struct Failed {
     /// Everything it said, also the other side. Cleaned, at most 2000 characters.
     pub said: String,
 }
-fn failed(text: impl Into<String>) -> Failed {
+pub fn failed(text: impl Into<String>) -> Failed {
     Failed { code: None, text: text.into(), said: String::new() }
 }
 
@@ -229,7 +229,7 @@ impl Mirror {
         Ok(all)
     }
     /// Returns only when the mirror has grown too large.
-    async fn too_large(&self) -> u64 {
+    pub async fn too_large(&self) -> u64 {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let files = std::fs::read_dir(self.dir.join("objects/pack")).into_iter().flatten().flatten();

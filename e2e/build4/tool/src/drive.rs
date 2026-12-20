@@ -625,6 +625,13 @@ async fn volumes(t: &mut Test) {
 
 /// Two of three are off.
 async fn minority(t: &mut Test, minutes: u64) {
+    // A machine that was off just before has no copy yet: they move one by one, after 10 calm minutes. What
+    // is not on the third machine cannot go on there.
+    let there = until(1500, async || {
+        let s = on(3, "for i in $(seq 30); do curl -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.3/who; done | awk '{print $2}' | sort -u | xargs").await?;
+        if s.split_whitespace().any(|n| n == "m3") { Ok(s) } else { Err(s) }
+    });
+    t.check("3 the third machine has a copy", there.await);
     let from = clocks(&[3]).await;
     for i in [1, 2] {
         t.check(&format!("3 m{i} is off"), lima(60, &["stop", "-f", &vm(i)]).await.map(|_| String::new()));

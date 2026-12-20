@@ -4,6 +4,8 @@ The control plane: store, plans, deletion gate, Git sync and the command line. A
 
 **Build 1 works for development, not for production:** the 12 steps of the [end-to-end test](e2e/build1) pass on Debian 13 (arm64). What it lacks is in [`CUT1.md`](CUT1.md), what we learned in [`LESSONS1.md`](LESSONS1.md). The specs say what each 8-hour build will produce. Numbers count builds of the whole system, so some are missing here.
 
+**Builds 2 and 4 work on three test machines:** careful rollouts over several installations, signed approvals, a replicated store, joining and leaving machines. GitHub was only simulated. What they lack is in [`CUT2.md`](CUT2.md) and [`CUT4.md`](CUT4.md), what we learned in [`LESSONS2.md`](LESSONS2.md), and what a review found in [`REVIEW2.md`](REVIEW2.md).
+
 **Build 3 works against a simulated AWS and has never seen a real one.** `kermanich import aws`, `status aws` and `doctor aws` are described in the [`aws`](https://github.com/kermanich/aws) repository.
 
 - [`spec1.md`](spec1.md): build 1

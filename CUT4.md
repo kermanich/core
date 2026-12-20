@@ -37,11 +37,10 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 
 - **A request may fail in the first 3 s after a machine lost its power**, when the edge of another one still sends it there. It is not tried again at another copy.
 - **A machine that burnt down** can be forgotten only after `kermanich node confirm-dead`, the permits for its disks, and the days for which they are kept (7, or `keepAfterDelete`).
+- **After a machine comes back**, copies return to it one by one, after 10 calm minutes. Until then a `Service` may run on the other two only, and stops if both fail.
 
 ## Not tested
 
-- 200 random faults on three machines: 135 ran (see `e2e/build4/README.md`), none of them with the fixes R1, R4, R5 and R7 to R13 of the review, which came later.
-- Drain, replacing a machine, and two of three off for 10 minutes ran with programs of 05:46, before the fixes of the review.
 - The end of a deletion on a machine that is confirmed dead: in the simulated world only.
 - More than three real members, more than three real nodes. Five members and 500 nodes were simulated.
 - A real power cut. Killing a VM loses what the guest had not flushed, and the Mac's own disk cache stays.

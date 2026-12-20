@@ -161,7 +161,14 @@ impl Controller for Services {
                         if v.run_of(&j.id, text("cause")).is_some() {
                             return Ok(());
                         }
-                        job::begin(v, tx, &j, &id, text("cause"), vec![]).map(drop)
+                        match job::begin(v, tx, &j, &id, text("cause"), vec![]) {
+                            // Several services may name the same job. The others go first: that is no fault.
+                            Err(Outcome::Refused { fault, .. }) if fault.code == "StillRunning" => {
+                                let why = format!("waits for another run of {} to end", text("job"));
+                                Err(Outcome::Working { why, after_seconds: 2 })
+                            }
+                            x => x.map(drop),
+                        }
                     })
                     .await
                 }

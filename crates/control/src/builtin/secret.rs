@@ -27,7 +27,9 @@ pub fn recipes(o: &Object) -> Vec<(String, Recipe)> {
         let n = |f: &str| r.get(f).and_then(Value::as_int).map(|n| n as u32);
         (
             k.clone(),
-            n("bytes").map(Recipe::Bytes).unwrap_or_else(|| Recipe::Password(n("password").unwrap_or(32))),
+            (n("bytes").map(Recipe::Bytes))
+                .or_else(|| n("base64").map(Recipe::Base64))
+                .unwrap_or_else(|| Recipe::Password(n("password").unwrap_or(32))),
         )
     })
     .collect()

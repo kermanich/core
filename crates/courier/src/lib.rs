@@ -411,9 +411,14 @@ fn equal(a: &Values, b: &Values) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(true, |ok, (x, y)| ok & (x.0 == y.0) & one(&x.1, &y.1))
 }
 fn make(r: &Recipe) -> Result<Hidden, Fault> {
+    if let Recipe::Base64(n) = *r {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        return Ok(Hidden::new(STANDARD.encode(make(&Recipe::Bytes(n))?.reveal()).into_bytes()));
+    }
     let (n, letters) = match *r {
         Recipe::Bytes(n) => (n as usize, false),
         Recipe::Password(n) => (n as usize, true),
+        Recipe::Base64(_) => unreachable!("handled above"),
     };
     if !(1..=MAX_VALUES).contains(&n) {
         return Err(Fault::new("BadRequest", "a generated value has 1 to 65536 bytes"));
@@ -441,6 +446,9 @@ mod tests {
         let p = make(&Recipe::Password(1000)).unwrap();
         assert!(p.reveal().len() == 1000 && p.reveal().iter().all(u8::is_ascii_alphanumeric));
         assert_ne!(make(&Recipe::Bytes(32)).unwrap().reveal(), make(&Recipe::Bytes(32)).unwrap().reveal());
+        let b = make(&Recipe::Base64(32)).unwrap();
+        assert!(b.reveal().len() == 44 && b.reveal().ends_with(b"=") && b.reveal().is_ascii());
+        assert!(make(&Recipe::Base64(0)).is_err());
         assert!(make(&Recipe::Bytes(0)).is_err() && make(&Recipe::Bytes(u32::MAX)).is_err());
     }
     #[test]

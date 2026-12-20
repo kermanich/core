@@ -200,3 +200,39 @@ fn logs_and_commands() {
         assert!(audit.iter().any(|a| a.what == "command run inside"));
     });
 }
+
+/// Several services name one job. Each asks for a run of its own, one after the other, and nobody is at fault.
+#[test]
+fn services_that_share_a_job_take_turns() {
+    paused(async {
+        let mut files = job("", "[sleep, \"60\"]");
+        for n in ["a", "b", "c"] {
+            let x = format!(
+                "kind: Service\nname: {n}\nspec:\n  rollout: {{before: [{{run: Job/j}}], firstCopyFor: 5s}}\n  pod:\n    \
+                 containers:\n      main:\n        image: r.example/s@sha256:{}\n        args: [serve]\n        \
+                 resources: {{cpu: 100m, memory: 64Mi}}\n",
+                "b".repeat(64)
+            );
+            files.insert(format!("targets/dev/{n}.yaml"), x.into());
+        }
+        let s = with(5, files).await;
+        let mut waited = false;
+        for _ in 0..4 * 60 {
+            sleep_ms(1000).await;
+            for n in ["a", "b", "c"] {
+                let v = s.core().db.view();
+                let o = v.named(&target_id(), &format!("Service/{n}"));
+                if let Some(c) = o.as_ref().and_then(|o| o.condition("Ready")) {
+                    assert!(c.reason != "StillRunning", "{n}: {c:?}");
+                    waited |= c.text.contains("another run of Job/j");
+                }
+            }
+        }
+        assert!(waited, "nobody said why it waits");
+        let all = runs(&s);
+        assert!(all.len() == 3 && all.iter().all(|r| r.state == RunState::Succeeded), "{all:?}");
+        // One minute each, and only seconds between them.
+        assert!(all[2].ended - all[0].started < 210_000, "{all:?}");
+        s.fine();
+    });
+}

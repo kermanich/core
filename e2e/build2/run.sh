@@ -9,7 +9,7 @@ set -uo pipefail
 cd "$(dirname "$0")"
 NAMES=(dev eu us) PREFIX=${PREFIX:-kerm-change} BASE=${BASE:-kerm-base} OUT=${OUT:?the folder with the programs}
 FAILED=0
-# A version that was sent back once is never tried again: take another number for a second run.
+# A version that was sent back once is never tried again: take other numbers (GOOD, FROM) for a second run.
 GOOD=${GOOD:-2}
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 pass() { say "PASS  $*"; }
@@ -76,7 +76,9 @@ t1() { # A good version by steps through all three, without a failed request.
     done
 }
 t2() { # Five bad versions stop at dev.
-    local how n=10 before r good bad old; old=$(on dev pin eu)
+    local how m n=${FROM:-10} before r good bad old GOOD; old=$(on dev pin eu)
+    for m in "${NAMES[@]}"; do on $m load 100; done # also without t1 before it
+    GOOD=$(on dev answers)
     for how in ${BAD:-broken errors slow dies deaf}; do
         n=$((n + 1)); on dev load 100; for m in eu us; do on $m count >/dev/null 2>&1; done
         before=$(newest dev | cut -d' ' -f1); on dev version $how $n >/dev/null

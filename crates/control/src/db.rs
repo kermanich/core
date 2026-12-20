@@ -905,6 +905,8 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             }
             out
         }
+        // An order to manage an account, or to leave it alone, is news for everything in it.
+        "accounts" => first().iter().flat_map(|t| view.of_target(t)).map(|o| o.id).collect(),
         // An object has gone: whatever it used may go now.
         USED_BY if t.deleted => {
             let mut p = k.key.splitn(3, '/');

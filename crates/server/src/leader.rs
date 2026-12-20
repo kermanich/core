@@ -6,6 +6,7 @@ use crate::members;
 use kermanich_control::{
     api::Api,
     builtin::{self, Context},
+    cloud::{budget::Budgets, lend, sweep},
     courier::{PlacementFile, Socket},
     db::Db,
     driver::Driver,
@@ -27,6 +28,7 @@ pub struct Places {
     pub data: PathBuf,
     pub etc: PathBuf,
     pub installation: String,
+    pub budgets: Budgets,
 }
 /// What the doors need of the one who leads.
 pub struct Crown {
@@ -37,6 +39,7 @@ pub struct Crown {
 struct Parts {
     crown: Arc<Crown>,
     driver: Arc<Driver>,
+    engines: Arc<Engines>,
     syncer: Arc<Syncer>,
     wakes: tokio::sync::mpsc::UnboundedReceiver<kermanich_model::Id>,
 }
@@ -56,6 +59,8 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let mut engines = Engines::default();
     builtin::install(&mut engines, &c);
     engines.remote(&at.run.join("engines"));
+    engines.lend.from(Arc::new(lend::Socket(at.run.join("broker.sock"))), world.clone());
+    engines.set_budgets(at.budgets.clone());
     let engines = Arc::new(engines);
     // Only the leader writes the table. The courier of another member has no say meanwhile.
     let table = term.map(|_| at.data.join("placements.cbor"));
@@ -65,11 +70,11 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
     let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
     let api = Arc::new(Api { c, planner, syncer: syncer.clone() });
-    let driver = Arc::new(Driver::new(db.clone(), engines, &at.installation, placements.clone()));
+    let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
     let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
-    Ok(Parts { crown, driver, syncer, wakes })
+    Ok(Parts { crown, driver, engines, syncer, wakes })
 }
 /// Answers questions from what this member has, and cannot change anything.
 pub fn reader(store: &DiskStore, at: &Places) -> Result<Arc<Api>, String> {
@@ -93,6 +98,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
             p.crown.links.nodes.set_cores(members::cores(&store.members()));
             crown.send_replace(Some(p.crown.clone()));
             let db = p.crown.links.db.clone();
+            let strays = sweep::run(db.clone(), p.engines.clone(), at.installation.clone());
             let nodes = p.crown.links.nodes.clone();
             tokio::select! {
                 why = p.driver.run(p.wakes) => eprintln!("core: the driver ended: {why}"),
@@ -100,6 +106,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                     eprintln!("core: the watch over nodes ended: {}", r.err().map_or_else(String::new, |e| e.to_string()));
                 }
                 () = async { p.syncer.run().await } => {}
+                _ = strays => {}
                 () = tell_cores(store, &p.crown) => {}
                 _ = leading.wait_for(|l| l.me != Some(term)) => {}
             }

@@ -5,6 +5,7 @@
 //! is applied is what would have been shown.
 use crate::{
     builtin::{config, is_workload, job, policy, stateful},
+    cloud,
     compile::{domain, may},
     db::{
         Db, DetachedRow, NamespaceRow, OpKind, OpRow, SourceRow, Tx, View, Work, WriteError, new_object,
@@ -23,7 +24,7 @@ use kermanich_model::{
 use kermanich_proto::{
     Fault,
     client::{Operation, Plan},
-    engine::{Effect, PlanInput, Step},
+    engine::{Effect, PlanInput, Reading, Step},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -63,7 +64,8 @@ impl std::convert::From<Refusal> for Fault {
 }
 
 enum Act {
-    Create(Object),
+    /// With the outside identity of what is taken over.
+    Create(Object, Option<String>),
     Change {
         old: Object,
         new: Object,
@@ -224,9 +226,26 @@ impl Planner {
             return Err(Refusal::Files(bad.0)); // Later checks need complete objects.
         }
         self.between(v, t, &wanted, &mut bad);
+        let mut adopted = BTreeSet::new();
+        for (d, _) in &wanted {
+            if cloud::in_cloud(&d.kind) && t.account.is_none() {
+                bad.at(d, "spec", "lives in a cloud, and target.yaml does not say in which account");
+            }
+            if let Some(name) = &d.adopt {
+                if !cloud::in_cloud(&d.kind) {
+                    bad.at(d, "spec", "cannot be adopted, because it does not live in a cloud");
+                } else if !adopted.insert((d.kind.as_str(), name.as_str())) {
+                    bad.at(d, "spec", format!("adopts {name}, and so does another object"));
+                }
+            }
+        }
 
-        let mut lines = Vec::new();
+        let account = cloud::row(v, t);
+        let mut lines = cloud::plan(v, t).map_err(Refusal::Other)?;
         let mut notes = Vec::new();
+        if let Some(a) = account.as_ref().filter(|a| !a.manage) {
+            notes.push(format!("{} is only observed: what is planned here changes nothing there", a.place));
+        }
         let mut acts = Vec::new();
         for n in &spaces {
             match v.namespace(&n.id) {
@@ -242,14 +261,46 @@ impl Planner {
         }
         for (d, o) in &wanted {
             let Some(old) = v.named(&o.namespace, &o.label()) else {
+                if let (Some(name), Some(a)) = (&d.adopt, &account) {
+                    let handle = a.place.handle(name);
+                    let taken = v.rows::<Work>("").into_iter().find(|w| w.handle.as_ref() == Some(&handle));
+                    if let Some(w) = taken {
+                        let by = v.object(&w.object).map_or(w.object.to_string(), |o| o.label());
+                        bad.at(d, "spec", format!("adopts {name}, which is {by} already"));
+                        continue;
+                    }
+                    match self.adopt(v, o, &handle, a, &wanted, &mut notes).await {
+                        Ok(more) => lines.extend(more),
+                        Err(why) => bad.at(d, "spec", format!("cannot adopt {name}: {why}")),
+                    }
+                    acts.push(Act::Create(o.clone(), Some(handle)));
+                    continue;
+                }
                 let mut line = PlanLine::new(o.label(), Action::Create);
                 line.why = format!("{}:{}", d.file, d.line);
+                let mut more = self.engine_lines(v, None, o, &mut notes).await;
+                // What the engine adds to the same step belongs into the same line.
+                let same = |l: &PlanLine| l.action == Action::Create && l.path.is_empty();
+                if let Some(i) = more.iter().position(|l| same(l) && l.loss == Loss::Nothing) {
+                    let l = more.remove(i);
+                    line.why = format!("{}, {}", line.why, l.why);
+                    line.certainty = l.certainty;
+                }
                 lines.push(line);
                 lines.extend(self.waiting(v, o, &wanted));
-                lines.extend(self.engine_lines(v, None, o, &mut notes).await);
-                acts.push(Act::Create(o.clone()));
+                lines.extend(more);
+                acts.push(Act::Create(o.clone(), None));
                 continue;
             };
+            let handle = v.work(&old.id).handle;
+            // Once an adopted object was changed it may have been replaced. Then `adopt` is history.
+            if let (Some(name), Some(a), Some(h)) = (&d.adopt, &account, &handle)
+                && *h != a.place.handle(name)
+                && old.spec_version == 1
+            {
+                bad.at(d, "spec", format!("adopts {name}, and it is {h} already"));
+                continue;
+            }
             if old.owner.is_some() || old.origin.target.as_ref() != Some(&t.id) {
                 bad.at(d, "spec", format!("exists already and belongs to {}", owner_of(v, &old)));
                 continue;
@@ -591,8 +642,15 @@ impl Planner {
             Ok(lines) => {
                 for l in &lines {
                     let written = l.path.strip_prefix("spec.").and_then(|p| new.spec.get(p));
-                    if written.is_some_and(|w| l.after.is_known() && l.after != Value::Null && l.after != *w)
-                    {
+                    // The engine has put the meaning in place of a link.
+                    let linked = |w: &Value| {
+                        let mut all = vec![];
+                        kermanich_model::cloud::links(w, "", &mut all);
+                        !all.is_empty()
+                    };
+                    if written.is_some_and(|w| {
+                        l.after.is_known() && l.after != Value::Null && l.after != *w && !linked(w)
+                    }) {
                         notes.push(format!(
                             "{}: the engine plans another value for `{}` than the file says. Its plan is ignored",
                             new.label(),
@@ -604,6 +662,56 @@ impl Planner {
                 lines
             }
         }
+    }
+
+    /// Lines for something that exists and that nobody here knew.
+    async fn adopt(
+        &self,
+        v: &View,
+        o: &Object,
+        handle: &str,
+        a: &cloud::AccountRow,
+        wanted: &[(&Desired, Object)],
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<PlanLine>, String> {
+        let b = self.engines.of(&o.kind).map_err(|f| f.text)?;
+        let mut s = subject(v, o, &Work::new(o.id.clone()), &self.installation, None, self.db.world.now());
+        s.handle = Some(handle.into());
+        s.cloud = Some(kermanich_proto::cloud::InCloud {
+            place: a.place.clone(),
+            target: a.target.to_string(),
+            manage: a.manage,
+            correct: false,
+            credential: None,
+            urgency: kermanich_proto::cloud::Urgency::PersonWaits,
+        });
+        match b.read(&s).await {
+            Reading::NotFound => return Err("it does not exist in this account and region".into()),
+            Reading::CannotTell { why } => return Err(why),
+            r => s.reading = Some(r),
+        }
+        let mut line = PlanLine::new(o.label(), Action::None);
+        line.why = if a.manage { "is taken over" } else { "is taken over and only observed" }.into();
+        let mut out = vec![line];
+        let news = refs::uses(&o.kind, &o.spec)
+            .into_iter()
+            .find(|(_, l)| !s.used.contains_key(l) && wanted.iter().any(|w| w.1.label() == *l));
+        if let Some((_, l)) = news {
+            out[0].certainty = Certainty::UnknownUntil(format!("{l} is known"));
+            return Ok(out);
+        }
+        match b
+            .plan(&PlanInput {
+                before: Some(s),
+                after: Some(o.clone()),
+                namespace_path: v.path(&o.namespace),
+            })
+            .await
+        {
+            Ok(l) => out.extend(l.into_iter().filter(|l| l.action != Action::None)),
+            Err(f) => notes.push(format!("{}: {}", o.label(), f.text)),
+        }
+        Ok(out)
     }
 
     /// The first call that a delete would make, so that the plan can name what is lost.
@@ -628,20 +736,26 @@ impl Planner {
     fn write(&self, d: &Draft, l: &Loaded, from: &From, surprise: &dyn Fn(&str) -> bool) -> Tx {
         let (v, plan, t) = (&d.view, &d.plan.hash, &l.target);
         let mut tx = self.db.tx(if from.by.is_empty() { "git" } else { &from.by });
+        let looks = |kind: &str| cloud::in_cloud(kind) && cloud::row(v, t).is_some_and(|a| !a.manage);
         for act in &d.acts {
             match act {
-                Act::Create(o) => {
+                Act::Create(o, handle) => {
                     tx.save(None, o);
                     let mut w = Work::new(o.id.clone());
                     w.restart(plan, false);
+                    w.handle = handle.clone();
                     tx.put(w);
-                    tx.audit(Some(o), "created", detail(o, plan));
+                    tx.audit(Some(o), if handle.is_some() { "adopted" } else { "created" }, detail(o, plan));
                 }
                 Act::Change { old, new, lines } => {
                     tx.save(Some(old), new);
                     let mut w = v.work(&new.id);
                     w.restart(plan, lines.iter().any(risky) && surprise(&new.label()));
-                    w.expected = lines.iter().filter(|l| l.certainty == Certainty::Exact).cloned().collect();
+                    // Where we only look, nobody has promised that anything changes.
+                    if !looks(&new.kind) {
+                        w.expected =
+                            lines.iter().filter(|l| l.certainty == Certainty::Exact).cloned().collect();
+                    }
                     tx.put(w);
                     drop_stale(&mut tx, v, &new.id);
                     tx.audit(Some(new), "changed", detail(new, plan));
@@ -685,6 +799,7 @@ impl Planner {
                 }
             }
         }
+        cloud::write(&mut tx, v, t);
         let old = v.row::<SourceRow>(t.id.as_str());
         let new = SourceRow {
             rev: old.as_ref().map_or(0, |s| s.rev),

@@ -1,4 +1,5 @@
 //! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
+mod cloud;
 mod cluster;
 mod doctor;
 mod local;
@@ -56,9 +57,30 @@ enum What {
         sources: Vec<String>,
     },
     /// What is applied, what waits and what is broken.
-    Status,
+    Status {
+        /// `aws`: calls, waiting times and changes made outside, by account.
+        cloud: Option<String>,
+    },
     /// Check this machine: services, disks, OpenBao.
-    Doctor,
+    Doctor {
+        /// `aws`: check the roles instead, and print the rights that they lack as a policy.
+        cloud: Option<String>,
+    },
+    /// Write what exists in an account to files. Reads only.
+    Import {
+        /// `aws`
+        cloud: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        region: String,
+        /// New folder, such as targets/aws-test.
+        #[arg(long)]
+        to: PathBuf,
+        /// Only this kind, such as AWS::S3::Bucket. Can be repeated.
+        #[arg(long = "kind")]
+        kinds: Vec<String>,
+    },
     /// Show what local files would change. Exit code: 0 nothing, 2 changes, 3 a person is needed.
     Plan { folder: PathBuf },
     /// Apply local files without Git.
@@ -327,7 +349,13 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             kermanich_setup::rotate_audit(force)?;
             text(String::new())
         }
-        What::Doctor => {
+        What::Doctor { cloud: Some(c) } => cloud::doctor(&c, json).await,
+        What::Status { cloud: Some(c) } => cloud::status(&c, json).await,
+        What::Import { cloud, account, region, to, kinds } => {
+            let place = kermanich_proto::cloud::Place { cloud, account, region };
+            cloud::import(place, &to, kinds, json).await
+        }
+        What::Doctor { cloud: None } => {
             let (t, bad) = doctor::run(&sockets(), p, json).await;
             Ok((t, bad as u8))
         }
@@ -336,7 +364,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             let l = local::fmt(&folder, check)?;
             Ok((l.iter().map(|f| format!("{f}\n")).collect(), (check && !l.is_empty()) as u8))
         }
-        What::Status => match ask(Request::Status, 1.8).await? {
+        What::Status { cloud: None } => match ask(Request::Status, 1.8).await? {
             Reply::Status(v) if json => text(format!("{:#}\n", show::json_of(&v))),
             Reply::Status(v) => text(status::print(&v, p)),
             _ => Err(unexpected()),
@@ -351,7 +379,15 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Apply { folder, expect } => {
             let (target, files) = local::target(&folder)?;
             match ask(Request::Apply { files, target, expect }, 120.0).await? {
-                Reply::Plan(x) => Ok((plan(&x, json, p), if x.waits_for.is_empty() { 0 } else { 3 })),
+                Reply::Plan(x) => {
+                    let mut t = plan(&x, json, p);
+                    if let Some(all) =
+                        t.strip_suffix(" Nothing was changed.\n").filter(|_| !x.lines.is_empty())
+                    {
+                        t = format!("{all} Applied.\n");
+                    }
+                    Ok((t, if x.waits_for.is_empty() { 0 } else { 3 }))
+                }
                 r => done(r),
             }
         }

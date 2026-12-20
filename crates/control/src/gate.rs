@@ -209,6 +209,8 @@ mod tests {
                 "control/src/driver.rs" => calls += count(&perform),
                 _ => assert_eq!(count(&perform), 0, "{name} performs a call beside the driver"),
             }
+            let direct = ["Engine::", "perform("].concat();
+            assert!(name == "control/src/engines.rs" || count(&direct) == 0, "{name} goes around the pass");
             if name != "control/src/remote.rs" {
                 assert_eq!(count(&remote), 0, "{name} sends Perform to an engine");
             }

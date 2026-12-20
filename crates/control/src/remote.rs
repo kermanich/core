@@ -5,6 +5,7 @@
 use kermanich_model::{Id, Object, PlanLine};
 use kermanich_proto::{
     BoxFuture, Fault,
+    cloud::{AdoptRequest, AdoptResult, Inventory, Look, MissingRight},
     engine::{
         Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject,
     },
@@ -21,6 +22,8 @@ use tokio::{
 const THINK: Duration = Duration::from_secs(1);
 const PLAN: Duration = Duration::from_secs(30);
 const READ: Duration = Duration::from_secs(60);
+/// Questions about a whole account wait for their place in the budget.
+const ACCOUNT: Duration = Duration::from_secs(3600);
 /// An object that ends its engine this often is left alone until its spec changes, apart from one
 /// try in an hour: the engine may have been repaired.
 const CRASHES: u32 = 5;
@@ -152,6 +155,38 @@ impl Engine for Remote {
         Box::pin(async move {
             match self.ask(Request::Find(Box::new(p.clone())), READ).await? {
                 Reply::Found(f) => Ok(f),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn marked<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Vec<Found>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Marked(Box::new(l.clone())), ACCOUNT).await? {
+                Reply::Found(f) => Ok(f),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn inventory<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Inventory, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Inventory(Box::new(l.clone())), ACCOUNT).await? {
+                Reply::Inventory(i) => Ok(i),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn adopt<'a>(&'a self, a: &'a AdoptRequest) -> BoxFuture<'a, Result<AdoptResult, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Adopt(Box::new(a.clone())), ACCOUNT).await? {
+                Reply::Adopted(a) => Ok(*a),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn rights<'a>(&'a self, l: &'a Look) -> BoxFuture<'a, Result<Vec<MissingRight>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Rights(Box::new(l.clone())), ACCOUNT).await? {
+                Reply::Rights(r) => Ok(r),
                 _ => Err(strange()),
             }
         })

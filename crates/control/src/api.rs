@@ -206,6 +206,7 @@ impl Api {
             | Request::Rollout { .. }
             | Request::StartWorkflow { .. }
             | Request::WorkflowRuns { .. } => Err(Fault::new("NotYet", "this core cannot do that yet")),
+            Request::Cloud(r) => self.cloud(r).await.map(Reply::Cloud),
             Request::Cluster(q) => {
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
             }

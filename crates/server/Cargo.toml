@@ -9,6 +9,7 @@ kermanich-control.workspace = true
 kermanich-store.workspace = true
 kermanich-gitsync.workspace = true
 kermanich-proto.workspace = true
+kermanich-types.workspace = true
 kermanich-file.workspace = true
 kermanich-model.workspace = true
 tokio.workspace = true

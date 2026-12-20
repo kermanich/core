@@ -4,6 +4,7 @@
 //! its intent is written, then it is performed, then its outcome is written and the intent removed.
 //! Whatever happens between two of these writes, the next turn finds enough to go on safely.
 use crate::{
+    cloud::{self, drift::DriftRow},
     courier::PlacementFile,
     db::{
         Db, DetachedRow, Intent, OpKind, OpRow, Row as _, StrayRow, TimerRow, Tx, View, VolumeRow, Work,
@@ -14,10 +15,12 @@ use crate::{
     refs,
     world::{pause, sleep_ms},
 };
-use kermanich_model::{Answer, Certainty, Condition, Id, Loss, Object, OnChange, State, Value, units};
+use kermanich_model::{
+    Answer, Certainty, Condition, Id, Loss, Object, OnChange, PlanLine, State, Value, units,
+};
 use kermanich_proto::{
     Fault,
-    engine::{Again, Call, Child, Effect, Engine, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
+    engine::{Again, Call, Child, Effect, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -95,13 +98,16 @@ struct Round {
     timer: Option<TimerRow>,
     /// Answers that the controller has seen in this turn. They go with the next write.
     seen: Vec<OpRow>,
+    /// Only for objects in a cloud.
+    drift: Option<(DriftRow, DriftRow)>,
 }
 impl Round {
     fn load(v: View, id: &Id) -> Option<Round> {
         let o = v.object(id)?;
         let work = v.work(id);
         let timer = v.row(id.as_str());
-        Some(Round { old: o.clone(), o, old_work: work.clone(), work, timer, v, seen: vec![] })
+        let drift = cloud::in_cloud(&o.kind).then(|| DriftRow::load(&v, id)).map(|d| (d.clone(), d));
+        Some(Round { old: o.clone(), o, old_work: work.clone(), work, timer, v, seen: vec![], drift })
     }
     /// Starts a change with whatever differs from the store. Every change depends on the object.
     fn tx(&self, db: &Db) -> Tx {
@@ -115,6 +121,16 @@ impl Round {
             tx.put(self.work.clone());
         }
         self.seen.iter().for_each(|op| tx.drop_row(op.clone()));
+        if let Some((old, new)) = self.drift.as_ref().filter(|(a, b)| a != b) {
+            if new.found != old.found {
+                tx.audit(
+                    Some(&self.o),
+                    if new.found.is_empty() { "drift is over" } else { "drifted" },
+                    drifted(&new.found),
+                );
+            }
+            if new.is_empty() { tx.drop_row(new.clone()) } else { tx.put(new.clone()) }
+        }
         tx
     }
     fn ready(&mut self, now: u64, answer: Answer, reason: &str, text: &str, fix: &str) {
@@ -127,6 +143,20 @@ impl Round {
             since: now,
         });
     }
+}
+fn drifted(found: &[kermanich_proto::cloud::Drift]) -> Value {
+    Value::List(
+        found
+            .iter()
+            .map(|d| {
+                Value::map([
+                    ("path", d.path.as_str().into()),
+                    ("wanted", d.wanted.clone()),
+                    ("found", d.found.clone()),
+                ])
+            })
+            .collect(),
+    )
 }
 /// Changes whenever a reading made for this object stops being about the same wish.
 fn stamp(o: &Object) -> u64 {
@@ -157,7 +187,7 @@ pub fn subject(
         answers: answers(v, &o.id).into_iter().map(|(_, code, a)| (code, a)).collect(),
         operation: work.operation.clone(),
         now,
-        cloud: None,
+        cloud: cloud::of(v, o),
         object: o.clone(),
     }
 }
@@ -402,7 +432,13 @@ impl Driver {
         #[cfg(test)]
         if let (Step::Ask { code, answers, .. }, true) = (&next.step, self.off(Protection::AskForData)) {
             s.answers.insert(code.clone(), answers[0].clone());
-            next = b.next(s).await.expect("it just answered");
+            next = b.next(s.clone()).await.expect("it just answered");
+        }
+        if let Some((_, row)) = r.drift.as_mut().filter(|_| r.o.state == State::Wanted) {
+            next = match cloud::drift::act(&r.v, &b, &s, &mut r.o, row, next, now).await {
+                Ok(n) => n,
+                Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
+            };
         }
         // Both go with the next write, and stay if that fails.
         r.seen = answers(&r.v, id).into_iter().map(|a| a.0).collect();
@@ -546,6 +582,9 @@ impl Driver {
         }
         let r = b.read(s).await;
         if matches!(r, Reading::Found { .. }) {
+            if s.cloud.is_some() {
+                self.engines.looks.lock().unwrap().insert(o.id.clone(), now);
+            }
             self.with(&o.id, |m| m.reading = Some((stamp, now, r.clone())));
         }
         r
@@ -733,6 +772,11 @@ impl Driver {
                 return self.keep(r, Pause::After(300_000)).await;
             }
         };
+        if cloud::of(&r.v, &r.o).is_some_and(|c| !c.manage) {
+            let text = format!("the step `{step}` would change the account, and this target only observes");
+            r.ready(now, Answer::No, "ObserveOnly", &text, "write `manage: true` in its target.yaml");
+            return self.keep(r, Pause::After(300_000)).await;
+        }
         let (_all, _slot) = if b.local {
             (None, None)
         } else {
@@ -776,9 +820,9 @@ impl Driver {
             attempt: i.attempt,
         }
     }
-    async fn perform(&self, b: &Backend, p: &Perform, _: Pass) -> Outcome {
+    async fn perform(&self, b: &Backend, p: &Perform, pass: Pass) -> Outcome {
         let limit = Duration::from_secs(u64::from(p.call.longest_seconds.max(1)) + 10);
-        let done = tokio::time::timeout(limit, Engine::perform(&*b.engine, p)).await;
+        let done = tokio::time::timeout(limit, b.carry_out(p, &pass)).await;
         done.unwrap_or_else(|_| Outcome::Unclear {
             why: "no answer within the longest time for this call".into(),
         })
@@ -980,7 +1024,7 @@ impl Driver {
             _ => {}
         }
         if matches!(i.call.effect, Effect::Create | Effect::Run) {
-            let found = match b.engine.find(&self.repeatable(&r, &i, None)).await {
+            let found = match b.find(&self.repeatable(&r, &i, None)).await {
                 Ok(f) => f,
                 Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
             };
@@ -1016,14 +1060,32 @@ impl Driver {
     /// Everything matches. Was the plan right?
     fn settled(&self, r: &mut Round, reading: Option<&Reading>) {
         let now = self.now();
-        r.ready(now, Answer::Yes, "Settled", "everything is as described", "");
+        match r
+            .o
+            .condition("Drift")
+            .filter(|c| c.answer == Answer::Yes)
+            .map(|c| (c.text.clone(), c.fix.clone()))
+        {
+            Some((text, fix)) => r.ready(now, Answer::Yes, "Drifted", &text, &fix),
+            None => r.ready(now, Answer::Yes, "Settled", "everything is as described", ""),
+        }
         let expected = std::mem::take(&mut r.work.expected);
         let Some(Reading::Found { values, .. }) = reading else { return };
         let real = |path: &str| values.get(path.strip_prefix("spec.").unwrap_or(path));
         // A reading may use the name of a field for something else: `copies` of a `Service` is a list of
         // copies there, and a number in the spec. Such a pair says nothing about the plan.
         let nested = |v: &Value| matches!(v, Value::List(_) | Value::Map(_));
+        // Types of a cloud say themselves how their values are compared.
+        let cloud = kermanich_types::get(&r.o.kind).filter(|d| d.cloud.is_some());
+        let untrue = |l: &&PlanLine| {
+            let path = l.path.strip_prefix("spec.").unwrap_or(&l.path);
+            let t = cloud.map(|d| kermanich_model::cloud::came_true(d, path, &l.before, &l.after, values));
+            l.certainty == Certainty::Exact && !l.path.is_empty() && t == Some(Some(false))
+        };
         let wrong = expected.iter().find(|l| {
+            if cloud.is_some() {
+                return untrue(l);
+            }
             l.certainty == Certainty::Exact
                 && !l.path.is_empty()
                 && real(&l.path).is_some_and(|x| {

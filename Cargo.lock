@@ -890,6 +890,7 @@ dependencies = [
  "kermanich-model",
  "kermanich-proto",
  "kermanich-store",
+ "kermanich-types",
  "libc",
  "serde_json",
  "tokio",

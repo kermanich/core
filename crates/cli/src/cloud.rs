@@ -1,0 +1,224 @@
+//! `import aws`, `status aws` and `doctor aws`.
+use crate::{ask, show::clean, unexpected, usage};
+use kermanich_proto::{
+    Fault,
+    client::{Reply, Request},
+    cloud::{CloudReply, CloudRequest, ImportReport, Place, Role, RoleCheck},
+};
+use serde_json::{Value as Json, json};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+type Out = Result<(String, u8), Fault>;
+
+async fn cloud(r: CloudRequest, seconds: f32) -> Result<CloudReply, Fault> {
+    match ask(Request::Cloud(r), seconds).await? {
+        Reply::Cloud(r) => Ok(r),
+        _ => Err(unexpected()),
+    }
+}
+/// Only AWS so far.
+fn known(cloud: &str) -> Result<(), Fault> {
+    (cloud == "aws").then_some(()).ok_or_else(|| usage(format!("`{cloud}`: only `aws` can be used here")))
+}
+fn at(p: &Place) -> String {
+    clean(&format!("{} {} {}", p.cloud, p.account, p.region))
+}
+fn ago(ms: u64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let s = Duration::from_millis(now.saturating_sub(ms)).as_secs();
+    match s {
+        0..120 => format!("{s} s ago"),
+        120..7200 => format!("{} min ago", s / 60),
+        _ => format!("{} h ago", s / 3600),
+    }
+}
+
+/// Writes a new target. Nothing that exists is changed.
+pub async fn import(place: Place, to: &Path, kinds: Vec<String>, as_json: bool) -> Out {
+    known(&place.cloud)?;
+    let folder = to.to_str().ok_or_else(|| usage("the folder's name is not readable text"))?.to_owned();
+    if std::fs::read_dir(to).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(usage(format!("{folder} is not empty")).fix("name a new folder"));
+    }
+    // An account with thousands of objects takes a while, and reading again costs nothing but calls.
+    let r = match cloud(CloudRequest::Import { place, folder: folder.clone(), kinds }, 6.0 * 3600.0).await? {
+        CloudReply::Import(r) => *r,
+        _ => return Err(unexpected()),
+    };
+    let broken = |e: std::io::Error| Fault::new("CannotWrite", format!("{folder}: {e}"));
+    let inside = format!("{}/", folder.trim_matches('/'));
+    for (name, text) in &r.files {
+        let name = name.strip_prefix(&inside).unwrap_or(name);
+        // Names in an account are chosen by whoever may write there, and they end up in file names.
+        let safe = Path::new(name).components().all(|c| matches!(c, Component::Normal(_)));
+        if !safe || name.is_empty() {
+            return Err(Fault::new("BadName", format!("the core gave the file name `{}`", clean(name))));
+        }
+        let file = to.join(name);
+        std::fs::create_dir_all(file.parent().unwrap_or(to)).map_err(broken)?;
+        std::fs::write(&file, text).map_err(broken)?;
+    }
+    let bad = !r.not_empty.is_empty() || !r.unreadable.is_empty();
+    Ok((if as_json { report_json(&r) } else { report(&r, &folder) }, bad as u8))
+}
+fn report_json(r: &ImportReport) -> String {
+    let pairs = |l: &[(String, String)]| -> Json { l.iter().map(|(a, b)| json!([a, b])).collect() };
+    let j = json!({
+        "files": r.files.iter().map(|f| &f.0).collect::<Vec<_>>(),
+        "imported": r.imported.iter().map(|i| json!({"kind": i.kind, "name": i.name, "identifier": i.identifier})).collect::<Vec<_>>(),
+        "unreadable": pairs(&r.unreadable), "notListed": pairs(&r.not_listed),
+        "madeByCloud": pairs(&r.made_by_cloud), "others": pairs(&r.others),
+        "cannotCheck": pairs(&r.cannot_check), "notEmpty": pairs(&r.not_empty),
+    });
+    format!("{j:#}\n")
+}
+fn report(r: &ImportReport, folder: &str) -> String {
+    let mut o = format!("{} objects in {} files in {folder}\n", r.imported.len(), r.files.len());
+    let mut part = |title: &str, l: &[(String, String)]| {
+        if !l.is_empty() {
+            o += &format!("\n{title}: {}\n", l.len());
+            l.iter().for_each(|(a, b)| o += &format!("  {}: {}\n", clean(a), clean(b)));
+        }
+    };
+    part("Not as read, which is a mistake of this program. Do not apply", &r.not_empty);
+    part("Could not be read", &r.unreadable);
+    part("Managed already, by the installation that is named, and left out", &r.others);
+    part("Made by AWS itself and left out", &r.made_by_cloud);
+    part("Nobody can check these fields, because AWS does not show them", &r.cannot_check);
+    // Hundreds of kinds cannot be listed, or may not. So the reasons are counted.
+    let mut why: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    r.not_listed.iter().for_each(|(k, w)| why.entry(clean(w)).or_default().push(k));
+    if !why.is_empty() {
+        o += &format!("\nKinds that were not looked for: {} (all of them with --json)\n", r.not_listed.len());
+    }
+    let mut why: Vec<_> = why.into_iter().collect();
+    why.sort_by_key(|w| std::cmp::Reverse(w.1.len()));
+    for (w, kinds) in why.iter().take(10) {
+        o += &format!("  {} such as {}: {w}\n", kinds.len(), clean(kinds[0]));
+    }
+    if why.len() > 10 {
+        o += &format!("  and {} other reasons\n", why.len() - 10);
+    }
+    if r.not_empty.is_empty() {
+        o += "\nA plan of these files changes nothing in the account. The target only looks (`manage: false`).\n";
+    }
+    o
+}
+
+pub async fn status(name: &str, as_json: bool) -> Out {
+    known(name)?;
+    let s = match cloud(CloudRequest::Status, 20.0).await? {
+        CloudReply::Status(s) => s,
+        _ => return Err(unexpected()),
+    };
+    if as_json {
+        let j = json!({
+            "accounts": s.accounts.iter().map(|a| json!({"account": a.place.account, "region": a.place.region, "folder": a.folder, "manage": a.manage, "correct": a.correct, "objects": a.objects, "oldestLook": a.oldest_look})).collect::<Vec<_>>(),
+            "budgets": s.budgets.iter().map(|b| json!({"account": b.place.account, "region": b.place.region, "api": b.api, "perSecond": b.rate_milli as f64 / 1000.0, "calls": b.calls, "throttled": b.throttled, "waiting": b.waiting, "waitedMs": b.waited_ms})).collect::<Vec<_>>(),
+            "drift": s.drift.iter().map(|(o, l, n)| json!({"object": o, "corrected": n, "paths": l.iter().map(|d| &d.path).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "strays": s.strays.iter().map(|s| json!({"account": s.place.account, "region": s.place.region, "what": s.what, "object": s.object, "since": s.since})).collect::<Vec<_>>(),
+        });
+        return Ok((format!("{j:#}\n"), 0));
+    }
+    let mut o = String::new();
+    if s.accounts.is_empty() {
+        o += "no target names an account\n";
+    }
+    for a in &s.accounts {
+        let does = match (a.manage, a.correct) {
+            (false, _) => "only looks",
+            (true, false) => "manages, reports drift",
+            (true, true) => "manages, corrects drift",
+        };
+        let look = match a.oldest_look {
+            _ if a.objects == 0 => "nothing to look at".into(),
+            0 => "not all of them looked at yet".into(),
+            t => format!("oldest look {}", ago(t)),
+        };
+        o += &format!("{}  {}  {does}  {} objects, {look}\n", at(&a.place), clean(&a.folder), a.objects);
+    }
+    if !s.budgets.is_empty() {
+        o += "\nCalls\n";
+    }
+    for b in &s.budgets {
+        o += &format!(
+            "  {}  {}: {:.1} a second allowed, {} made, {} refused as too many, {} wait, {:.0} s waited in all\n",
+            at(&b.place),
+            clean(&b.api),
+            b.rate_milli as f64 / 1000.0,
+            b.calls,
+            b.throttled,
+            b.waiting,
+            b.waited_ms as f64 / 1000.0
+        );
+    }
+    if !s.drift.is_empty() {
+        o += "\nChanged outside\n";
+    }
+    for (object, l, n) in &s.drift {
+        let paths: Vec<String> = l.iter().map(|d| clean(&d.path)).collect();
+        let fixed = if *n > 0 { format!(", corrected {n} times today") } else { String::new() };
+        o += &format!("  {}: {}{fixed}\n", clean(object), paths.join(", "));
+    }
+    if !s.strays.is_empty() {
+        o += "\nCarries our mark, but no object knows it. Never deleted by itself\n";
+    }
+    for x in &s.strays {
+        o += &format!(
+            "  {}  {} of {}, since {}\n",
+            at(&x.place),
+            clean(&x.what),
+            clean(&x.object),
+            ago(x.since)
+        );
+    }
+    Ok((o, 0))
+}
+
+pub async fn doctor(name: &str, as_json: bool) -> Out {
+    known(name)?;
+    let l = match cloud(CloudRequest::Doctor { place: None }, 600.0).await? {
+        CloudReply::Doctor(l) => l,
+        _ => return Err(unexpected()),
+    };
+    let bad = l.iter().any(|c| c.problem.is_some() || !c.missing.is_empty());
+    if as_json {
+        let one = |c: &RoleCheck| json!({"account": c.place.account, "region": c.place.region, "role": word(c.role), "problem": c.problem.as_ref().map(|p| &p.text), "missing": c.missing});
+        return Ok((format!("{:#}\n", l.iter().map(one).collect::<Json>()), bad as u8));
+    }
+    if l.is_empty() {
+        return Ok(("no target names an account\n".into(), 0));
+    }
+    let mut o = String::new();
+    for c in &l {
+        let who = format!("{} {}", at(&c.place), word(c.role));
+        match &c.problem {
+            Some(p) => {
+                o += &format!("{who}: {}\n", clean(&p.text));
+                if !p.fix.is_empty() {
+                    o += &format!("  next: {}\n", clean(&p.fix));
+                }
+            }
+            None if c.missing.is_empty() => o += &format!("{who}: has all rights that are needed\n"),
+            None => {
+                o +=
+                    &format!("{who}: {} rights are missing. Add this policy to the role:\n", c.missing.len());
+                o += &format!("{:#}\n", policy(&c.missing));
+            }
+        }
+    }
+    Ok((o, bad as u8))
+}
+fn word(r: Role) -> &'static str {
+    match r {
+        Role::Reader => "reader",
+        Role::Writer => "writer",
+    }
+}
+fn policy(missing: &[String]) -> Json {
+    json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": missing, "Resource": "*"}]})
+}

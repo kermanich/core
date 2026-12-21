@@ -46,6 +46,8 @@ const AUDIT_OF: Table = "audit_of";
 const RUN_KEYS: Table = "run_keys";
 const ADDRESSES: Table = "addresses";
 const ROOM: Table = "room";
+/// Changes with everything that takes something of a limit.
+const LIMIT_USE: Table = "limit_use";
 const ALL: usize = usize::MAX;
 
 pub trait Row: Serialize + DeserializeOwned {
@@ -384,12 +386,18 @@ pub struct CopyRow {
     /// Copies of a `StatefulService` only.
     #[serde(default)]
     pub slot: Option<Slot>,
-    /// Whose name its certificates carry.
+    /// Whose name its certificates and tokens carry.
     #[serde(default)]
     pub identity: Option<Id>,
+    /// For whom it may have tokens.
+    #[serde(default)]
+    pub audiences: Vec<String>,
     /// A node with fewer copies of this workload is there, so this one is replaced.
     #[serde(default)]
     pub moving: bool,
+    /// Secrets that open the registries of its images, in whatever version they have.
+    #[serde(default)]
+    pub logins: Vec<Id>,
 }
 /// What stays when a numbered copy starts again or moves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -617,6 +625,12 @@ impl View {
             .iter()
             .filter_map(|(k, e)| self.object(&decode(BY_NAME, k, &e.value)))
             .collect()
+    }
+    /// `Kind/name` and ID of everything in it, without reading the objects.
+    pub fn labels(&self, namespace: &Id) -> Vec<(String, Id)> {
+        let p = format!("{namespace}/");
+        let all = self.0.scan(BY_NAME, &p, None, ALL).into_iter();
+        all.map(|(k, e)| (k[p.len()..].to_owned(), decode(BY_NAME, &k, &e.value))).collect()
     }
     pub fn of_kind(&self, kind: &str) -> Vec<Object> {
         self.ids(BY_KIND, &format!("{kind}/")).iter().filter_map(|i| self.object(i)).collect()
@@ -1157,6 +1171,12 @@ impl Tx {
         all.extend(new.iter().cloned());
         self.write(ROOM, node.as_str(), &Some(all));
     }
+    /// Two batches that take something of one limit cannot both succeed without seeing each other.
+    pub fn claim_limit(&mut self, view: &View, path: &str) {
+        let rev = view.0.get(LIMIT_USE, path).map_or(0, |e| e.revision);
+        self.require(LIMIT_USE, path, rev);
+        self.write(LIMIT_USE, path, &self.now.clone());
+    }
     /// Remembers an ordered delete and forgets those that no longer count.
     pub fn count_delete(&mut self, view: &View, o: &Object) {
         let target = target_key(o);
@@ -1230,6 +1250,7 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
                 view.row::<CopyRow>(&k.key).filter(|c| c.is_over() || c.is_finished() || c.phase.is_none())
             {
                 out.extend(c.secrets.into_iter().map(|s| s.secret));
+                out.extend(c.logins);
             }
             out
         }

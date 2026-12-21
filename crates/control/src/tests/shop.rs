@@ -396,6 +396,111 @@ fn the_shop_from_a_commit() {
     });
 }
 
+/// The login for a private registry: who may have it, where it goes, and what a new password does.
+#[test]
+fn a_login_for_a_private_registry() {
+    paused(async {
+        let mut s = Shop::new(12);
+        let image = |f: &Tree| {
+            let t = String::from_utf8(f[SHOP].clone()).unwrap();
+            t.split("image: ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned()
+        };
+        let host = kermanich_model::registry::repository(&image(&s.files)).0;
+        let secret = |registry: &str, access: &str, source: &str| -> Vec<u8> {
+            format!(
+                "kind: Secret\nname: images\nspec:\n  registry: {registry}\n  source: {{{source}}}\n  \
+                 access: [{access}]\n"
+            )
+            .into()
+        };
+        let import = "import: {keys: [username, password]}";
+        const FILE: &str = "targets/dev/images.yaml";
+        const PULL: &str = "{to: Service/shop, role: pull}";
+        s.files.insert(FILE.into(), secret(&host, PULL, import));
+        edit(&mut s.files, SHOP, "  pod:\n", "  pod:\n    logins: [Secret/images]\n");
+        let good = s.files.clone();
+        let why_not = async |s: &mut Shop| match s.commit().await {
+            Err(f) => format!("{f:?}"),
+            Ok(_) => format!("{:?}", s.core().status().await),
+        };
+        let twice = secret(&host, PULL, import);
+        for (file, content, reason) in [
+            (FILE, secret("ghcr.io/acme", PULL, import), "no image comes from there"),
+            (FILE, secret(&format!("https://{host}"), PULL, import), "is no registry like"),
+            (FILE, secret(&host, "", import), "does not list Service/shop"),
+            (FILE, secret(&host, PULL, "generate: {keys: {password: {password: 32}}}"), "of a login is"),
+        ] {
+            s.files = good.clone();
+            s.files.insert(file.into(), content);
+            let said = why_not(&mut s).await;
+            assert!(said.contains(reason), "{reason}: {said}");
+        }
+        s.files = good.clone();
+        s.files.insert("targets/dev/twice.yaml".into(), {
+            let t = String::from_utf8(twice).unwrap();
+            t.replace("name: images", "name: more").into()
+        });
+        edit(&mut s.files, SHOP, "[Secret/images]", "[Secret/images, Secret/more]");
+        let said = why_not(&mut s).await;
+        assert!(said.contains("is already a login for"), "{said}");
+        // `pull` is not enough to give the password to the program.
+        s.files = good.clone();
+        edit(&mut s.files, SHOP, "as: SESSION}", "as: SESSION}\n    - {ref: Secret/images, as: X}");
+        let said = why_not(&mut s).await;
+        assert!(said.contains("needs Secret/images as `read`"), "{said}");
+
+        s.files = good;
+        s.commit().await.unwrap();
+        s.until(60, "asks for the login", async || {
+            s.why("Service/shop").await.iter().any(|w| w.next.contains("kermanich secret set Secret/images"))
+        })
+        .await;
+        assert!(s.node.ready("Service/shop").is_empty());
+        let set = async |password: &str| {
+            let hidden = |t: &str| Hidden::new(t.as_bytes().to_vec());
+            let keys = vec![("username".to_owned(), hidden("me")), ("password".to_owned(), hidden(password))];
+            s.core().ask(Request::SetSecret { namespace: "/shop".into(), name: "images".into(), keys }).await
+        };
+        set("marker-one").await.unwrap();
+        s.settles(300).await;
+        let copies = s.node.ready("Service/shop");
+        assert_eq!(copies.len(), 3);
+        let v = s.core().db.view();
+        let id = v.named(&target_id(), "Secret/images").unwrap().id;
+        s.node.see(|n| {
+            for c in copies.iter().map(|c| &n.copies[c].a) {
+                assert!(c.needs.contains(&"registry-logins".to_owned()));
+                assert_eq!((&c.logins[0].secret, c.logins[0].registry.as_str()), (&id, host.as_str()));
+                assert!(c.secrets.iter().all(|x| x.secret != id), "it is no value for the program");
+            }
+        });
+        let versions = |s: &Shop| {
+            let p = s.core().links.placements.now();
+            let of = |c: &kermanich_proto::secrets::PlacedCopy| {
+                c.secrets.iter().filter(|x| x.secret == id).map(|x| x.version).collect::<Vec<_>>()
+            };
+            p.copies
+                .iter()
+                .map(|c| (c.copy.clone(), of(c)))
+                .filter(|c| !c.1.is_empty())
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(versions(&s), copies.iter().map(|c| (c.clone(), vec![1])).collect());
+        let holders = v.object(&id).unwrap().status.get("holders").cloned();
+        assert_eq!(holders, Some(3.into()));
+
+        // A new password is there for the next pull, and nothing starts again.
+        set("marker-two").await.unwrap();
+        sleep_ms(60_000).await;
+        assert_eq!(s.node.ready("Service/shop"), copies);
+        assert_eq!(versions(&s), copies.iter().map(|c| (c.clone(), vec![2])).collect());
+        let v = s.core().db.view();
+        let all = format!("{:?} {:?} {:?}", v.all_objects(), v.audit(), s.core().status().await);
+        assert!(!all.contains("marker-"));
+        s.fine();
+    });
+}
+
 #[test]
 fn broken_empty_removed_returned() {
     paused(async {

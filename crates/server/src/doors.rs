@@ -588,8 +588,8 @@ fn without_leader(r: Reply) -> Reply {
     }
 }
 fn own_question(q: &secrets::Request, me: &Id) -> bool {
-    use secrets::Request::{Certificate, Envelope, NodeKey};
-    matches!(q, Envelope { node, .. } | Certificate { node, .. } | NodeKey { node, .. } if node == me)
+    use secrets::Request::{Certificate, Envelope, NodeKey, Token};
+    matches!(q, Envelope { node, .. } | Certificate { node, .. } | Token { node, .. } | NodeKey { node, .. } if node == me)
 }
 fn about_members(q: &ClusterRequest) -> bool {
     use ClusterRequest::{AddMember, Format, HandOver, JoinMember, Members, RaiseFormat, RetireMember};

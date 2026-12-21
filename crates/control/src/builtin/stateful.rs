@@ -118,7 +118,7 @@ impl Controller for Sets {
                     let taken = holder.map(|_| "another copy still writes to its disk".to_owned());
                     let room = || {
                         let t = compiled.as_ref().ok()?;
-                        Some(place::full(c, &o.id, t, Some(&m.node), &[], now)?.why)
+                        Some(place::full(c, o, t, Some(&m.node), &[], now)?.why)
                     };
                     let before = places.get(&n).and_then(|w| w.blocked.clone());
                     let w = Where {

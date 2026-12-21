@@ -1,11 +1,12 @@
 //! Which nodes are silent, which are lost, and when nothing may follow from that.
 //!
 //! Compared with Kubernetes 1218fe6f, pkg/controller/nodelifecycle/node_lifecycle_controller.go
-//! (`monitorNodeHealth`, `handleDisruption`): the same stop when too many are silent at once, and the
-//! same new start of all clocks when we were blind ourselves. Different: neighbours are asked before a
-//! node counts as lost, the share is a third, it holds for three nodes too, and it is counted over the
-//! whole cluster. Kubernetes counts by zone, stops nothing in a zone that is silent as a whole, and slows
-//! down where more than half are. With zones of one or two machines a share says nothing.
+//! (`monitorNodeHealth`, `handleDisruption`, `ComputeZoneState`): the same stop when too many are silent at
+//! once, counted by zone, and the same new start of all clocks when we were blind ourselves. Different:
+//! neighbours are asked before a node counts as lost, and the share is a third instead of 55%. Kubernetes
+//! goes on at full speed in a zone that is silent as a whole; here that needs two other zones that see none
+//! of it, because one other zone cannot tell a lost zone from a broken link. And a single silent machine is
+//! never "a share of its zone": with zones of one or two machines that would say nothing.
 use crate::{
     db::{CopyRow, Db, Tx, View, WriteError},
     link::Nodes,
@@ -13,7 +14,10 @@ use crate::{
     world::sleep_ms,
 };
 use kermanich_model::{Id, Value};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const SILENT_MS: u64 = 15_000;
 pub const LOST_MS: u64 = 30_000;
@@ -38,12 +42,75 @@ pub struct Known {
     pub seen: Option<bool>,
     /// It was lost a short time ago, and something that ran on it has no replacement yet.
     pub open: bool,
+    /// Its label `zone`, or nothing.
+    pub zone: String,
+    /// Other zones in which somebody was asked and does not see it.
+    pub unseen_by: BTreeSet<String>,
+}
+/// How it looks around one node that is silent.
+#[derive(Debug, PartialEq)]
+enum Around {
+    /// It is a fault of its own.
+    Alone,
+    /// Its whole zone is away, and the others are fine.
+    ZoneGone,
+    /// Probably the fault is ours. Why, in words.
+    TooMany(String),
+}
+/// Zones of which nothing is heard, and which two other zones do not see either.
+fn gone(all: &[Known], now: u64) -> BTreeSet<&str> {
+    let mut zones: BTreeMap<&str, Vec<&Known>> = BTreeMap::new();
+    all.iter().filter(|k| !k.zone.is_empty()).for_each(|k| zones.entry(&k.zone).or_default().push(k));
+    let is_gone = |in_it: &Vec<&Known>| {
+        let quiet = |k: &&&Known| now.saturating_sub(k.last) >= LOST_MS;
+        let mut fresh = in_it.iter().filter(|k| k.state != NodeState::Lost).peekable();
+        // Nobody asks about those that count as lost already.
+        let asked = |k: &&&Known| k.seen == Some(false);
+        let by: BTreeSet<&String> = fresh.clone().flat_map(|k| &k.unseen_by).collect();
+        in_it.iter().all(|k| quiet(&k)) && fresh.peek().is_some() && fresh.all(|k| asked(&k)) && by.len() >= 2
+    };
+    zones.into_iter().filter(|z| is_gone(&z.1)).map(|z| z.0).collect()
+}
+fn around(all: &[Known], k: &Known, gone: &BTreeSet<&str>, now: u64) -> Around {
+    let quiet = |o: &Known| now.saturating_sub(o.last) >= SILENT_MS && o.last.abs_diff(k.last) <= TOGETHER_MS;
+    // How many of these are silent, and whether that is more than a third.
+    let share = |of: &dyn Fn(&Known) -> bool| {
+        let (n, silent) =
+            all.iter().filter(|o| of(o)).fold((0, 0), |a, o| (a.0 + 1, a.1 + usize::from(quiet(o))));
+        (silent, n, silent * 3 > n)
+    };
+    let too_many = |silent: usize, n: usize, of: &str| {
+        Around::TooMany(format!(
+            "{silent} of {n} nodes{of} went silent together, so the fault is probably not theirs. Nothing moves"
+        ))
+    };
+    let known_gone = |o: &Known| gone.contains(o.zone.as_str());
+    let (silent, n, many) = share(&|o| !known_gone(o));
+    if known_gone(k) {
+        return if many { too_many(silent, n, " outside of its zone") } else { Around::ZoneGone };
+    }
+    if many {
+        return too_many(silent, n, "");
+    }
+    if !k.zone.is_empty() {
+        let (silent, n, many) = share(&|o| o.zone == k.zone);
+        if many && silent > 1 {
+            return too_many(silent, n, &format!(" of zone {}", k.zone));
+        }
+    }
+    Around::Alone
 }
 
 /// The new state of every node that changes it, and the reason in words.
 pub fn judge(all: &[Known], now: u64) -> Vec<(Id, NodeState, String)> {
     let mut out = vec![];
-    let mut busy = all.iter().filter(|k| k.state == NodeState::Lost && k.open).count();
+    let gone = gone(all, now);
+    let mut size: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut busy: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in all {
+        *size.entry(&k.zone).or_default() += 1;
+        *busy.entry(&k.zone).or_default() += usize::from(k.state == NodeState::Lost && k.open);
+    }
     for k in all {
         let quiet = now.saturating_sub(k.last);
         if quiet < SILENT_MS {
@@ -61,25 +128,22 @@ pub fn judge(all: &[Known], now: u64) -> Vec<(Id, NodeState, String)> {
             }
             continue;
         }
-        let silent = |o: &&Known| now.saturating_sub(o.last) >= SILENT_MS;
-        let together = all.iter().filter(silent).filter(|o| o.last.abs_diff(k.last) <= TOGETHER_MS).count();
+        let around = around(all, k, &gone, now);
+        let (busy, size) = (busy.get_mut(k.zone.as_str()).expect("counted"), size[k.zone.as_str()]);
         let (state, why) = match k.seen {
-            _ if together * 3 > all.len() => {
-                let why = format!(
-                    "{together} of {} nodes went silent together, so the fault is probably not theirs. \
-                     Nothing moves",
-                    all.len()
-                );
-                (NodeState::Silent, why)
-            }
+            _ if let Around::TooMany(why) = around => (NodeState::Silent, why),
             None => (NodeState::Silent, "no neighbour could be asked about it. Nothing moves".into()),
             Some(true) => (NodeState::Unreachable, "a neighbour still sees it, so its copies stay".into()),
-            Some(false) if busy >= (all.len() / 10).max(1) => {
+            Some(false) if *busy >= (size / 10).max(1) => {
                 (NodeState::Silent, "another node is being replaced. This one comes after it".into())
             }
             Some(false) => {
-                busy += 1;
-                (NodeState::Lost, "it has not been heard for 30 s, and no neighbour sees it".into())
+                *busy += 1;
+                let why = match around {
+                    Around::ZoneGone => format!("nothing of zone {} is seen from two others", k.zone),
+                    _ => "it has not been heard for 30 s, and no neighbour sees it".into(),
+                };
+                (NodeState::Lost, why)
             }
         };
         out.push((k.node.clone(), state, why));
@@ -122,14 +186,16 @@ pub async fn look(db: &Db, live: &Nodes, start: u64) -> Result<(), WriteError> {
                 seen: None,
                 open: m.state == NodeState::Lost && now < m.since + REPLACE_MS && waits_for(&v, &m.node),
                 node: m.node,
+                zone: m.labels.get("zone").cloned().unwrap_or_default(),
+                unseen_by: BTreeSet::new(),
             }
         })
         .collect();
     let quiet = |k: &Known| now.saturating_sub(k.last);
-    let near: Vec<Id> =
-        known.iter().filter(|k| k.heard && quiet(k) < SILENT_MS).map(|k| k.node.clone()).collect();
+    let near = known.iter().filter(|k| k.heard && quiet(k) < SILENT_MS);
+    let near: Vec<(Id, String)> = near.map(|k| (k.node.clone(), k.zone.clone())).collect();
     for k in known.iter_mut().filter(|k| quiet(k) >= LOST_MS && k.state != NodeState::Lost) {
-        k.seen = live.ask_neighbours(&near, &k.node, now).await;
+        (k.seen, k.unseen_by) = live.ask_neighbours(&near, &k.node, &k.zone, now).await;
     }
     for (node, state, why) in judge(&known, now) {
         match turn(db, live, &node, state, &why).await {

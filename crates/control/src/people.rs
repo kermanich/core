@@ -222,10 +222,17 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         | Request::AddApprover(_)
         | Request::RemoveApprover { .. }
         | Request::As { .. } => (Owner, root()),
+        Request::Cluster(ClusterRequest::Limits { namespace }) => (Viewer, namespace.clone()),
+        // Whoever lives under a limit does not move it.
+        Request::Cluster(ClusterRequest::SetLimit { namespace, .. }) => {
+            (Owner, crate::limits::above(namespace).into())
+        }
         Request::Cluster(q) => match q {
             // It shows a token, and no person asks.
             ClusterRequest::JoinMember(_) => return None,
+            ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => unreachable!("above"),
             ClusterRequest::Nodes
+            | ClusterRequest::Issuer
             | ClusterRequest::Members
             | ClusterRequest::Content
             | ClusterRequest::Format
@@ -252,6 +259,10 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Share(_)
             | ClusterRequest::Unshare(_)
             | ClusterRequest::SaveStore
+            | ClusterRequest::SetIssuer { .. }
+            | ClusterRequest::NewIssuerKey
+            | ClusterRequest::UseIssuerKey { .. }
+            | ClusterRequest::DropIssuerKeys { .. }
             | ClusterRequest::BackedUp(_)
             | ClusterRequest::Release { .. } => (Owner, root()),
         },

@@ -42,6 +42,8 @@ pub struct Api {
     pub promoter: Option<Arc<Promoter>>,
     /// Audit entries that are not in the store any more.
     pub archive: Option<Arc<Archive>>,
+    /// Reads what is published for outsiders.
+    pub reader: Arc<dyn crate::issuer::Reader>,
 }
 type Answered = Result<Reply, Fault>;
 /// How long a terminal or a stream can outlive the role that allowed it.
@@ -291,6 +293,12 @@ impl Api {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = crate::outside::answer(self.db(), who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = self.issuer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = crate::limits::answer(self.db(), who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)

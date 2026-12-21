@@ -72,29 +72,8 @@ impl Http {
                     .fix("use http://127.0.0.1:<port>, or leave it out")),
             };
         }
-        // The list of the system, not one built in: companies add their own authority there, and a
-        // revoked one disappears with an update of the system.
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        if roots.is_empty() {
-            return Err(Fault::new("NoCertificates", "this machine has no list of trusted authorities")
-                .fix("apt install ca-certificates"));
-        }
-        // The other provider needs a C build with parts under the OpenSSL licence.
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Fault::new("Tls", e.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Http {
-            to: To::GitHub(TlsConnector::from(Arc::new(tls))),
-            base: format!("https://{HOST}"),
-            patience,
-        })
+        Ok(Http { to: To::GitHub(tls()?), base: format!("https://{HOST}"), patience })
     }
-
     /// Refuses every address outside `base`, so that a token cannot go to anybody else.
     pub async fn send(
         &self,
@@ -134,7 +113,7 @@ impl Http {
                 let s = s.map_err(not)?;
                 // Thousands of requests of a test would otherwise use up the ports of this machine.
                 s.set_zero_linger().map_err(not)?;
-                self.exchange(s, q).await
+                exchange(s, q, self.patience, MAX_ANSWER).await
             }
             To::GitHub(tls) => {
                 let connect = async {
@@ -143,24 +122,69 @@ impl Http {
                     tls.connect(name, s).await
                 };
                 let s = timeout(self.patience, connect).await.map_err(|_| not(LATE))?;
-                self.exchange(s.map_err(not)?, q).await
+                exchange(s.map_err(not)?, q, self.patience, MAX_ANSWER).await
             }
         }
     }
+}
+fn tls() -> Result<TlsConnector, Fault> {
+    // The list of the system, not one built in: companies add their own authority there, and a
+    // revoked one disappears with an update of the system.
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return Err(Fault::new("NoCertificates", "this machine has no list of trusted authorities")
+            .fix("apt install ca-certificates"));
+    }
+    // The other provider needs a C build with parts under the OpenSSL licence.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Fault::new("Tls", e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(tls)))
+}
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    s: S,
+    q: Request<Full<Bytes>>,
+    patience: Duration,
+    most: usize,
+) -> Result<Answer, Broken> {
+    let work = async {
+        let (mut send, connection) = http1::handshake(TokioIo::new(s)).await.map_err(lost)?;
+        let _connection = Stop(tokio::spawn(connection));
+        let (head, body) = send.send_request(q).await.map_err(lost)?.into_parts();
+        let body = Limited::new(body, most).collect().await.map_err(lost)?.to_bytes();
+        Ok(Answer { status: head.status.as_u16(), headers: head.headers, body })
+    };
+    timeout(patience, work).await.map_err(|_| lost(LATE))?
+}
 
-    async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-        &self,
-        s: S,
-        q: Request<Full<Bytes>>,
-    ) -> Result<Answer, Broken> {
-        let work = async {
-            let (mut send, connection) = http1::handshake(TokioIo::new(s)).await.map_err(lost)?;
-            let _connection = Stop(tokio::spawn(connection));
-            let (head, body) = send.send_request(q).await.map_err(lost)?.into_parts();
-            let body = Limited::new(body, MAX_ANSWER).collect().await.map_err(lost)?.to_bytes();
-            Ok(Answer { status: head.status.as_u16(), headers: head.headers, body })
-        };
-        timeout(self.patience, work).await.map_err(|_| lost(LATE))?
+/// Reads something small that everybody may read. Nothing secret goes there, and it does not follow to
+/// another address.
+pub async fn read_public(url: &str) -> Result<Vec<u8>, String> {
+    let patience = Duration::from_secs(15);
+    let rest = url.strip_prefix("https://").ok_or("the address does not begin with https://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n, p.parse().map_err(|_| "the port is not a number")?),
+        None => (host, 443),
+    };
+    let q = Request::builder().uri(format!("/{path}")).header("host", host).header("user-agent", "kermanich");
+    let q = q.body(Full::default()).map_err(|e| e.to_string())?;
+    let tls = tls().map_err(|f| f.text)?;
+    let connect = async {
+        let s = TcpStream::connect((name, port)).await?;
+        let name = ServerName::try_from(name.to_owned()).map_err(std::io::Error::other)?;
+        tls.connect(name, s).await
+    };
+    let s = timeout(patience, connect).await.map_err(|_| LATE)?.map_err(|e| e.to_string())?;
+    match exchange(s, q, patience, 64 << 10).await {
+        Ok(a) if a.status == 200 => Ok(a.body.to_vec()),
+        Ok(a) => Err(format!("answers {}", a.status)),
+        Err(Broken::NotSent(_) | Broken::Unclear(_)) => Err("the connection broke".into()),
     }
 }
 /// Closes the connection also when nobody waits for the answer any more.

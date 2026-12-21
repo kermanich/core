@@ -118,7 +118,9 @@ fn secret_keys(o: &Object) -> BTreeMap<String, Value> {
 }
 /// Whether `access` of a used object lets this workload in as `role`.
 pub fn may(used: &Object, who: &str, role: &str) -> bool {
-    let listed = refs::access(&used.spec).any(|(to, r)| to == who && r == role);
+    // Who may read a login may also pull with it, but not the other way round.
+    let enough = |r: &str| r == role || role == "pull" && r == "read";
+    let listed = refs::access(&used.spec).any(|(to, r)| to == who && enough(r));
     listed || (used.kind != "Secret" && role != "owner")
 }
 fn connection_of<'a>(
@@ -270,6 +272,7 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         }
     }
 
+    let logins = pod.logins.iter().map(|l| login(v, o, l)).collect::<Result<Vec<_>, _>>()?;
     let (mut cpu_milli, mut memory, mut grace) = (0, 0, 30_000);
     for (name, c) in &pod.containers {
         let (more_env, more_files) = extra.remove(name).unwrap_or_default();
@@ -384,11 +387,23 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
         volumes: mounts,
         secrets: secrets.into_iter().collect(),
         grace_seconds: grace.div_ceil(1000) as u32,
-        needs: pod.identity.certificate.then(|| "certificates".into()).into_iter().collect(),
+        needs: [
+            ("certificates", pod.identity.certificate),
+            ("registry-logins", !logins.is_empty()),
+            ("tokens", !pod.identity.tokens.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, yes)| *yes)
+        .map(|(n, _)| n.into())
+        .collect(),
         name: None,
         lasting_address: None,
         host: None,
         certificate: pod.identity.certificate,
+        tokens: (pod.identity.tokens.iter())
+            .map(|t| node::TokenFile { audience: t.audience.clone(), file: t.file.clone() })
+            .collect(),
+        logins,
     };
     let size = wire::encode(&template).map_or(usize::MAX, |b| b.len());
     if size > 8 << 20 {
@@ -397,6 +412,25 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
     Ok(Compiled { template, cpu_milli, memory, writes })
 }
 
+/// A login for the registry of an image. The value has to be there, because a pull without it only fails.
+fn login(v: &View, o: &Object, label: &str) -> Result<node::Login, Blocked> {
+    let Some(s) = v.named(&o.namespace, label) else { return wait(format!("{label} does not exist yet")) };
+    if s.state != State::Wanted {
+        return wait(format!("{label} is being deleted"));
+    }
+    if !may(&s, &o.label(), "pull") {
+        return wrong(format!("{label} does not give {} access. Add it to its `access`", o.label()));
+    }
+    let Some(registry) = s.spec.get("registry").and_then(Value::as_text) else {
+        return wrong(format!("{label} has no `registry`, so it is no login for one"));
+    };
+    if courier::version(&s) == 0 {
+        let why = s.condition("Ready").map_or("it has just been created".into(), |c| c.text.clone());
+        return wait(format!("waits for {label}: {why}"));
+    }
+    let login_at = s.spec.get("loginAt").and_then(Value::as_text).map(str::to_owned);
+    Ok(node::Login { registry: registry.into(), namespace: s.namespace.clone(), secret: s.id, login_at })
+}
 fn check(k: &pod::Check, ports: &[node::Port]) -> node::Check {
     let ms = |t: &Option<String>, d: u64| {
         t.as_deref().and_then(units::duration).unwrap_or(d).min(u32::MAX.into()) as u32
@@ -419,10 +453,11 @@ fn check(k: &pod::Check, ports: &[node::Port]) -> node::Check {
     }
 }
 
-/// Whose name the certificates of its copies carry, if they get any.
+/// Whose name the certificates and tokens of its copies carry, if they get any.
 pub fn identity(v: &View, o: &Object) -> Result<Option<Id>, Blocked> {
     let want = |k: &str| o.spec.get("pod").and_then(|p| p.get("identity")).and_then(|i| i.get(k)).cloned();
-    if want("certificate") != Some(Value::Bool(true)) {
+    let tokens = want("tokens").and_then(|t| Some(!t.as_list()?.is_empty())).unwrap_or(false);
+    if want("certificate") != Some(Value::Bool(true)) && !tokens {
         return Ok(None);
     }
     let Some(to) = want("as").and_then(|a| a.as_text().map(str::to_owned)) else {

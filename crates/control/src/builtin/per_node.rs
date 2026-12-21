@@ -60,6 +60,12 @@ fn matches(o: &Object, labels: &BTreeMap<String, String>) -> bool {
     want.into_iter().all(|(k, x)| labels.get(k).map(String::as_str) == x.as_text())
 }
 
+/// Whether a copy of it belongs on this machine, as far as labels and closing say.
+pub fn belongs(o: &Object, m: &nodes::MachineRow) -> bool {
+    let also = o.spec.get("nodes.alsoClosed").and_then(Value::as_bool).unwrap_or(false);
+    m.dead.is_none() && (also || m.closed.is_none()) && matches(o, &m.labels)
+}
+
 impl Controller for PerNode {
     const KIND: &'static str = "NodeService";
     type Seen = Seen;
@@ -74,7 +80,7 @@ impl Controller for PerNode {
                 let here = copies.iter().filter(|c| c.node.as_ref() == Some(&m.node) && !c.over);
                 let here: Vec<Id> = here.map(|c| c.id.clone()).collect();
                 let t = compiled.as_ref().ok().filter(|_| open);
-                let full = t.and_then(|t| place::full(c, &o.id, t, Some(&m.node), &here, now));
+                let full = t.and_then(|t| place::full(c, o, t, Some(&m.node), &here, now));
                 Place {
                     closed: m.closed.is_some() && !also,
                     open,

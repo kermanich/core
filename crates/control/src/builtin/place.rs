@@ -3,6 +3,7 @@ use super::{Context, refused, write};
 use crate::{
     compile::{Compiled, compile},
     db::{CopyRow, NodeRow, Slot, Tx, View, VolumeRow},
+    limits,
     loads::{Full, Need},
     nodes::MachineRow,
 };
@@ -34,12 +35,17 @@ pub struct Copy {
     pub away: bool,
     #[serde(default)]
     pub node: Option<Id>,
+    /// The label `zone` of its node.
+    #[serde(default)]
+    pub zone: String,
 }
 impl Copy {
     pub fn all(v: &View, o: &Id, now: u64) -> Vec<Copy> {
-        let of = |c: &CopyRow| Copy {
-            away: c.moving || v.row::<MachineRow>(c.node.as_str()).is_some_and(|m| m.draining(now)),
-            ..Copy::from(c)
+        let of = |c: &CopyRow| {
+            let m = v.row::<MachineRow>(c.node.as_str());
+            let away = c.moving || m.as_ref().is_some_and(|m| m.draining(now));
+            let zone = m.and_then(|m| m.labels.get("zone").cloned()).unwrap_or_default();
+            Copy { away, zone, ..Copy::from(c) }
         };
         v.copies(o).iter().map(of).collect()
     }
@@ -62,6 +68,7 @@ impl From<&CopyRow> for Copy {
             number: c.slot.as_ref().map(|s| s.number),
             away: false,
             node: Some(c.node.clone()),
+            zone: String::new(),
         }
     }
 }
@@ -94,14 +101,17 @@ fn copy_id(token: &str, n: usize) -> Id {
 /// `None`: another copy fits, on this node or on any. `mine`: copies that could go before it.
 pub(super) fn full(
     c: &Context,
-    workload: &Id,
+    o: &Object,
     t: &Compiled,
     node: Option<&Id>,
     mine: &[Id],
     now: u64,
 ) -> Option<Full> {
-    let need = Need { cpu_milli: t.cpu_milli, memory: t.memory, node, workload, avoid: &[], full: &[] };
-    c.db.loads().full(&need, mine, now)
+    let need = Need { node, ..Need::of(o, &t.template.version, t.cpu_milli, t.memory) };
+    let machines = c.db.loads().full(&need, mine, now);
+    let v = c.db.view();
+    let limit = limits::full(&v, &o.namespace, &limits::one_copy(t.cpu_milli, t.memory), mine, now);
+    limits::both(machines, limit)
 }
 
 pub struct Start<'a> {
@@ -177,32 +187,18 @@ pub async fn start_as(
             }
         }
         let identity = match crate::compile::identity(v, o) {
-            Ok(i) => i.filter(|_| t.template.certificate),
+            Ok(i) => i.filter(|_| t.template.certificate || !t.template.tokens.is_empty()),
             Err(_) => return Err(refused("NoIdentity", "the Identity that it acts as does not exist")),
         };
         let count = if disks.is_empty() { s.count } else { 1 };
+        let count = limits::take(v, tx, &o.namespace, &limits::one_copy(t.cpu_milli, t.memory), count)?;
         let chosen = {
             let mut loads = c.db.loads();
-            let need = Need {
-                cpu_milli: t.cpu_milli,
-                memory: t.memory,
-                node: node.as_ref(),
-                workload: &o.id,
-                avoid: &[],
-                full: &[],
-            };
-            let mut chosen = vec![];
-            for _ in 0..count {
-                match loads.choose(&need, &chosen, from, tx.now) {
-                    Ok(n) => chosen.push(n),
-                    Err(closed) if chosen.is_empty() => {
-                        let why =
-                            Some(loads.missing(&need, tx.now)).filter(|w| !w.is_empty()).unwrap_or(closed);
-                        return Err(refused("NoRoom", format!("no room for another copy: {why}")));
-                    }
-                    Err(_) => break,
-                }
-            }
+            let need = Need { node: node.as_ref(), ..Need::of(o, s.version, t.cpu_milli, t.memory) };
+            let chosen = loads.choose_many(&need, count, from, tx.now).map_err(|closed| {
+                let why = Some(loads.missing(&need, tx.now)).filter(|w| !w.is_empty()).unwrap_or(closed);
+                refused("NoRoom", format!("no room for another copy: {why}"))
+            })?;
             loads.end(&held);
             held.clone_from(&chosen);
             loads.begin(&held);
@@ -257,7 +253,9 @@ pub async fn start_as(
                 lost: false,
                 slot: slot.clone(),
                 identity: identity.clone(),
+                audiences: t.template.tokens.iter().map(|t| t.audience.clone()).collect(),
                 moving: false,
+                logins: t.template.logins.iter().map(|l| l.secret.clone()).collect(),
             });
         }
         if stored.is_none() {

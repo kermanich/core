@@ -242,6 +242,14 @@ enum What {
     /// Which namespaces may use which zones of names and which accounts in clouds.
     #[command(subcommand)]
     Share(cluster::ShareCommand),
+    /// How much a namespace may take, with everything below it.
+    #[command(subcommand)]
+    Limit(cluster::LimitCommand),
+    /// Who signs the tokens that workloads show to outsiders, and with which key.
+    Identity {
+        #[command(subcommand)]
+        what: Option<cluster::IdentityCommand>,
+    },
     /// Use kermanich from another machine, with a key instead of a login there.
     #[command(subcommand)]
     Key(remote::KeyCommand),
@@ -671,6 +679,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Member(c) => cluster::members(c, json).await,
         What::Role(c) => cluster::roles(c, json).await,
         What::Share(c) => cluster::shares(c, json).await,
+        What::Limit(c) => cluster::limits(c, json).await,
+        What::Identity { what } => cluster::identity(what, json).await,
         What::Key(c) => remote::keys(c, json).await,
         What::Store(c) => store::run(c),
         What::Source(SourceCommand::Accept { commit, target }) => {
@@ -766,28 +776,61 @@ fn read_values(keys: Vec<String>, exact: bool) -> Result<Vec<(String, Hidden)>, 
         };
         return keys.into_iter().map(one).collect();
     }
-    let [key] =
-        <[String; 1]>::try_from(keys).map_err(|_| usage("standard input holds the value of one key only"))?;
     // Room from the start, so that growing leaves no copies behind.
     let mut b = zeroize::Zeroizing::new(Vec::with_capacity(128 << 10));
     let limit = (64 << 10) + 2;
     io::stdin().take(limit).read_to_end(&mut b).map_err(|e| usage(format!("standard input: {e}")))?;
-    if !exact && b.last() == Some(&b'\n') {
-        b.pop();
-    }
-    if b.is_empty() {
-        return Err(usage("standard input is empty. Nothing was stored"));
-    }
     if b.len() > 64 << 10 {
         return Err(usage("a value has at most 64 KiB"));
     }
-    Ok(vec![(key, Hidden::new(std::mem::take(&mut *b)))])
+    values_of(keys, &mut b, exact)
+}
+/// One value is everything that came. Several are one line each, in the order of the keys.
+fn values_of(
+    keys: Vec<String>,
+    b: &mut zeroize::Zeroizing<Vec<u8>>,
+    exact: bool,
+) -> Result<Vec<(String, Hidden)>, Fault> {
+    if !(exact && keys.len() == 1) && b.last() == Some(&b'\n') {
+        b.pop();
+    }
+    if let [key] = &keys[..] {
+        if b.is_empty() {
+            return Err(usage("standard input is empty. Nothing was stored"));
+        }
+        return Ok(vec![(key.clone(), Hidden::new(std::mem::take(&mut **b)))]);
+    }
+    let lines: Vec<&[u8]> = b.split(|c| *c == b'\n').collect();
+    if lines.len() != keys.len() || lines.iter().any(|l| l.is_empty()) {
+        let n = keys.len();
+        return Err(usage(format!(
+            "standard input needs one line for each of the {n} keys. Nothing was stored"
+        )));
+    }
+    Ok(keys.into_iter().zip(lines).map(|(k, l)| (k, Hidden::new(l.to_vec()))).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    #[test]
+    fn values_from_standard_input() {
+        let of = |keys: &[&str], text: &str, exact| {
+            let keys = keys.iter().map(|k| (*k).to_owned()).collect();
+            let r = values_of(keys, &mut zeroize::Zeroizing::new(text.as_bytes().to_vec()), exact);
+            r.ok().map(|l| l.iter().map(|(k, v)| (k.clone(), v.reveal().to_vec())).collect::<Vec<_>>())
+        };
+        let one = |t: &str| Some(vec![("a".to_owned(), t.as_bytes().to_vec())]);
+        assert_eq!(of(&["a"], "x\ny\n", false), one("x\ny"));
+        assert_eq!(of(&["a"], "x\n", true), one("x\n"));
+        assert_eq!(of(&["a"], "\n", false), None);
+        let two = Some(vec![("a".to_owned(), b"x".to_vec()), ("b".to_owned(), b"y".to_vec())]);
+        assert_eq!((of(&["a", "b"], "x\ny\n", false), of(&["a", "b"], "x\ny", true)), (two.clone(), two));
+        for bad in ["x\n", "x\n\n", "x\ny\nz\n", ""] {
+            assert_eq!(of(&["a", "b"], bad, false), None, "{bad:?}");
+        }
+    }
     #[test]
     fn commands_are_well_formed() {
         Cli::command().debug_assert();

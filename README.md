@@ -11,6 +11,7 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 | One machine: services, jobs, Postgres, volumes, routes, secrets from a Git repository | [end-to-end test](e2e/build1) on Debian 13 |
 | Careful rollouts, going back by itself, several installations from one repository, signed approvals | three virtual machines. GitHub was only simulated |
 | A store replicated over three members, joining and retiring machines, upgrades | three virtual machines |
+| Images from private registries, with a login that a person gives once | [test on one machine](e2e/disks), with a cut of the power |
 | Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
 | AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
 
@@ -85,6 +86,23 @@ spec:
 ```
 
 The built-in proxy then sends a span for each request to a port of type `http` or `grpc`, and for each that comes in through a `Route`. Programs only have to pass on the header `traceparent`. Without this object nothing is sent.
+
+## Tokens for others
+
+```yaml
+identity: {tokens: [{audience: sts.amazonaws.com, file: aws}]}     # in `pod`: /run/identity/aws, renewed there
+```
+
+`kermanich identity issuer https://id.example.com` says who signs them, and `kermanich identity files <folder>` writes the two files with public keys that have to be readable there. How a key is changed: [`spec4.md`](spec4.md), section 19.
+
+## Limits and zones
+
+```
+kermanich limit set /shop --cpu 8 --memory 16Gi --copies 50     # for everything in and below /shop
+kermanich node label n1 zone=a                                  # copies of a Service go to different zones first
+```
+
+`requires: {survives: zone}` in a `Service` makes the second one a condition. [`spec4.md`](spec4.md), sections 17 and 18.
 
 ## Several installations (build 2)
 

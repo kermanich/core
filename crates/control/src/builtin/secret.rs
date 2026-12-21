@@ -53,7 +53,9 @@ impl Controller for Secrets {
         Box::pin(async move {
             let v = version(&s.object);
             let has = |c: &CopyRow| {
-                !c.is_over() && !c.is_finished() && c.secrets.iter().any(|x| x.secret == s.object.id)
+                let has =
+                    c.logins.contains(&s.object.id) || c.secrets.iter().any(|x| x.secret == s.object.id);
+                has && !c.is_over() && !c.is_finished()
             };
             let holders = c.db.view().rows::<CopyRow>("").iter().filter(|c| has(c)).count() as u64;
             if v == 0 || retiring(s) {

@@ -35,8 +35,29 @@ pub(crate) fn placements(v: &View) -> Placements {
     let mut copies: Vec<PlacedCopy> = v
         .rows::<CopyRow>("")
         .into_iter()
-        .filter(|c| !c.is_over() && !c.is_finished() && (!c.secrets.is_empty() || c.identity.is_some()))
-        .map(|c| PlacedCopy { copy: c.id, node: c.node, secrets: c.secrets, identity: c.identity })
+        .filter(|c| !c.is_over() && !c.is_finished())
+        .map(|mut c| {
+            // Always the version of today, so a copy that waits for its image tries the new password.
+            let logins = c.logins.iter().filter_map(|l| v.object(l)).filter(|s| version(s) > 0);
+            for what in logins.map(|s| crate::builtin::secret::what(&s, version(&s))) {
+                if !c.secrets.contains(&what) {
+                    c.secrets.push(what);
+                }
+            }
+            PlacedCopy {
+                // A copy without tokens needs no name that people can read.
+                workload: match c.audiences.is_empty() {
+                    true => String::new(),
+                    false => v.object(&c.workload).map(|o| full_name(v, &o)).unwrap_or_default(),
+                },
+                copy: c.id,
+                node: c.node,
+                secrets: c.secrets,
+                identity: c.identity,
+                audiences: c.audiences,
+            }
+        })
+        .filter(|c| !c.secrets.is_empty() || c.identity.is_some())
         .collect();
     copies.sort_by(|a, b| a.copy.cmp(&b.copy));
     let mut uses: Vec<(Id, VersionRef)> = vec![];
@@ -59,7 +80,13 @@ pub(crate) fn placements(v: &View) -> Placements {
     }
     uses.sort();
     uses.dedup();
-    Placements { revision: v.revision(), copies, uses }
+    Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v) }
+}
+
+/// `/shop/Service/orders`
+fn full_name(v: &View, o: &kermanich_model::Object) -> String {
+    let at = v.path(&o.namespace);
+    format!("{}/{}", at.trim_end_matches('/'), o.label())
 }
 
 /// Keeps `placements.cbor` up to date. Nothing that needs a secret is sent before it returns.
@@ -82,7 +109,10 @@ impl PlacementFile {
             return Ok(());
         }
         let new = placements(v);
-        let same = new.copies == last.copies && new.uses == last.uses && last.revision != 0;
+        let same = new.copies == last.copies
+            && new.uses == last.uses
+            && new.tokens == last.tokens
+            && last.revision != 0;
         if let Some(p) = self.path.as_ref().filter(|_| !same) {
             let dir = p.parent().unwrap_or(std::path::Path::new("."));
             let temporary = p.with_extension("new");

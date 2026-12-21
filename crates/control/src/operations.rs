@@ -291,14 +291,17 @@ impl Api {
         }
         let more = copies.saturating_sub(v.copies(&o.id).iter().filter(|c| c.stop.is_none()).count() as u32);
         let Ok(t) = crate::compile::compile(v, o, &self.c.installation) else { return Ok(()) };
-        let need = Need {
-            cpu_milli: t.cpu_milli,
-            memory: t.memory,
-            node: None,
-            workload: &o.id,
-            avoid: &[],
-            full: &[],
-        };
+        let need = Need::new(t.cpu_milli, t.memory);
+        let one = crate::limits::one_copy(t.cpu_milli, t.memory);
+        let allowed = crate::limits::fit(v, &o.namespace, &one, now);
+        if u64::from(more) > allowed {
+            let text = format!(
+                "the limit of the namespace leaves room for {allowed} more copies, and {more} would be needed"
+            );
+            return Err(
+                Fault::new("OverLimit", text).fix("claim fewer. `kermanich limit list` shows the limits")
+            );
+        }
         let fit = self.db().loads().fit(&need, now);
         if u64::from(more) > fit {
             let text = format!("there is room for {fit} more copies, and {more} would be needed");

@@ -16,15 +16,15 @@ use kermanich_proto::{
     tls::SecretKey,
 };
 
-const HEAD: &str = "target: 01k9x3m7q2v8r4t6w0y1z5abcd\ninstallation: e2e\nnamespace: /x\n";
-fn files(objects: &str) -> Tree {
+pub(super) const HEAD: &str = "target: 01k9x3m7q2v8r4t6w0y1z5abcd\ninstallation: e2e\nnamespace: /x\n";
+pub(super) fn files(objects: &str) -> Tree {
     Tree::from([
         ("targets/dev/target.yaml".into(), HEAD.into()),
         ("targets/dev/all.yaml".into(), objects.into()),
     ])
 }
 /// `about` goes to the end of the spec, at its first level.
-fn program(kind: &str, name: &str, tag: &str, about: &str) -> String {
+pub(super) fn program(kind: &str, name: &str, tag: &str, about: &str) -> String {
     format!(
         "---
 kind: {kind}
@@ -44,16 +44,16 @@ spec:
     )
 }
 
-struct World4 {
-    m: Machine,
-    core: Option<Core>,
-    nodes: Vec<(FakeNode, JoinSet<()>, JoinSet<()>)>,
-    net: Arc<Mutex<BTreeSet<Id>>>,
-    wrong: Arc<Mutex<Vec<String>>>,
+pub(super) struct World4 {
+    pub m: Machine,
+    pub core: Option<Core>,
+    pub nodes: Vec<(FakeNode, JoinSet<()>, JoinSet<()>)>,
+    pub net: Arc<Mutex<BTreeSet<Id>>>,
+    pub wrong: Arc<Mutex<Vec<String>>>,
     _checker: JoinSet<()>,
 }
 impl World4 {
-    async fn new(seed: u64, count: u8) -> World4 {
+    pub async fn new(seed: u64, count: u8) -> World4 {
         let m = Machine::new(seed);
         let net = Arc::<Mutex<BTreeSet<Id>>>::default();
         let mut w =
@@ -86,7 +86,7 @@ impl World4 {
         });
         w
     }
-    fn start(&mut self) {
+    pub fn start(&mut self) {
         self.core = None;
         let mut c = self.m.run();
         let (db, live) = (c.db.clone(), c.links.nodes.clone());
@@ -96,15 +96,15 @@ impl World4 {
             self.connect(i);
         }
     }
-    fn add(&mut self, n: u8) {
+    pub fn add(&mut self, n: u8) {
         let (node, life) = FakeNode::numbered(&self.m, n, Some(self.net.clone()));
         self.nodes.push((node, life, JoinSet::new()));
         self.connect(self.nodes.len() - 1);
     }
-    fn core(&self) -> &Core {
+    pub fn core(&self) -> &Core {
         self.core.as_ref().unwrap()
     }
-    fn connect(&mut self, i: usize) {
+    pub fn connect(&mut self, i: usize) {
         self.nodes[i].2 = if self.nodes[i].0.see(|s| s.off) {
             JoinSet::new()
         } else {
@@ -112,23 +112,23 @@ impl World4 {
         };
     }
     /// The core no longer hears it, and its neighbours do.
-    fn cut(&mut self, i: usize) {
+    pub fn cut(&mut self, i: usize) {
         self.nodes[i].2 = JoinSet::new();
     }
-    fn power_off(&mut self, i: usize) {
+    pub fn power_off(&mut self, i: usize) {
         self.cut(i);
         self.net.lock().unwrap().remove(&self.nodes[i].0.id);
         self.nodes[i].0.state.lock().unwrap().off = true;
     }
-    fn power_on(&mut self, i: usize) {
+    pub fn power_on(&mut self, i: usize) {
         self.nodes[i].0.boot(self.m.world.now());
         self.net.lock().unwrap().insert(self.nodes[i].0.id.clone());
         self.connect(i);
     }
-    async fn apply(&self, objects: &str) {
+    pub async fn apply(&self, objects: &str) {
         self.core().apply(&files(objects), "targets/dev").await.unwrap();
     }
-    async fn until(&self, seconds: u64, what: &str, mut f: impl FnMut() -> bool) {
+    pub async fn until(&self, seconds: u64, what: &str, mut f: impl FnMut() -> bool) {
         for _ in 0..seconds * 2 {
             if f() {
                 return;
@@ -144,10 +144,10 @@ impl World4 {
         }
         panic!("{what}: not within {seconds} s");
     }
-    fn object(&self, label: &str) -> Object {
+    pub fn object(&self, label: &str) -> Object {
         self.core().db.view().named(&target_id(), label).unwrap_or_else(|| panic!("no {label}"))
     }
-    async fn ready(&self, seconds: u64, label: &str) {
+    pub async fn ready(&self, seconds: u64, label: &str) {
         self.until(seconds, label, || {
             let v = self.core().db.view();
             v.named(&target_id(), label).is_some_and(|o| o.is_ready())
@@ -155,11 +155,11 @@ impl World4 {
         .await;
     }
     /// Why it is not ready.
-    fn why(&self, label: &str) -> String {
+    pub fn why(&self, label: &str) -> String {
         self.object(label).condition("Ready").map(|c| c.text.clone()).unwrap_or_default()
     }
     /// On which node, by index, the running copies of a workload are.
-    fn on(&self, label: &str) -> Vec<usize> {
+    pub fn on(&self, label: &str) -> Vec<usize> {
         let mut out = vec![];
         for (i, n) in self.nodes.iter().enumerate() {
             let here = n
@@ -169,16 +169,16 @@ impl World4 {
         }
         out
     }
-    fn state(&self, i: usize) -> NodeState {
+    pub fn state(&self, i: usize) -> NodeState {
         self.core().db.view().row::<MachineRow>(self.nodes[i].0.id.as_str()).unwrap().state
     }
-    async fn ask(&self, q: ClusterRequest) -> Result<Vec<NodeView>, Fault> {
+    pub async fn ask(&self, q: ClusterRequest) -> Result<Vec<NodeView>, Fault> {
         match self.core().ask(Request::Cluster(q)).await? {
             Reply::Cluster(ClusterReply::Nodes(n)) => Ok(n),
             x => panic!("{x:?}"),
         }
     }
-    fn fine(&self) {
+    pub fn fine(&self) {
         assert_eq!(*self.wrong.lock().unwrap(), Vec::<String>::new());
         for n in &self.nodes {
             n.0.see(|s| assert_eq!(s.wrong, Vec::<String>::new()));
@@ -201,7 +201,7 @@ impl World4 {
 
 const NOW: u64 = 10_000_000;
 /// Nodes by the seconds since their last pulse.
-fn known(quiet: &[u64]) -> Vec<Known> {
+pub(super) fn known(quiet: &[u64]) -> Vec<Known> {
     let one = |(i, q): (usize, &u64)| Known {
         node: Id::from_parts(START, i as u128),
         state: NodeState::Ready,
@@ -209,6 +209,8 @@ fn known(quiet: &[u64]) -> Vec<Known> {
         last: NOW - q * 1000,
         seen: Some(false),
         open: false,
+        zone: String::new(),
+        unseen_by: BTreeSet::new(),
     };
     quiet.iter().enumerate().map(one).collect()
 }

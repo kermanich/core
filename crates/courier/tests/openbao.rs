@@ -78,6 +78,7 @@ impl World {
         revoke_root(&bao, &birth).await.unwrap();
         assert!(configure(&bao, &birth, &key.public_pem(), "laptop").await.is_err());
         let c = Arc::new(Courier {
+            token_keys: Default::default(),
             installation: "laptop".into(),
             bao,
             session: Session::new(LoginKey::load(&dir.join("login.key")).unwrap()),
@@ -213,6 +214,8 @@ async fn versions_never_change_and_go_only_where_they_may() {
         node: node.clone(),
         secrets: vec![version(1), version(2)],
         identity: None,
+        audiences: vec![],
+        workload: String::new(),
     };
     let table = Placements { copies: vec![placed], uses: vec![(id(9), version(1))], ..Placements::default() };
     w.place(&table);
@@ -304,6 +307,7 @@ async fn nothing_is_delivered_without_an_audit_line() {
         .unwrap();
     w.place(&Placements { uses: vec![(id(9), version(1))], ..Placements::default() });
     let c = Courier {
+        token_keys: Default::default(),
         installation: "laptop".into(),
         bao: w.c.bao.clone(),
         session: Session::new(LoginKey::load(&w.dir.join("login.key")).unwrap()),
@@ -352,9 +356,15 @@ async fn another_key_cannot_log_in() {
 async fn certificates_name_the_workload_of_the_table() {
     let Some(w) = World::new("certs").await else { return };
     let (copy, node, who) = (id(10), id(11), id(12));
-    let mut placed =
-        PlacedCopy { copy: copy.clone(), node: node.clone(), secrets: vec![], identity: Some(who.clone()) };
-    w.place(&Placements { revision: 1, copies: vec![placed.clone()], uses: vec![] });
+    let mut placed = PlacedCopy {
+        copy: copy.clone(),
+        node: node.clone(),
+        secrets: vec![],
+        identity: Some(who.clone()),
+        audiences: vec![],
+        workload: String::new(),
+    };
+    w.place(&Placements { revision: 1, copies: vec![placed.clone()], uses: vec![], tokens: None });
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     // It claims to be somebody else, in every way that a request can.
     let mut p = rcgen::CertificateParams::new(vec!["orders.example.com".into()]).unwrap();
@@ -383,7 +393,7 @@ async fn certificates_name_the_workload_of_the_table() {
     assert_eq!(code(w.core(ask(&id(99))).await), "NotAllowed");
     assert_eq!(code(w.c.answer(Caller::Engine, 600, ask(&node)).await), "NotAllowed");
     placed.identity = None;
-    w.place(&Placements { revision: 2, copies: vec![placed], uses: vec![] });
+    w.place(&Placements { revision: 2, copies: vec![placed], uses: vec![], tokens: None });
     assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&node)).await), "NotAllowed");
     // The only member cannot be removed, and an address that nobody has is no mistake.
     assert!(matches!(w.core(Request::RetireMember { address: "10.0.0.9".into() }).await, Ok(Reply::Ok)));
@@ -448,4 +458,129 @@ async fn another_openbao_takes_over_a_snapshot() {
     assert_eq!(values_of(&x).unwrap().unwrap()[0].1.reveal(), b"a value");
     assert!(revoke_root(&bao, &b).await.is_ok(), "the token of the empty one ended");
     let _ = (child.kill(), child.wait(), std::fs::remove_dir_all(&dir));
+}
+
+/// Who may have which token, and what it says. An independent library reads it when
+/// `KERMANICH_TEST_PYTHON` is a Python with PyJWT and cryptography.
+#[tokio::test]
+async fn tokens_say_who_a_copy_is_and_keys_change() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let Some(w) = World::new("t").await else { return };
+    let (c, copy, node, who) = (w.c.clone(), id(30), id(20), id(77));
+    let ask = async |copy: &Id, node: &Id, audience: &str| {
+        let q = Request::Token { copy: copy.clone(), node: node.clone(), audience: audience.into() };
+        c.answer(Caller::Root, 0, q).await
+    };
+    let at = "https://id.example.com/prod";
+    let table = |key: Option<u32>, identity: Option<Id>| Placements {
+        revision: 1,
+        copies: vec![PlacedCopy {
+            copy: copy.clone(),
+            node: node.clone(),
+            secrets: vec![],
+            identity,
+            audiences: vec!["sts.amazonaws.com".into()],
+            workload: "/shop/Service/orders".into(),
+        }],
+        uses: vec![],
+        tokens: key.map(|key| TokenIssuer { address: at.into(), key }),
+    };
+    let good = "sts.amazonaws.com";
+    assert_eq!(code(ask(&copy, &node, good).await), "NoPlacements");
+    w.place(&table(None, Some(who.clone())));
+    assert_eq!(code(ask(&copy, &node, good).await), "NoIssuer");
+    w.place(&table(Some(1), None));
+    assert_eq!(code(ask(&copy, &node, good).await), "NotAllowed", "without an identity");
+    w.place(&table(Some(1), Some(who.clone())));
+    for (c, n, a) in [
+        (&copy, &node, "sts.example.com"),
+        (&copy, &id(21), good),
+        (&id(31), &node, good),
+        (&copy, &node, ""),
+    ] {
+        assert_eq!(code(ask(c, n, a).await), "NotAllowed", "{c} {n} {a}");
+    }
+    for q in [Request::TokenKeys, Request::NewTokenKey, Request::DropTokenKeys { before: 1 }] {
+        for caller in [Caller::Root, Caller::Engine, Caller::Nobody] {
+            assert_eq!(code(c.answer(caller, 0, q.clone()).await), "NotAllowed");
+        }
+    }
+    let token = async || match ask(&copy, &node, good).await.unwrap() {
+        Reply::Token(t) => t,
+        r => panic!("{r:?}"),
+    };
+    let keys = async |q: Request| match w.core(q).await.unwrap() {
+        Reply::TokenKeys(k) => k,
+        r => panic!("{r:?}"),
+    };
+    let check = |t: &Token, keys: &[TokenKey], fits: bool| {
+        let jwt = std::str::from_utf8(t.jwt.reveal()).unwrap();
+        let part = |n: usize| -> serde_json::Value {
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(n).unwrap()).unwrap()).unwrap()
+        };
+        let (head, claims) = (part(0), part(1));
+        assert_eq!(head["alg"], "RS256");
+        assert_eq!(keys.iter().any(|k| head["kid"] == k.id.as_str()), fits);
+        assert_eq!((&claims["iss"], &claims["aud"]), (&at.into(), &good.into()));
+        assert_eq!(claims["sub"], format!("spiffe://laptop.internal/w/{who}"));
+        assert_eq!(claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(), 3600);
+        assert_eq!(claims["kermanich"]["workload"], "/shop/Service/orders");
+        let Some(python) = std::env::var_os("KERMANICH_TEST_PYTHON") else {
+            return println!("not checked by another library: set KERMANICH_TEST_PYTHON");
+        };
+        let one = |k: &TokenKey| serde_json::json!({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": k.id, "n": k.n, "e": k.e});
+        let set = serde_json::json!({"keys": keys.iter().map(one).collect::<Vec<_>>()});
+        std::fs::write(w.dir.join("set.json"), set.to_string()).unwrap();
+        std::fs::write(w.dir.join("token"), jwt).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/check_token.py");
+        let mut r = Command::new(python);
+        let r = r
+            .arg("-I")
+            .arg(script)
+            .arg(w.dir.join("set.json"))
+            .arg(w.dir.join("token"))
+            .args([at, good])
+            .output()
+            .unwrap();
+        std::fs::remove_file(w.dir.join("token")).unwrap();
+        let said = String::from_utf8_lossy(&r.stdout).into_owned() + &String::from_utf8_lossy(&r.stderr);
+        assert_eq!(r.status.success(), fits, "{said}");
+        println!("another library: {}", said.lines().last().unwrap_or(""));
+    };
+    let first = token().await;
+    let one = keys(Request::TokenKeys).await;
+    assert_eq!(one.iter().map(|k| k.version).collect::<Vec<_>>(), [1]);
+    assert!(one[0].made > 1_700_000_000_000 && one[0].made <= first.until);
+    check(&first, &one, true);
+
+    // A new key signs nothing before the table names it, and the old one counts until it is dropped.
+    let two = keys(Request::NewTokenKey).await;
+    assert_eq!(two.iter().map(|k| k.version).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(two[0], one[0]);
+    check(&token().await, &one, true);
+    assert_eq!(code(w.core(Request::DropTokenKeys { before: 2 }).await), "NotAllowed", "it still signs");
+    w.place(&table(Some(2), Some(who.clone())));
+    let second = token().await;
+    check(&second, &one, false);
+    check(&second, &two, true);
+    check(&first, &two, true);
+    let left = keys(Request::DropTokenKeys { before: 2 }).await;
+    assert_eq!(left.iter().map(|k| k.version).collect::<Vec<_>>(), [2]);
+    check(&second, &left, true);
+    check(&first, &left, false);
+    w.place(&table(Some(1), Some(who.clone())));
+    assert!(ask(&copy, &node, good).await.is_err(), "nothing is signed with a key that was dropped");
+
+    // The private half cannot be asked for, whatever login the courier uses.
+    for role in ["courier", "keys"] {
+        let t = c.session.key.log_in(&c.bao, role).await.unwrap();
+        for path in ["signing/export/signing-key/workload-token", "signing/backup/workload-token"] {
+            let a = c.bao.json("GET", path, Some(&t), &serde_json::Value::Null).await.unwrap();
+            assert_eq!(a.status, 403, "{role} {path}");
+        }
+    }
+    // Each token is in the log with its number, and none with its content.
+    let log = std::fs::read_to_string(w.dir.join("audit.log")).unwrap();
+    assert!(log.contains("\"Token\"") && log.contains(good) && log.contains(who.as_str()), "{log}");
+    search(&w.dir, second.jwt.reveal());
 }

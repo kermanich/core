@@ -234,11 +234,62 @@ step12() {
     check "12 a minute without changes writes nothing ($a, $b)" [ "$a" = "$b" ]
     k plan $WORK/targets/dev; check "12 the plan shows no changes" [ $? = 0 ]
 }
+# The files with the public keys lie on a web server with a certificate that this machine trusts. Another
+# library checks the tokens, if /opt/pyjwt has PyJWT and `check_token.py` of the courier's tests.
+step13() {
+    local at=https://id.test:8443/e2e d=/srv/id t=$LOG/tokens; mkdir -p $d/e2e $t
+    # An authority and a certificate from it: one that is both is refused, as by browsers.
+    local ec="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+    openssl req -x509 $ec -days 2 -subj /CN=e2e-authority -keyout $d/ca.key -out /usr/local/share/ca-certificates/id-test.crt 2>/dev/null
+    openssl req $ec -subj /CN=id.test -keyout $d/key.pem -out $d/id.csr 2>/dev/null
+    printf 'subjectAltName=DNS:id.test\nbasicConstraints=CA:FALSE\n' > $d/ext
+    openssl x509 -req -days 2 -in $d/id.csr -CA /usr/local/share/ca-certificates/id-test.crt -CAkey $d/ca.key -extfile $d/ext -out $d/id.crt 2>/dev/null
+    update-ca-certificates >/dev/null 2>&1; grep -q id.test /etc/hosts || echo "127.0.0.1 id.test" >> /etc/hosts
+    cat > $d/serve.py <<'P'
+import functools, http.server, ssl
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain("/srv/id/id.crt", "/srv/id/key.pem")
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 8443), functools.partial(http.server.SimpleHTTPRequestHandler, directory="/srv/id"))
+s.socket = c.wrap_socket(s.socket, server_side=True)
+s.serve_forever()
+P
+    systemctl reset-failed test-id 2>/dev/null; systemd-run -q --unit test-id python3 $d/serve.py
+    until_ok 20 curl -s -o /dev/null https://id.test:8443/
+    # What the newest copy that has this file sees in it.
+    token_of() { local f; f=$(ls -t /run/kermanich-node/copies/*/c/main/identity/"$1" 2>/dev/null | head -1); [ -n "$f" ] && cat "$f"; }
+    good() {
+        k identity files $t/now >/dev/null; token_of "$1" > $t/token
+        [ -d /opt/pyjwt ] || { say "      not checked: there is no PyJWT in /opt/pyjwt"; return 0; }
+        PYTHONPATH=/opt/pyjwt python3 /opt/pyjwt/check_token.py $t/now/keys.json $t/token "$at" "$2"
+    }
+    ask_for() {
+        sed -i '/identity: {tokens/d' $WORK/packages/shop/shop.yaml
+        sed -i "0,/^  pod:/s|^  pod:|  pod:\n    identity: {tokens: [{audience: $2, file: $1}]}|" $WORK/packages/shop/shop.yaml
+        commit "The shop shows who it is to $2"
+    }
+    there() { [ -n "$(token_of "$1")" ]; }
+    sees() { k identity | grep -q "Outsiders find the right files"; }
+    ask_for aws sts.amazonaws.com; k status | grep -q "identity issuer" && pass "13 the plan says what is missing" || fail "13 the plan says what is missing"
+    k identity issuer $at >/dev/null; check "13 it says that nothing is published" eval '! sees'
+    k identity files $d/e2e; check "13 outsiders find the files" sees
+    k sync >/dev/null; check "13 a copy has its token" until_ok 180 there aws
+    all_settled; check "13 another library accepts it" good aws sts.amazonaws.com
+    k identity new-key; check "13 a new key signs nothing yet" eval '! k identity use-key 2 2>/dev/null'
+    check "13 the old files are not enough now" eval '! sees'
+    k identity files $d/e2e >/dev/null; check "13 both keys are published" sees
+    check "13 after a theft it signs at once" k identity use-key 2 --now
+    ask_for other https://vault.example.com; check "13 the next version has a new token" until_ok 180 there other
+    all_settled; check "13 another library accepts the new key" good other https://vault.example.com
+    check "13 the old key stays while its tokens live" eval '! k identity drop-keys 2>/dev/null'
+    check "13 the old key goes" k identity drop-keys --now
+    check "13 a token of the new key still counts" good other https://vault.example.com
+    systemctl stop test-id; k identity | tail -2
+}
 memory() { systemctl show -p Id -p MemoryCurrent kermanich-core kermanich-courier openbao kermanich-engine-postgres kermanich-node | paste - - -; pgrep -fc kermanich-hold; }
 
 case ${3:-first} in
     first) step1; step2; step3; load_start; step4; step5; step6; step7; load_stop; plant; memory; step8_before ;;
-    second) step8_after; step9; step12; step10; step11; memory ;;
+    second) step8_after; step9; step12; step10; step11; step13; memory ;;
     *) "$3" ;;
 esac
 say "$FAILED failed"

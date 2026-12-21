@@ -4,6 +4,7 @@ pub mod audit;
 pub mod bao;
 pub mod bootstrap;
 pub mod login;
+mod token;
 
 use audit::Audit;
 use bao::{Bao, Health, Values, body_of, odd, values_of};
@@ -13,10 +14,11 @@ use hpke::{
 use kermanich_model::Id;
 use kermanich_proto::{Fault, secrets::*, wire};
 use login::Session;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 type Kem = X25519HkdfSha256;
 const INFO: &[u8] = b"kermanich envelope 1";
@@ -42,6 +44,8 @@ pub struct Courier {
     pub placements: PathBuf,
     /// One file per node with its public key.
     pub nodes: PathBuf,
+    /// Names of the keys for tokens that were seen. A version never changes.
+    pub token_keys: Mutex<BTreeMap<u32, String>>,
 }
 
 fn refused(what: &str) -> Fault {
@@ -69,7 +73,10 @@ enum Found {
 impl Courier {
     pub async fn answer(&self, who: Caller, uid: u32, q: Request) -> Result<Reply, Fault> {
         let allowed = match q {
-            Request::NodeKey { .. } | Request::Envelope { .. } | Request::Certificate { .. } => {
+            Request::NodeKey { .. }
+            | Request::Envelope { .. }
+            | Request::Certificate { .. }
+            | Request::Token { .. } => {
                 // From the node on this machine, or from the core for a node elsewhere, whose key it has
                 // checked. Only the node itself can open the answer.
                 matches!(who, Caller::Root | Caller::Core)
@@ -87,6 +94,10 @@ impl Courier {
             Request::Use { what, for_object } => self.use_by(uid, &what, &for_object).await,
             Request::Envelope { copy, node } => self.envelope(uid, &copy, &node).await,
             Request::Certificate { copy, node, csr } => self.certificate(uid, &copy, &node, &csr).await,
+            Request::Token { copy, node, audience } => self.token(uid, &copy, &node, &audience).await,
+            Request::TokenKeys => Ok(Reply::TokenKeys(self.keys_for_tokens().await?)),
+            Request::NewTokenKey => self.new_token_key(uid).await,
+            Request::DropTokenKeys { before } => self.drop_token_keys(uid, before).await,
             Request::RetireMember { address } => self.retire_member(uid, &address).await,
             Request::NodeKey { node, public } => self.node_key(uid, &node, &public),
             Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,

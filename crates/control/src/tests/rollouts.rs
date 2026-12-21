@@ -365,6 +365,7 @@ impl Sim {
                     for _ in (0..r.get("count").unwrap().as_int().unwrap()).take(free) {
                         self.next_id += 1;
                         let c = Copy {
+                            zone: String::new(),
                             id: Id::from_parts(self.now, self.next_id),
                             version: r.get("version").unwrap().as_text().unwrap().into(),
                             stopping: false,

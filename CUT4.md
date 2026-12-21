@@ -12,18 +12,19 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | Recovery kit typed back as three shares | not built. The kit for a new member is one file that a person carries. Whoever has it and a disk reads every secret |
 | TPM | not built, neither for the seal key nor for a node's key. Both are files |
 | `Domain` with public names and ACME | not built. Internal names work |
-| `Identity`: tokens (JWT), `spiffe` socket, `external`, `provider` | not built. Certificates work |
+| `Identity`: `spiffe` socket, `external`, `provider`, sessions for AWS | not built. Certificates and tokens work (`spec4.md` 19) |
 | `StatefulService`: `questions`, "leader last" | not built. Order is by number |
 | `NodeService`: host access under a signed grant, waves larger than one rule | not built |
 | `NetworkPolicy`: `deny`, names outside the cluster, a report of what would be refused | not built. `mode: report` opens the namespace and lists nothing |
-| Spreading by zone | copies are spread over machines, not zones. A `Service` moves one copy at a time when another machine has at least two fewer and all have been calm (see `spec4.md` 13). Copies with disks never move |
+| `near`, and moving a copy with a disk to another zone | not built. Copies with disks never move; `spread` of a `StatefulService` decides only about new ones |
 | Displacing `low` copies | not built |
-| Counting "more than a third" and the 10% per zone | counted over the whole cluster |
-| Quota per namespace | not built. A claim for more copies is refused when they do not fit, but one namespace can still take all that is free |
 | Repair of OpenBao after losing two of three | by hand, with `peers.json` as OpenBao describes it |
 
 ## Works, with a limit that one should know
 
+- **Limits of namespaces:** the plan does not know what a new add-on or a `Job` will take. Those wait with the reason when their copies start. Disks in a cloud, objects and calls to clouds are not counted, and the web console does not show limits yet.
+- **Tokens:** the node keeps no reserve of 24 hours. Without signing for more than half an hour they end, and programs go on with the old file. Nobody pushes the public files or changes the key every 90 days: both are a person's steps, and `kermanich identity` says when the files outside are not right. An OpenBao that was set up before there were tokens has no key for them, and only a root token could add one.
+- **Zones:** with two zones nothing moves when one is lost, because nobody can tell it from a broken link. The label `zone` can be changed at any time by an owner; copies follow one at a time.
 - **The core vouches for nodes.** A node on another machine reaches the courier through the core, which checks its key and lets it ask only for itself. On one machine the courier saw by itself that root asks. An attacker who controls a core could now register a key for a node that does not exist yet.
 - **One login key and one certificate for all three couriers and OpenBao members.** A stolen machine means new keys on all of them, by hand.
 - **The root of the workload certificates lives 5 years** and nothing renews it yet.

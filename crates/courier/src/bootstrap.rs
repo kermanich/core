@@ -11,6 +11,13 @@ const COURIER: &str = r#"
 path "secrets/data/*" { capabilities = ["create", "read"] }
 path "identity-ca/sign/workload" { capabilities = ["update"] }
 path "identity-ca/cert/ca" { capabilities = ["read"] }
+path "signing/sign/workload-token/sha2-256" { capabilities = ["update"] }
+path "signing/keys/workload-token" { capabilities = ["read"] }
+"#;
+/// Only for the moment in which a key for tokens is added or removed.
+const KEYS: &str = r#"
+path "signing/keys/workload-token/rotate" { capabilities = ["update"] }
+path "signing/keys/workload-token/config" { capabilities = ["update"] }
 "#;
 /// The courier decides who gets what. OpenBao only checks the form.
 const MEMBERS: &str = r#"
@@ -104,8 +111,18 @@ pub async fn configure(
         "client_flag": true, "key_usage": ["DigitalSignature"], "basic_constraints_valid_for_non_ca": true,
     });
     call("POST", "identity-ca/roles/workload", role).await?;
+    if !mounts["data"]["signing/"].is_object() {
+        call("POST", "sys/mounts/signing", json!({"type": "transit"})).await?;
+    }
+    // The answer for a key that exists already is its description, and nothing is changed.
+    let key = json!({"type": "rsa-2048", "exportable": false, "allow_plaintext_backup": false});
+    call("POST", "signing/keys/workload-token", key).await?;
+    let made: Json = call("GET", "signing/keys/workload-token", Json::Null).await?.read()?;
+    if made["data"]["exportable"] != false || made["data"]["allow_plaintext_backup"] != false {
+        return Err(odd("OpenBao made a key for tokens that can be taken out"));
+    }
     for (name, policy) in
-        [("courier", COURIER), ("destroy", DESTROY), ("members", MEMBERS), ("backup", BACKUP)]
+        [("courier", COURIER), ("destroy", DESTROY), ("members", MEMBERS), ("backup", BACKUP), ("keys", KEYS)]
     {
         call("PUT", &format!("sys/policies/acl/{name}"), json!({"policy": policy})).await?;
     }
@@ -115,7 +132,9 @@ pub async fn configure(
     }
     let keys = json!({"jwt_validation_pubkeys": [courier_public_pem], "jwt_supported_algs": ["EdDSA"]});
     call("POST", "auth/hosts/config", keys).await?;
-    for (name, lives) in [("courier", "24h"), ("destroy", "1m"), ("members", "1m"), ("backup", "15m")] {
+    for (name, lives) in
+        [("courier", "24h"), ("destroy", "1m"), ("members", "1m"), ("backup", "15m"), ("keys", "1m")]
+    {
         let role = json!({
             "role_type": "jwt", "user_claim": "sub", "bound_audiences": ["openbao"], "bound_subject": name,
             "token_type": "batch", "token_ttl": lives, "token_max_ttl": lives, "token_policies": [name],

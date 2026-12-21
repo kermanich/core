@@ -9,7 +9,7 @@ use kermanich_model::units;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, MemberView, NodeView, Role, Share, ShareOf},
+    cluster::{ClusterReply, ClusterRequest, Counted, MemberView, NodeView, Role, Share, ShareOf},
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -21,7 +21,10 @@ pub enum NodeCommand {
     /// Print a token for one machine. It is good once, for 15 minutes.
     Add {
         name: String,
-        /// Such as zone=a. Decides where copies may go, and only people change it.
+        /// What fails together with it: a room, a rack or a place. Copies of a `Service` go to different ones.
+        #[arg(long)]
+        zone: Option<String>,
+        /// Such as disk=fast. Decides where copies may go, and only people change it.
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
         /// It shall run no programs. `kermanich node open` changes that later.
@@ -39,7 +42,7 @@ pub enum NodeCommand {
     Open { name: String },
     /// Take in a machine that asks, after comparing its key with its screen.
     Accept { name: String, fingerprint: String },
-    /// Change labels. KEY- removes one.
+    /// Change labels, such as zone=a. KEY- removes one.
     Label { name: String, labels: Vec<String> },
     /// Move everything away, and give it nothing new.
     Drain {
@@ -187,6 +190,177 @@ pub async fn shares(c: ShareCommand, json: bool) -> Out {
     Ok((table(&rows), 0))
 }
 
+/// Whoever owns the namespace above sets it. What runs already is never stopped for it.
+#[derive(Subcommand)]
+pub enum LimitCommand {
+    /// Limits of this namespace, above it and below it, with what is taken.
+    List {
+        namespace: Option<String>,
+    },
+    /// Changes only what is named. `none` lifts that part.
+    Set {
+        namespace: String,
+        /// Reserved together, such as 8 or 1500m.
+        #[arg(long)]
+        cpu: Option<String>,
+        /// Reserved together, such as 16Gi.
+        #[arg(long)]
+        memory: Option<String>,
+        /// Volumes on own machines together, such as 100Gi.
+        #[arg(long)]
+        disk: Option<String>,
+        #[arg(long)]
+        copies: Option<String>,
+    },
+    Remove {
+        namespace: String,
+    },
+}
+pub async fn limits(c: LimitCommand, json: bool) -> Out {
+    let q = match c {
+        LimitCommand::List { namespace } => {
+            ClusterRequest::Limits { namespace: crate::path(&namespace.unwrap_or_default()) }
+        }
+        LimitCommand::Remove { namespace } => ClusterRequest::SetLimit {
+            namespace: crate::path(&namespace),
+            change: Counted::ALL.into_iter().map(|k| (k, None)).collect(),
+        },
+        LimitCommand::Set { namespace, cpu, memory, disk, copies } => {
+            type Read = fn(&str) -> Option<u64>;
+            let given: [(Counted, Option<String>, Read, &str); 4] = [
+                (Counted::Cpu, cpu, units::cpu, "8 or 1500m"),
+                (Counted::Memory, memory, units::size, "16Gi"),
+                (Counted::Disk, disk, units::size, "100Gi"),
+                (Counted::Copies, copies, |s| s.parse().ok(), "50"),
+            ];
+            let mut change = BTreeMap::new();
+            for (k, text, read, such) in given {
+                let Some(text) = text else { continue };
+                let n = match text.as_str() {
+                    "none" => None,
+                    t => Some(read(t).ok_or_else(|| usage(format!("`{t}`: write {such}, or none")))?),
+                };
+                change.insert(k, n);
+            }
+            ClusterRequest::SetLimit { namespace: crate::path(&namespace), change }
+        }
+    };
+    let ClusterReply::Limits(all) = cluster(q).await? else { return Err(unexpected()) };
+    if json {
+        return Ok((format!("{:#}\n", serde_json::to_value(&all).map_err(|e| usage(e.to_string()))?), 0));
+    }
+    let mut rows = vec![["NAMESPACE", "MAY HAVE", "TAKEN", "BY"].map(str::to_owned).to_vec()];
+    for l in &all {
+        for (k, most) in &l.most {
+            let taken = l.taken.get(k).copied().unwrap_or(0);
+            let over = if taken > *most { " (over)" } else { "" };
+            rows.push(vec![clean(&l.namespace), k.say(*most), k.say(taken) + over, clean(&l.by)]);
+        }
+    }
+    Ok((table(&rows), 0))
+}
+
+/// Tokens are for outsiders. A copy asks for one in `pod.identity.tokens`.
+#[derive(Subcommand)]
+pub enum IdentityCommand {
+    /// Set the address that outsiders know, such as https://id.example.com. Any web host will do.
+    Issuer {
+        address: String,
+        /// Also when copies have tokens of the address before.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Write the files that have to be readable below that address.
+    Files { folder: std::path::PathBuf },
+    /// Make the next key. It signs nothing yet: publish the files again, then `use-key` after two days.
+    NewKey,
+    /// Sign with this key. The one before stays readable until `drop-keys`.
+    UseKey {
+        version: u32,
+        /// After a theft: at once, also when outsiders do not know the key yet.
+        #[arg(long)]
+        now: bool,
+    },
+    /// Remove the keys before the one that signs. Publish the files again afterwards.
+    DropKeys {
+        /// After a theft: at once, also when copies still have tokens of theirs.
+        #[arg(long)]
+        now: bool,
+    },
+}
+pub async fn identity(c: Option<IdentityCommand>, json: bool) -> Out {
+    let mut to = None;
+    let q = match c {
+        None => ClusterRequest::Issuer,
+        Some(IdentityCommand::Files { folder }) => {
+            to = Some(folder);
+            ClusterRequest::Issuer
+        }
+        Some(IdentityCommand::Issuer { address, replace }) => ClusterRequest::SetIssuer { address, replace },
+        Some(IdentityCommand::NewKey) => ClusterRequest::NewIssuerKey,
+        Some(IdentityCommand::UseKey { version, now }) => ClusterRequest::UseIssuerKey { version, now },
+        Some(IdentityCommand::DropKeys { now }) => ClusterRequest::DropIssuerKeys { now },
+    };
+    let ClusterReply::Issuer(i) = cluster(q).await? else { return Err(unexpected()) };
+    if i.address.is_empty() {
+        let f = Fault::new("NoIssuer", "nobody has said under which address tokens are signed");
+        return Err(f.fix("kermanich identity issuer https://…"));
+    }
+    if let Some(folder) = to {
+        let mut out = String::new();
+        for (path, text) in &i.files {
+            // The core decides what is in the files, not where they go.
+            let plain = |p: &str| !p.is_empty() && p != ".." && !p.contains(['\\', ':']);
+            let at = folder.join(path);
+            if !path.split('/').all(plain) {
+                return Err(unexpected());
+            }
+            let write = || {
+                std::fs::create_dir_all(at.parent().unwrap_or(&folder))?;
+                std::fs::write(&at, text)
+            };
+            write().map_err(|e| Fault::new("Unwritable", format!("{}: {e}", at.display())))?;
+            out += &format!("{}  as {}/{}\n", at.display(), clean(&i.address), clean(path));
+        }
+        return Ok((out, 0));
+    }
+    if json {
+        return Ok((format!("{:#}\n", serde_json::to_value(&i).map_err(|e| usage(e.to_string()))?), 0));
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut rows = vec![["KEY", "ID", "AGE", "STATE"].map(str::to_owned).to_vec()];
+    for k in &i.keys {
+        let left = k.ready.saturating_sub(now.as_millis() as u64);
+        let wait = if left > 0 { format!("in {}", hours(left)) } else { "now".into() };
+        let newer = i.keys.iter().any(|s| s.signs && s.version < k.version);
+        let state = match (k.signs, newer) {
+            (true, _) => "signs".into(),
+            (_, true) => format!("new, may sign {wait}"),
+            _ => format!("old, may go {wait}"),
+        };
+        rows.push(vec![
+            k.version.to_string(),
+            clean(&k.id),
+            hours((now.as_millis() as u64).saturating_sub(k.made)),
+            state,
+        ]);
+    }
+    let wrong = match &i.wrong {
+        None => "Outsiders find the right files there.\n".into(),
+        Some(w) => format!(
+            "Outsiders cannot check new tokens: {}\nfix: kermanich identity files <folder>, and put them there\n",
+            clean(w)
+        ),
+    };
+    Ok((format!("Tokens are signed as {}\n{}{wrong}", clean(&i.address), table(&rows)), 0))
+}
+fn hours(ms: u64) -> String {
+    match ms.div_ceil(3_600_000) {
+        h if h > 72 => format!("{} days", h / 24),
+        h => format!("{h} h"),
+    }
+}
+
 fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
     let pair = |l: &String| {
         l.split_once('=')
@@ -196,14 +370,21 @@ fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
     all.iter().map(pair).collect()
 }
 pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
-    let new = matches!(q, ClusterRequest::CloseNode { .. } | ClusterRequest::OpenNode { .. });
+    let new = match q {
+        ClusterRequest::CloseNode { .. } | ClusterRequest::OpenNode { .. } => Some("close or open machines"),
+        ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => Some("keep limits"),
+        ClusterRequest::Issuer
+        | ClusterRequest::SetIssuer { .. }
+        | ClusterRequest::NewIssuerKey
+        | ClusterRequest::UseIssuerKey { .. }
+        | ClusterRequest::DropIssuerKeys { .. } => Some("sign tokens"),
+        _ => None,
+    };
     let r = ask(Request::Cluster(q), 30.0).await;
-    let r = r.map_err(|f| match f.code == "BadRequest" && new {
-        true => {
-            Fault::new("OldCore", "the core is older than this program and cannot close or open machines")
-                .fix("upgrade all members first. A machine that was just added can get programs until then")
-        }
-        false => f,
+    let r = r.map_err(|f| match new.filter(|_| f.code == "BadRequest") {
+        Some(what) => Fault::new("OldCore", format!("the core is older than this program and cannot {what}"))
+            .fix("upgrade all members first. A machine that was just added can get programs until then"),
+        None => f,
     });
     match r? {
         Reply::Cluster(r) => Ok(r),
@@ -219,7 +400,8 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
     let mut wait_for = None;
     let q = match c {
         NodeCommand::List => ClusterRequest::Nodes,
-        NodeCommand::Add { name, labels: l, no_programs } => {
+        NodeCommand::Add { name, zone, labels: mut l, no_programs } => {
+            l.extend(zone.map(|z| format!("zone={z}")));
             let ClusterReply::Token(t) =
                 cluster(ClusterRequest::AddNode { name: name.clone(), labels: labels(&l)? }).await?
             else {

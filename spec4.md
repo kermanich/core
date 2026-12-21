@@ -140,11 +140,11 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 - Each member keeps the courier's table from its own copy of the store, so a node may ask any courier.
 
 **Nodes and placing**
-- One third is counted over the whole cluster, not per zone. So one of three zones of the same size can be lost and is replaced; with two zones nothing moves when one is lost, because nobody can tell it from a broken link. The label `zone` changes nothing here.
+- One third is counted per zone, and over the whole cluster for machines without the label `zone`. With two zones nothing moves when one is lost, because nobody can tell it from a broken link. More in section 18.
 - A lost node waits at most 10 minutes for the replacement of the one before it. So a wrong picture of the world moves the copies of one node (or a tenth of them) at once, and those of a further one every 10 minutes. It never moves more than a third that went silent together.
 - A `NodeService` and a `StatefulService` pass over a node on which a copy does not fit, go on with the others, and name it in the status.
 - `Job` on a lost node: with `atLeastOnce` (the default) and without disks the next attempt starts elsewhere, and the old copy is stopped when its node comes back. With the other guarantees nothing starts until the node is back or confirmed dead. One minute after the deadline the run ends as `Unknown`, so that a schedule goes on: an agent ends its copies at their deadline by itself. If that agent is dead and the program still runs, two could run at once.
-- Claiming copies (`kermanich claim <object> scale`): at most `scale.max`, or 10,000 without one, and only as many as fit now. There is no quota per namespace.
+- Claiming copies (`kermanich claim <object> scale`): at most `scale.max`, or 10,000 without one, and only as many as fit now and as the limits of the namespace allow (section 17).
 - When a machine has at least two copies of a `Service` more than another that would fit, one copy moves, the new one first. All copies have to be ready for 10 minutes, with no rollout going on and nothing frozen. Copies with disks stay. **One minute is enough while the `Service` runs on fewer machines than it could**: then the next loss hurts more than a move. The machine that takes the copy must have been there as long.
 - A node elsewhere reaches the courier through the leader, which lets only `Envelope`, `Certificate` and `NodeKey` through, with the node's own ID.
 - **No room for the extra copy of a change:** if `maxDown` allows one copy less, and one old copy whose end really makes room is found, that one ends first. Room that ending copies are about to free is waited for instead. Nothing ends when its end would not help. Without permission (`maxDown: 0`, the default with one copy) the rollout says what a copy needs, which machine comes closest and what it lacks, and that `maxDown: 1` helps. At its deadline it goes back; the version is not marked as rejected, because it was never tried.
@@ -266,3 +266,83 @@ The number of values is limited before anything is made of them: 64 MiB of empty
 **A folder without a store** becomes one only where `kermanich setup` left `new-store`, or with a token to join.
 
 **A snapshot that cannot be written** is tried again after 10 s, then less often, up to every 10 minutes. Until then the log stays longer.
+
+## 17. Limits of namespaces
+
+`kermanich limit set /shop --cpu 8 --memory 16Gi --disk 100Gi --copies 50`, `limit list [/shop]`, `limit remove /shop`. `set` changes only what is named; `--cpu none` lifts that part.
+
+- **A limit holds for the namespace and everything below it.** Every limit on the way up counts, so a namespace below can only be tightened.
+- **It is set by an owner of the namespace above.** An owner of `/shop` divides what `/shop` has among the namespaces below, and cannot raise the limit of `/shop`.
+- **Counted:** CPU and memory that copies reserve, copies, and the sizes of `Volume`s on our own machines, those in the trash too. A container without `resources` counts with its defaults, so nothing gets past a limit by leaving a number out.
+- **Not counted:** jobs that have ended, copies of a `Service` that still may run on a lost machine, and those that the installation itself moves from a machine that is emptied. Otherwise a broken machine would keep a full namespace from getting its copies back.
+- **The plan** adds up what the files ask for all the time, under every limit that they touch. More than allowed is refused with the missing amount, unless it is no more than before. A `scale.max` that the limit does not reach is a note.
+- **Placing** counts again from the rows, in the same change that adds the copies, and two such changes cannot both take the last room. So scalers, claims, jobs, add-ons and rollouts are held as well. The code of the refusal is `OverLimit`.
+- **During a change at the very limit** it is as with a full machine: with `maxDown` an old copy goes first, without it the rollout waits, says so, and goes back at its deadline.
+- **Lowering a limit stops nothing.** The plan notes it, and nothing more starts.
+- The rows are written from store format 2 on, because an older core would lead without looking at them.
+
+| Prior art (Kubernetes `1218fe6f`) | Taken | Different, and why |
+|---|---|---|
+| `staging/src/k8s.io/apiserver/pkg/admission/plugin/resourcequota/controller.go`: `checkQuotas`, `CheckRequest` | a refusal names what is asked, taken and allowed; two requests cannot both take the last room | counted from the rows each time. The stored sum there is corrected by a controller, and can be wrong until then |
+| `pkg/quota/v1/evaluator/core/pods.go`: `QuotaV1Pod` | what has ended, or is stuck on a lost machine, is not counted | copies that are being moved are not counted either |
+| `ResourceQuota` as a whole | hard limits on what is reserved | it holds for one namespace there, and here for the tree. There a Deployment is accepted and only its Pods fail; here the plan refuses |
+
+## 18. Zones
+
+A zone is what fails together: a room, a rack, a place. It is the label `zone` of a machine, and the core keeps it: `kermanich node add n4 --zone b`, `kermanich node label n4 zone=b`. What a node says about itself does not count.
+
+**Where copies go**
+- **`Service`: `spread: zone` is the default** (`machine` switches it off). A new copy goes to the zone with the fewest copies of its version, and there to the machine with the fewest. It is a wish: without room there it goes elsewhere.
+- **`requires: {survives: zone}` makes it a condition.** Zones then differ by at most one copy, and a copy that cannot be placed so waits and says in which zone it needs room. It needs at least two copies and machines in two zones. `survives: machine` asks for the same with machines: two copies are never all on one.
+- **A lost zone does not count** for the condition, so its copies are replaced in the others. When it is back, copies move there one at a time, after 10 calm minutes.
+- **Fewer copies:** the fullest zone gives one first, in it the fullest machine.
+- **`StatefulService`: `spread: zone` only decides where the disks of new copies are made.** Disks on machines, and the copies that use them, stay where the data is.
+- The defaults are not written into the objects. An engine of the release before compares the parts that it made with what is stored, and waited for ever for a `spread` that it did not know.
+- Machines without the label are all in one zone without a name. A cluster without labels works as before.
+
+**When machines go silent**
+- **More than a third of a zone, and more than one machine: nothing moves there.** A single machine is always a fault of its own, however small its zone is.
+- **A whole zone counts as lost** when it has been silent for 30 s, neighbours in at least two other zones do not see any of it, and the rest of the cluster is well. With two zones that is never so.
+- **Replaced at a time:** one machine or a tenth of the zone, whichever is more, counted for each zone.
+- `kermanich node list` and the log say in each of these cases why something moves or not.
+
+| Prior art (Kubernetes `1218fe6f`) | Taken | Different, and why |
+|---|---|---|
+| `pkg/scheduler/framework/plugins/podtopologyspread/{filtering,common}.go` | the difference to the emptiest zone, counted for each version (`matchLabelKeys: pod-template-hash`); a wish by default | a zone that is lost is not the emptiest one, so a condition does not block its replacement. There that needs `nodeTaintsPolicy: Honor`. And copies move back, which there needs another program |
+| `pkg/controller/nodelifecycle/node_lifecycle_controller.go`: `ComputeZoneState`, `handleDisruption` | a state for each zone, and a slower pace in one with many faults | when all of one zone is silent, Kubernetes evicts at full speed, and only stops when all zones are. Here neighbours in two other zones have to agree first |
+
+## 19. Tokens
+
+A copy that has to prove to an outsider who it is asks for a token in its files:
+
+```yaml
+spec:
+  pod:
+    identity:
+      tokens: [{audience: sts.amazonaws.com, file: aws}]     # /run/identity/aws
+```
+
+- **What it is:** a JWT with RS256 that is a JWT-SVID as well. `sub` is the name that certificates have too (`spiffe://<installation>.internal/w/<id>`), with exactly one audience, for one hour. The names of workload, copy and node are in `kermanich`, for logs only.
+- **Who signs:** OpenBao, with the key `signing/workload-token` (RSA-2048), which cannot be taken out. The courier decides what is signed from the placement table: only for copies on the node that asks, and only for audiences in their files. It names the version of the key and writes each token to its log with number and audience.
+- **On the node** the file is replaced in one step at 40–50% of its life. If that fails, the old one stays, an alert goes out, and the next attempt is a minute later. No program is ever stopped for it. A program has to read the file again for each use.
+- **A copy does not start without its tokens.** An agent of the release before refuses it (`needs: tokens`), and files that ask for tokens are refused until `kermanich upgrade finish`.
+
+**What outsiders need:** `kermanich identity issuer https://id.example.com` once, then `kermanich identity files <folder>`, and the two files on any web host: `.well-known/openid-configuration` and `keys.json`. Nobody from outside has to reach the installation. `kermanich identity` reads them back and says what is wrong.
+
+**Changing the key**, without a token that somebody cannot check:
+
+| Step | What it waits for |
+|---|---|
+| `kermanich identity new-key`, then publish the files again | – |
+| `kermanich identity use-key 2` signs with it | 48 hours since it was made, and both keys readable at the public address |
+| `kermanich identity drop-keys`, then publish the files again | 65 minutes, when the last token of the old key has ended |
+
+After a theft both last steps take `--now`. The old tokens are then refused by everybody who reads the new files.
+
+| Prior art (Kubernetes `1218fe6f`) | Taken | Different, and why |
+|---|---|---|
+| `pkg/serviceaccount/claims.go`: `Claims` | bound to copy and node, only the audiences asked for | the subject is an ID that is never used again, not a name; one audience; an hour at most, without the extension to a year |
+| `pkg/serviceaccount/openidmetadata.go`: `NewOpenIDMetadata` | the same two documents | static files outside. There outsiders have to reach the API server or a copy of its answer |
+| `pkg/kubelet/token/token_manager.go`: `requiresRefresh` | early renewal with some chance in the time; the old one is used while there is no new one | at half of the life instead of 80%, so that a fault of half an hour is not noticed |
+
+Checked with OpenBao 2.7.4 and PyJWT 2.15 (`crates/courier/tests/openbao.rs`, `check_token.py`). No cloud has accepted one yet.

@@ -13,6 +13,7 @@ pub mod webhook;
 
 pub use auth::{Need, Signer, jwt};
 pub use client::{Changed, Client, Kept, Options, Pull, Put, seconds};
+pub use http::read_public;
 use kermanich_proto::{BoxFuture, Fault};
 use std::{fmt, str::FromStr, time::Duration};
 

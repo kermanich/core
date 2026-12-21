@@ -110,12 +110,19 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
         syncer: syncer.clone(),
         promoter: promoter.clone(),
         archive: Some(at.archive.clone()),
+        reader: Arc::new(Public),
     });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
     let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
     Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, files, wakes })
+}
+struct Public;
+impl kermanich_control::issuer::Reader for Public {
+    fn read<'a>(&'a self, url: &'a str) -> kermanich_proto::BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(kermanich_github::read_public(url))
+    }
 }
 /// Every member keeps the table, because a node may ask the courier on any of their machines. The leader
 /// writes it before it needs a delivery. The others follow a moment later, and a node asks again.

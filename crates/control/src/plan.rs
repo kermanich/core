@@ -14,13 +14,14 @@ use crate::{
     driver::{BY_ITSELF, drop_stale, loses, order_delete, subject},
     engines::Engines,
     gate::{Declared, Verdict, gate},
+    loads::{Spread, Survives},
     outside::{self, Shares},
     refs, traffic,
 };
 use kermanich_file::{Desired, FileError, Loaded};
 use kermanich_model::{
     Action, Answer, Certainty, Condition, Id, Loss, Object, OnChange, PlanLine, State, Value, object::Origin,
-    units,
+    registry, units,
 };
 use kermanich_proto::{
     Fault,
@@ -99,6 +100,62 @@ pub struct Planner {
     applies: AtomicU64,
     /// Replaces and deletes of plans that somebody has seen, by hash.
     seen: Mutex<HashMap<String, BTreeSet<String>>>,
+}
+
+/// Whether its copies would ever get the tokens that they ask for.
+fn tokens(v: &View, o: &Object) -> Option<String> {
+    let all = o.spec.get("pod")?.get("identity")?.get("tokens")?.as_list()?;
+    let old = v.format() < 2;
+    match all.is_empty() {
+        false if old => Some("finish the upgrade first: `kermanich upgrade finish`".into()),
+        false if crate::issuer::signs(v).is_none() => {
+            Some("nobody has said who signs tokens: `kermanich identity issuer https://…`".into())
+        }
+        _ => None,
+    }
+}
+/// Whether `spread` and `requires` can hold at all.
+fn apart(v: &View, o: &Object) -> Option<(&'static str, String)> {
+    // A core of the release before would lead and spread over machines only.
+    let new = [("spec.spread", "spread", "zone"), ("spec.requires", "requires.survives", "process")];
+    let said = |(_, k, usual): &&(&str, &str, &str)| {
+        o.spec.get(k).is_some_and(|s| *s != Value::from(*usual)) && v.format() < 2
+    };
+    if let Some((path, ..)) = new.iter().find(said) {
+        return Some((path, "finish the upgrade first: `kermanich upgrade finish`".into()));
+    }
+    let what = match Spread::of(o).survives {
+        Survives::Process => return None,
+        Survives::Machine => "machine",
+        Survives::Zone => "zone",
+    };
+    let path = "spec.requires.survives";
+    let copies = o.spec.get("copies").and_then(Value::as_int).unwrap_or(1);
+    let least = crate::builtin::service::bounds(o).map_or(copies, |b| b.0.into());
+    // None at all is somebody who switched it off.
+    if least == 1 {
+        return Some((path, format!("needs at least 2 copies, or nothing goes on without a {what}")));
+    }
+    if o.spec.get("spread") == Some(&"machine".into()) && what == "zone" {
+        return Some((path, "contradicts `spread: machine`".into()));
+    }
+    // Whoever asked for it before does not have to hear about a zone that is lost at the moment.
+    let before = v.named(&o.namespace, &o.label());
+    if before.is_some_and(|b| b.spec.get("requires.survives") == o.spec.get("requires.survives")) {
+        return None;
+    }
+    let machines = crate::nodes::machines(v);
+    let there = machines.iter().filter(|m| m.dead.is_none() && m.closed.is_none());
+    let places: BTreeSet<&str> = match what {
+        "zone" => there.filter_map(|m| m.labels.get("zone")).map(String::as_str).collect(),
+        _ => there.map(|m| m.name.as_str()).collect(),
+    };
+    let how =
+        if what == "zone" { ": `kermanich node label <name> zone=<zone>` says where one is" } else { "" };
+    let text = format!("needs machines in two {what}s, and there are {}{how}", places.len());
+    let text =
+        if what == "machine" { format!("needs two machines, and there are {}", places.len()) } else { text };
+    (places.len() < 2).then_some((path, text))
 }
 
 /// Collects mistakes with the file and line of the object they belong to.
@@ -256,6 +313,8 @@ impl Planner {
             return Err(Refusal::Files(bad.0)); // Later checks need complete objects.
         }
         self.between(v, t, &wanted, &mut bad);
+        let all: Vec<&Object> = wanted.iter().map(|w| &w.1).collect();
+        let limits = crate::limits::check(v, &t.id, &spaces, &all).map_err(Refusal::Other);
         let mut adopted = BTreeSet::new();
         for (d, _) in &wanted {
             if cloud::in_cloud(&d.kind) && t.account.is_none() {
@@ -284,6 +343,10 @@ impl Planner {
         }
         let mut lines = cloud::plan(v, t).map_err(Refusal::Other)?;
         let mut notes = Vec::new();
+        // Mistakes in the files come first: whoever corrects them may ask for less.
+        if bad.0.is_empty() {
+            notes.extend(limits?);
+        }
         if let Some(a) = account.as_ref().filter(|a| !a.manage) {
             notes.push(format!("{} is only observed: what is planned here changes nothing there", a.place));
         }
@@ -544,7 +607,12 @@ impl Planner {
                     let i = path.strip_prefix("spec.uses.").and_then(|p| p.split('.').next());
                     let role =
                         i.and_then(|i| o.spec.get(&format!("uses.{i}.access"))).and_then(Value::as_text);
-                    let role = role.unwrap_or(if used.kind == "Secret" { "read" } else { "app" });
+                    let login = path.starts_with(refs::LOGINS);
+                    let role = role.unwrap_or(match used.kind.as_str() {
+                        "Secret" if login => "pull",
+                        "Secret" => "read",
+                        _ => "app",
+                    });
                     if !may(&used, &o.label(), role) {
                         let text = format!(
                             "needs {label} as `{role}`, and {label} does not list {} in its `access`",
@@ -554,8 +622,18 @@ impl Planner {
                     }
                 }
             }
+            if is_workload(&o.kind) {
+                let find = |l: &str| {
+                    let stored = || v.named(&o.namespace, l).filter(|s| s.state != State::Retiring);
+                    find(&o.namespace, l).cloned().or_else(stored)
+                };
+                logins(o, v.format(), &find).into_iter().for_each(|(p, w)| bad.at(d, &p, w));
+            }
             if let Some(circle) = circle(o, &find) {
                 bad.at(d, "spec", format!("waits for itself: {circle}"));
+            }
+            if let Some(text) = tokens(v, o) {
+                bad.at(d, "spec.pod.identity.tokens", text);
             }
             match o.kind.as_str() {
                 "Service" => {
@@ -569,8 +647,14 @@ impl Planner {
                     if copies > 1 && uses.iter().any(|u| writes(&u)) {
                         bad.at(d, "spec.copies", "must be 1, because only one copy can write to a Volume");
                     }
+                    if let Some((path, text)) = apart(v, o) {
+                        bad.at(d, path, text);
+                    }
                 }
                 "StatefulService" => {
+                    if v.format() < 2 && o.spec.get("spread").is_some_and(|s| *s != "machine".into()) {
+                        bad.at(d, "spec.spread", "finish the upgrade first: `kermanich upgrade finish`");
+                    }
                     for (path, text) in stateful::check(o) {
                         bad.at(d, &path, text);
                     }
@@ -989,6 +1073,38 @@ fn circle<'a>(start: &Object, find: &impl Fn(&Id, &str) -> Option<&'a Object>) -
     None
 }
 
+/// A login goes only to the registry that its secret names. One that fits no image is a mistake, and it would
+/// give a password to machines that have no use for it.
+fn logins(o: &Object, format: u32, find: &impl Fn(&str) -> Option<Object>) -> Vec<(String, String)> {
+    use kermanich_types::pod;
+    let Ok((p, _)) = pod::read(&o.spec) else { return vec![] };
+    let mut out = vec![];
+    let images: Vec<(String, String)> =
+        p.containers.values().map(|c| registry::repository(&c.image)).collect();
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for (i, label) in p.logins.iter().enumerate() {
+        let mut bad = |what: String| out.push((format!("{}{i}", refs::LOGINS), what));
+        // Cores of the release before refuse a pod with a word that they do not know.
+        if format < 2 {
+            bad("finish the upgrade first: `kermanich upgrade finish`".into());
+        }
+        let Some(s) = find(label) else { continue };
+        let Some(host) = s.spec.get("registry").and_then(Value::as_text) else {
+            bad(format!("{label} has no `registry`, so it is no login for one"));
+            continue;
+        };
+        if !images.iter().any(|i| registry::fits(host, i).is_some()) {
+            let all: BTreeSet<String> = images.iter().map(|(h, r)| format!("{h}/{r}")).collect();
+            let all = all.into_iter().collect::<Vec<_>>().join(", ");
+            bad(format!("{label} is a login for {host}, and no image comes from there: {all}"));
+        }
+        if let Some(other) = seen.insert(host.to_owned(), label) {
+            bad(format!("{other} is already a login for {host}"));
+        }
+    }
+    out
+}
+
 /// Everything that can be said about one object alone. Gives the complete spec.
 fn check(d: &Desired, bad: &mut Mistakes) -> Option<Value> {
     let before = bad.0.len();
@@ -1049,6 +1165,24 @@ fn check(d: &Desired, bad: &mut Mistakes) -> Option<Value> {
             let ways = spec.get("source").and_then(Value::as_map).map_or(0, BTreeMap::len);
             if ways != 1 {
                 bad.at(d, "spec.source", "needs exactly one of generate and import");
+            }
+            if let Some(r) = text("registry") {
+                if let Some(why) = registry::problem(r) {
+                    bad.at(d, "spec.registry", why);
+                }
+                let keys = spec.get("source.import.keys").and_then(Value::as_list).unwrap_or_default();
+                let mut keys: Vec<&str> = keys.iter().filter_map(Value::as_text).collect();
+                keys.sort_unstable();
+                if keys != ["password", "username"] {
+                    bad.at(d, "spec.source", "of a login is `import: {keys: [username, password]}`");
+                }
+            }
+            if let Some(h) = text("loginAt") {
+                if text("registry").is_none() {
+                    bad.at(d, "spec.loginAt", "has no meaning without `registry`");
+                } else if h.contains('/') || registry::problem(h).is_some() {
+                    bad.at(d, "spec.loginAt", "is no host like gitlab.com");
+                }
             }
             for (k, r) in spec.get("source.generate.keys").and_then(Value::as_map).into_iter().flatten() {
                 if r.as_map().is_none_or(|m| m.len() != 1) {

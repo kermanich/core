@@ -113,6 +113,17 @@ impl Controller for Services {
                                 c.db.view().row::<RolloutRow>(o.id.as_str()).is_some_and(|r| r.run.is_some());
                             Outcome::Refused { fault: fault.fix(more_room(o, rolls)), permanent }
                         }
+                        Outcome::Refused { mut fault, permanent } if fault.code == "OverLimit" => {
+                            let rolls =
+                                c.db.view().row::<RolloutRow>(o.id.as_str()).is_some_and(|r| r.run.is_some());
+                            if rolls && self::count(o.spec.get("maxDown"), wanted_copies(o), false) == 0 {
+                                fault.fix = format!(
+                                    "`maxDown: 1` lets an old copy go before the new one starts. Or {}",
+                                    fault.fix
+                                );
+                            }
+                            Outcome::Refused { fault, permanent }
+                        }
                         x => x,
                     }
                 }
@@ -385,7 +396,7 @@ fn full(
         let others = copies.iter().filter(|c| c.live() && c.version != p.version);
         let others: Vec<Id> = others.map(|c| c.id.clone()).collect();
         // With a disk it goes where the disk is, and then only one version runs at a time anyway.
-        let f = place::full(c, &o.id, &t, None, &others, now).filter(|_| t.template.volumes.is_empty())?;
+        let f = place::full(c, o, &t, None, &others, now).filter(|_| t.template.volumes.is_empty())?;
         Some((p.version.clone(), f))
     };
     row.split.iter().filter_map(one).collect()
@@ -523,12 +534,13 @@ fn crowded(c: &Context, o: &Object, copies: &[Copy], t: &Compiled) -> Option<Id>
     if copies.len() < 2 || !t.writes.is_empty() || !copies.iter().all(|x| x.live() && x.ready && !x.away) {
         return None;
     }
-    let need =
-        Need { cpu_milli: t.cpu_milli, memory: t.memory, node: None, workload: &o.id, avoid: &[], full: &[] };
+    let need = Need::of(o, &t.template.version, t.cpu_milli, t.memory);
     let loads = c.db.loads();
     let (node, there_since) = loads.crowded(&need, now)?;
     let on: BTreeSet<&Id> = copies.iter().filter_map(|x| x.node.as_ref()).collect();
-    let stay = stay(on.len(), copies.len(), loads.open(&need, now));
+    let zones: BTreeSet<&str> = copies.iter().map(|x| x.zone.as_str()).filter(|z| !z.is_empty()).collect();
+    let few = zones.len() < copies.len().min(loads.open_zones(&need, now));
+    let stay = if few { STAY_SHORT_MS } else { stay(on.len(), copies.len(), loads.open(&need, now)) };
     let latest = copies.iter().map(|x| x.ready_since).max().unwrap_or(now).max(there_since);
     if latest + stay > now {
         return None;
@@ -731,12 +743,39 @@ fn moved<'a>(all: &[&'a Copy], keep: usize) -> Moved<'a> {
         false => Moved::Waits,
     }
 }
-/// Those to stop: first the ones whose node is being emptied, then those that do not serve, then the
-/// youngest.
-fn surplus(mut all: Vec<&Copy>, keep: usize) -> Vec<&Copy> {
-    all.sort_by(|a, b| (!a.away, a.ready, &b.id).cmp(&(!b.away, b.ready, &a.id)));
-    all.truncate(all.len() - keep);
-    all
+/// Those to stop: first the ones whose node is being emptied, then those that do not serve. Then from the
+/// fullest zone and there from the fullest node, and of those the youngest.
+fn surplus(all: Vec<&Copy>, keep: usize) -> Vec<&Copy> {
+    let mut go = vec![];
+    let mut zones: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut nodes: BTreeMap<Option<&Id>, usize> = BTreeMap::new();
+    for c in &all {
+        *zones.entry(&c.zone).or_default() += 1;
+        *nodes.entry(c.node.as_ref()).or_default() += 1;
+    }
+    let first = |c: &Copy| (!c.away, c.ready);
+    type ByNode<'a> = BTreeMap<Option<&'a Id>, Vec<&'a Copy>>;
+    let mut kinds: BTreeMap<(bool, bool), ByNode> = BTreeMap::new();
+    let left = all.len() - keep;
+    for c in all {
+        kinds.entry(first(c)).or_default().entry(c.node.as_ref()).or_default().push(c);
+    }
+    for mut on in kinds.into_values() {
+        on.values_mut().for_each(|l| l.sort_by(|a, b| a.id.cmp(&b.id)));
+        while go.len() < left {
+            let mut fullest = None;
+            for (n, l) in &on {
+                let Some(c) = l.last() else { continue };
+                fullest = fullest.max(Some((zones[c.zone.as_str()], nodes[n], &c.id, *n)));
+            }
+            let Some((.., node)) = fullest else { break };
+            let c = on.get_mut(&node).and_then(Vec::pop).expect("it was just seen");
+            *zones.get_mut(c.zone.as_str()).expect("counted") -= 1;
+            *nodes.get_mut(&node).expect("counted") -= 1;
+            go.push(c);
+        }
+    }
+    go
 }
 /// All copies get one version, with at most `maxExtra` more and `maxDown` less than wanted.
 fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option<Step> {

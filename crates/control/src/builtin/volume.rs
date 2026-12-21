@@ -1,10 +1,16 @@
 //! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
 use super::{Context, Controller, call, change, next, one_role, refused, retiring, set, wait, write};
 use crate::db::{View, VolumeRow};
-use crate::{compile::size, loads::Need, nodes::MachineRow};
+use crate::{
+    compile::size,
+    limits::{self, Amounts},
+    loads::{Need, Spread, Survives},
+    nodes::MachineRow,
+};
 use kermanich_model::{Id, Loss, Object, Value, units};
 use kermanich_proto::{
     BoxFuture,
+    cluster::Counted,
     engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
     node::{VolumeIs, VolumeWant},
 };
@@ -32,8 +38,12 @@ pub struct Seen {
     /// `false` until the disk has been ordered.
     known: bool,
 }
-fn bytes(o: &Object) -> u64 {
-    let text = match o.spec.get("size") {
+pub fn bytes(o: &Object) -> u64 {
+    size_of(&o.spec)
+}
+/// Of a `Volume`, or of one entry of `volumes`.
+pub fn size_of(spec: &Value) -> u64 {
+    let text = match spec.get("size") {
         Some(Value::Text(t)) => t.clone(),
         Some(Value::Int(i)) => i.to_string(),
         _ => String::new(),
@@ -197,6 +207,8 @@ impl Controller for Volumes {
                         return Ok(());
                     }
                     let node = place(c, v, o, tx.now)?;
+                    let disk = Amounts::from([(Counted::Disk, bytes(o))]);
+                    limits::take(v, tx, &o.namespace, &disk, 1)?;
                     tx.put(VolumeRow {
                         rev: 0,
                         volume: o.id.clone(),
@@ -244,6 +256,13 @@ impl Controller for Volumes {
                     let text = "the disk of its node has no room for a larger volume";
                     return Err(refused("NoRoom", text));
                 }
+                if let (VolumeWant::Exists { bytes: new, .. }, VolumeWant::Exists { bytes: old, .. }) =
+                    (&order, &r.want)
+                    && new > old
+                {
+                    let more = Amounts::from([(Counted::Disk, new - old)]);
+                    limits::take(v, tx, &o.namespace, &more, 1)?;
+                }
                 // Its machine is gone for good, and a person said that an empty one may take its place.
                 if step == "create-empty" && is_dead(v, &r.node) {
                     (r.node, r.state, r.holder) = (place(c, v, o, tx.now)?, None, None);
@@ -269,9 +288,10 @@ fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<Id, Outcome> {
         cpu_milli: near.cpu_milli,
         memory: near.memory,
         node: near.node.as_ref(),
-        workload: &near.workload,
         avoid: &near.avoid,
         full: &c.nodes.without_room(bytes(o), |n| coming(v, n)),
+        spread: near.spread,
+        ..Need::new(0, 0)
     };
     c.db.loads().choose(&need, &[], 0, now).map_err(|why| refused("NoNode", why))
 }
@@ -287,7 +307,8 @@ struct Near {
     avoid: Vec<Id>,
     cpu_milli: u64,
     memory: u64,
-    workload: Id,
+    /// `Survives` is left out: a disk that lies badly is better than none.
+    spread: Spread,
 }
 impl Near {
     fn of(v: &View, o: &Object) -> Result<Near, Outcome> {
@@ -332,7 +353,9 @@ impl Near {
             avoid: others.iter().filter_map(row).map(|r| r.node).collect(),
             cpu_milli,
             memory,
-            workload: user.map_or_else(|| o.id.clone(), |u| u.id),
+            spread: user
+                .map(|u| Spread { survives: Survives::Process, ..Spread::of(&u) })
+                .unwrap_or_default(),
         })
     }
 }

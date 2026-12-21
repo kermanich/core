@@ -8,6 +8,7 @@ mod cluster;
 mod console;
 mod contract;
 mod jobs;
+mod limits;
 mod live;
 mod look;
 mod node;
@@ -15,6 +16,8 @@ mod people;
 mod promotion;
 mod scale;
 mod shop;
+mod tokens;
+mod zones;
 
 use crate::{
     api::Api,
@@ -93,10 +96,39 @@ impl Store for Fuse {
     }
 }
 
-#[derive(Default)]
 pub struct FakeCourier {
     pub there: Mutex<BTreeSet<secrets::VersionRef>>,
+    /// Keys for tokens: version, and when it was made.
+    pub keys: Mutex<Vec<(u32, u64)>>,
+    pub now: AtomicU64,
     pub values: Mutex<Vec<Vec<u8>>>,
+}
+impl Default for FakeCourier {
+    fn default() -> FakeCourier {
+        let keys = Mutex::new(vec![(1, 0)]);
+        FakeCourier { there: Mutex::default(), values: Mutex::default(), keys, now: AtomicU64::new(0) }
+    }
+}
+impl FakeCourier {
+    fn keys(&self) -> secrets::Reply {
+        let one = |&(version, made): &(u32, u64)| secrets::TokenKey {
+            version,
+            made,
+            id: format!("id{version}"),
+            n: "n".into(),
+            e: "AQAB".into(),
+        };
+        secrets::Reply::TokenKeys(self.keys.lock().unwrap().iter().map(one).collect())
+    }
+}
+/// What outsiders can read.
+#[derive(Default)]
+pub struct Published(pub Mutex<BTreeMap<String, String>>);
+impl crate::issuer::Reader for Published {
+    fn read<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        let r = self.0.lock().unwrap().get(url).map(|t| t.clone().into_bytes());
+        Box::pin(async { r.ok_or_else(|| "answers 404".into()) })
+    }
 }
 impl Courier for FakeCourier {
     fn ask(&self, r: secrets::Request) -> BoxFuture<'_, Result<secrets::Reply, Fault>> {
@@ -117,6 +149,19 @@ impl Courier for FakeCourier {
                     secrets::Reply::Ok
                 }
                 secrets::Request::Exists { what } => secrets::Reply::Exists(there.contains(&what)),
+                secrets::Request::TokenKeys => self.keys(),
+                secrets::Request::NewTokenKey => {
+                    let mut k = self.keys.lock().unwrap();
+                    let (version, made) =
+                        (k.last().map_or(1, |k| k.0) + 1, self.now.load(std::sync::atomic::Ordering::SeqCst));
+                    k.push((version, made));
+                    drop(k);
+                    self.keys()
+                }
+                secrets::Request::DropTokenKeys { before } => {
+                    self.keys.lock().unwrap().retain(|k| k.0 >= before);
+                    self.keys()
+                }
                 _ => return Err(Fault::new("Forbidden", "not for the core")),
             })
         })
@@ -142,6 +187,7 @@ pub struct Machine {
     /// Folder with the sockets of others.
     pub remote: Option<std::path::PathBuf>,
     pub courier: Arc<FakeCourier>,
+    pub published: Arc<Published>,
     pub sources: Arc<FakeSources>,
     pub installation: String,
     /// State repository and the repositories with pins.
@@ -176,6 +222,7 @@ impl Machine {
             engines: vec![],
             remote: None,
             courier: Arc::default(),
+            published: Arc::default(),
             sources: Arc::default(),
             installation: "e2e".into(),
             others: None,
@@ -236,6 +283,7 @@ impl Machine {
                 syncer,
                 promoter: Some(promoter),
                 archive: None,
+                reader: self.published.clone(),
             }),
             db,
             planner,

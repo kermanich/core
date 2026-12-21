@@ -38,7 +38,8 @@ impl Row for ShareRow {
     }
 }
 
-fn covers(above: &str, path: &str) -> bool {
+/// `path` is this namespace or lies below it.
+pub fn covers(above: &str, path: &str) -> bool {
     above == "/" || path == above || path.strip_prefix(above).is_some_and(|r| r.starts_with('/'))
 }
 /// Read once, for many questions.

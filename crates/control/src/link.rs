@@ -68,7 +68,7 @@ const PICTURE: Duration = Duration::from_secs(5);
 /// Below this many entries a list is sent in full. A change costs two checksums over all of it.
 const SMALL: usize = if cfg!(test) { 2 } else { 100 };
 /// Who was asked and has not answered yet, and where the answers go.
-type Question = (BTreeSet<Id>, mpsc::Sender<bool>);
+type Question = (BTreeSet<Id>, mpsc::Sender<(Id, bool)>);
 pub struct Live {
     connection: u64,
     pub protocol: u32,
@@ -125,45 +125,70 @@ impl Nodes {
     pub(crate) fn note(&self, node: &Id, now: u64) {
         self.heard.lock().unwrap().insert(node.clone(), now);
     }
-    /// Asks up to three nodes whether `about` still answers them. `None`: nobody could say.
-    pub async fn ask_neighbours(&self, near: &[Id], about: &Id, now: u64) -> Option<bool> {
+    /// Asks up to three nodes whether `about` still answers them. `None`: nobody could say. The second
+    /// value: zones other than its own from which it is not seen.
+    /// `near` are nodes with their zones. Those that are asked lie in different ones, as far as possible.
+    pub async fn ask_neighbours(
+        &self,
+        near: &[(Id, String)],
+        about: &Id,
+        zone: &str,
+        now: u64,
+    ) -> (Option<bool>, BTreeSet<String>) {
         let (tx, mut rx) = mpsc::channel(3);
-        let about_hash = u64::from_str_radix(&Value::text(about.as_str()).digest()[..12], 16).ok()?;
+        let about_hash = u64::from_str_radix(&Value::text(about.as_str()).digest()[..12], 16).unwrap_or(0);
         let question = now ^ about_hash;
+        let mut zones: BTreeMap<Id, String> = BTreeMap::new();
         let outs: Vec<(Id, mpsc::Sender<ToNode>)> = {
             let live = self.live.lock().unwrap();
-            let can: Vec<(&Id, &Live)> =
-                near.iter().filter_map(|n| live.get_key_value(n)).filter(|l| l.1.protocol >= 2).collect();
-            let from = (now / 1000) as usize;
-            let one = |(n, l): (&Id, &Live)| (n.clone(), l.out.clone());
-            (0..can.len().min(3)).map(|i| one(can[(from + i) % can.len()])).collect()
+            let there = |n: &(Id, String)| live.get(&n.0).filter(|l| l.protocol >= 2).map(|l| (n.clone(), l));
+            let mut can: Vec<((Id, String), &Live)> = near.iter().filter_map(there).collect();
+            let from = (now / 1000) as usize % can.len().max(1);
+            can.rotate_left(from);
+            // First one of each zone, then a second one, and so on.
+            let mut turn: BTreeMap<String, usize> = BTreeMap::new();
+            let mut can: Vec<_> = can
+                .into_iter()
+                .map(|(n, l)| {
+                    let t = turn.entry(n.1.clone()).or_default();
+                    *t += 1;
+                    (*t, n, l)
+                })
+                .collect();
+            can.sort_by_key(|x| x.0);
+            can.truncate(3);
+            zones.extend(can.iter().map(|x| x.1.clone()));
+            can.into_iter().map(|(_, n, l)| (n.0, l.out.clone())).collect()
         };
         let asked = outs.len();
         self.questions.lock().unwrap().insert(question, (outs.iter().map(|o| o.0.clone()).collect(), tx));
         for (_, o) in outs {
             let _ = o.try_send(ToNode::DoYouSee { question, node: about.clone() });
         }
-        let mut seen = None;
+        let (mut seen, mut unseen_by) = (None, BTreeSet::new());
         let limit = Instant::now() + Duration::from_secs(2);
         for _ in 0..asked {
             match tokio::time::timeout_at(limit, rx.recv()).await {
-                Ok(Some(true)) => {
+                Ok(Some((_, true))) => {
                     seen = Some(true);
                     break;
                 }
-                Ok(Some(false)) => seen = Some(false),
+                Ok(Some((by, false))) => {
+                    seen = Some(false);
+                    unseen_by.extend(zones.remove(&by).filter(|z| !z.is_empty() && z != zone));
+                }
                 _ => break,
             }
         }
         self.questions.lock().unwrap().remove(&question);
-        seen
+        (seen, unseen_by)
     }
     /// Only those that were asked are heard, each of them once.
     fn answered(&self, question: u64, by: &Id, seen: bool) {
         if let Some((asked, to)) = self.questions.lock().unwrap().get_mut(&question)
             && asked.remove(by)
         {
-            let _ = to.try_send(seen);
+            let _ = to.try_send((by.clone(), seen));
         }
     }
     /// Nodes whose numbers belong to an answer: all that are connected, and those that are not but may still
@@ -916,6 +941,10 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nobody asked it");
         nodes.answered(5, &a, true);
         nodes.answered(5, &a, false);
-        assert_eq!((rx.try_recv().ok(), rx.try_recv().ok()), (Some(true), None), "one answer each");
+        assert_eq!(
+            (rx.try_recv().ok().map(|x| x.1), rx.try_recv().ok()),
+            (Some(true), None),
+            "one answer each"
+        );
     }
 }

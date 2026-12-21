@@ -1,6 +1,9 @@
 //! Which objects a spec refers to. An entry in `access` gives a right and is not a dependency.
 use kermanich_model::{Field, Link, Type, Value};
 
+/// Where the logins for registries are.
+pub const LOGINS: &str = "spec.pod.logins.";
+
 /// Path in the spec and reference text such as `Postgres/orders`, in a fixed order.
 pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -10,6 +13,11 @@ pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
     for (i, u) in spec.get("uses").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
         if let Some(r) = u.get("ref").and_then(Value::as_text) {
             out.push((format!("spec.uses.{i}.ref"), r.into()));
+        }
+    }
+    for (i, l) in spec.get("pod.logins").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
+        if let Some(l) = l.as_text() {
+            out.push((format!("{LOGINS}{i}"), l.into()));
         }
     }
     for (c, x) in spec.get("pod.containers").and_then(Value::as_map).into_iter().flatten() {

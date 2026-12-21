@@ -61,6 +61,7 @@ async fn run() -> Result<(), String> {
     let key = LoginKey::load(&own.join("login.key")).map_err(at(&own.join("login.key")))?;
     let audit = own.join("audit.log");
     let c = Arc::new(Courier {
+        token_keys: Default::default(),
         installation: installation(&etc)?,
         bao: Bao::new(path("KERMANICH_BAO", "/run/openbao/bao.sock")),
         session: Session::new(key),

@@ -94,7 +94,7 @@ They implement the same `Plan` and `Next` as engines, in the same process. Their
 | `Service` | copies, replacement in batches (`maxExtra`, `maxDown`), one stable address, `uses`, restart | `scale`, split, checks beyond ready, `near`, `spread` |
 | `Job` | `run` by hand and by schedule, all three guarantees, `deadline`, `attempts`, `overlap`, `keepRuns` | `startTogether`, `atOnce` over several nodes |
 | `Config` | values and files, versions by hash, rollout to its users | `reload`, staged runs, schema from the image |
-| `Secret` | `generate`, `import`, versions, `access`, delivery | `external`, `compose`, automatic rotation |
+| `Secret` | `generate`, `import`, versions, `access`, delivery, logins for registries | `external`, `compose`, automatic rotation |
 | `Route`, `Entry` | hosts, paths, redirect to HTTPS, certificate from the local CA | public certificates, `auth`, `limit`, several edges |
 | `Volume` | one local disk volume, grow, undo a delete for 7 days | snapshots, backup, `shared` |
 

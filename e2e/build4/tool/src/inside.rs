@@ -175,13 +175,24 @@ impl Image {
         format!("127.0.0.1:5555/shop@{}", self.name)
     }
 }
-pub async fn registry(image: Image) {
+/// With a password it is a private one on the next port, for the user `robot`.
+pub async fn registry(image: Image, password: Option<String>) {
     let image = Arc::new(image);
-    let l = TcpListener::bind("127.0.0.1:5555").await.unwrap();
+    let l = TcpListener::bind(if password.is_some() { "127.0.0.1:5556" } else { "127.0.0.1:5555" }).await.unwrap();
+    let login = password.map(|p| Arc::new(format!("Basic {}", base64(format!("robot:{}", p.trim()).as_bytes()))));
     while let Ok((mut s, _)) = l.accept().await {
-        let image = image.clone();
+        let (image, login) = (image.clone(), login.clone());
         tokio::spawn(async move {
+            let mut head = vec![0; 16384];
+            let Ok(n) = s.peek(&mut head).await else { return };
+            let head = String::from_utf8_lossy(&head[..n]).into_owned();
             let Some((_, path, _)) = question(&mut s).await else { return };
+            if login.is_some_and(|l| !head.contains(l.as_str())) {
+                let no = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                    Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = s.write_all(no.as_bytes()).await;
+                return;
+            }
             let kind = match path.contains("/manifests/") {
                 true => "application/vnd.oci.image.manifest.v1+json",
                 false => "application/octet-stream",
@@ -193,6 +204,18 @@ pub async fn registry(image: Image) {
             }
         });
     }
+}
+
+fn base64(b: &[u8]) -> String {
+    const ALL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = c.iter().fold(0u32, |n, x| n << 8 | u32::from(*x)) << (8 * (3 - c.len()));
+        for i in 0..4 {
+            out.push(if i <= c.len() { ALL[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 // ---- load ----

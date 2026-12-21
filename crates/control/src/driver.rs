@@ -1080,7 +1080,7 @@ impl Driver {
             let failures = r.timer.as_ref().map_or(0, |t| t.failures) + 1;
             if let Some(f) = &fault {
                 let mut ms = pause(&self.db.world, failures.max(i.attempt));
-                if f.code == "NoRoom" {
+                if f.code == "NoRoom" || f.code == "OverLimit" {
                     ms = ms.min(self.db.world.spread(ROOM_MS, 20));
                 }
                 next = Pause::After(ms);

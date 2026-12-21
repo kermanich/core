@@ -149,6 +149,7 @@ pub async fn look(c: &Context, memory: &mut BTreeMap<Id, Memory>) {
     for o in all {
         let Some(load) = load(c, &v, o, now) else { continue };
         let (copies, why) = decide(memory.entry(o.id.clone()).or_default(), &load, None);
+        let copies = crate::limits::within(&v, o, copies, now);
         if copies == load.copies {
             continue;
         }

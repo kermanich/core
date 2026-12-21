@@ -10,10 +10,15 @@ async fn main() {
     match a[..] {
         ["serve"] => inside::serve().await,
         ["image"] => println!("{}", inside::Image::own().reference()),
-        ["registry"] => inside::registry(inside::Image::own()).await,
+        ["registry"] => inside::registry(inside::Image::own(), None).await,
         // Another program as `/shop`, for the tests of other builds.
         ["image", file] => println!("{}", inside::Image::of(file.as_ref()).reference()),
-        ["registry", file] => inside::registry(inside::Image::of(file.as_ref())).await,
+        ["registry", file] => inside::registry(inside::Image::of(file.as_ref()), None).await,
+        // The password lies in a file, so that it is in no command line.
+        ["registry", file, "private", password] => {
+            let p = std::fs::read_to_string(password).expect("the file with the password");
+            inside::registry(inside::Image::of(file.as_ref()), Some(p)).await;
+        }
         ["ask", to] => match inside::get(to, "/ready").await {
             Ok(_) => println!("reached"),
             Err(e) => {

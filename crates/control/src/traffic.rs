@@ -145,9 +145,11 @@ pub fn rules(v: &View, o: &Object) -> Result<Vec<EdgeRule>, String> {
 }
 pub fn edge_host(v: &View, o: &Object) -> Result<EdgeHost, String> {
     let hosts = o.spec.get("hosts").and_then(Value::as_list).unwrap_or_default();
+    let hosts: Vec<String> = hosts.iter().filter_map(|h| h.as_text().map(str::to_owned)).collect();
     Ok(EdgeHost {
         route: o.id.to_string(),
-        hosts: hosts.iter().filter_map(|h| h.as_text().map(str::to_owned)).collect(),
+        certificates: crate::builtin::aws::certificate::of_route(v, o, &hosts),
+        hosts,
         http: match o.spec.get("http").and_then(Value::as_text) {
             Some("serve") => HttpMode::Serve,
             Some("off") => HttpMode::Off,

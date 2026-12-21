@@ -1139,6 +1139,7 @@ fn ten_thousand_copies_on_five_hundred_nodes() {
             installation: "e2e".into(),
             nodes,
             courier: m.courier.clone(),
+            authorities: Default::default(),
             up_since: 0,
         };
         let mut engines = Engines::default();

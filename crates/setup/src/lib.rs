@@ -51,10 +51,11 @@ const PROGRAMS: [&str; 7] = [
     "kermanich-engine-postgres",
     "kermanich-ui",
 ];
-const PACKAGES: [&str; 13] = [
+const PACKAGES: [&str; 14] = [
     "ca-certificates",
     "conntrack",
     "crun",
+    "cryptsetup-bin",
     "curl",
     "e2fsprogs",
     "git",

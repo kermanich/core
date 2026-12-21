@@ -22,6 +22,8 @@
 //!   - {id: op-7f3a, object: Postgres/orders, namespace: /shop, step: delete, loses: ["all data of …"]}
 //! problems:               # objects that are not ready and do not only wait for another object
 //!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
+//! alerts:                 # what `kermanich alert` lists, without those that are over
+//!   - {name: "ready:/shop/Service/orders", text: …, next: …, urgent: true, since: 1770000000000}
 //! notes: []               # sentences such as "the disk is nearly full"
 //! ```
 //!
@@ -105,6 +107,12 @@ pub fn print(v: &Value, p: &Paint) -> String {
     for x in list(v, "problems") {
         o.push(p.bad(&format!("{} in {}", clean(text(x, "object")), clean(text(x, "namespace")))));
         explain(x, &mut o);
+    }
+    for a in list(v, "alerts") {
+        let line = format!("alert: {}", clean(text(a, "text")));
+        let urgent = a.get("urgent").and_then(Value::as_bool) == Some(true);
+        o.push(if urgent { p.bad(&line) } else { p.warn(&line) });
+        o.push(format!("  next: {}", clean(text(a, "next"))));
     }
     o.extend(list(v, "notes").iter().filter_map(Value::as_text).map(|n| format!("note: {}", clean(n))));
     o.join("\n") + "\n"

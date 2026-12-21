@@ -44,6 +44,7 @@ pub struct Api {
     pub archive: Option<Arc<Archive>>,
     /// Reads what is published for outsiders.
     pub reader: Arc<dyn crate::issuer::Reader>,
+    pub alerts: Arc<crate::alerts::Alerts>,
 }
 type Answered = Result<Reply, Fault>;
 /// How long a terminal or a stream can outlive the role that allowed it.
@@ -296,6 +297,9 @@ impl Api {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = self.issuer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = self.alerts.answer(who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = crate::limits::answer(self.db(), who, &q).await {
@@ -780,6 +784,16 @@ impl Api {
                 ])
             })
             .collect();
+        let alert = |a: cluster::AlertView| {
+            Value::map([
+                ("name", text(&a.name)),
+                ("text", text(&a.text)),
+                ("next", text(&a.next)),
+                ("urgent", a.urgent.into()),
+                ("since", Value::Int(a.since as i64)),
+            ])
+        };
+        let alerts = crate::alerts::list(v).into_iter().filter(|a| a.ended == 0).map(alert).collect();
         let intents = v.rows::<crate::db::Intent>("").len();
         let settled = applied && intents == 0 && moving == 0;
         let counts = [
@@ -800,6 +814,7 @@ impl Api {
             ("waits", Value::List(waits.clone())),
             ("waiting", Value::List(waits)),
             ("problems", Value::List(problems)),
+            ("alerts", Value::List(alerts)),
             ("notes", Value::List(notes.into_iter().map(Value::Text).collect())),
         ])
     }

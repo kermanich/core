@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod bao;
 pub mod bootstrap;
+pub mod keys;
 pub mod login;
 mod token;
 
@@ -81,7 +82,8 @@ impl Courier {
                 // checked. Only the node itself can open the answer.
                 matches!(who, Caller::Root | Caller::Core)
             }
-            Request::Use { .. } => who == Caller::Engine,
+            // The core needs addresses and logins for alerts. Only for an object that the table lists.
+            Request::Use { .. } => matches!(who, Caller::Engine | Caller::Core),
             Request::Health => matches!(who, Caller::Core | Caller::Root),
             _ => who == Caller::Core,
         };
@@ -105,6 +107,9 @@ impl Courier {
                 Ok(Reply::Exists(matches!(self.read(&what).await?, Found::Values(_))))
             }
             Request::Health => Ok(Reply::Health(self.health().await)),
+            Request::KeyPair { what, purpose } => self.key_pair(uid, &what, purpose).await,
+            Request::SignAs { what, text } => self.sign_as(uid, &what, &text).await,
+            Request::SigningRequest { what, name } => self.signing_request(uid, &what, &name).await,
         }
     }
 

@@ -530,7 +530,8 @@ fn a_good_version_goes_round_and_a_broken_one_stops() {
         let bad = t.hub.lock().unwrap().version(true);
         assert!(t.until(60, |t| t.hub.lock().unwrap().stopped.len() == 1).await);
         assert_eq!(t.pins(), [bad, good.clone(), good]);
-        sleep_ms(120_000).await;
+        // Long enough that it is an alert, which is written down once.
+        sleep_ms(20 * 60_000).await;
         let c = &t.cores[1].as_ref().unwrap().0;
         let v = c.db.view();
         let p = v.of_kind("Promotion").remove(0);

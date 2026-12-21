@@ -101,6 +101,8 @@ struct Given {
     keys: BTreeMap<String, Value>,
     files: BTreeMap<String, Vec<u8>>,
     volume: Option<Id>,
+    /// Server and folder, if that volume is no disk.
+    shared: Option<(String, String)>,
     /// Goes into the version, so that a new version of the used object makes a new version here.
     stamp: Value,
 }
@@ -146,7 +148,13 @@ fn given(v: &View, o: &Object, label: &str, role: Option<&str>) -> Result<Given,
     if used.state != State::Wanted && used.state != State::Detached {
         return wait(format!("{label} is being deleted"));
     }
-    let mut g = Given { keys: BTreeMap::new(), files: BTreeMap::new(), volume: None, stamp: Value::Null };
+    let mut g = Given {
+        keys: BTreeMap::new(),
+        files: BTreeMap::new(),
+        volume: None,
+        shared: None,
+        stamp: Value::Null,
+    };
     let because = || used.condition("Ready").map_or("it has just been created".into(), |c| c.text.clone());
     match used.kind.as_str() {
         "Config" => {
@@ -171,6 +179,7 @@ fn given(v: &View, o: &Object, label: &str, role: Option<&str>) -> Result<Given,
                 return wait(format!("waits for {label}: {}", because()));
             }
             g.volume = Some(used.id.clone());
+            g.shared = crate::builtin::volume::shared(&used.spec);
         }
         _ => {
             let w = v.work(&used.id);
@@ -199,7 +208,7 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
     identity(v, o)?;
     let path = v.path(&o.namespace);
     let mut containers = Vec::new();
-    let (mut mounts, mut writes) = (Vec::new(), Vec::new());
+    let (mut mounts, mut shared, mut writes) = (Vec::new(), Vec::new(), Vec::new());
     let mut secrets: BTreeSet<VersionRef> = BTreeSet::new();
     let mut stamps = vec![o.spec.get("pod").cloned().unwrap_or_default()];
     type Extra = (Vec<(String, EnvValue)>, Vec<node::File>);
@@ -245,6 +254,17 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
                 }
             }
             let Some(at) = &u.at else { continue };
+            if let (Some(volume), Some((server, from))) = (&g.volume, &g.shared) {
+                shared.push(node::Shared {
+                    volume: volume.clone(),
+                    container: c.clone(),
+                    path: at.clone(),
+                    read_only: u.read_only,
+                    server: server.clone(),
+                    from: from.clone(),
+                });
+                continue;
+            }
             if let Some(volume) = &g.volume {
                 let m = Mount {
                     volume: volume.clone(),
@@ -391,11 +411,13 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
             ("certificates", pod.identity.certificate),
             ("registry-logins", !logins.is_empty()),
             ("tokens", !pod.identity.tokens.is_empty()),
+            ("shared-files", !shared.is_empty()),
         ]
         .into_iter()
         .filter(|(_, yes)| *yes)
         .map(|(n, _)| n.into())
         .collect(),
+        shared,
         name: None,
         lasting_address: None,
         host: None,

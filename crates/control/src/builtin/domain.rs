@@ -14,13 +14,18 @@ pub struct Domains;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Seen {
     /// Who has the name, if it is another one.
-    taken: Option<String>,
+    pub taken: Option<String>,
     /// Nobody gave this zone to the namespace, or took it away again.
     #[serde(default)]
-    foreign: bool,
+    pub foreign: bool,
     address: Option<Ipv4Addr>,
+    /// Only for public names.
+    #[serde(default)]
+    pub lead: Option<aws::domain::Lead>,
+    #[serde(default)]
+    pub certificate: Option<aws::certificate::CertificateRow>,
 }
-fn name(o: &Object) -> Option<String> {
+pub fn name(o: &Object) -> Option<String> {
     let n = o.spec.get("dnsName")?.as_text()?.trim_end_matches('.').to_ascii_lowercase();
     valid(&n).then_some(n)
 }
@@ -61,6 +66,7 @@ pub fn names(v: &View, installation: &str) -> Vec<NameEntry> {
 
 impl Controller for Domains {
     const KIND: &'static str = "Domain";
+    const CHILDREN: &'static [&'static str] = &[aws::domain::RECORD];
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
@@ -70,10 +76,17 @@ impl Controller for Domains {
             let foreign = n.as_ref().is_some_and(|n| !outside::named(&shares, &v, o, n, &s.installation));
             let by = n.and_then(|n| owner(&v, &n, &shares, &s.installation)).filter(|x| x.id != o.id);
             let taken = by.map(|x| format!("{} in {}", x.label(), v.path(&x.namespace)));
-            Ok(Seen { taken, foreign, address: address(&v, o) })
+            let public = aws::is_class(o);
+            let to = o.spec.get("to").and_then(Value::as_text).filter(|_| public);
+            let lead = to.and_then(|t| v.named(&o.namespace, t)).and_then(|t| aws::domain::lead(&t));
+            let certificate = aws::certificate::row(&v, o).filter(|_| public);
+            Ok(Seen { taken, foreign, address: address(&v, o), lead, certificate })
         })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
+        if aws::is_class(&s.object) {
+            return aws::domain::decide(s, &seen);
+        }
         if retiring(s) {
             return next(s, Step::Gone);
         }
@@ -89,7 +102,10 @@ impl Controller for Domains {
         }
         n
     }
-    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
-        Box::pin(async { done() })
+    fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let name = name(&p.subject.object).unwrap_or_default();
+            aws::certificate::act(c, p, &name).await
+        })
     }
 }

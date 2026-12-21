@@ -67,7 +67,8 @@ Before=kermanich-node.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'losetup --associated /var/lib/disk.img | grep -q . || losetup --find /var/lib/disk.img'
+# Early in a start the kernel may not have its loop devices yet.
+ExecStart=/bin/sh -c 'for i in $(seq 100); do losetup --associated /var/lib/disk.img | grep -q . && exit 0; losetup --find /var/lib/disk.img; sleep 0.2; done; exit 1'
 [Install]
 WantedBy=multi-user.target
 U
@@ -87,5 +88,8 @@ U
 case $1 in
     first) setup; login; for s in disk snapshots; do declare -F $s >/dev/null && $s; done; sync ;;
     second) for s in login disk snapshots; do declare -F ${s}_after >/dev/null && ${s}_after; done ;;
+    # With a second machine that is an NFS server: nfs-run.sh.
+    nfs) setup; login; . /opt/e2e/nfs.sh; nfs ;;
+    nfs-*) . /opt/e2e/nfs.sh; "${1/-/_}" ;;
 esac
 exit $FAILED

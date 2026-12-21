@@ -228,6 +228,10 @@ impl Nodes {
         };
         live.iter().filter_map(full).collect()
     }
+    /// How full the disk for volumes of this node is, in percent.
+    pub fn pool_used(&self, node: &Id) -> Option<u8> {
+        self.live.lock().unwrap().get(node)?.pulse.pool.map(|p| p.used)
+    }
     /// Have all connected nodes confirmed the services as the store had them at this revision? With it:
     /// why one of them could not.
     pub fn confirmed(&self, revision: u64) -> (bool, Option<String>) {
@@ -919,6 +923,8 @@ impl Conversation {
                 }
                 let mut r = old.clone();
                 reported(&mut r, s.revision, s.state, &s.text);
+                r.encrypted = s.encrypted.or(r.encrypted);
+                r.snapshots = s.snapshots.clone().unwrap_or(r.snapshots);
                 if r != old {
                     tx.put(r);
                 }

@@ -28,9 +28,11 @@ fn known(cloud: &str) -> Result<(), Fault> {
 fn at(p: &Place) -> String {
     clean(&format!("{} {} {}", p.cloud, p.account, p.region))
 }
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
 fn ago(ms: u64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let s = Duration::from_millis(now.saturating_sub(ms)).as_secs();
+    let s = Duration::from_millis(now().saturating_sub(ms)).as_secs();
     match s {
         0..120 => format!("{s} s ago"),
         120..7200 => format!("{} min ago", s / 60),

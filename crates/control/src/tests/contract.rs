@@ -5,14 +5,14 @@ use super::{
 };
 use crate::{
     courier::version,
-    db::{Intent, OpKind, OpRow, StrayRow},
+    db::{Intent, OpKind, OpRow, StrayRow, VolumeRow},
     world::sleep_ms,
 };
 use kermanich_model::{Loss, Object, PlanLine, State};
 use kermanich_proto::engine::{
     Again, Effect, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Step, Subject, TypeInfo,
 };
-use kermanich_proto::wire;
+use kermanich_proto::{node::VolumeWant, secrets::VersionRef, wire};
 use kermanich_sim::{Cloud, Fate, Faults};
 use std::{sync::atomic::AtomicU32, time::Duration};
 
@@ -408,6 +408,221 @@ fn secrets_know_how_many_copies_hold_them() {
     });
 }
 
+/// A new disk is encrypted. Without its key nobody touches it, and the key goes with it.
+#[test]
+fn a_disk_and_its_key() {
+    paused(async {
+        let mut s = Shop::new(13);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let disk = |s: &Shop| object(s.core(), "Volume/uploads");
+        let row = |s: &Shop| s.core().db.view().row::<VolumeRow>(disk(s).id.as_str()).unwrap();
+        let there = |s: &Shop, k: &VersionRef| s.m.courier.there.lock().unwrap().contains(k);
+        let key = row(&s).key.unwrap();
+        assert!(key.secret == disk(&s).id && there(&s, &key));
+        assert_eq!(disk(&s).status.get("encrypted"), Some(&true.into()));
+        let given = |s: &Shop| {
+            let p = crate::courier::placements(&s.core().db.view());
+            p.copies
+                .into_iter()
+                .filter(|c| c.secrets.contains(&key))
+                .map(|c| (c.copy, c.node))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(given(&s), [(disk(&s).id, row(&s).node)], "only for its node, under its own ID");
+
+        // The node lost it, and the secret store as well.
+        s.node.state.lock().unwrap().no_keys = true;
+        s.m.courier.there.lock().unwrap().remove(&key);
+        edit(&mut s.files, SHOP, "size: 1Gi", "size: 2Gi");
+        s.commit().await.unwrap();
+        let asked = |s: &Shop| {
+            let ops = s.core().db.view().rows::<OpRow>("");
+            ops.into_iter().find(
+                |o| matches!(&o.kind, OpKind::Question { code, answer: None, .. } if code == "KeyMissing"),
+            )
+        };
+        s.until(600, "a question", async || asked(&s).is_some()).await;
+        assert!(!disk(&s).is_ready());
+        let order = row(&s).order;
+        sleep_ms(3 * 3_600_000).await;
+        assert_eq!(row(&s).order, order, "it waits, and orders nothing");
+        assert!(!there(&s, &key), "a new key would open nothing");
+        s.m.courier.there.lock().unwrap().insert(key.clone());
+        s.node.state.lock().unwrap().no_keys = false;
+        let question = asked(&s).unwrap().id;
+        s.core().ask(Request::Answer { question, choice: "look-again".into() }).await.unwrap();
+        s.settles(600).await;
+        assert_eq!(row(&s).key.as_ref(), Some(&key));
+
+        // Into the trash with its key, and back.
+        let all = s.files.clone();
+        let text = String::from_utf8(all[SHOP].clone()).unwrap();
+        let out = |d: &&str| !d.contains("name: uploads") && !d.contains("kind: Route");
+        s.files.insert(SHOP.into(), text.split("---\n").filter(out).collect::<Vec<_>>().join("---\n").into());
+        s.commit().await.unwrap();
+        for _ in 0..3 {
+            sleep_ms(60_000).await;
+            s.allow().await;
+        }
+        sleep_ms(60_000).await;
+        assert_eq!(disk(&s).status.get("state"), Some(&"Trashed".into()));
+        assert!(there(&s, &key) && given(&s).len() == 1);
+        s.files = all;
+        s.commit().await.unwrap();
+        s.settles(600).await;
+        assert!(matches!(&row(&s).want, VolumeWant::Exists { key: Some(k), .. } if *k == key));
+
+        // Away for good.
+        s.files.insert(SHOP.into(), text.split("---\n").filter(out).collect::<Vec<_>>().join("---\n").into());
+        s.commit().await.unwrap();
+        for _ in 0..3 {
+            sleep_ms(60_000).await;
+            s.allow().await;
+        }
+        sleep_ms(60_000).await;
+        let (namespace, label) = ("/shop".into(), "Volume/uploads".into());
+        let r = Request::Operate { namespace, label, operation: "destroy".into() };
+        s.core().ask(r).await.unwrap();
+        s.allow().await;
+        s.until(120, "the disk goes", async || s.state("Volume/uploads").is_none()).await;
+        assert!(!there(&s, &key), "nobody can read an old copy of it");
+        s.fine();
+    });
+}
+/// By hand, by rule, and a new volume from one. Never over the old one, and never an empty one instead.
+#[test]
+fn snapshots_and_a_volume_from_one() {
+    paused(async {
+        let mut s = Shop::new(15);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let disk = |s: &Shop, label: &str| object(s.core(), label);
+        let row = |s: &Shop, l: &str| s.core().db.view().row::<VolumeRow>(disk(s, l).id.as_str()).unwrap();
+        let (namespace, label) = ("/shop".into(), "Volume/uploads".into());
+        s.core().ask(Request::Operate { namespace, label, operation: "snapshot".into() }).await.unwrap();
+        s.until(60, "a snapshot", async || !row(&s, "Volume/uploads").snapshots.is_empty()).await;
+        s.settles(60).await;
+        sleep_ms(3_600_000).await;
+        let at = row(&s, "Volume/uploads").snapshots;
+        assert_eq!(at.len(), 1, "one wish, one snapshot");
+        let time = crate::builtin::cron::rfc3339(at[0] * 1000);
+        assert_eq!(
+            disk(&s, "Volume/uploads").status.get("snapshots"),
+            Some(&Value::List(vec![time.as_str().into()]))
+        );
+
+        let good = s.files.clone();
+        let why_not = async |s: &mut Shop| match s.commit().await {
+            Err(f) => format!("{f:?}"),
+            Ok(_) => format!("{:?}", s.core().status().await),
+        };
+        let new = |from: &str| format!("kind: Volume\nname: again\nspec:\n  size: 2Gi\n  from: {from}\n");
+        const FILE: &str = "targets/dev/again.yaml";
+        for (from, reason) in [
+            ("Volume/uploads@2020-01-01T00:00:00Z".to_owned(), "has no snapshot of 2020"),
+            (format!("Volume/none@{time}"), "there is no Volume/none"),
+            (format!("Volume/pg-data@{time}"), "has no snapshots"),
+            ("Volume/uploads".to_owned(), "is not like"),
+            (format!("Secret/uploads@{time}"), "is not like"),
+        ] {
+            s.files.insert(FILE.into(), new(&from).into());
+            let said = why_not(&mut s).await;
+            assert!(said.contains(reason), "{reason}: {said}");
+        }
+        s.files = good.clone();
+        for (size, reason) in [
+            (format!("size: 1Gi\n  from: Volume/uploads@{time}"), "Nothing is written over a volume"),
+            ("size: 1Gi\n  snapshots: {every: 1m, keep: 1d}".into(), "is less than 5m"),
+            ("size: 1Gi\n  snapshots: {every: 1d, keep: 1h}".into(), "is less than `every`"),
+            ("size: 1Gi\n  snapshots: {every: 5m, keep: 30d}".into(), "200 are the most"),
+        ] {
+            s.files = good.clone();
+            edit(&mut s.files, SHOP, "size: 1Gi", &size);
+            let said = why_not(&mut s).await;
+            assert!(said.contains(reason), "{reason}: {said}");
+        }
+
+        // The node has lost its key while it is made. That it begins with a snapshot is not forgotten.
+        s.files = good;
+        s.files.insert(FILE.into(), new(&format!("Volume/uploads@{time}")).into());
+        s.node.state.lock().unwrap().no_keys = true;
+        s.commit().await.unwrap();
+        s.until(60, "an order", async || {
+            let v = s.core().db.view();
+            let o = v.named(&target_id(), "Volume/again");
+            o.and_then(|o| v.row::<VolumeRow>(o.id.as_str())).is_some_and(|r| r.state.is_some())
+        })
+        .await;
+        let from = |s: &Shop| match row(s, "Volume/again").want {
+            VolumeWant::Exists { from, first, .. } => (from, first),
+            w => panic!("{w:?}"),
+        };
+        let old = row(&s, "Volume/uploads");
+        let given = |s: &Shop| {
+            let p = crate::courier::placements(&s.core().db.view());
+            p.copies.into_iter().find(|c| c.copy == row(s, "Volume/again").volume).unwrap().secrets
+        };
+        assert_eq!(given(&s), [row(&s, "Volume/again").key.unwrap(), old.key.clone().unwrap()]);
+        s.node.state.lock().unwrap().no_keys = false;
+        edit(&mut s.files, FILE, "size: 2Gi", "size: 3Gi");
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        assert_eq!(from(&s), (None, false));
+        assert_eq!(given(&s).len(), 1, "the key of the old one is not needed any more");
+        let new = row(&s, "Volume/again");
+        assert!(new.node == old.node && new.key != old.key);
+        assert_eq!(row(&s, "Volume/uploads").want, old.want, "the old one is as it was");
+
+        // The snapshot goes, and the line may stay in the file. By rule from now on.
+        edit(&mut s.files, SHOP, "size: 1Gi", "size: 1Gi\n  snapshots: {every: 6h, keep: 3d}");
+        s.node.state.lock().unwrap().snapshots.clear();
+        s.commit().await.unwrap();
+        sleep_ms(60_000).await;
+        // The one by hand was to stay for 7 days.
+        assert_eq!(s.allow().await, ["Volume/uploads set-snapshots"]);
+        sleep_ms(30_000).await;
+        s.settles(300).await;
+        let VolumeWant::Exists { snapshots, .. } = row(&s, "Volume/uploads").want else { panic!() };
+        assert_eq!(snapshots.map(|r| (r.every, r.keep)), Some((6 * 3600, 3 * 86_400)));
+        // Keeping less loses the older ones, and that needs a person.
+        let id = disk(&s, "Volume/uploads").id;
+        s.node.state.lock().unwrap().snapshots.insert(id, vec![1000]);
+        let (namespace, label) = ("/shop".into(), "Volume/uploads".into());
+        s.core().ask(Request::Operate { namespace, label, operation: "snapshot".into() }).await.unwrap();
+        s.settles(60).await;
+        edit(&mut s.files, SHOP, "keep: 3d", "keep: 1d");
+        s.commit().await.unwrap();
+        sleep_ms(60_000).await;
+        let kept = match row(&s, "Volume/uploads").want {
+            VolumeWant::Exists { snapshots, .. } => snapshots.unwrap().keep,
+            w => panic!("{w:?}"),
+        };
+        assert_eq!(kept, 3 * 86_400, "it waits");
+        assert_eq!(s.allow().await, ["Volume/uploads set-snapshots"]);
+        sleep_ms(30_000).await;
+        s.settles(300).await;
+        let VolumeWant::Exists { snapshots, .. } = row(&s, "Volume/uploads").want else { panic!() };
+        assert_eq!(snapshots.map(|r| r.keep), Some(86_400));
+        s.fine();
+    });
+}
+/// Programs of the release before would not know the order and make a disk that is open to all.
+#[test]
+fn no_keys_before_the_upgrade_is_finished() {
+    paused(async {
+        let mut m = Machine::new(14);
+        m.store = MemoryStore::of_format(1);
+        let mut s = Shop::of(m);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let id = object(s.core(), "Volume/uploads").id;
+        assert_eq!(s.core().db.view().row::<VolumeRow>(id.as_str()).unwrap().key, None);
+        assert_eq!(object(s.core(), "Volume/uploads").status.get("encrypted"), Some(&false.into()));
+        s.fine();
+    });
+}
+
 /// An operation that loses something is a loss like any other.
 #[test]
 fn operations_that_lose_data_need_a_person() {
@@ -532,5 +747,84 @@ fn telemetry_waits_for_the_end_of_an_upgrade() {
         let to = kermanich_store::Write::Put(key, 2u32.to_le_bytes().to_vec());
         m.store.commit(kermanich_store::Batch { writes: vec![to], ..Default::default() }).await.unwrap();
         c.apply(&one("Telemetry"), "t").await.unwrap();
+    });
+}
+
+/// A folder on a server of somebody else: many copies write at once, on every node that knows how, and a delete
+/// asks nobody.
+#[test]
+fn files_on_a_server() {
+    paused(async {
+        let mut s = Shop::new(16);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let why_not = async |s: &mut Shop| match s.commit().await {
+            Err(f) => format!("{f:?}"),
+            Ok(_) => format!("{:?}", s.core().status().await),
+        };
+        let good = s.files.clone();
+        let volume = |more: &str| format!("kind: Volume\nname: photos\nspec:\n  mode: shared\n{more}");
+        let nfs = |server: &str, path: &str| format!("  nfs: {{server: {server}, path: {path}}}\n");
+        let at = "targets/dev/photos.yaml";
+        for (text, why) in [
+            (volume(""), "needs the server"),
+            (volume(&nfs("127.0.0.1", "/srv")), "another server on each machine"),
+            (volume(&nfs("nas_1", "/srv")), "neither a host name"),
+            (volume(&nfs("nas", "srv")), "not a full path"),
+            (volume(&nfs("nas", "/srv/../etc")), "not a full path"),
+            (volume(&format!("  size: 1Gi\n{}", nfs("nas", "/srv"))), "the server decides"),
+            (
+                volume(&format!("  snapshots: {{every: 1h, keep: 1d}}\n{}", nfs("nas", "/srv"))),
+                "make them on",
+            ),
+            ("kind: Volume\nname: photos\nspec: {}\n".into(), "A disk needs it"),
+        ] {
+            s.files.insert(at.into(), text.clone().into());
+            let said = why_not(&mut s).await;
+            assert!(said.contains(why), "{text}\n{said}");
+        }
+
+        let service = "---\nkind: Service\nname: album\nspec:\n  copies: 3\n  pod:\n    containers:\n      \
+                       main: {image: IMAGE, resources: {cpu: 10m, memory: 16Mi}}\n  uses:\n    \
+                       - {ref: Volume/photos, at: /photos}\n";
+        let shop = String::from_utf8(good[SHOP].clone()).unwrap();
+        let image = shop.split("image: ").nth(1).unwrap().split([',', '\n', '}']).next().unwrap();
+        let text = format!("{}{}", volume(&nfs("nas", "/srv/photos")), service.replace("IMAGE", image));
+        s.files.insert(at.into(), text.into());
+        s.commit().await.unwrap();
+        s.settles(600).await;
+        let v = s.core().db.view();
+        let photos = object(s.core(), "Volume/photos");
+        assert_eq!(photos.status.get("server"), Some(&"nas:/srv/photos".into()));
+        assert!(v.row::<VolumeRow>(photos.id.as_str()).is_none(), "no disk");
+        let album = object(s.core(), "Service/album");
+        let copies: Vec<_> =
+            v.rows::<crate::db::CopyRow>("").into_iter().filter(|c| c.workload == album.id).collect();
+        assert_eq!(copies.len(), 3, "all write at once");
+        assert!(copies.iter().all(|c| c.volumes.is_empty()), "and are bound to no node");
+        let t = v.template(&album.id, &copies[0].version).unwrap();
+        assert!(t.needs.contains(&"shared-files".into()) && t.volumes.is_empty());
+        let f = &t.shared[0];
+        assert_eq!((&*f.server, &*f.from, &*f.path, f.read_only), ("nas", "/srv/photos", "/photos", false));
+
+        // A program with a disk as well. The disk is placed without waiting for the folder, which is nowhere.
+        let both = "kind: Volume\nname: own\nspec: {size: 1Gi}\n---\nkind: Service\nname: both\nspec:\n  copies: 1\n  \
+                    pod:\n    containers:\n      main: {image: IMAGE, resources: {cpu: 10m, memory: 16Mi}}\n  uses:\n    \
+                    - {ref: Volume/photos, at: /photos}\n    - {ref: Volume/own, at: /own}\n";
+        s.files.insert("targets/dev/both.yaml".into(), both.replace("IMAGE", image).into());
+        s.commit().await.unwrap();
+        s.settles(600).await;
+        assert_eq!(s.node.ready("Service/both").len(), 1);
+
+        let (namespace, label) = ("/shop".into(), "Volume/photos".into());
+        let no = s.core().ask(Request::Operate { namespace, label, operation: "snapshot".into() }).await;
+        assert!(format!("{no:?}").contains("not ours"), "{no:?}");
+
+        // Nobody has to allow it, because nothing is lost.
+        s.files.remove(at);
+        let without = both.replace("IMAGE", image).replace("    - {ref: Volume/photos, at: /photos}\n", "");
+        s.files.insert("targets/dev/both.yaml".into(), without.into());
+        s.commit().await.unwrap();
+        s.until(300, "it goes", async || s.state("Volume/photos").is_none()).await;
     });
 }

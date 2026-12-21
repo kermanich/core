@@ -53,6 +53,9 @@ pub struct State {
     /// Copies whose notes cannot be read, so it holds them with revision 0.
     pub damaged: BTreeSet<Id>,
     pub pool: Option<Pool>,
+    pub snapshots: BTreeMap<Id, Vec<u64>>,
+    /// It cannot get the key of any volume.
+    pub no_keys: bool,
     /// No power: nothing runs, and nothing is said.
     pub off: bool,
 }
@@ -170,15 +173,46 @@ impl State {
                     (VolumeWant::Trashed, _) => VolumeIs::Trashed,
                     (VolumeWant::Destroyed, _) => VolumeIs::Destroyed,
                 };
+                if self.no_keys && matches!(&o.want, VolumeWant::Exists { key: Some(_), .. }) {
+                    self.out.push(FromNode::Volume(VolumeState {
+                        volume: o.volume,
+                        revision: o.revision,
+                        state: VolumeIs::Failed,
+                        text: "its key is not on this machine".into(),
+                        encrypted: Some(true),
+                        snapshots: None,
+                    }));
+                    return;
+                }
                 if is != VolumeIs::Ready && self.writers(&o.volume) > 0 {
                     self.wrong.push("a volume was taken from a running program".into());
                 }
+                if let VolumeWant::Exists { from: Some(f), .. } = &o.want
+                    && old.is_none()
+                    && !self.snapshots.get(&f.volume).is_some_and(|l| l.contains(&f.at))
+                {
+                    self.wrong.push("a volume from a snapshot that is not here".into());
+                }
                 self.volumes.insert(o.volume.clone(), (o.revision, is));
+                let snapshots = self.snapshots.entry(o.volume.clone()).or_default();
+                match o.want {
+                    VolumeWant::Exists { take, .. } if take > 0 && !snapshots.contains(&take) => {
+                        snapshots.push(take);
+                    }
+                    VolumeWant::Destroyed => snapshots.clear(),
+                    _ => {}
+                }
+                let snapshots = Some(snapshots.clone());
                 self.out.push(FromNode::Volume(VolumeState {
                     volume: o.volume,
                     revision: o.revision,
                     state: is,
                     text: String::new(),
+                    encrypted: match &o.want {
+                        VolumeWant::Exists { key, .. } => Some(key.is_some()),
+                        _ => None,
+                    },
+                    snapshots,
                 }));
             }
             ToNode::Services(s) => {
@@ -428,7 +462,12 @@ impl FakeNode {
             slots: 252,
             address: if n == 0 { Ipv4Addr::new(100, 96, 0, 1) } else { Ipv4Addr::new(100, 64, n, 1) },
             key: None,
-            features: vec!["lasting-address".into()],
+            features: vec![
+                "lasting-address".into(),
+                ENCRYPTS.into(),
+                SNAPSHOTS.into(),
+                "shared-files".into(),
+            ],
             tunnel_key: if n == 0 { String::new() } else { format!("{n:0>43}=") },
             endpoint: None,
             packet_size: 0,

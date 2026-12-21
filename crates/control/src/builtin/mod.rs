@@ -1,5 +1,6 @@
 //! The built-in controllers. They have the same interface as any engine: `read` collects what the
 //! store knows, `next` is a pure function that names one step, and `perform` writes rows.
+pub mod aws;
 pub mod config;
 pub mod cron;
 pub mod domain;
@@ -43,6 +44,8 @@ pub struct Context {
     pub installation: String,
     pub nodes: Arc<Nodes>,
     pub courier: Arc<dyn Courier>,
+    /// Who signs the certificates of public names.
+    pub authorities: aws::certificate::Authorities,
     /// When this program started. Deadlines do not run while nobody looks.
     pub up_since: u64,
 }
@@ -55,7 +58,9 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Config", Arc::new(Local { c: c.clone(), k: config::Configs }));
     engines.local("Identity", Arc::new(Local { c: c.clone(), k: identity::Identities }));
     engines.local("Domain", Arc::new(Local { c: c.clone(), k: domain::Domains }));
+    engines.local("Bucket", Arc::new(Local { c: c.clone(), k: aws::bucket::Buckets }));
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
+    engines.local("Alert", Arc::new(Local { c: c.clone(), k: route::Alerts }));
     engines.local("Telemetry", Arc::new(Local { c: c.clone(), k: route::Telemetries }));
     engines.local("Route", Arc::new(Local { c: c.clone(), k: route::Routes }));
     engines.local("Secret", Arc::new(Local { c: c.clone(), k: secret::Secrets }));

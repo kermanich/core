@@ -93,7 +93,7 @@ fn children(o: &Object, all: impl Iterator<Item = u32>) -> Vec<Child> {
     all.flat_map(|n| {
         volumes(o).map(move |(name, spec)| {
             let mut s: BTreeMap<String, Value> = spec.as_map().cloned().unwrap_or_default();
-            s.retain(|k, _| matches!(k.as_str(), "size" | "filesystem" | "keepAfterDelete"));
+            s.retain(|k, _| matches!(k.as_str(), "size" | "filesystem" | "keepAfterDelete" | "snapshots"));
             Child { kind: "Volume".into(), name: disk(o, name, n), spec: Value::Map(s), shared: false }
         })
     })

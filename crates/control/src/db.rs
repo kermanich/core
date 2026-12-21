@@ -441,6 +441,16 @@ pub struct VolumeRow {
     pub trashed_at: u64,
     /// The copy that may write.
     pub holder: Option<Id>,
+    /// Opens the disk. Named here and not only in the order, so that an undelete finds it again. A disk from
+    /// before has none and stays as it is.
+    #[serde(default)]
+    pub key: Option<VersionRef>,
+    /// What the node says. `None`: it has not said it yet.
+    #[serde(default)]
+    pub encrypted: Option<bool>,
+    /// When the snapshots on its node were made, in seconds, the oldest first. As the node said last.
+    #[serde(default)]
+    pub snapshots: Vec<u64>,
 }
 row!(VolumeRow, "volumes", self => self.volume.to_string());
 
@@ -877,6 +887,10 @@ impl Db {
     pub fn view(&self) -> View {
         View(self.store.snapshot())
     }
+    /// Whether a majority agrees now that this member leads.
+    pub async fn confirmed(&self) -> bool {
+        self.store.confirmed().await.is_ok()
+    }
     /// What the nodes carry now.
     pub fn loads(&self) -> MutexGuard<'_, Loads> {
         let mut t = self.loads.lock().unwrap();
@@ -1254,16 +1268,16 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             }
             out
         }
-        "runs" | "volumes" | "strays" | "rollouts" | "scales" | "promoted" => first(),
+        "runs" | "volumes" | "strays" | "rollouts" | "scales" | "promoted" | "certificates" => first(),
         "operations_of" if t.deleted => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
         // What waits for room may get some, and what ran there may have to move.
         "machines" => {
             let here = first().into_iter().flat_map(|n| crate::nodes::on(view, &n)).map(|c| c.workload);
             let mut out: Vec<Id> = here.collect();
-            // These two count nodes themselves.
-            let all =
-                |o: &Object| !o.is_ready() || matches!(o.kind.as_str(), "NodeService" | "StatefulService");
+            // These count nodes themselves.
+            let count = ["NodeService", "StatefulService", "Entry"];
+            let all = |o: &Object| !o.is_ready() || count.contains(&o.kind.as_str());
             out.extend(view.objects().filter(all).map(|o| o.id));
             out
         }

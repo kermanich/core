@@ -4,7 +4,7 @@
 //! with the condition that nothing it looked at has changed. So there is one code path, and what
 //! is applied is what would have been shown.
 use crate::{
-    builtin::{config, is_workload, job, policy, recipe, stateful},
+    builtin::{aws, config, is_workload, job, policy, recipe, stateful},
     cloud,
     compile::{domain, may},
     db::{
@@ -394,11 +394,13 @@ impl Planner {
                     acts.push(Act::Create(o.clone(), Some(handle)));
                     continue;
                 }
+                notes.extend(crate::builtin::volume::note(o));
                 let mut line = PlanLine::new(o.label(), Action::Create);
                 line.why = format!("{}:{}", d.file, d.line);
                 let mut more = self.engine_lines(v, None, o, &mut notes).await;
                 // What the engine adds to the same step belongs into the same line.
-                let same = |l: &PlanLine| l.action == Action::Create && l.path.is_empty();
+                let same =
+                    |l: &PlanLine| l.action == Action::Create && l.path.is_empty() && l.object == o.label();
                 if let Some(i) = more.iter().position(|l| same(l) && l.loss == Loss::Nothing) {
                     let l = more.remove(i);
                     line.why = format!("{}, {}", line.why, l.why);
@@ -481,6 +483,12 @@ impl Planner {
             line.loss = first.2.clone();
             line.why = if t.retire { "the target is retired" } else { "no longer in the files" }.into();
             lines.push(line);
+            for c in aws::goes_too(v, &old) {
+                let mut line = PlanLine::new(c.label(), Action::Delete);
+                line.loss = self.first_step(v, &c).await.2;
+                line.why = format!("part of {}", old.label());
+                lines.push(line);
+            }
             deletes.push((old, first));
         }
         let hash = hash(&t.id, &lines);
@@ -578,11 +586,18 @@ impl Planner {
         let shares = Shares::of(v);
         let find = |ns: &Id, label: &str| names.get(&(ns, label.to_owned())).copied();
         let mut hosts: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
         for r in v.of_kind("Route").iter().filter(|r| r.origin.target.as_ref() != Some(&t.id)) {
             for h in claims(r) {
                 hosts.insert(h, format!("{} in {}", r.label(), v.path(&r.namespace)));
             }
         }
+        let alerts = |d: &Desired, o: &Object, bad: &mut Mistakes| {
+            let near = |l: &str| find(&o.namespace, l).cloned().or_else(|| v.named(&o.namespace, l));
+            for (path, text) in crate::alerts::check(o, &near) {
+                bad.at(d, &path, text);
+            }
+        };
         let foreign_entry = v.of_kind("Entry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
         let mut entries = usize::from(foreign_entry);
         let foreign = v.of_kind("Telemetry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
@@ -637,10 +652,14 @@ impl Planner {
             }
             match o.kind.as_str() {
                 "Service" => {
+                    let is_disk = |l: &str| {
+                        let there = find(&o.namespace, l).cloned().or_else(|| v.named(&o.namespace, l));
+                        there.is_none_or(|x| crate::builtin::volume::shared(&x.spec).is_none())
+                    };
                     let writes = |u: &&Value| {
-                        let volume =
-                            u.get("ref").and_then(Value::as_text).is_some_and(|r| r.starts_with("Volume/"));
-                        volume && u.get("readOnly") != Some(&Value::Bool(true))
+                        let label = u.get("ref").and_then(Value::as_text).unwrap_or_default();
+                        let writes = u.get("readOnly") != Some(&Value::Bool(true));
+                        label.starts_with("Volume/") && writes && is_disk(label)
                     };
                     let uses = o.spec.get("uses").and_then(Value::as_list).unwrap_or_default();
                     let copies = o.spec.get("copies").and_then(Value::as_int).unwrap_or(1);
@@ -665,6 +684,20 @@ impl Planner {
                     }
                 }
                 "Domain" => {
+                    let old = v.named(&o.namespace, &o.label());
+                    let account = t.account.as_ref().map(|a| a.cloud.as_str());
+                    let to = o.spec.get("to").and_then(Value::as_text).unwrap_or_default();
+                    let mut found = aws::check(v, old.as_ref(), o, account);
+                    found.extend(aws::domain::leads(o, find(&o.namespace, to)));
+                    if aws::is_class(o)
+                        && let Some(n) = crate::builtin::domain::name(o)
+                        && let Some(by) = names.insert(n, o.label())
+                    {
+                        found.push(("spec.dnsName".into(), format!("already belongs to {by}")));
+                    }
+                    for (path, text) in found {
+                        bad.at(d, &path, text);
+                    }
                     let n = o.spec.get("dnsName").and_then(Value::as_text).unwrap_or_default();
                     if !crate::builtin::domain::valid(n.trim_end_matches('.')) {
                         bad.at(d, "spec.dnsName", "is no full name such as orders.internal.example");
@@ -691,8 +724,25 @@ impl Planner {
                 }
                 "Entry" => {
                     entries += 1;
+                    let old = v.named(&o.namespace, &o.label());
+                    let account = t.account.as_ref().map(|a| a.cloud.as_str());
+                    for (path, text) in aws::check(v, old.as_ref(), o, account) {
+                        bad.at(d, &path, text);
+                    }
                     if entries > 1 {
                         bad.at(d, "spec", "is the second Entry. Build 1 has one for the whole installation");
+                    }
+                }
+                "Volume" => {
+                    for (path, what) in disk(v, o) {
+                        bad.at(d, path, what);
+                    }
+                }
+                "Bucket" => {
+                    let old = v.named(&o.namespace, &o.label());
+                    let account = t.account.as_ref().map(|a| a.cloud.as_str());
+                    for (path, text) in aws::check(v, old.as_ref(), o, account) {
+                        bad.at(d, &path, text);
                     }
                 }
                 "Telemetry" => {
@@ -711,6 +761,13 @@ impl Planner {
                     if let Err((path, text)) = traffic::tracing(&o.spec) {
                         bad.at(d, path, text);
                     }
+                    alerts(d, o, bad);
+                }
+                "Alert" => {
+                    if v.format() < 2 {
+                        bad.at(d, "kind", "finish the upgrade first: `kermanich upgrade finish`");
+                    }
+                    alerts(d, o, bad);
                 }
                 _ => {}
             }
@@ -805,7 +862,7 @@ impl Planner {
         };
         let Ok(b) = self.engines.of(&new.kind) else { return unchecked("no engine is installed for it") };
         if b.local {
-            return vec![];
+            return aws::lines(v, old, new);
         }
         let path = v.path(&new.namespace);
         let before = match old {
@@ -1071,6 +1128,48 @@ fn circle<'a>(start: &Object, find: &impl Fn(&Id, &str) -> Option<&'a Object>) -
         }
     }
     None
+}
+
+/// Snapshots of a volume, and the one that it begins with.
+fn disk(v: &View, o: &Object) -> Vec<(&'static str, String)> {
+    use crate::builtin::volume::{find_snapshot, shared, source, wrong_mode, wrong_rule};
+    let mut out = wrong_mode(&o.spec);
+    out.extend(wrong_rule(&o.spec));
+    let has = |f: &str| o.spec.get(f).is_some_and(|x| *x != Value::Null);
+    for (word, path) in [("snapshots", "spec.snapshots"), ("from", "spec.from")] {
+        if has(word) && v.format() < 2 {
+            out.push((path, "finish the upgrade first: `kermanich upgrade finish`".into()));
+        }
+    }
+    if shared(&o.spec).is_some() {
+        if v.format() < 2 {
+            out.push(("spec.mode", "finish the upgrade first: `kermanich upgrade finish`".into()));
+        }
+        return out;
+    }
+    let old = v.named(&o.namespace, &o.label());
+    let made = old.as_ref().filter(|x| v.row::<crate::db::VolumeRow>(x.id.as_str()).is_some());
+    match (source(&o.spec), made) {
+        (None, _) => {}
+        (Some(Err(why)), _) => out.push(("spec.from", why)),
+        // It has done its work, and may stay in the file.
+        (Some(Ok(_)), Some(x)) if x.spec.get("from") == o.spec.get("from") => {}
+        (Some(Ok((label, _))), Some(_)) if label == o.label() => {
+            let why = "names a snapshot of the volume itself. Nothing is written over a volume: make a new one \
+                       with this `from`, and let the program use that";
+            out.push(("spec.from", why.into()));
+        }
+        (Some(Ok(_)), Some(_)) => {
+            let why = "comes too late: this volume has its content already. Make a new one with this `from`";
+            out.push(("spec.from", why.into()));
+        }
+        (Some(Ok((label, at))), None) => {
+            if let Err(why) = find_snapshot(v, &o.namespace, &label, at) {
+                out.push(("spec.from", why));
+            }
+        }
+    }
+    out
 }
 
 /// A login goes only to the registry that its secret names. One that fits no image is a mistake, and it would

@@ -459,6 +459,10 @@ pub fn ask_with_id(
         let text = format!("{} has no operation `{operation}`: {valid}", o.kind);
         return Err(Fault::new("UnknownOperation", text));
     };
+    if o.kind == "Volume" && operation == "snapshot" && crate::builtin::volume::shared(&o.spec).is_some() {
+        let text = format!("{label} is a folder on a server that is not ours. Make the snapshot there");
+        return Err(Fault::new("NotSupported", text));
+    }
     // `destroy` of our own kinds shortens a delete that was already ordered.
     let deletes = operation == "destroy" && matches!(o.kind.as_str(), "Volume" | "Secret");
     if o.state != if deletes { State::Retiring } else { State::Wanted } {

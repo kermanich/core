@@ -10,7 +10,7 @@ use kermanich_sim::{Claim, Cloud, Damage, Faults};
 use kermanich_store::{Change, Entry, Table};
 use std::{fmt::Write as _, sync::atomic::AtomicUsize};
 
-const KINDS: [&str; 3] = ["Database", "Bucket", "Network"];
+const KINDS: [&str; 3] = ["Database", "Shelf", "Network"];
 const CHANGES_UNTIL: u64 = 3_000_000;
 const CALM_FROM: u64 = 4_000_000;
 const END: u64 = 12_000_000;
@@ -189,7 +189,7 @@ async fn people(
                 fields.insert("size", format!("{}", 11 + at % 1000));
                 fields.insert("password", "not-a-real-one".into());
             }
-            ("Bucket", x) => drop(fields.insert("public", (x < 70).to_string())),
+            ("Shelf", x) => drop(fields.insert("public", (x < 70).to_string())),
             _ => drop(fields.insert("label", format!("l{at}"))),
         }
         apply(&core, &cloud, &w).await;
@@ -340,7 +340,7 @@ fn a_thousand_waiting_calls_hold_no_pictures_of_the_store() {
         let store = Counted { store: m.store.clone(), held: held.clone(), most: most.clone() };
         m.disk = Some(Arc::new(store));
         let c = m.run();
-        let w: Wish = (0..1000).map(|i| (format!("x{i}"), ("Bucket", BTreeMap::new()))).collect();
+        let w: Wish = (0..1000).map(|i| (format!("x{i}"), ("Shelf", BTreeMap::new()))).collect();
         c.apply(&files(&w), "t").await.unwrap();
         let (mut open, mut peak) = (0, 0);
         while !c.db.view().all_objects().iter().all(Object::is_ready) {
@@ -410,7 +410,7 @@ fn killed_at_every_write() {
             let all = |engine: &str| -> Wish {
                 let one = |k| (k, BTreeMap::new());
                 let db = ("Database", BTreeMap::from([("engine", engine.to_owned())]));
-                BTreeMap::from([("a".into(), db), ("b".into(), one("Bucket")), ("c".into(), one("Network"))])
+                BTreeMap::from([("a".into(), db), ("b".into(), one("Shelf")), ("c".into(), one("Network"))])
             };
             let mut few = all("two");
             few.remove("b");

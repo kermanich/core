@@ -170,7 +170,8 @@ async fn versions_never_change_and_go_only_where_they_may() {
         assert_eq!(code(c.answer(Caller::Engine, 600, q.clone()).await), "NotAllowed");
         assert_eq!(code(c.answer(root, 0, q).await), "NotAllowed");
     }
-    assert_eq!(code(w.core(use_it(1)).await), "NotAllowed");
+    assert_eq!(code(c.answer(root, 0, use_it(1)).await), "NotAllowed");
+    assert_eq!(code(w.core(use_it(2)).await), "NotAllowed");
     assert_eq!(code(c.answer(Caller::Engine, 502, use_it(2)).await), "NotAllowed");
 
     // An engine acts for a parent that may use the values of its child `Secret`. The table names
@@ -187,6 +188,10 @@ async fn versions_never_change_and_go_only_where_they_may() {
     assert_eq!(code(use_as(40, child(41, 1)).await), "NotAllowed", "before the core allows it");
     w.place(&Placements { uses: vec![(id(40), child(41, 1))], ..Placements::default() });
     assert_eq!(values(use_as(40, child(41, 1)).await)[0].1.reveal().len(), 24);
+    // The core needs addresses for alerts and a login for sign-in. The same table decides.
+    let core = |object: u128, what| w.core(Request::Use { what, for_object: id(object) });
+    assert_eq!(values(core(40, child(41, 1)).await)[0].1.reveal().len(), 24);
+    assert_eq!(code(core(40, child(42, 1)).await), "NotAllowed", "not everything");
     let elsewhere = VersionRef { namespace: id(3), ..child(41, 1) };
     for (object, what, why) in [
         (40, child(41, 2), "another version"),
@@ -458,6 +463,77 @@ async fn another_openbao_takes_over_a_snapshot() {
     assert_eq!(values_of(&x).unwrap().unwrap()[0].1.reveal(), b"a value");
     assert!(revoke_root(&bao, &b).await.is_ok(), "the token of the empty one ended");
     let _ = (child.kill(), child.wait(), std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn keys_of_certificates_stay_in_openbao() {
+    use hpke::Deserializable as _;
+    use kermanich_courier::keys;
+    let Some(w) = World::new("k").await else { return };
+    let pair = |n, purpose| Request::KeyPair { what: version(n), purpose };
+    let public = async |n, purpose| match w.core(pair(n, purpose)).await {
+        Ok(Reply::Public(p)) => p,
+        r => panic!("{r:?}"),
+    };
+    // The same question gives the same key, also when two ask at once.
+    let account = public(1, KeyUse::Account).await;
+    let both = tokio::join!(public(2, KeyUse::Certificate), public(2, KeyUse::Certificate));
+    assert_eq!(both.0, both.1);
+    assert_eq!(public(1, KeyUse::Account).await, account);
+    assert_ne!(account, both.0);
+
+    // Each has one use.
+    let sign = |n| Request::SignAs { what: version(n), text: b"text".to_vec() };
+    let ask = |n| Request::SigningRequest { what: version(n), name: "shop.example.com".into() };
+    assert!(matches!(w.core(sign(1)).await, Ok(Reply::Signature(s)) if s.len() == 64));
+    let Ok(Reply::SigningRequest(der)) = w.core(ask(2)).await else { panic!("no request") };
+    assert!(der.windows(65).any(|x| x == both.0));
+    for wrong in [sign(2), ask(1), pair(1, KeyUse::Certificate), pair(2, KeyUse::Account)] {
+        assert_eq!(code(w.core(wrong).await), "NotAllowed");
+    }
+    assert_eq!(code(w.core(sign(3)).await), "NotStored");
+    // Neither a node nor an engine may ask for any of it.
+    for who in [Caller::Root, Caller::Engine, Caller::Nobody] {
+        for q in [pair(4, KeyUse::Account), sign(1), ask(2)] {
+            assert_eq!(code(w.c.answer(who, 1, q).await), "NotAllowed");
+        }
+    }
+
+    // A machine that the table names gets the key in its envelope.
+    let secret = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&[7; 32]).unwrap();
+    let key = hpke::Serializable::to_bytes(&<hpke::kem::X25519HkdfSha256 as hpke::Kem>::sk_to_pk(&secret));
+    let (domain, node) = (id(2), id(20));
+    w.c.answer(Caller::Root, 0, Request::NodeKey { node: node.clone(), public: key.to_vec() }).await.unwrap();
+    let placed = PlacedCopy {
+        copy: domain.clone(),
+        node: node.clone(),
+        secrets: vec![version(2)],
+        identity: None,
+        audiences: vec![],
+        workload: String::new(),
+    };
+    w.place(&Placements { copies: vec![placed], ..Placements::default() });
+    let q = Request::Envelope { copy: domain, node };
+    let Ok(Reply::Envelope(s)) = w.c.answer(Caller::Root, 0, q).await else { panic!("no envelope") };
+    let plain = hpke::single_shot_open::<
+        hpke::aead::ChaCha20Poly1305,
+        hpke::kdf::HkdfSha256,
+        hpke::kem::X25519HkdfSha256,
+    >(
+        &hpke::OpModeR::Base,
+        &secret,
+        &hpke::Deserializable::from_bytes(&s.encapsulated).unwrap(),
+        b"kermanich envelope 1",
+        &s.ciphertext,
+        &s.bound_to,
+    );
+    let opened: Opened = wire::decode(&plain.unwrap()).unwrap();
+    let (name, value) = &opened.values[0].1[0];
+    assert_eq!(name, CERTIFICATE_KEY);
+    assert_eq!(keys::public(value).unwrap(), both.0);
+    // In use, so it stays.
+    let forget = Request::Forget { what: vec![version(2)], permit: "op".into() };
+    assert_eq!(code(w.core(forget).await), "InUse");
 }
 
 /// Who may have which token, and what it says. An independent library reads it when

@@ -10,6 +10,13 @@ pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
     if let Some(d) = kermanich_types::get(kind) {
         walk(&d.spec, spec, "spec", &mut out);
     }
+    // The records of a public name may not outlive what they lead to.
+    if kind == "Domain"
+        && spec.get("class").is_some()
+        && let Some(to) = spec.get("to").and_then(Value::as_text)
+    {
+        out.push(("spec.to".into(), to.into()));
+    }
     for (i, u) in spec.get("uses").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
         if let Some(r) = u.get("ref").and_then(Value::as_text) {
             out.push((format!("spec.uses.{i}.ref"), r.into()));

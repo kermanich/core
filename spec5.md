@@ -51,8 +51,39 @@ Follows [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-reso
 - A worker per node sends to two independent copies of VictoriaMetrics and VictoriaLogs.
 - The health question gets a second source, the store. Standard checks of rollouts continue to use the live path and work without it.
 - Every minute a numbered test line and number is sent and looked for at the other end.
-- `Alert`: a question, a limit, a time, and where to send it: web hook and e-mail. "Cannot see" is an alert of its own.
-- Built in: node lost, disk filling, backup or restore test overdue, promise broken, certificate renewal late, object waiting for a person for more than a day, engine parked.
+- **Alerts: built**, see below. Not yet: an overdue restore test and a broken promise.
+
+### Alerts, as built
+
+`crates/control/src/alerts.rs`. The built-in ones are always on, also without a `Telemetry`: `kermanich alert`, `kermanich status` and the console show them. `Telemetry.alerts` says who is told.
+
+| Alert | When | Urgent |
+|---|---|---|
+| `machine` | lost for 1 min, or silent for 5 min, or the core on it silent for 5 min. Not while it is drained or a person said that it is off | yes |
+| `ready` | an object is not ready for 15 min, one in a cloud for 1 h | yes |
+| `full` | disk for volumes 80 %, disk of the machine 90 %. It ends 5 % below | from 95 % |
+| `renewal` | a certificate or token of a copy is due and could not be renewed for 10 min | yes |
+| `backup` | something was written and the last backup is older than 3 h, any is older than 26 h, or there is none 26 h after `Telemetry` was made | no |
+| `question` | something waits for a person for 30 min | no |
+| `alert` | an own rule, kind `Alert`: failed requests or time of a `Service`. No numbers at all for 15 min are an alert too, too few requests are none | as it says |
+| `receiver` | somebody cannot be told for 10 min. The others hear of it | yes |
+
+- **Few messages.** There is one group. A message waits 30 s for more that belongs to it, and 5 min pass between two to one receiver. What goes on is told again after `repeat`, 24 h by default. A lost machine keeps back what is not ready because of it, a parent keeps back its children, and a question keeps back the object that waits.
+- **No flapping.** Something ends after it was away for 5 min. Until then it is the same alert, however often it comes back. The end is a message of its own, to whoever heard of the beginning.
+- **Quiet.** `quiet` in `Telemetry` keeps back every day what is not urgent, until its end. `kermanich alert quiet [<alert>] --for 2h --why …` keeps back one or all, urgent ones too, for at most 30 days.
+- **Told once.** Only the member that leads sends. It writes down that it is about to, under the number of its term, so one that leads no more fails there and sends nothing. Then it sends, then it writes down that it was told. **A message comes twice only if** the member dies or loses its lead between sending and writing, or if the receiver took it and the answer was lost. The second one has the same ID (`id` in the body and `idempotency-key`, or `Message-ID`).
+- **What stands in a message:** names, reason codes, numbers, our own words, and `next` of an own rule. Never the text of a condition, of a log or of an answer from outside, because nobody knows what stands there. A receiver that fails is described with a status number and never with its address.
+- **When the core itself is down** nobody in here can say so. With `alive` the leader calls an address outside every minute, after a majority has agreed that it leads, and only if it has looked at everything within the last two minutes. Use a service that tells you when the calls stop. A restored installation that waits for `backup release` does not call either.
+- The value of an address or login is read from the courier for each message and not kept. The `Secret` has to list the `Telemetry` in its `access`.
+- An idle installation writes nothing for it. At most 500 alerts are kept at once, and a message shows 20.
+
+Different from [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-resources/telemetry.md): receivers stand in `Telemetry` and not in each `Alert`, and grouping and quiet times are built in, because without them the few alerts would be many messages.
+
+| Prior art | Taken | Different, and why |
+|---|---|---|
+| Prometheus `032e10b20723`: `rules/alerting.go` | a finding is pending, fires, and is kept for a time after it was last seen | no language of rules: the numbers are ours, and there are few |
+| Alertmanager `448acfea2e7a`: `notify/notify.go`, `notify/email/email.go` | waiting for a group, a pause, repeating, a log of what was told, STARTTLS as a must | one group. The log is in the replicated store and not in gossip, so two members do not tell the same after a cut |
+| kubernetes-mixin `0203361ce21e`: `alerts/apps_alerts.libsonnet` | 15 min for what is not ready | one rule for all kinds |
 
 ## 6. Upgrade of the core
 

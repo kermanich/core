@@ -7,11 +7,11 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | Part | State |
 |---|---|
 | OpenID Connect | not built. People are logins of the machines, or have a key (`kermanich key`) that the log notes once an hour when it is used. Roles exist (`kermanich role`) |
-| Administrator key inside the recovery kit | it is a folder of its own (`kermanich key administrator <folder>`) that a person puts beside the kit. Its use is an alert in `status` and the console for a week; nothing is sent to anybody |
+| Administrator key inside the recovery kit | it is a folder of its own (`kermanich key administrator <folder>`) that a person puts beside the kit. Its use stands in `status` and in the console for a week. No alert is sent for it |
 | Signatures for `store skip` and `store recover` | not built. Both say what may be lost and want `--yes`; whoever may write the files may run them |
 | Recovery kit typed back as three shares | not built. The kit for a new member is one file that a person carries. Whoever has it and a disk reads every secret |
 | TPM | not built, neither for the seal key nor for a node's key. Both are files |
-| `Domain` with public names and ACME | not built. Internal names work |
+| `Domain` with public names and ACME | since item 11: public names with the class `aws`, see [spec7-aws.md](spec7-aws.md). Wildcards, other DNS services and names without a class are not built |
 | `Identity`: `spiffe` socket, `external`, `provider`, sessions for AWS | not built. Certificates and tokens work (`spec4.md` 19) |
 | `StatefulService`: `questions`, "leader last" | not built. Order is by number |
 | `NodeService`: host access under a signed grant, waves larger than one rule | not built |
@@ -43,6 +43,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 - **Copies that the proxy leaves out because they fail** are not shown in `why` or the console.
 - **A copy that answers with errors is found after about five of them, at each proxy.** Until then its requests fail: with one copy of three broken for a minute, 297 of 41,369 (connections broken) and 555 of 41,416 (answers `503`/`UNAVAILABLE`) failed, all POST and gRPC calls, which are not repeated. A gRPC error that follows after a message counts as success.
 - **Where all copies fail, each request arrives twice at most** (measured ×1.52 with three copies). The budget for second attempts counts what is open at one moment, so it holds only under load.
+- **Alerts:** a message can come twice in one case, and says so with its ID (`spec5.md`, section 5). Own rules look only at requests of a `Service`, not at CPU, memory or numbers of the program itself. A target that Git holds back, and an object that does not get deleted, raise no alert. The core now reads a few values itself: the addresses and logins of receivers. Real services (Slack, a mail server with a public certificate) were not tried.
 - **`Telemetry` waits for `kermanich upgrade finish`** on an installation that was upgraded from the release before. Spans have no `auth` yet, and a collector behind a closed network was not tried.
 - **A machine that burnt down** can be forgotten only after `kermanich node confirm-dead`, the permits for its disks, and the days for which they are kept (7, or `keepAfterDelete`).
 - **After a machine comes back**, copies return to it one by one, after one calm minute, or 10 when the `Service` already runs on as many machines as it can.

@@ -245,6 +245,11 @@ enum What {
     /// How much a namespace may take, with everything below it.
     #[command(subcommand)]
     Limit(cluster::LimitCommand),
+    /// What needs a person now, who is told, and whether that works.
+    Alert {
+        #[command(subcommand)]
+        what: Option<cluster::AlertCommand>,
+    },
     /// Who signs the tokens that workloads show to outsiders, and with which key.
     Identity {
         #[command(subcommand)]
@@ -680,6 +685,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Role(c) => cluster::roles(c, json).await,
         What::Share(c) => cluster::shares(c, json).await,
         What::Limit(c) => cluster::limits(c, json).await,
+        What::Alert { what } => cluster::alerts(what, json).await,
         What::Identity { what } => cluster::identity(what, json).await,
         What::Key(c) => remote::keys(c, json).await,
         What::Store(c) => store::run(c),

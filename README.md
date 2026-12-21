@@ -12,8 +12,12 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 | Careful rollouts, going back by itself, several installations from one repository, signed approvals | three virtual machines. GitHub was only simulated |
 | A store replicated over three members, joining and retiring machines, upgrades | three virtual machines |
 | Images from private registries, with a login that a person gives once | [test on one machine](e2e/disks), with a cut of the power |
+| Encrypted volumes: growing, a missing key, a start without the core | the same test |
+| Snapshots of volumes by rule and by hand, a new volume from one, a disk that fills up | the same test. They are [no backup](https://github.com/kermanich/node/blob/main/spec7.md#3-snapshots) |
+| Files on an NFS server that you run, for many copies, also while that server is away | [`nfs-run.sh`](e2e/disks/nfs-run.sh) on two machines. How the server has to export them: [spec](https://github.com/kermanich/node/blob/main/spec7.md#4-files-on-an-nfs-server) |
 | Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
 | AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
+| `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3 ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
 
 What is missing is written down for each step: [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md), [`CUT4.md`](CUT4.md). What we learned: [`LESSONS1.md`](LESSONS1.md), [`LESSONS2.md`](LESSONS2.md).
 
@@ -86,6 +90,32 @@ spec:
 ```
 
 The built-in proxy then sends a span for each request to a port of type `http` or `grpc`, and for each that comes in through a `Route`. Programs only have to pass on the header `traceparent`. Without this object nothing is sent.
+
+## Alerts
+
+`kermanich alert` lists what needs a person: a lost machine, something that does not get ready, a disk that fills up, a certificate that is not renewed, an old backup, a question that waits. It is always on. To be told, name who hears of it:
+
+```yaml
+kind: Secret
+name: chat
+spec: {source: {import: {keys: [url]}}, access: [{to: Telemetry/default}]}
+---
+kind: Telemetry
+name: default
+spec:
+  alerts:
+    to:
+      - {name: chat, webhook: {address: Secret/chat, format: slack}}      # or `json`
+      - {name: ann, mail: {server: "smtp.example.com:587", from: kermanich@example.com, to: [ann@example.com], login: Secret/mail}}
+    quiet: {from: "22:00", until: "07:00", zone: Europe/Berlin}           # only urgent ones then
+    alive: {address: Secret/alive}                                        # called each minute: whoever is there tells you when it stops
+---
+kind: Alert
+name: checkout-fails
+spec: {about: Service/checkout, check: {errorRate: {max: 1%}}, next: https://wiki.example/checkout}
+```
+
+Then `kermanich secret set Secret/chat --key url`, and `kermanich alert test`. For maintenance: `kermanich alert quiet --for 2h --why "new switch"`. **Name an `alive` address**: nothing in here can tell you that all of it is down. How it works: [`spec5.md`](spec5.md), section 5.
 
 ## Tokens for others
 

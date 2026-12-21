@@ -1,5 +1,6 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
+mod alerts;
 mod archive;
 mod before;
 mod changes;
@@ -91,6 +92,12 @@ impl Store for Fuse {
     fn snapshot(&self) -> Arc<dyn Snapshot> {
         self.store.snapshot()
     }
+    fn confirmed(&self) -> kermanich_store::Confirmed<'_> {
+        match self.blown.load(Relaxed) {
+            true => Box::pin(std::future::pending()),
+            false => self.store.confirmed(),
+        }
+    }
     fn watch(&self, from: u64) -> Result<mpsc::Receiver<kermanich_store::Change>, TooOld> {
         self.store.watch(from)
     }
@@ -102,11 +109,19 @@ pub struct FakeCourier {
     pub keys: Mutex<Vec<(u32, u64)>>,
     pub now: AtomicU64,
     pub values: Mutex<Vec<Vec<u8>>>,
+    /// What `Use` answers, by secret.
+    pub used: Mutex<BTreeMap<Id, Vec<(String, secrets::Hidden)>>>,
 }
 impl Default for FakeCourier {
     fn default() -> FakeCourier {
         let keys = Mutex::new(vec![(1, 0)]);
-        FakeCourier { there: Mutex::default(), values: Mutex::default(), keys, now: AtomicU64::new(0) }
+        FakeCourier {
+            there: Mutex::default(),
+            values: Mutex::default(),
+            used: Mutex::default(),
+            keys,
+            now: AtomicU64::new(0),
+        }
     }
 }
 impl FakeCourier {
@@ -158,6 +173,10 @@ impl Courier for FakeCourier {
                     drop(k);
                     self.keys()
                 }
+                secrets::Request::Use { what, .. } => {
+                    let used = self.used.lock().unwrap();
+                    secrets::Reply::Values(used.get(&what.secret).cloned().unwrap_or_default())
+                }
                 secrets::Request::DropTokenKeys { before } => {
                     self.keys.lock().unwrap().retain(|k| k.0 >= before);
                     self.keys()
@@ -188,6 +207,7 @@ pub struct Machine {
     pub remote: Option<std::path::PathBuf>,
     pub courier: Arc<FakeCourier>,
     pub published: Arc<Published>,
+    pub outward: Arc<alerts::Outside>,
     pub sources: Arc<FakeSources>,
     pub installation: String,
     /// State repository and the repositories with pins.
@@ -223,6 +243,7 @@ impl Machine {
             remote: None,
             courier: Arc::default(),
             published: Arc::default(),
+            outward: Arc::default(),
             sources: Arc::default(),
             installation: "e2e".into(),
             others: None,
@@ -247,6 +268,7 @@ impl Machine {
             installation: self.installation.clone(),
             nodes: nodes.clone(),
             courier: self.courier.clone(),
+            authorities: Default::default(),
             up_since: self.world.now(),
         };
         let mut engines = Engines::default();
@@ -269,6 +291,9 @@ impl Machine {
         let promoter = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
         tasks.spawn(crate::clock::run_workflows(c.clone(), Some(promoter.clone())));
         tasks.spawn(crate::clock::promote(promoter.clone()));
+        let alerts = crate::alerts::Alerts::new(c.clone(), self.outward.clone());
+        let a = alerts.clone();
+        tasks.spawn(async move { a.run().await });
         let links = Links {
             db: db.clone(),
             nodes,
@@ -278,12 +303,13 @@ impl Machine {
         };
         Core {
             api: Arc::new(Api {
-                c,
+                c: c.clone(),
                 planner: planner.clone(),
                 syncer,
                 promoter: Some(promoter),
                 archive: None,
                 reader: self.published.clone(),
+                alerts,
             }),
             db,
             planner,

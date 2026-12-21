@@ -1,11 +1,12 @@
 //! The way to the courier, and the table from which it decides who may have a secret.
 use crate::{
-    db::{CopyRow, View},
+    db::{CopyRow, View, VolumeRow},
     refs,
 };
 use kermanich_model::{Id, State, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
+    node::VolumeWant,
     secrets::{PlacedCopy, Placements, Reply, Request, VersionRef},
     wire,
 };
@@ -31,7 +32,7 @@ pub fn version(secret: &kermanich_model::Object) -> u64 {
     secret.status.get("version").and_then(Value::as_int).unwrap_or(0) as u64
 }
 
-pub(crate) fn placements(v: &View) -> Placements {
+pub fn placements(v: &View) -> Placements {
     let mut copies: Vec<PlacedCopy> = v
         .rows::<CopyRow>("")
         .into_iter()
@@ -59,7 +60,28 @@ pub(crate) fn placements(v: &View) -> Placements {
         })
         .filter(|c| !c.secrets.is_empty() || c.identity.is_some())
         .collect();
-    copies.sort_by(|a, b| a.copy.cmp(&b.copy));
+    copies.extend(crate::builtin::aws::certificate::placed(v));
+    // The node of a disk gets its key under the ID of the volume. To destroy a disk nobody has to open it.
+    copies.extend(
+        v.rows::<VolumeRow>("").into_iter().filter(|r| r.want != VolumeWant::Destroyed).filter_map(|r| {
+            // Until a volume is made from a snapshot, its node needs the key of that one too.
+            let of_source = match r.want {
+                VolumeWant::Exists { from: Some(f), .. } => f.key,
+                _ => None,
+            };
+            let secrets: Vec<VersionRef> = r.key.into_iter().chain(of_source).collect();
+            (!secrets.is_empty()).then_some(PlacedCopy {
+                copy: r.volume,
+                node: r.node,
+                secrets,
+                identity: None,
+                audiences: vec![],
+                workload: String::new(),
+            })
+        }),
+    );
+    // A certificate has the same ID on every machine.
+    copies.sort_by(|a, b| (&a.copy, &a.node).cmp(&(&b.copy, &b.node)));
     let mut uses: Vec<(Id, VersionRef)> = vec![];
     for s in v.of_kind("Secret") {
         let mut who = v.owners(&s);

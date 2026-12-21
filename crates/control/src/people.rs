@@ -232,6 +232,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             ClusterRequest::JoinMember(_) => return None,
             ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => unreachable!("above"),
             ClusterRequest::Nodes
+            | ClusterRequest::Alerts
             | ClusterRequest::Issuer
             | ClusterRequest::Members
             | ClusterRequest::Content
@@ -243,6 +244,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Undrain { .. }
             | ClusterRequest::CloseNode { .. }
             | ClusterRequest::OpenNode { .. }
+            | ClusterRequest::QuietAlerts { .. }
+            | ClusterRequest::TestAlerts
             | ClusterRequest::HandOver => (Operator, root()),
             ClusterRequest::AddNode { .. }
             | ClusterRequest::AcceptNode { .. }

@@ -63,7 +63,7 @@ sleep 20
 check "nothing runs there, and the shop waits" none
 for i in 4 5; do
     token=$(on 1 "kermanich node add m$i --json" | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["token"])')
-    on $i "apt-get -qq update; apt-get -o DPkg::Lock::Timeout=300 -qqy install crun nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools" >/dev/null 2>&1
+    on $i "apt-get -qq update; apt-get -o DPkg::Lock::Timeout=300 -qqy install crun cryptsetup-bin nftables conntrack iproute2 lvm2 thin-provisioning-tools e2fsprogs wireguard-tools" >/dev/null 2>&1
     on $i "install -m 755 /root/from/kermanich-node /root/from/kermanich-hold /usr/local/bin/; install -m 644 $HERE/../../../node/dist/*.service $HERE/../../../node/dist/*.slice /etc/systemd/system/; systemctl daemon-reload"
     accept m$i & a=$!
     check "machine $i joins" on $i "timeout 300 kermanich-node join $token >/root/join.log 2>&1 || { tail -5 /root/join.log; false; }"

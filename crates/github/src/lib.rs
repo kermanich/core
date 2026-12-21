@@ -6,6 +6,7 @@
 pub mod auth;
 mod client;
 mod http;
+pub mod mail;
 pub mod render;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
@@ -13,7 +14,7 @@ pub mod webhook;
 
 pub use auth::{Need, Signer, jwt};
 pub use client::{Changed, Client, Kept, Options, Pull, Put, seconds};
-pub use http::read_public;
+pub use http::{call, read_public};
 use kermanich_proto::{BoxFuture, Fault};
 use std::{fmt, str::FromStr, time::Duration};
 

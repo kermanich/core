@@ -1,6 +1,6 @@
 //! `Route` and `Entry`: what the proxy of a node serves to the outside. And `Telemetry`: where it sends
 //! what it saw.
-use super::{Context, Controller, next, one_role, refused, retiring, set, wait};
+use super::{Context, Controller, aws, next, one_role, refused, retiring, set, wait};
 use crate::traffic;
 use kermanich_model::Value;
 use kermanich_proto::{
@@ -68,11 +68,17 @@ impl Controller for Routes {
 pub struct Entries;
 impl Controller for Entries {
     const KIND: &'static str = "Entry";
-    type Seen = ();
-    fn look<'a>(&'a self, _: &'a Context, _: &'a Subject) -> BoxFuture<'a, Result<(), Reading>> {
-        Box::pin(async { Ok(()) })
+    const CHILDREN: &'static [&'static str] =
+        &[aws::entry::GROUP, aws::entry::BALANCER, aws::entry::TARGETS, aws::entry::LISTENER];
+    /// The machines, if a load balancer needs them.
+    type Seen = Vec<aws::entry::Place>;
+    fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Self::Seen, Reading>> {
+        Box::pin(async { Ok(if aws::is_class(&s.object) { aws::entry::look(c) } else { vec![] }) })
     }
-    fn next(&self, s: &Subject, (): ()) -> Next {
+    fn next(&self, s: &Subject, seen: Self::Seen) -> Next {
+        if aws::is_class(&s.object) {
+            return aws::entry::decide(s, &seen);
+        }
         let step = if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } };
         let mut n = next(s, step);
         n.connection = Some(one_role(BTreeMap::new()));
@@ -96,5 +102,21 @@ impl Controller for Telemetries {
     }
     fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async { refused("Bug", "a Telemetry has no steps") })
+    }
+}
+
+/// `alerts` looks at it all the time.
+pub struct Alerts;
+impl Controller for Alerts {
+    const KIND: &'static str = "Alert";
+    type Seen = ();
+    fn look<'a>(&'a self, _: &'a Context, _: &'a Subject) -> BoxFuture<'a, Result<(), Reading>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn next(&self, s: &Subject, (): ()) -> Next {
+        next(s, if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } })
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "an Alert has no steps") })
     }
 }

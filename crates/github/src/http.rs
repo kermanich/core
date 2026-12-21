@@ -11,13 +11,18 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use kermanich_proto::Fault;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-use std::{fmt::Display, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::timeout,
 };
-use tokio_rustls::TlsConnector;
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 const HOST: &str = "api.github.com";
 /// 100 pull requests with the longest possible descriptions fit.
@@ -162,29 +167,89 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     timeout(patience, work).await.map_err(|_| lost(LATE))?
 }
 
-/// Reads something small that everybody may read. Nothing secret goes there, and it does not follow to
-/// another address.
-pub async fn read_public(url: &str) -> Result<Vec<u8>, String> {
-    let patience = Duration::from_secs(15);
-    let rest = url.strip_prefix("https://").ok_or("the address does not begin with https://")?;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (name, port) = match host.rsplit_once(':') {
+/// Where a call goes. Plain only to a private address: over any other way somebody could read it.
+struct Place<'a> {
+    tls: bool,
+    /// As it was written, for the `host` header.
+    host: &'a str,
+    name: &'a str,
+    port: u16,
+    path: String,
+}
+fn place(url: &str) -> Result<Place<'_>, String> {
+    let (tls, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return Err("the address does not begin with https://".into()),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    let path = path.split('#').next().unwrap_or_default();
+    let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+    if host.is_empty() || host.contains('@') {
+        return Err("the address has no host, or a name and password in it".into());
+    }
+    let (name, port) = match host.rsplit_once(':').filter(|(n, _)| !n.contains(':') || n.ends_with(']')) {
         Some((n, p)) => (n, p.parse().map_err(|_| "the port is not a number")?),
-        None => (host, 443),
+        None => (host, if tls { 443 } else { 80 }),
     };
-    let q = Request::builder().uri(format!("/{path}")).header("host", host).header("user-agent", "kermanich");
-    let q = q.body(Full::default()).map_err(|e| e.to_string())?;
-    let tls = tls().map_err(|f| f.text)?;
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+    let near = |a: IpAddr| match a {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local(),
+    };
+    if !tls && name != "localhost" && !name.parse().is_ok_and(near) {
+        return Err("http:// is only for private addresses such as 10.0.0.5. Use https://".into());
+    }
+    Ok(Place { tls, host, name, port, path })
+}
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+type Line = Box<dyn Stream>;
+
+/// The certificate has to be for `name`, by an authority that the system trusts.
+pub(crate) async fn over_tls<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    name: &str,
+    s: S,
+) -> Result<TlsStream<S>, String> {
+    let to = ServerName::try_from(name.to_owned()).map_err(|e| e.to_string())?;
+    tls().map_err(|f| f.text)?.connect(to, s).await.map_err(|e| format!("no safe connection: {e}"))
+}
+/// One request to an address that a person gave. It does not follow to another one, and what it says about
+/// a failure never has the address in it, because that may be a secret.
+pub async fn call(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    most: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let patience = Duration::from_secs(15);
+    let p = place(url)?;
+    let mut q = Request::builder().method(method).uri(&p.path).header("host", p.host);
+    q = q.header("user-agent", "kermanich").header("content-length", body.len());
+    for (k, v) in headers {
+        q = q.header(*k, *v);
+    }
+    let q = q.body(Full::new(Bytes::from(body))).map_err(|_| "the address has odd characters in it")?;
     let connect = async {
-        let s = TcpStream::connect((name, port)).await?;
-        let name = ServerName::try_from(name.to_owned()).map_err(std::io::Error::other)?;
-        tls.connect(name, s).await
+        let s = TcpStream::connect((p.name, p.port)).await.map_err(|e| format!("cannot be reached: {e}"))?;
+        Ok::<Line, String>(if p.tls { Box::new(over_tls(p.name, s).await?) } else { Box::new(s) })
     };
-    let s = timeout(patience, connect).await.map_err(|_| LATE)?.map_err(|e| e.to_string())?;
-    match exchange(s, q, patience, 64 << 10).await {
-        Ok(a) if a.status == 200 => Ok(a.body.to_vec()),
-        Ok(a) => Err(format!("answers {}", a.status)),
+    let s = timeout(patience, connect).await.map_err(|_| LATE)??;
+    match exchange(s, q, patience, most).await {
+        Ok(a) => Ok((a.status, a.body.to_vec())),
         Err(Broken::NotSent(_) | Broken::Unclear(_)) => Err("the connection broke".into()),
+    }
+}
+/// Reads something small that everybody may read. Nothing secret goes there.
+pub async fn read_public(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err("the address does not begin with https://".into());
+    }
+    match call("GET", url, &[], vec![], 64 << 10).await? {
+        (200, body) => Ok(body),
+        (n, _) => Err(format!("answers {n}")),
     }
 }
 /// Closes the connection also when nobody waits for the answer any more.
@@ -192,5 +257,24 @@ struct Stop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for Stop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn where_a_call_goes() {
+        let p = |u: &str| place(u).map(|p| (p.tls, p.name.to_owned(), p.port, p.path));
+        assert_eq!(p("https://a.example/x?y=1#z"), Ok((true, "a.example".into(), 443, "/x?y=1".into())));
+        assert_eq!(p("https://a.example:8443"), Ok((true, "a.example".into(), 8443, "/".into())));
+        assert_eq!(p("https://a.example?y"), Ok((true, "a.example".into(), 443, "/?y".into())));
+        assert_eq!(p("http://10.0.0.5:80/x"), Ok((false, "10.0.0.5".into(), 80, "/x".into())));
+        assert_eq!(p("https://[2001:db8::1]:444/"), Ok((true, "2001:db8::1".into(), 444, "/".into())));
+        for bad in
+            ["http://a.example/x", "http://8.8.8.8/", "ftp://x", "https://", "https://a@b/", "https://a:b/"]
+        {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 }

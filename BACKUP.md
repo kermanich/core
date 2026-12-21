@@ -1,6 +1,6 @@
 # Backup and restore of the control plane
 
-What is in a backup: the store (every object, its history and the audit log), everything in OpenBao, the keys that the members share, and the files in `/etc/kermanich`. **Not in it: data in volumes and databases.** They need backups of their own.
+What is in a backup: the store (every object, its history and the audit log), everything in OpenBao, the keys that the members share, and the files in `/etc/kermanich`. **Not in it: data in volumes and databases, and files on NFS servers.** They need backups of their own. The keys of encrypted volumes are in it, so a volume that is still there opens again after a restore: see [encrypted volumes](https://github.com/kermanich/node/blob/main/spec7.md#2-encrypted-volumes).
 
 ## Set it up
 

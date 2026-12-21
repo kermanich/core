@@ -1,7 +1,7 @@
 //! `kermanich node` and `kermanich member`: the machines of an installation.
 use crate::{
     Out, ask,
-    show::{clean, table},
+    show::{age, clean, table},
     unexpected, usage,
 };
 use clap::Subcommand;
@@ -9,7 +9,9 @@ use kermanich_model::units;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, Counted, MemberView, NodeView, Role, Share, ShareOf},
+    cluster::{
+        AlertsView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView, Role, Share, ShareOf,
+    },
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -260,6 +262,81 @@ pub async fn limits(c: LimitCommand, json: bool) -> Out {
     Ok((table(&rows), 0))
 }
 
+/// Who is told stands in the `Telemetry` of the installation: `kermanich explain Telemetry.alerts`.
+#[derive(Subcommand)]
+pub enum AlertCommand {
+    /// All of them, with those who are told. The same as without a word.
+    List,
+    /// Tell nobody for a time. It ends by itself.
+    Quiet {
+        /// As `kermanich alert` shows it. Without it: all alerts, also those that come new.
+        alert: Option<String>,
+        #[arg(long = "for", default_value = "2h")]
+        time: String,
+        #[arg(long)]
+        why: String,
+    },
+    /// End a quiet time.
+    Loud { alert: Option<String> },
+    /// Send everybody a message that says it is a test, and show who got it.
+    Test,
+}
+pub async fn alerts(c: Option<AlertCommand>, json: bool) -> Out {
+    let test = matches!(c, Some(AlertCommand::Test));
+    let q = match c {
+        None | Some(AlertCommand::List) => ClusterRequest::Alerts,
+        Some(AlertCommand::Quiet { alert, time, why }) => {
+            let for_ms = units::duration(&time).filter(|t| *t > 0);
+            let for_ms = for_ms.ok_or_else(|| usage(format!("`{time}` is no time, such as 2h")))?;
+            ClusterRequest::QuietAlerts { alert, for_ms, reason: why }
+        }
+        Some(AlertCommand::Loud { alert }) => {
+            ClusterRequest::QuietAlerts { alert, for_ms: 0, reason: String::new() }
+        }
+        Some(AlertCommand::Test) => ClusterRequest::TestAlerts,
+    };
+    let ClusterReply::Alerts(a) = cluster(q).await? else { return Err(unexpected()) };
+    let failed = u8::from(test && a.receivers.iter().any(|r| r.wrong.is_some()));
+    if json {
+        return Ok((format!("{:#}\n", serde_json::to_value(&a).map_err(|e| usage(e.to_string()))?), failed));
+    }
+    Ok((show_alerts(&a), failed))
+}
+fn show_alerts(a: &AlertsView) -> String {
+    let mut o = String::new();
+    for x in &a.alerts {
+        let word = match (x.ended > 0, x.urgent) {
+            (true, _) => "over  ",
+            (_, true) => "URGENT",
+            _ => "alert ",
+        };
+        let (text, next) = (clean(&x.text), clean(&x.next));
+        o += &format!(
+            "{word}  {text}\n        {}, for {}\n        next: {next}\n",
+            clean(&x.name),
+            age(x.since)
+        );
+    }
+    if a.alerts.is_empty() {
+        o += "nothing needs a person\n";
+    }
+    for q in &a.quiet {
+        let left = Duration::from_millis(q.until.saturating_sub(crate::cloud::now())).as_secs().div_ceil(60);
+        let what = q.alert.as_ref().map_or("all alerts are".into(), |a| format!("{} is", clean(a)));
+        o += &format!("{what} quiet for {left} more minutes, says {}: {}\n", clean(&q.by), clean(&q.reason));
+    }
+    if a.receivers.is_empty() {
+        return o + "nobody is told: kermanich explain Telemetry.alerts\n";
+    }
+    let mut rows = vec![["TOLD", "BY", "LAST", "WORKS"].map(str::to_owned).to_vec()];
+    rows.extend(a.receivers.iter().map(|r| {
+        let last = if r.last == 0 { "never".into() } else { format!("{} ago", age(r.last)) };
+        let works = r.wrong.as_ref().map_or("yes".into(), |w| format!("no: {}", clean(w)));
+        vec![clean(&r.name), clean(&r.kind), last, works]
+    }));
+    o + "\n" + &table(&rows)
+}
+
 /// Tokens are for outsiders. A copy asks for one in `pod.identity.tokens`.
 #[derive(Subcommand)]
 pub enum IdentityCommand {
@@ -372,6 +449,9 @@ fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
 pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
     let new = match q {
         ClusterRequest::CloseNode { .. } | ClusterRequest::OpenNode { .. } => Some("close or open machines"),
+        ClusterRequest::Alerts | ClusterRequest::QuietAlerts { .. } | ClusterRequest::TestAlerts => {
+            Some("tell people of alerts")
+        }
         ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => Some("keep limits"),
         ClusterRequest::Issuer
         | ClusterRequest::SetIssuer { .. }

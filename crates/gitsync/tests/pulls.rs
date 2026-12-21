@@ -148,6 +148,7 @@ impl Place {
             installation: me.into(),
             nodes,
             courier: Arc::new(NoCourier),
+            authorities: Default::default(),
             up_since: world.now(),
         };
         let mut engines = Engines::default();

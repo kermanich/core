@@ -221,7 +221,9 @@ pub struct Shop {
 }
 impl Shop {
     pub fn new(seed: u64) -> Shop {
-        let mut m = Machine::new(seed);
+        Shop::of(Machine::new(seed))
+    }
+    pub fn of(mut m: Machine) -> Shop {
         m.engines = vec![("postgres", Arc::new(Postgres::default()))];
         let (node, _node) = FakeNode::new(&m);
         let mut s = Shop { m, node, core: None, link: JoinSet::new(), files: repo(), commits: 0, _node };

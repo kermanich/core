@@ -1,0 +1,31 @@
+[package]
+name = "kermanich-acme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+[features]
+# The simulated authority, for tests of other crates.
+sim = ["dep:rcgen", "dep:time"]
+[dependencies]
+kermanich-proto.workspace = true
+base64.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+jiff.workspace = true
+rcgen = { workspace = true, optional = true }
+ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time = { version = "0.3", default-features = false, optional = true }
+tokio.workspace = true
+tokio-rustls.workspace = true
+[dev-dependencies]
+rcgen.workspace = true
+time = { version = "0.3", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
+[lints]
+workspace = true

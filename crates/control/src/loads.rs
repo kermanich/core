@@ -93,13 +93,24 @@ pub struct Need<'a> {
     pub avoid: &'a [Id],
     /// Nodes whose disk has no room for the volume.
     pub full: &'a [Id],
+    /// Nodes whose agent does not know something that the copy needs.
+    pub old: &'a [Id],
     pub spread: Spread,
     /// Workload and version. Copies of it go to different zones and nodes while there are some.
     pub key: Option<(Id, String)>,
 }
 impl<'a> Need<'a> {
     pub fn new(cpu_milli: u64, memory: u64) -> Need<'a> {
-        Need { cpu_milli, memory, node: None, avoid: &[], full: &[], spread: Spread::default(), key: None }
+        Need {
+            cpu_milli,
+            memory,
+            node: None,
+            avoid: &[],
+            full: &[],
+            old: &[],
+            spread: Spread::default(),
+            key: None,
+        }
     }
     pub fn of(o: &Object, version: &str, cpu_milli: u64, memory: u64) -> Need<'a> {
         let key = Some((o.id.clone(), version.to_owned()));
@@ -325,6 +336,10 @@ impl Loads {
             let Some((cpu, memory, slots)) = l.all.filter(|_| need.node.is_none_or(|w| w == id)) else {
                 continue;
             };
+            if need.old.contains(id) {
+                why = format!("the agent of {} is too old for this copy", l.name);
+                continue;
+            }
             // Where a disk lies, the copy may go also on a machine that is closed for programs.
             let takes = |m: &MachineRow| if need.node.is_some() { m.open(now) } else { m.free(now) };
             if let Err(closed) = l.machine.as_ref().map_or(Ok(()), takes) {

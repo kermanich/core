@@ -4,6 +4,7 @@
 //! remembered can act later. Its writes carry the term, and the store refuses them from then on.
 use crate::{files::Watch, github, members, others};
 use kermanich_control::{
+    alerts::{self, Alerts},
     api::Api,
     archive::{self, Archive},
     builtin::{self, Context},
@@ -21,6 +22,7 @@ use kermanich_control::{
     world::World,
 };
 use kermanich_gitsync::GitSources;
+use kermanich_proto::BoxFuture;
 use kermanich_store::DiskStore;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -75,6 +77,7 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
         installation: at.installation.clone(),
         nodes: nodes.clone(),
         courier: Arc::new(Socket(at.run.join("courier.sock"))),
+        authorities: Default::default(),
         up_since: world.now(),
     };
     let mut engines = Engines::default();
@@ -104,13 +107,15 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
         files = Some(w);
     }
     let context = c.clone();
+    let alerts = Alerts::new(c.clone(), Arc::new(Public(Some(store.clone()), std::time::Instant::now())));
     let api = Arc::new(Api {
         c,
         planner,
         syncer: syncer.clone(),
         promoter: promoter.clone(),
         archive: Some(at.archive.clone()),
-        reader: Arc::new(Public),
+        reader: Arc::new(Public(None, std::time::Instant::now())),
+        alerts,
     });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
@@ -118,9 +123,38 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
     Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, files, wakes })
 }
-struct Public;
+/// Everybody outside. With the store it also knows which members are silent, seen from this moment on.
+struct Public(Option<DiskStore>, std::time::Instant);
+impl alerts::Outward for Public {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        url: &'a str,
+        id: &'a str,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<u16, String>> {
+        Box::pin(async move {
+            let mut headers = vec![];
+            if !body.is_empty() {
+                headers.extend([("content-type", "application/json"), ("idempotency-key", id)]);
+            }
+            // Nobody needs the answer, and a small one is no mistake.
+            kermanich_github::call(method, url, &headers, body, 1 << 20).await.map(|a| a.0)
+        })
+    }
+    fn mail<'a>(&'a self, m: &'a kermanich_github::mail::Mail) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(kermanich_github::mail::send(m))
+    }
+    fn silent(&self) -> Vec<alerts::Silent> {
+        let Some(store) = &self.0 else { return vec![] };
+        let since = self.1.elapsed().as_millis() as u64;
+        let ago = |a: Option<(u64, Duration)>| a.map_or(since, |a| a.1.as_millis() as u64);
+        let all = store.members().into_iter().filter(|m| m.id != store.id());
+        all.map(|m| (m.place.name, ago(m.applied))).filter(|m| m.1 > 30_000).collect()
+    }
+}
 impl kermanich_control::issuer::Reader for Public {
-    fn read<'a>(&'a self, url: &'a str) -> kermanich_proto::BoxFuture<'a, Result<Vec<u8>, String>> {
+    fn read<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
         Box::pin(kermanich_github::read_public(url))
     }
 }
@@ -195,6 +229,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                     eprintln!("core: state.yaml is readable now, so everything is built again");
                 }
                 () = async { match p.github { Some(w) => w.run().await, None => std::future::pending().await } } => {}
+                () = p.crown.api.alerts.run() => {}
                 () = clock::run(p.context.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
                 () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}

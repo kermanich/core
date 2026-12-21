@@ -107,9 +107,10 @@ pub(super) fn full(
     mine: &[Id],
     now: u64,
 ) -> Option<Full> {
-    let need = Need { node, ..Need::of(o, &t.template.version, t.cpu_milli, t.memory) };
-    let machines = c.db.loads().full(&need, mine, now);
     let v = c.db.view();
+    let old = too_old(&v, &t.template);
+    let need = Need { node, old: &old, ..Need::of(o, &t.template.version, t.cpu_milli, t.memory) };
+    let machines = c.db.loads().full(&need, mine, now);
     let limit = limits::full(&v, &o.namespace, &limits::one_copy(t.cpu_milli, t.memory), mine, now);
     limits::both(machines, limit)
 }
@@ -194,7 +195,9 @@ pub async fn start_as(
         let count = limits::take(v, tx, &o.namespace, &limits::one_copy(t.cpu_milli, t.memory), count)?;
         let chosen = {
             let mut loads = c.db.loads();
-            let need = Need { node: node.as_ref(), ..Need::of(o, s.version, t.cpu_milli, t.memory) };
+            let old = too_old(v, &t.template);
+            let need =
+                Need { node: node.as_ref(), old: &old, ..Need::of(o, s.version, t.cpu_milli, t.memory) };
             let chosen = loads.choose_many(&need, count, from, tx.now).map_err(|closed| {
                 let why = Some(loads.missing(&need, tx.now)).filter(|w| !w.is_empty()).unwrap_or(closed);
                 refused("NoRoom", format!("no room for another copy: {why}"))
@@ -266,6 +269,14 @@ pub async fn start_as(
     .await;
     c.db.loads().end(&held);
     done
+}
+/// Nodes that would refuse the copy, because their agent does not know files on a server yet.
+fn too_old(v: &View, t: &kermanich_proto::node::Assignment) -> Vec<Id> {
+    if t.shared.is_empty() {
+        return vec![];
+    }
+    let all = v.rows::<NodeRow>("").into_iter();
+    all.filter(|n| !n.hello.features.iter().any(|f| f == "shared-files")).map(|n| n.hello.node).collect()
 }
 pub(super) fn from_template(template: kermanich_proto::node::Assignment) -> Compiled {
     let writes = template.volumes.iter().filter(|m| !m.read_only).map(|m| m.volume.clone()).collect();

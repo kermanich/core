@@ -1,6 +1,6 @@
 //! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
 use super::{Context, Controller, call, change, next, one_role, refused, retiring, set, wait, write};
-use crate::db::{View, VolumeRow};
+use crate::db::{NodeRow, View, VolumeRow};
 use crate::{
     compile::size,
     limits::{self, Amounts},
@@ -12,12 +12,20 @@ use kermanich_proto::{
     BoxFuture,
     cluster::Counted,
     engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
-    node::{VolumeIs, VolumeWant},
+    node::{ENCRYPTS, LUKS_BYTES, SNAPSHOTS, SnapshotRule, SnapshotSource, VolumeIs, VolumeWant},
+    secrets::{Recipe, Reply, Request, VersionRef},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub struct Volumes;
+
+/// Two keys of 256 bits: AES-256 in the mode XTS.
+const KEY_BYTES: u32 = 64;
+/// From here on a node makes no snapshots, in percent. It decides that itself, here we only say so early.
+const CROWDED: u8 = 70;
+/// How long a node keeps one without a rule, in seconds.
+const KEPT_BY_HAND: u64 = 7 * 86_400;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Seen {
@@ -37,6 +45,138 @@ pub struct Seen {
     numbered: bool,
     /// `false` until the disk has been ordered.
     known: bool,
+    /// The secret store has a key for it, or had one.
+    #[serde(default)]
+    has_key: bool,
+    /// The node cannot open it, and the secret store says that there is no such key.
+    #[serde(default)]
+    key_missing: bool,
+    #[serde(default)]
+    encrypted: Option<bool>,
+    #[serde(default)]
+    snapshots: Vec<u64>,
+    /// `every` and `keep` as the node has them.
+    #[serde(default)]
+    rule: Option<(u64, u64)>,
+    /// The agent on its node knows nothing of snapshots.
+    #[serde(default)]
+    no_snapshots: bool,
+}
+/// Server and folder of a volume that is no disk of ours. There is nothing to make, to grow or to destroy.
+pub fn shared(spec: &Value) -> Option<(String, String)> {
+    let text = |f: &str| spec.get(f).and_then(Value::as_text).map(str::to_owned);
+    if text("mode").as_deref() != Some("shared") {
+        return None;
+    }
+    Some((text("nfs.server").unwrap_or_default(), text("nfs.path").unwrap_or_default()))
+}
+/// What a plan says once about files on a server.
+pub fn note(o: &Object) -> Option<String> {
+    let (server, path) = shared(&o.spec).filter(|_| o.kind == "Volume")?;
+    Some(format!(
+        "{} is the folder {path} on the NFS server {server}, which is not ours: no encryption, snapshots or backup \
+         by us, and deleting the volume leaves every file there. Its export needs `all_squash`, or the copies \
+         cannot use each other's files",
+        o.label()
+    ))
+}
+/// What is wrong with a volume as a disk, or as a folder on a server.
+pub fn wrong_mode(spec: &Value) -> Vec<(&'static str, String)> {
+    let has = |f: &str| spec.get(f).is_some_and(|x| *x != Value::Null);
+    let mut out = vec![];
+    let Some((server, path)) = shared(spec) else {
+        if !has("size") {
+            out.push(("spec.size", "is missing. A disk needs it".into()));
+        }
+        if has("nfs") {
+            out.push(("spec.nfs", "is only for `mode: shared`".into()));
+        }
+        return out;
+    };
+    if !has("nfs") {
+        out.push(("spec.nfs", "is missing: `mode: shared` needs the server and the folder".into()));
+        return out;
+    }
+    for (f, path, why) in [
+        ("size", "spec.size", "is not for `mode: shared`: the server decides how much there is"),
+        ("snapshots", "spec.snapshots", "is not for `mode: shared`: make them on the server"),
+        ("from", "spec.from", "is not for `mode: shared`: the files are on the server already"),
+    ] {
+        if has(f) {
+            out.push((path, why.into()));
+        }
+    }
+    let address: Option<std::net::IpAddr> = server.parse().ok();
+    let name = !server.is_empty()
+        && server.split('.').all(|l| {
+            let good = |c: char| c.is_ascii_alphanumeric() || c == '-';
+            !l.is_empty() && l.len() < 64 && l.chars().all(good) && !l.starts_with('-') && !l.ends_with('-')
+        });
+    if address.is_none() && !name {
+        out.push(("spec.nfs.server", "is neither a host name nor an address".into()));
+    }
+    if server == "localhost" || address.is_some_and(|a| a.is_loopback() || a.is_unspecified()) {
+        let why = "means another server on each machine. Give the name or address that all of them can reach";
+        out.push(("spec.nfs.server", why.into()));
+    }
+    let odd = |p: &str| p.chars().any(char::is_control) || p.split('/').any(|x| x == "..");
+    if !path.starts_with('/') || odd(&path) {
+        out.push(("spec.nfs.path", "is not a full path".into()));
+    }
+    out
+}
+/// In seconds.
+fn rule(o: &Object) -> Option<SnapshotRule> {
+    let s = o.spec.get("snapshots").filter(|s| **s != Value::Null)?;
+    let seconds = |f: &str| s.get(f).and_then(Value::as_text).and_then(units::duration).map(|ms| ms / 1000);
+    Some(SnapshotRule { every: seconds("every")?, keep: seconds("keep")? })
+}
+/// What is wrong with `snapshots`. The node looks every 10 s, and each snapshot makes every write a bit slower.
+pub fn wrong_rule(spec: &Value) -> Option<(&'static str, String)> {
+    let ms = |f: &str| {
+        let t = spec.get(&format!("snapshots.{f}")).and_then(Value::as_text);
+        t.and_then(units::duration)
+    };
+    let (every, keep) = (ms("every")?, ms("keep")?);
+    match () {
+        () if every < 5 * 60_000 => Some(("spec.snapshots.every", "is less than 5m".into())),
+        () if keep < every => Some(("spec.snapshots.keep", "is less than `every`".into())),
+        () if keep / every > 200 => Some((
+            "spec.snapshots.keep",
+            format!("makes {} snapshots at a time, and 200 are the most", keep / every),
+        )),
+        () => None,
+    }
+}
+/// The label and the time, in seconds, of `Volume/uploads@2026-12-21T10:00:00Z`.
+pub fn source(spec: &Value) -> Option<Result<(String, u64), String>> {
+    let t = spec.get("from").and_then(Value::as_text)?;
+    let read = || {
+        let (label, at) = t.split_once('@')?;
+        let at = at.parse::<jiff::Timestamp>().ok()?.as_second();
+        label.starts_with("Volume/").then_some((label.to_owned(), u64::try_from(at).ok()?))
+    };
+    Some(read().ok_or_else(|| "is not like Volume/uploads@2026-12-21T10:00:00Z".into()))
+}
+fn time(at: u64) -> String {
+    super::cron::rfc3339(at * 1000)
+}
+/// The row of the volume that `from` names, if that snapshot is there.
+pub fn find_snapshot(v: &View, namespace: &Id, label: &str, at: u64) -> Result<VolumeRow, String> {
+    let r = v.named(namespace, label).and_then(|o| v.row::<VolumeRow>(o.id.as_str()));
+    let r = r.ok_or_else(|| format!("there is no {label} with a disk here"))?;
+    if r.snapshots.contains(&at) {
+        return Ok(r);
+    }
+    let newest: Vec<String> = r.snapshots.iter().rev().take(5).map(|t| time(*t)).collect();
+    Err(match newest.is_empty() {
+        true => format!("{label} has no snapshots"),
+        false => format!("{label} has no snapshot of {}. The newest are {}", time(at), newest.join(", ")),
+    })
+}
+/// The first and only version of the key of a volume. It is no `Secret` object, so nobody can be given it.
+fn key_of(o: &Object) -> VersionRef {
+    VersionRef { namespace: o.namespace.clone(), secret: o.id.clone(), version: 1 }
 }
 pub fn bytes(o: &Object) -> u64 {
     size_of(&o.spec)
@@ -74,6 +214,12 @@ impl Controller for Volumes {
                     dead: false,
                     numbered: false,
                     known: false,
+                    has_key: false,
+                    key_missing: false,
+                    encrypted: None,
+                    snapshots: vec![],
+                    rule: None,
+                    no_snapshots: false,
                 });
             };
             // Only an answer to the last order counts.
@@ -84,6 +230,17 @@ impl Controller for Volumes {
                 VolumeWant::Destroyed => (0, "destroyed"),
             };
             let node = r.node.to_string();
+            // Only a clear no counts. A secret store that does not answer has lost nothing.
+            let failed = state.as_deref() == Some("Failed");
+            let key_missing = match &r.key {
+                Some(k) if failed => {
+                    matches!(
+                        c.courier.ask(Request::Exists { what: k.clone() }).await,
+                        Ok(Reply::Exists(false))
+                    )
+                }
+                _ => false,
+            };
             Ok(Seen {
                 bytes,
                 want: want.into(),
@@ -98,6 +255,15 @@ impl Controller for Volumes {
                     .filter_map(|i| v.object(i))
                     .any(|o| o.kind == "StatefulService"),
                 known: true,
+                has_key: r.key.is_some(),
+                key_missing,
+                encrypted: r.encrypted,
+                snapshots: r.snapshots,
+                rule: match r.want {
+                    VolumeWant::Exists { snapshots, .. } => snapshots.map(|s| (s.every, s.keep)),
+                    _ => None,
+                },
+                no_snapshots: lacks(&v, &r.node, SNAPSHOTS),
             })
         })
     }
@@ -115,16 +281,29 @@ impl Controller for Volumes {
                 },
             )
         };
+        if let Some((server, path)) = shared(&o.spec) {
+            // It holds no data here, and nothing on the server is touched.
+            let step = if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } };
+            let mut n = next(s, step);
+            if !retiring(s) {
+                set(&mut n.status, "server", format!("{server}:{path}").into());
+                n.connection = Some(one_role(BTreeMap::new()));
+            }
+            return n;
+        }
         // Kept, because an operation is told only once. A delete that is taken back forgets it.
         let hurry =
             o.engine_state.get("hurry") == Some(&true.into()) || s.operation.as_deref() == Some("destroy");
+        // Nothing can read the disk again, wherever a copy of it may lie.
+        let forget = seen.has_key && !s.done.iter().any(|d| d.step == "forget-key");
+        let gone = || if forget { change("forget-key", Value::Null) } else { Step::Gone };
         let step = if retiring(s) {
             match (want, said) {
                 ("", _) => Step::Gone,
-                ("destroyed", Some("Destroyed" | "Missing")) => Step::Gone,
+                ("destroyed", Some("Destroyed" | "Missing")) => gone(),
                 ("trashed", Some("Missing")) => Step::Gone,
                 // If the machine comes back after all, it still has the disk, and nobody orders it away.
-                ("destroyed", _) if seen.dead => Step::Gone,
+                ("destroyed", _) if seen.dead => gone(),
                 ("destroyed", _) => busy(),
                 ("trashed", it) if it == Some("Trashed") || seen.dead => {
                     let end = seen.trashed_at + keep_for(o);
@@ -139,7 +318,7 @@ impl Controller for Volumes {
                         call(
                             "destroy",
                             Effect::Delete,
-                            Loss::Named("everything on the disk, for good".into()),
+                            Loss::Named("everything on the disk and its snapshots, for good".into()),
                             Value::Null,
                         )
                     }
@@ -171,12 +350,34 @@ impl Controller for Volumes {
                     ),
                     answers: vec!["look-again".into(), "create-empty".into()],
                 },
+                _ if seen.key_missing => Step::Ask {
+                    code: "KeyMissing".into(),
+                    question: format!(
+                        "the disk of {} is encrypted, and the secret store has no key for it. Nothing was \
+                         changed on the disk. Restore the secret store from a backup, then look again?",
+                        o.label()
+                    ),
+                    answers: vec!["look-again".into()],
+                },
                 _ if bytes(o) > seen.bytes => change("grow", Value::Null),
+                _ if rule(o).map(|r| (r.every, r.keep)) != seen.rule => {
+                    let keep = |r: Option<u64>| r.unwrap_or(KEPT_BY_HAND);
+                    let less = keep(rule(o).map(|r| r.keep)) < keep(seen.rule.map(|r| r.1));
+                    let loss = match less && !seen.snapshots.is_empty() {
+                        true => Loss::Named("older snapshots".into()),
+                        false => Loss::Nothing,
+                    };
+                    call("set-snapshots", Effect::Change, loss, Value::Null)
+                }
+                _ if s.operation.as_deref() == Some("snapshot") => {
+                    change("snapshot", Value::map([("at", ((s.now / 1000) as i64).into())]))
+                }
                 (_, Some("Ready")) => Step::Settled { recheck_seconds: 3600 },
                 _ => busy(),
             }
         };
-        let answer = s.answers.get("DataMissing").map(String::as_str);
+        let code = if let Step::Ask { code, .. } = &step { code.as_str() } else { "" };
+        let answer = s.answers.get(code).map(String::as_str);
         let step = match (step, answer) {
             (Step::Ask { .. }, Some("create-empty")) => change("create-empty", Value::Null),
             (Step::Ask { .. }, Some(_)) => change("look-again", Value::Null),
@@ -190,6 +391,23 @@ impl Controller for Volumes {
         if seen.known {
             set(&mut n.status, "node", seen.node.as_str().into());
             set(&mut n.status, "state", said.unwrap_or("Working").into());
+            if let Some(e) = seen.encrypted {
+                set(&mut n.status, "encrypted", e.into());
+            }
+            let all: Vec<Value> = seen.snapshots.iter().rev().map(|t| time(*t).into()).collect();
+            if !all.is_empty() || n.status.get("snapshots").is_some() {
+                set(&mut n.status, "snapshots", Value::List(all));
+            }
+            let note = match said {
+                _ if seen.no_snapshots && rule(o).is_some() => {
+                    "the agent on its node is too old for snapshots".into()
+                }
+                Some("Ready") => seen.text.clone(),
+                _ => String::new(),
+            };
+            if !note.is_empty() || n.status.get("note").is_some() {
+                set(&mut n.status, "note", note.into());
+            }
         }
         if ready {
             n.connection = Some(one_role(BTreeMap::new()));
@@ -199,14 +417,56 @@ impl Controller for Volumes {
     fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
             let o = &p.subject.object;
-            let exists = |first| VolumeWant::Exists { bytes: bytes(o), filesystem: filesystem(o), first };
+            let exists = |first, key: &Option<VersionRef>| VolumeWant::Exists {
+                bytes: bytes(o),
+                filesystem: filesystem(o),
+                first,
+                key: key.clone(),
+                snapshots: rule(o),
+                take: 0,
+                from: None,
+            };
             let step = p.call.step.as_str();
+            if step == "forget-key" {
+                let ask = Request::Forget { what: vec![key_of(o)], permit: p.token.clone() };
+                return match c.courier.ask(ask).await {
+                    Ok(_) => super::done(),
+                    Err(fault) => Outcome::Refused { fault, permanent: false },
+                };
+            }
+            // A core or an agent of the release before would make a disk that is not encrypted, without a word.
+            // The key is there before anything names it. To ask again for the same one changes nothing.
+            let key =
+                (matches!(step, "create" | "create-empty") && c.db.view().format() >= 2).then(|| key_of(o));
+            if let Some(what) = key.clone() {
+                let keys = vec![("key".into(), Recipe::Bytes(KEY_BYTES))];
+                if let Err(fault) = c.courier.ask(Request::Generate { what, keys }).await {
+                    return Outcome::Refused { fault, permanent: false };
+                }
+            }
             if step == "create" {
                 return write(c, |v, tx| {
                     if v.row::<VolumeRow>(o.id.as_str()).is_some() {
                         return Ok(());
                     }
-                    let node = place(c, v, o, tx.now)?;
+                    let mut want = exists(true, &key);
+                    let begin = match source(&o.spec) {
+                        None => None,
+                        Some(Err(why)) => return Err(refused("SnapshotMissing", format!("`from` {why}"))),
+                        Some(Ok((label, at))) => {
+                            let r = find_snapshot(v, &o.namespace, &label, at)
+                                .map_err(|why| refused("SnapshotMissing", why))?;
+                            if lacks(v, &r.node, SNAPSHOTS) {
+                                let text = "the agent on the node of the snapshot is too old for this";
+                                return Err(refused("NotSupported", text));
+                            }
+                            if let VolumeWant::Exists { from, .. } = &mut want {
+                                *from = Some(SnapshotSource { volume: r.volume, at, key: r.key });
+                            }
+                            Some(r.node)
+                        }
+                    };
+                    let node = place(c, v, o, tx.now, key.is_some(), begin)?;
                     let disk = Amounts::from([(Counted::Disk, bytes(o))]);
                     limits::take(v, tx, &o.namespace, &disk, 1)?;
                     tx.put(VolumeRow {
@@ -214,27 +474,61 @@ impl Controller for Volumes {
                         volume: o.id.clone(),
                         node,
                         order: 1,
-                        want: exists(true),
+                        want,
                         state: None,
                         text: String::new(),
                         trashed_at: 0,
                         holder: None,
+                        key: key.clone(),
+                        encrypted: None,
+                        snapshots: vec![],
                     });
                     Ok(())
                 })
                 .await;
             }
             let want = match step {
-                "grow" | "undelete" | "look-again" => None,
-                "create-empty" => Some(exists(true)),
+                "grow" | "undelete" | "look-again" | "set-snapshots" | "snapshot" => None,
+                "create-empty" => Some(exists(true, &key)),
                 "trash" => Some(VolumeWant::Trashed),
                 "destroy" => Some(VolumeWant::Destroyed),
                 s => return refused("Bug", format!("unknown step {s}")),
             };
             write(c, |v, tx| {
-                // `first` stays true until the node has once had the disk.
-                let order = want.clone().unwrap_or_else(|| exists(first(v, &o.id)));
                 let row = v.row::<VolumeRow>(o.id.as_str());
+                // `first` stays true until the node has once had the disk.
+                let old = row.as_ref().and_then(|r| r.key.clone());
+                let mut order = want.clone().unwrap_or_else(|| exists(first(v, &o.id), &old));
+                // What it begins with is not forgotten before it is there. Else it would begin empty.
+                if want.is_none()
+                    && let VolumeWant::Exists { take, from, snapshots, .. } = &mut order
+                    && let Some(VolumeWant::Exists { take: t, from: f, snapshots: s, .. }) =
+                        row.as_ref().map(|r| &r.want)
+                {
+                    (*take, *from) = (*t, f.clone());
+                    // To keep less may need a person, and no other step does it along the way.
+                    if step != "set-snapshots" {
+                        *snapshots = s.clone();
+                    }
+                    if step == "snapshot" {
+                        *take =
+                            (*t).max(p.call.request.get("at").and_then(Value::as_int).unwrap_or(0) as u64);
+                    }
+                }
+                if step == "snapshot"
+                    && let Some(r) = &row
+                {
+                    if lacks(v, &r.node, SNAPSHOTS) {
+                        return Err(refused(
+                            "NotSupported",
+                            "the agent on its node is too old for snapshots",
+                        ));
+                    }
+                    if let Some(used) = c.nodes.pool_used(&r.node).filter(|used| *used >= CROWDED) {
+                        let text = format!("the disk of its node is {used} % full, so there is no snapshot");
+                        return Err(refused("NoRoom", text));
+                    }
+                }
                 let Some(mut r) =
                     row.filter(|r| r.want != order || step == "look-again" || is_dead(v, &r.node))
                 else {
@@ -265,7 +559,14 @@ impl Controller for Volumes {
                 }
                 // Its machine is gone for good, and a person said that an empty one may take its place.
                 if step == "create-empty" && is_dead(v, &r.node) {
-                    (r.node, r.state, r.holder) = (place(c, v, o, tx.now)?, None, None);
+                    (r.node, r.state, r.holder) = (place(c, v, o, tx.now, key.is_some(), None)?, None, None);
+                    r.snapshots.clear();
+                }
+                if step == "create-empty" && key.is_some() {
+                    if let Some(no) = cannot_encrypt(v).iter().find(|(id, _)| *id == r.node) {
+                        return Err(refused("CannotEncrypt", needs_program(&no.1)));
+                    }
+                    (r.key, r.encrypted) = (key.clone(), None);
                 }
                 r.order += 1;
                 if order == VolumeWant::Trashed {
@@ -282,18 +583,57 @@ impl Controller for Volumes {
 fn is_dead(v: &View, node: &Id) -> bool {
     v.row::<MachineRow>(node.as_str()).is_some_and(|m| m.dead.is_some())
 }
-fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<Id, Outcome> {
-    let near = Near::of(v, o)?;
+fn lacks(v: &View, node: &Id, feature: &str) -> bool {
+    v.row::<NodeRow>(node.as_str()).is_some_and(|n| !n.hello.features.iter().any(|f| f == feature))
+}
+/// Nodes whose agent is too old for encrypted volumes, or that lack the program for it.
+fn cannot_encrypt(v: &View) -> Vec<(Id, String)> {
+    let all = v.rows::<NodeRow>("").into_iter().filter(|n| !n.hello.features.iter().any(|f| f == ENCRYPTS));
+    all.map(|n| (n.hello.node, n.hello.name)).collect()
+}
+fn needs_program(name: &str) -> String {
+    format!(
+        "{name} cannot encrypt volumes. Run `apt install cryptsetup-bin` there, bring its agent up to date, \
+         and then run `systemctl restart kermanich-node`"
+    )
+}
+/// `begin`: the node with the snapshot that it begins with.
+fn place(
+    c: &Context,
+    v: &View,
+    o: &Object,
+    now: u64,
+    encrypted: bool,
+    begin: Option<Id>,
+) -> Result<Id, Outcome> {
+    let mut near = Near::of(v, o)?;
+    if let Some(n) = begin {
+        if near.node.as_ref().is_some_and(|other| *other != n) {
+            let text = "the snapshot is on another node than the other disks of the program that uses it";
+            return Err(refused("NoNode", text));
+        }
+        near.node = Some(n);
+    }
+    let unable = if encrypted { cannot_encrypt(v) } else { vec![] };
+    if let Some(no) = unable.iter().find(|(id, _)| near.node.as_ref() == Some(id)) {
+        return Err(refused("CannotEncrypt", needs_program(&no.1)));
+    }
+    let whole = bytes(o) + if encrypted { LUKS_BYTES } else { 0 };
+    let mut full = c.nodes.without_room(whole, |n| coming(v, n));
+    full.extend(unable.iter().map(|(id, _)| id.clone()));
     let need = Need {
         cpu_milli: near.cpu_milli,
         memory: near.memory,
         node: near.node.as_ref(),
         avoid: &near.avoid,
-        full: &c.nodes.without_room(bytes(o), |n| coming(v, n)),
+        full: &full,
         spread: near.spread,
         ..Need::new(0, 0)
     };
-    c.db.loads().choose(&need, &[], 0, now).map_err(|why| refused("NoNode", why))
+    c.db.loads().choose(&need, &[], 0, now).map_err(|why| match unable.first() {
+        Some((_, name)) => refused("NoNode", format!("{why}. {}", needs_program(name))),
+        None => refused("NoNode", why),
+    })
 }
 /// Bytes of volumes that this node was told to make and has not answered for yet.
 fn coming(v: &View, node: &Id) -> u64 {
@@ -330,7 +670,9 @@ impl Near {
         };
         let row = |x: &Object| v.row::<VolumeRow>(x.id.as_str());
         let mut node = None;
-        for x in together.iter().filter(|x| x.id != o.id && x.state == o.state) {
+        // Files on a server are on no node.
+        let disks = |x: &&Object| x.id != o.id && x.state == o.state && shared(&x.spec).is_none();
+        for x in together.iter().filter(disks) {
             match row(x) {
                 // A disk on a dead machine holds nothing in place.
                 Some(r) if is_dead(v, &r.node) => {}
@@ -361,14 +703,16 @@ impl Near {
 }
 fn first(v: &View, id: &Id) -> bool {
     let r = v.row::<VolumeRow>(id.as_str());
-    r.is_none_or(|r| matches!(r.want, VolumeWant::Exists { first: true, .. }) && r.state.is_none())
+    // One that failed was never there: the first `Ready` ends `first`.
+    let never = |s: &Option<(u64, VolumeIs)>| s.as_ref().is_none_or(|s| s.1 == VolumeIs::Failed);
+    r.is_none_or(|r| matches!(r.want, VolumeWant::Exists { first: true, .. }) && never(&r.state))
 }
 /// After the node has reported a disk, it is never created again by itself.
 pub fn reported(r: &mut VolumeRow, order: u64, state: VolumeIs, text: &str) {
     if state == VolumeIs::Ready
-        && let VolumeWant::Exists { first, .. } = &mut r.want
+        && let VolumeWant::Exists { first, from, .. } = &mut r.want
     {
-        *first = false;
+        (*first, *from) = (false, None);
     }
     (r.state, r.text) = (Some((order, state)), text.into());
 }

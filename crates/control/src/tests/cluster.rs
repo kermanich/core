@@ -780,6 +780,7 @@ fn a_version_that_fails_changes_one_node_only() {
 fn who_may_talk_to_whom() {
     paused(async {
         let w = World4::new(7, 2).await;
+        w.core().open_network().await;
         let all = program("Service", "a", "a", "  uses: [{ref: Service/b, as: B}]\n")
             + &program("Service", "b", "b", "")
             + &program("StatefulService", "c", "c", "  copies: 2\n");
@@ -848,6 +849,63 @@ spec:
         // The policy goes, and so does the closed door.
         w.apply(&all).await;
         w.until(60, "open again", || !net(0).enforce).await;
+        w.fine();
+    });
+}
+
+/// Without a word from anybody, only what files say is open. A policy that reports opens its own namespace.
+#[test]
+fn a_new_installation_begins_closed() {
+    paused(async {
+        let mut w = World4::new(41, 2).await;
+        let all = program("Service", "a", "a", "  uses: [{ref: Service/b, as: B}]\n")
+            + &program("Service", "b", "b", "")
+            + &program("Service", "c", "c", "");
+        w.apply(&all).await;
+        for l in ["Service/a", "Service/b", "Service/c"] {
+            w.ready(120, l).await;
+        }
+        sleep_ms(2_000).await;
+        let may = |w: &World4, a: &End, b: &End| {
+            let n = w.nodes[1].0.see(|s| s.network.clone().unwrap());
+            assert!(n.enforce);
+            let one =
+                |e: &End, want: &End| e == want || matches!((e, want), (End::AnyWorkload, End::Workload(_)));
+            n.allows.iter().any(|x| one(&x.from, a) && one(&x.to, b))
+        };
+        let id = |w: &World4, l: &str| End::Workload(w.object(l).id);
+        let (a, b, c) = (id(&w, "Service/a"), id(&w, "Service/b"), id(&w, "Service/c"));
+        assert!(may(&w, &a, &b));
+        assert!(!may(&w, &b, &a) && !may(&w, &a, &c) && !may(&w, &a, &End::Outside));
+        assert!(!may(&w, &End::Outside, &a) && !may(&w, &End::Nodes, &a));
+
+        // It is written down: another core knows it too.
+        w.start();
+        sleep_ms(5_000).await;
+        assert!(!may(&w, &a, &c));
+
+        // The proxy of every machine may bring its spans to a service here, and nothing else may.
+        let at = w.object("Service/c").status.get("address").and_then(Value::as_text).unwrap().to_owned();
+        let spans =
+            format!("---\nkind: Telemetry\nname: t\nspec: {{alsoSend: [{{to: \"http://{at}:80\"}}]}}\n");
+        w.apply(&(all.clone() + &spans)).await;
+        sleep_ms(5_000).await;
+        assert!(may(&w, &End::Nodes, &c) && !may(&w, &End::Nodes, &b));
+
+        let open = "---\nkind: NetworkPolicy\nname: open\nspec: {mode: report}\n";
+        w.apply(&(all.clone() + open)).await;
+        w.ready(60, "NetworkPolicy/open").await;
+        sleep_ms(2_000).await;
+        assert!(may(&w, &a, &c) && may(&w, &a, &End::Outside));
+        // It lifts the default only, never a policy that closes.
+        let shut = "---\nkind: NetworkPolicy\nname: shut\nspec: {}\n";
+        w.apply(&(all.clone() + open + shut)).await;
+        w.ready(60, "NetworkPolicy/shut").await;
+        sleep_ms(2_000).await;
+        assert!(!may(&w, &a, &c));
+        w.apply(&all).await;
+        sleep_ms(60_000).await;
+        assert!(!may(&w, &a, &c), "closed again without any policy");
         w.fine();
     });
 }
@@ -1422,6 +1480,7 @@ fn copies_that_are_there_stay_until_their_next_version() {
 fn a_node_that_refuses_the_network_is_seen_and_told_again() {
     paused(async {
         let w = World4::new(31, 2).await;
+        w.core().open_network().await;
         let refuse = |r| w.nodes[1].0.state.lock().unwrap().refuses = r;
         refuse(Some(0));
         w.apply(&(program("Service", "web", "web", WEB)

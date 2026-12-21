@@ -56,7 +56,7 @@ Spreading is counted per version, looked at again after 10 minutes, and correcte
 |---|---|---|
 | `StatefulService` | its design | names, addresses, volumes per copy, order of updates, `questions`, proofs 1, 3 and 5 of the cut-off list. Proof 2 comes with Ceph in build 5 |
 | `NodeService` | its design | one copy per matching node, waves, host access under a signed grant |
-| `NetworkPolicy` | its design | closed by default, `uses` gives permission, report mode for existing namespaces |
+| `NetworkPolicy` | its design | closed by default in an installation that begins with this release, `uses` gives permission. Older ones stay open until a policy covers a namespace. `mode: report` lifts the default for its namespace |
 | `Domain` | its design | internal names and aliases, public names through RFC 2136 or Cloudflare, certificates through ACME |
 | `Identity` | its design | an ID for each workload, certificates and tokens from OpenBao through the courier |
 

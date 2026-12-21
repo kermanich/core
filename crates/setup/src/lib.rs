@@ -169,6 +169,12 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     s.start().await?;
     if new {
         newest_format().await?;
+        if s.o.member.is_none() {
+            (s.say)(
+                "Programs reach only what their `uses` names, and nothing outside, until a NetworkPolicy allows it"
+                    .into(),
+            );
+        }
     }
     s.end_of_restore()
 }

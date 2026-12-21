@@ -262,6 +262,8 @@ fn one_team_does_not_reach_into_another() {
     };
     paused(async {
         let c = Machine::new(1).run();
+        // An installation from before networks began closed: here a team can be open beside a closed one.
+        c.open_network().await;
         let ask = async |who: &str, q: Request| {
             let (tx, _rx) = mpsc::channel(16);
             c.api.answer(who, q, &tx).await

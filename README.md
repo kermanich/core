@@ -40,6 +40,23 @@ kermanich ui          # prints a link to the web console that works once
 
 [`e2e/build1/repo`](e2e/build1/repo) is a small shop to start from. `kermanich plan` shows what local files would change.
 
+## Who may connect to whom
+
+A new installation is closed. A program reaches what its `uses` names, a `Route` opens the way from outside, and copies of one program reach each other. Everything else is refused at once, also the way to the internet, until a policy in the namespace allows it:
+
+```yaml
+kind: NetworkPolicy
+name: payments
+spec:
+  allow:
+    - {from: Service/checkout, to: outside, port: 443, why: the payment provider}
+```
+
+- `kermanich why Service/a --to Service/b` says which line allows it, or what is missing.
+- A policy with `mode: report` opens its namespace and everything below it, unless another policy closes it.
+- Installations from before this change stay open until a policy covers a namespace. An empty one in `/` closes everything: `spec: {}`. Write down first what the programs need.
+- This is about programs. The ports of the machine itself are not closed by it.
+
 ## A new release
 
 The folder of a release has all programs for one kind of processor and `manifest.json` with their checksums (`kermanich upgrade pack <folder>` writes it).

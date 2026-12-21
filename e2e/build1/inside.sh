@@ -76,6 +76,30 @@ step2() {
     check "2 the secret arrived" is "web /secret" true
     check "2 everything settles" all_settled
 }
+# A real connection out of the network of a running copy of `uploads`, which names nothing that it calls.
+from_uploads() {
+    local p; for p in $(pgrep -x shop); do grep -q ' /data ' "/proc/$p/mountinfo" && break; done
+    [ -n "$p" ] && nsenter -t "$p" -n curl -sSk --max-time 5 -o /dev/null "$@"
+}
+step3() {
+    local shop far; shop=$(k get Service/shop -n /shop --json | grep -o '"address": *"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]')
+    far=$(getent ahostsv4 deb.debian.org | awk 'NR==1{print $1}')
+    inside() { from_uploads "http://$shop/ready"; }
+    outside() { from_uploads --resolve "deb.debian.org:443:$far" https://deb.debian.org/; }
+    refused() { ! "$@" 2>/dev/null; }
+    check "3 closed: no way to a program that is not named ($shop)" refused inside
+    check "3 closed: no way to the internet ($far)" refused outside
+    k why Service/uploads -n /shop --to Service/shop | tee $LOG/why-closed.txt
+    check "3 why names what is missing" grep -q uses $LOG/why-closed.txt
+    printf 'kind: NetworkPolicy\nname: open\nspec: {mode: report}\n' > $WORK/packages/shop/open.yaml
+    commit "Open the network"
+    # Without this the two refusals above could have any reason.
+    check "3 opened: the program answers" until_ok 60 inside
+    check "3 opened: the internet answers" until_ok 60 outside
+    rm $WORK/packages/shop/open.yaml; commit "Close it again"
+    check "3 closed again" until_ok 60 refused inside
+    all_settled
+}
 step4() {
     sed -i 's/payByInvoice: false/payByInvoice: true/' $WORK/packages/shop/shop.yaml
     commit "Switch on payment by invoice"
@@ -213,7 +237,7 @@ step12() {
 memory() { systemctl show -p Id -p MemoryCurrent kermanich-core kermanich-courier openbao kermanich-engine-postgres kermanich-node | paste - - -; pgrep -fc kermanich-hold; }
 
 case ${3:-first} in
-    first) step1; step2; load_start; step4; step5; step6; step7; load_stop; plant; memory; step8_before ;;
+    first) step1; step2; step3; load_start; step4; step5; step6; step7; load_stop; plant; memory; step8_before ;;
     second) step8_after; step9; step12; step10; step11; memory ;;
     *) "$3" ;;
 esac

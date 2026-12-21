@@ -879,6 +879,7 @@ impl Planner {
                 tx.drop_row(r);
             }
         }
+        tx.begin_closed(v);
         for n in &d.spaces {
             if v.namespace(&n.id).as_ref() != Some(n) {
                 tx.put(n.clone());

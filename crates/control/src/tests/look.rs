@@ -129,6 +129,7 @@ fn a_rollout_as_its_page_shows_it() {
 fn both_sides_of_the_network() {
     paused(async {
         let mut s = Shop::new(24);
+        s.core().open_network().await;
         s.commit().await.unwrap();
         s.settles(300).await;
         assert!(!network(&s, "Service/shop").await.enforced);
@@ -144,7 +145,7 @@ spec:
         s.settles(300).await;
 
         let n = network(&s, "Service/shop").await;
-        assert_eq!((n.enforced, n.policies.len()), (true, 1));
+        assert_eq!((n.enforced, n.by_default, n.policies.len()), (true, false, 1));
         let office = n.callers.iter().find(|w| w.what == "10.20.0.0/16").expect("the office");
         assert_eq!((office.port, office.because.path.as_str()), (Some(8080), "spec.allow.0"));
         assert_eq!(office.because.file, "packages/shop/policy.yaml");
@@ -163,6 +164,17 @@ spec:
         assert_eq!(
             look(&s, Question::Rollouts { of: Some(name("Postgres/orders")) }).await.unwrap_err().code,
             "NotPossible"
+        );
+
+        // A new installation needs no policy for this, and the shop runs in it.
+        let mut s = Shop::new(25);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let n = network(&s, "Service/shop").await;
+        assert_eq!((n.enforced, n.by_default, n.policies.len()), (true, true, 0));
+        assert!(
+            n.callees.iter().any(|w| w.port == Some(5432))
+                && n.callers.iter().any(|w| w.because.object == "Route/shop")
         );
     });
 }

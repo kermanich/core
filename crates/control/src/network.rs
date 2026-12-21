@@ -55,6 +55,13 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.as_text()
 }
 
+/// Whether this address leads to the program: that of the service, or of one of its copies.
+fn is_at(v: &View, o: &Object, at: std::net::Ipv4Addr) -> bool {
+    traffic::address(o) == Some(at)
+        || v.copies(&o.id)
+            .iter()
+            .any(|c| c.address == Some(at) || c.slot.as_ref().is_some_and(|s| s.address == at))
+}
 /// Everything that is allowed. Order says nothing, so the list is sorted.
 pub fn allows(v: &View, now: u64) -> Vec<Allow> {
     let mut out: BTreeSet<Allow> = BTreeSet::new();
@@ -85,6 +92,16 @@ pub fn allows(v: &View, now: u64) -> Vec<Allow> {
     for o in all.iter().filter(|o| !workload(o) && !v.child_ids(&o.id).is_empty()) {
         for to in targets(v, &o.namespace, &o.label()) {
             add(End::Nodes, to, line(v, o, "its engine"));
+        }
+    }
+    // Spans go from the proxy of each machine to a service here, if that is where they are kept.
+    for t in all.iter().filter(|o| o.kind == "Telemetry") {
+        let place = traffic::tracing(&t.spec).ok().flatten();
+        let Some(at) = place.and_then(|t| t.host.parse().ok()) else { continue };
+        for o in all.iter().filter(|o| workload(o) && is_at(v, o, at)) {
+            for to in targets(v, &o.namespace, &o.label()) {
+                add(End::Nodes, to, line(v, t, "spec.alsoSend.0.to"));
+            }
         }
     }
     for o in all.iter().filter(|o| o.kind == "NetworkPolicy") {
@@ -127,7 +144,7 @@ pub fn allows(v: &View, now: u64) -> Vec<Allow> {
     let closed = closed(v);
     for o in all.iter().filter(|o| workload(o)) {
         let path = v.path(&o.namespace);
-        if closed.iter().any(|c| below(c, &path)) {
+        if closed.covers(&path) {
             continue;
         }
         let me = End::Workload(o.id.clone());
@@ -188,11 +205,33 @@ pub fn day(s: &str) -> Option<u64> {
 pub(crate) fn below(above: &str, path: &str) -> bool {
     path == above || path.starts_with(&format!("{}/", above.trim_end_matches('/')))
 }
-/// Namespaces where connections without a permission are refused, with everything below them: those that
-/// have a policy of their own. So nobody closes the programs of others, and nobody opens them.
-pub fn closed(v: &View) -> BTreeSet<String> {
-    let on = |o: &Object| text(&o.spec, "mode") != Some("report") && o.state != State::Retiring;
-    v.of_kind("NetworkPolicy").iter().filter(|o| on(o)).map(|o| v.path(&o.namespace)).collect()
+/// Where connections without a permission are refused.
+pub struct Closed {
+    /// Namespaces with a policy of their own, with everything below them. So nobody closes the programs of
+    /// others, and nobody opens them.
+    policies: BTreeSet<String>,
+    default: bool,
+    /// Namespaces with a policy that only reports. It lifts the default, never another policy.
+    lifted: BTreeSet<String>,
+}
+impl Closed {
+    pub fn by_policy(&self, path: &str) -> bool {
+        self.policies.iter().any(|c| below(c, path))
+    }
+    pub fn covers(&self, path: &str) -> bool {
+        self.by_policy(path) || self.default && !self.lifted.iter().any(|c| below(c, path))
+    }
+    fn anywhere(&self) -> bool {
+        self.default || !self.policies.is_empty()
+    }
+}
+pub fn closed(v: &View) -> Closed {
+    let mut c = Closed { policies: BTreeSet::new(), default: v.closed_by_default(), lifted: BTreeSet::new() };
+    for o in v.of_kind("NetworkPolicy").iter().filter(|o| o.state != State::Retiring) {
+        let list = if text(&o.spec, "mode") == Some("report") { &mut c.lifted } else { &mut c.policies };
+        list.insert(v.path(&o.namespace));
+    }
+    c
 }
 
 fn peer(m: &MachineRow, h: &Hello, lasting: Vec<std::net::Ipv4Addr>) -> Option<Peer> {
@@ -236,7 +275,7 @@ pub fn picture(v: &View, installation: &str, now: u64) -> NetworkState {
     }
     names.extend(crate::builtin::domain::names(v, installation));
     names.sort_by(|a, b| a.name.cmp(&b.name));
-    let enforce = !closed(v).is_empty();
+    let enforce = closed(v).anywhere();
     NetworkState {
         revision: v.revision(),
         enforce,
@@ -256,7 +295,7 @@ pub fn for_node(mut s: NetworkState, node: &Id) -> NetworkState {
 }
 /// Why one program may or may not connect to another, for `why`.
 pub fn explain(v: &View, from: &Object, to: &Object, now: u64) -> Result<Vec<String>, String> {
-    if closed(v).is_empty() {
+    if !closed(v).anywhere() {
         return Ok(vec!["no NetworkPolicy is there, so every program may reach every other".into()]);
     }
     let goal: BTreeSet<Id> = targets(v, &to.namespace, &to.label()).into_iter().map(|t| t.0).collect();

@@ -160,6 +160,14 @@ pub struct Core {
     pub fuse: Arc<Fuse>,
     pub tasks: JoinSet<()>,
 }
+impl Core {
+    /// As in an installation from before networks began closed.
+    pub async fn open_network(&self) {
+        let mut tx = self.db.tx("test");
+        tx.begin_open();
+        self.db.commit(tx).await.unwrap();
+    }
+}
 impl Machine {
     pub fn new(seed: u64) -> Machine {
         Machine {

@@ -15,7 +15,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | `Identity`: tokens (JWT), `spiffe` socket, `external`, `provider` | not built. Certificates work |
 | `StatefulService`: `questions`, "leader last" | not built. Order is by number |
 | `NodeService`: host access under a signed grant, waves larger than one rule | not built |
-| `NetworkPolicy`: `deny`, names outside the cluster, report mode per namespace | not built |
+| `NetworkPolicy`: `deny`, names outside the cluster, a report of what would be refused | not built. `mode: report` opens the namespace and lists nothing |
 | Spreading by zone | copies are spread over machines, not zones. A `Service` moves one copy at a time when another machine has at least two fewer and all have been calm (see `spec4.md` 13). Copies with disks never move |
 | Displacing `low` copies | not built |
 | Counting "more than a third" and the 10% per zone | counted over the whole cluster |

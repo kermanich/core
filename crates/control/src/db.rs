@@ -532,7 +532,14 @@ impl Snapshot for Nothing {
         vec![]
     }
 }
+/// Whether the network of this installation is closed where no policy says anything. Absent: open, as in every
+/// installation from before this row.
+const NETWORK: (Table, &str) = ("meta", "network");
+
 impl View {
+    pub fn closed_by_default(&self) -> bool {
+        self.plain::<String>(NETWORK.0, NETWORK.1).is_some_and(|s| s == "closed")
+    }
     /// Takes the place of a picture that is let go before a long wait. Whatever is written meanwhile
     /// would otherwise be kept twice, for each one that waits.
     pub(crate) fn nothing() -> View {
@@ -972,6 +979,19 @@ impl Tx {
     }
     pub fn expect_object(&mut self, o: &Object) {
         self.require(OBJECTS, o.id.as_str(), o.revision);
+    }
+    /// An installation begins closed. It goes with the first namespace, so no program can be there before it.
+    /// Where something is already, programs may count on an open network, and it stays as it is.
+    pub fn begin_closed(&mut self, v: &View) {
+        let empty = |t| v.tails(t, "").is_empty();
+        if empty("namespaces") && empty("sources") && v.plain::<String>(NETWORK.0, NETWORK.1).is_none() {
+            self.write(NETWORK.0, NETWORK.1, &"closed");
+        }
+    }
+    /// As in an installation that is older than `begin_closed`.
+    #[cfg(test)]
+    pub fn begin_open(&mut self) {
+        self.write(NETWORK.0, NETWORK.1, &"open");
     }
     pub fn put<T: Row>(&mut self, mut t: T) {
         self.expect(&mut t);

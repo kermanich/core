@@ -1,19 +1,44 @@
 # kermanich core
 
-The control plane: store, plans, deletion gate, Git sync and the command line. Also holds the end-to-end tests. Part of [kermanich](https://github.com/kermanich/design/blob/main/IDEA.md), a planned replacement for Kubernetes and Terraform Enterprise.
+The control plane: a replicated store, plans, the gate that protects data, Git sync, rollouts, and the command line `kermanich`.
 
-**Build 1 works for development, not for production:** the 12 steps of the [end-to-end test](e2e/build1) pass on Debian 13 (arm64). What it lacks is in [`CUT1.md`](CUT1.md), what we learned in [`LESSONS1.md`](LESSONS1.md). The specs say what each 8-hour build will produce. Numbers count builds of the whole system, so some are missing here.
+Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
 
-**Builds 2 and 4 work on three test machines:** careful rollouts over several installations, signed approvals, a replicated store, joining and leaving machines. GitHub was only simulated. What they lack is in [`CUT2.md`](CUT2.md) and [`CUT4.md`](CUT4.md), what we learned in [`LESSONS2.md`](LESSONS2.md), and what a review found in [`REVIEW2.md`](REVIEW2.md).
+## What works, and where it was proven
 
-**Build 3 works against a simulated AWS and has never seen a real one.** `kermanich import aws`, `status aws` and `doctor aws` are described in the [`aws`](https://github.com/kermanich/aws) repository.
+| | State |
+|---|---|
+| One machine: services, jobs, Postgres, volumes, routes, secrets from a Git repository | [end-to-end test](e2e/build1) on Debian 13 |
+| Careful rollouts, going back by itself, several installations from one repository, signed approvals | three virtual machines. GitHub was only simulated |
+| A store replicated over three members, joining and retiring machines, upgrades | three virtual machines |
+| Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
+| AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
 
-- [`spec1.md`](spec1.md): build 1
-- [`spec2.md`](spec2.md): build 2
-- [`spec3.md`](spec3.md): build 3
-- [`spec4.md`](spec4.md): build 4
-- [`spec5.md`](spec5.md): build 5
-- [`spec6-protection.md`](spec6-protection.md): what keeps programs away from the control plane, machines without programs, and the audit log in files
+What is missing is written down for each step: [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md), [`CUT4.md`](CUT4.md). What we learned: [`LESSONS1.md`](LESSONS1.md), [`LESSONS2.md`](LESSONS2.md).
+
+## Build and test
+
+The repositories build against each other, so check them out side by side:
+
+```sh
+for r in sdk core; do git clone https://github.com/kermanich/$r; done
+```
+
+```sh
+cd core && cargo test --workspace
+```
+
+## Try it
+
+There are no binary releases yet. Use a virtual machine with an empty Debian 13 that you can throw away: setup takes the whole machine. Build the Linux programs of `core`, `node`, `postgres` and `ui` into one folder, then on that machine, as root:
+
+```sh
+./kermanich setup --from . --installation dev --source https://git.example/shop.git
+kermanich status
+kermanich ui          # prints a link to the web console that works once
+```
+
+[`e2e/build1/repo`](e2e/build1/repo) is a small shop to start from. `kermanich plan` shows what local files would change.
 
 ## A new release
 
@@ -71,4 +96,11 @@ Have three approvers for `/`: adding or removing one takes two signatures, so tw
 
 To let data go: `kermanich approver add <name> <key.pub>`, then `kermanich approve op-…`. If the key is on another machine: `approve op-… --print` here, `kermanich sign <content>` there, and `approve op-… --content <content>` here with the signature on standard input.
 
-Licence: Apache-2.0.
+
+## Specs
+
+[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) safe change · [`spec3.md`](spec3.md) AWS · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec6-protection.md`](spec6-protection.md) protecting the control plane
+
+## Licence
+
+Apache-2.0, see [`LICENSE`](LICENSE).

@@ -4,7 +4,10 @@ use kermanich_proto::{secrets::Request, wire};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::ExitCode, sync::Arc};
-use tokio::net::UnixListener;
+use tokio::{net::UnixListener, sync::mpsc};
+
+/// Requests hold keys, names and the values that a person typed.
+const QUESTION: usize = 8 << 20;
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable).map_or_else(|| default.into(), PathBuf::from)
@@ -74,11 +77,13 @@ async fn run() -> Result<(), String> {
     // Everybody may connect. The kernel says who it is, and that decides.
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o666)).map_err(at(&socket))?;
     eprintln!("courier: listening on {}", socket.display());
-    let answer = move |who: tokio::net::unix::UCred, q: Request, _| {
+    let answer = move |who: tokio::net::unix::UCred, q: Request, _, _: mpsc::Receiver<()>| {
         let c = c.clone();
         async move { c.answer(caller(who.uid()), who.uid(), q).await }
     };
-    wire::serve(l, answer).await.map_err(|e| e.to_string())
+    // Its memory is small, and everybody may connect.
+    let may = |uid| !matches!(caller(uid), Caller::Nobody);
+    wire::serve_some(l, may, QUESTION, answer).await.map_err(|e| e.to_string())
 }
 
 #[tokio::main(flavor = "current_thread")]

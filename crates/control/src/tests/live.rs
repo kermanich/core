@@ -156,6 +156,7 @@ async fn answer(
             leads: i == lead,
             votes: true,
             applied: Some((api.db().view().revision() - u64::from(i != lead), 120)),
+            program: None,
         };
         Ok(Reply::Cluster(ClusterReply::Members(MEMBERS.iter().enumerate().map(one).collect())))
     };

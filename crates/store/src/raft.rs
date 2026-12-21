@@ -204,6 +204,8 @@ pub struct LogStore {
     pub records: Arc<Records>,
     pub jobs: UnboundedSender<Job>,
     pub vote: Arc<std::sync::Mutex<Option<Vote>>>,
+    #[cfg(test)]
+    pub flaw: Option<crate::sim::Flaw>,
 }
 fn over<T>(_: T) -> io::Error {
     io::Error::other("the store is closing")
@@ -262,6 +264,11 @@ impl RaftLogStorage<Types> for LogStore {
         self.clone()
     }
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
+        #[cfg(test)]
+        if self.flaw == Some(crate::sim::Flaw::VoteInMemory) {
+            *self.vote.lock().unwrap() = Some(*vote);
+            return Ok(());
+        }
         let v = (vote.leader_id.term, vote.leader_id.voted_for, vote.committed);
         self.order(|done| Job::Remember(Box::new(move |m| m.vote = Some(v)), done)).await?;
         *self.vote.lock().unwrap() = Some(*vote);
@@ -313,8 +320,17 @@ impl Machine {
         // must never know a record that a crash can still take from the log.
         let last = batch.last().map_or(0, |e| e.0.log_id().index());
         let log = self.0.log();
+        #[cfg(test)]
+        let last = if self.0.o.has(crate::sim::Flaw::StateBeforeLog) { 0 } else { last };
         if last > log.records.safe() {
+            crate::seen("a record confirmed before this member had flushed it");
             log.order(|done| Job::Remember(Box::new(|_| {}), done)).await?;
+        }
+        // Before anything is written in a newer format, programs that cannot read it are locked out.
+        for (e, _) in batch.iter().filter(|e| matches!(e.0.payload, EntryPayload::Normal(_))) {
+            if let Some(f) = crate::disk::raised_by(&record_of(e.clone())) {
+                log.order(|done| Job::Remember(Box::new(move |m| m.format = m.format.max(f)), done)).await?;
+            }
         }
         let shared = self.0.clone();
         let work = move || -> io::Result<Answers> {
@@ -364,6 +380,17 @@ impl RaftStateMachine<Types> for Machine {
     async fn get_snapshot_builder(&mut self) -> Builder {
         Builder(self.0.clone())
     }
+    /// An error of the builder ends openraft, and with it the core. So the file is there before openraft hears of
+    /// it, and without one there is no builder.
+    async fn try_create_snapshot_builder(&mut self, _force: bool) -> Option<Builder> {
+        if self.0.newest().is_none()
+            && let Err(e) = self.0.saved().await
+        {
+            eprintln!("store: no snapshot: {e}");
+            return None;
+        }
+        Some(self.get_snapshot_builder().await)
+    }
     async fn install_snapshot(&mut self, meta: &Meta, snapshot: SnapFile) -> Result<(), io::Error> {
         self.0.install(meta.clone(), snapshot).await
     }
@@ -374,7 +401,7 @@ impl RaftStateMachine<Types> for Machine {
 impl RaftSnapshotBuilder<Types> for Builder {
     type SnapshotData = SnapFile;
     async fn build_snapshot(&mut self) -> Result<Snap, io::Error> {
-        let (meta, snapshot) = self.0.saved().await?;
+        let (meta, snapshot) = self.0.newest().ok_or_else(|| io::Error::other("there is no snapshot"))?;
         Ok(Snap { meta, snapshot })
     }
 }

@@ -1,0 +1,17 @@
+kind: Service
+name: hog
+spec:
+  copies: HOGS
+  pod:
+    containers:
+      main:
+        image: IMAGE
+        args: [hog]
+        resources: {cpu: 20m, memory: 190Mi}
+---
+kind: Secret
+name: probe
+spec:
+  source: {import: {keys: [k]}}
+  access:
+    - {to: Service/hog}

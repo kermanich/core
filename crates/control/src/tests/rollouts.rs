@@ -66,6 +66,16 @@ struct Sim {
     drains: Vec<u64>,
     moved: usize,
     by_value: bool,
+    /// How many copies fit on all machines, and `maxDown`.
+    room: Option<usize>,
+    down: usize,
+    /// Today's secrets, as a part of the name of a version: `v1+good`. And the job that comes first.
+    secrets: String,
+    job: Option<RunState>,
+    /// What the controller says about it.
+    said: Option<Step>,
+    /// Fewest copies that served since somebody began to count.
+    fewest: usize,
 }
 impl Sim {
     fn new(seed: u64) -> Sim {
@@ -107,6 +117,12 @@ impl Sim {
             },
             moved: 0,
             by_value: seed.is_multiple_of(20),
+            room: None,
+            down: 0,
+            fewest: usize::MAX,
+            secrets: String::new(),
+            job: None,
+            said: None,
             dice,
         }
     }
@@ -147,6 +163,7 @@ impl Sim {
         for (c, _) in self.copies.iter().filter(|c| c.0.ready && !c.0.stopping) {
             *serving.entry(c.version.clone()).or_default() += 1;
         }
+        self.fewest = self.fewest.min(serving.values().sum::<u64>() as usize);
         let weights: BTreeMap<&str, Option<u32>> =
             self.row.split.iter().map(|p| (p.version.as_str(), p.weight)).collect();
         if weights.values().any(Option::is_some) {
@@ -211,7 +228,8 @@ impl Sim {
         a
     }
     fn facts(&self) -> Facts {
-        let known = |v: &str| Known { version: v.into(), base: format!("base-{v}") };
+        let template = |v: &str| v.split('+').next().unwrap().to_owned();
+        let known = |v: &str| Known { version: v.into(), base: format!("base-{}", template(v)) };
         let mut copies: BTreeMap<String, Copies> = BTreeMap::new();
         for (c, _) in self.copies.iter().filter(|c| !c.0.stopping) {
             let e = copies.entry(c.version.clone()).or_default();
@@ -232,27 +250,40 @@ impl Sim {
             up_since: self.up_since,
             spread_ms: 0,
             wanted: Ok(known(&self.wanted)),
-            fresh: self.row.stable.clone(),
+            fresh: self.row.stable.as_ref().map(|s| known(&(template(&s.version) + &self.secrets))),
             previous_there: self.row.previous.is_some(),
             rules: rules(&self.o, false),
             want: self.want,
             extra: count(self.o.spec.get("maxExtra"), self.want, true).max(1),
-            down: 0,
+            down: self.down,
             copies,
             confirmed: self.now > self.changed + 8_000,
             refused: None,
             reports: self.kinds.keys().map(|v| report(v)).collect(),
-            before: vec![],
+            before: self.job.iter().map(|s| ("Job/first".into(), Some(*s))).collect(),
             after: vec![],
             paused: false,
             frozen: false,
+            no_room: self.full().values().find(|f| !f.soon).map(|f| f.why.clone()),
         }
+    }
+    /// All copies are alike here, so each that goes makes room for one.
+    fn full(&self) -> BTreeMap<String, Full> {
+        let stays = self.copies.iter().filter(|c| !c.0.stopping);
+        let Some(room) = self.room.filter(|r| self.copies.len() >= *r) else { return BTreeMap::new() };
+        let full = Full {
+            why: "a copy needs more than there is".into(),
+            soon: stays.clone().count() < room,
+            instead: stays.map(|c| c.0.id.clone()).collect(),
+        };
+        self.kinds.keys().map(|v| (v.clone(), full.clone())).collect()
     }
     /// One look of the core. It may die right after it decided.
     fn look(&mut self) {
         for _ in 0..5 {
             let seen = Seen {
                 crowded: None,
+                full: self.full(),
                 row: self.row.clone(),
                 rev: 0,
                 facts: self.facts(),
@@ -279,7 +310,11 @@ impl Sim {
                 cloud: None,
                 now: self.now,
             };
-            let Step::Call(c) = decide(&s, &seen) else { break };
+            let step = decide(&s, &seen);
+            let Step::Call(c) = step else {
+                self.said = Some(step);
+                break;
+            };
             if self.dice.u16(..2000) == 0 {
                 self.up_since = self.now + self.dice.u64(..900_000); // It dies before the write.
                 break;
@@ -326,7 +361,8 @@ impl Sim {
                     }
                 }
                 "start" => {
-                    for _ in 0..r.get("count").unwrap().as_int().unwrap() {
+                    let free = self.room.map_or(usize::MAX, |r| r.saturating_sub(self.copies.len()));
+                    for _ in (0..r.get("count").unwrap().as_int().unwrap()).take(free) {
                         self.next_id += 1;
                         let c = Copy {
                             id: Id::from_parts(self.now, self.next_id),
@@ -473,22 +509,23 @@ fn a_thousand_rollouts_and_none_ends_on_a_bad_version() {
 #[test]
 fn every_missing_rule_is_found() {
     use Rule::*;
+    // A version that comes during the watch takes no copies away for two reasons: it waits, and a
+    // replacement keeps those that serve. Each guards the same thing, so both are switched off at once.
     let rules = [
-        (OnlyValues, "is stable"),
-        (Watch, "is stable"),
-        (WatchSurvivesNewVersion, "nobody serves"),
-        (RememberRejected, "was tried"),
-        (Deadlines, "hangs"),
-        (StableTellsTheirs, "was tried"),
-        (Both, "was rejected"),
-        (HoldAgainAfterRestart, "was rejected"),
+        ([OnlyValues; 2], "is stable"),
+        ([Watch; 2], "is stable"),
+        ([WatchSurvivesNewVersion, EnoughServeMeanwhile], "nobody serves"),
+        ([RememberRejected; 2], "was tried"),
+        ([Deadlines; 2], "hangs"),
+        ([StableTellsTheirs; 2], "was tried"),
+        ([Both; 2], "was rejected"),
+        ([HoldAgainAfterRestart; 2], "was rejected"),
     ];
     let threads = rules.map(|(r, what)| {
         std::thread::spawn(move || {
             // The rarest shows itself in a few of 1,000 worlds.
-            let shows = |seed: &u64| {
-                worlds(*seed..seed + 1, &[r]).iter().any(|w| w.1.iter().any(|x| x.contains(what)))
-            };
+            let shows =
+                |seed: &u64| worlds(*seed..seed + 1, &r).iter().any(|w| w.1.iter().any(|x| x.contains(what)));
             (r, what, (0..1000).find(shows))
         })
     });
@@ -505,4 +542,195 @@ fn every_missing_rule_is_found() {
 fn one_world() {
     let seed = std::env::var("SEED").unwrap().parse().unwrap();
     println!("{:#?}", world(seed));
+}
+
+/// Two good versions on machines that have room for exactly the copies that run.
+fn tight(seed: u64, down: usize, off: &[Rule]) -> Sim {
+    OFF.with_borrow_mut(|o| *o = off.to_vec());
+    let mut s = Sim::new(seed);
+    (s.quiet, s.down, s.drains) = (false, down, vec![]);
+    s.want = s.dice.usize(2..9);
+    s.room = Some(s.want);
+    s.run(6 * 3_600_000);
+    assert_eq!(s.row.stable.as_ref().unwrap().version, "v1", "seed {seed}");
+    s.kinds.insert("v2".into(), Kind::Good);
+    (s.wanted, s.fewest) = ("v2".into(), usize::MAX);
+    s.run(6 * 3_600_000);
+    OFF.with_borrow_mut(Vec::clear);
+    s
+}
+#[test]
+fn a_full_machine_is_no_dead_end() {
+    for seed in 0..200 {
+        let s = tight(seed, 1, &[]);
+        let at = format!("seed {seed}: {:?}, {} of {} served", s.row, s.fewest, s.want);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v2", "{at}");
+        assert!(s.row.run.is_none() && s.row.rejected.is_empty() && s.fewest == s.want - 1, "{at}");
+    }
+    let s = tight(1, 1, &[Rule::MakeRoom]);
+    assert_eq!(s.row.stable.unwrap().version, "v1", "nobody notices that MakeRoom is missing");
+}
+/// Nobody allowed one copy less. Then nothing breaks, the version is not to blame, and it arrives once
+/// there is room.
+#[test]
+fn without_permission_it_waits_for_room() {
+    for seed in 0..50 {
+        let mut s = tight(seed, 0, &[]);
+        let at = format!("seed {seed}: {:?}, {} of {} served", s.row, s.fewest, s.want);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v1", "{at}");
+        assert!(s.row.rejected.is_empty() && s.fewest == s.want, "{at}");
+        assert!(s.row.last.contains("there was no room for its copies: a copy needs"), "{at}");
+        s.room = None;
+        s.row.order = Some((kermanich_proto::change::RolloutOrder::Retry, "ann".into()));
+        s.run(6 * 3_600_000);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v2", "seed {seed}: {:?}", s.row);
+    }
+}
+/// The room goes in the middle of a rollout: some new copies run and are fine.
+#[test]
+fn a_version_is_not_rejected_because_room_is_missing() {
+    let rejected = |off: &[Rule]| {
+        let mut n = 0;
+        for seed in 0..100 {
+            OFF.with_borrow_mut(|o| *o = off.to_vec());
+            let mut s = Sim::new(seed);
+            (s.quiet, s.drains, s.want) = (false, vec![], 6);
+            s.run(6 * 3_600_000);
+            s.kinds.insert("v2".into(), Kind::Good);
+            s.wanted = "v2".into();
+            let time = s.dice.u64(60_000..400_000);
+            s.run(time);
+            s.room = Some(s.want);
+            s.run(3 * 3_600_000);
+            n += s.row.rejected.len();
+            OFF.with_borrow_mut(Vec::clear);
+        }
+        n
+    };
+    assert_eq!(rejected(&[]), 0);
+    assert!(rejected(&[Rule::NoRoomIsNoFault]) > 0, "nobody notices that NoRoomIsNoFault is missing");
+}
+#[test]
+fn copies_on_too_few_machines_move_soon() {
+    assert_eq!(stay(2, 3, 3), STAY_SHORT_MS);
+    assert_eq!((stay(3, 3, 3), stay(2, 2, 3), stay(2, 6, 2)), (STAY_MS, STAY_MS, STAY_MS));
+}
+
+/// A quiet start: `v1` runs.
+fn settled_sim(seed: u64, off: &[Rule]) -> Sim {
+    OFF.with_borrow_mut(|o| *o = off.to_vec());
+    let mut s = Sim::new(seed);
+    (s.quiet, s.drains, s.want) = (false, vec![], 6);
+    s.run(3 * 3_600_000);
+    assert_eq!(s.row.stable.as_ref().unwrap().version, "v1", "seed {seed}");
+    s
+}
+/// Wrong secrets are tried once, the next ones arrive, and nobody has to do anything in between.
+#[test]
+fn wrong_secrets_are_tried_once() {
+    let began = |seed: u64, kind: Kind, job: Option<RunState>, off: &[Rule]| {
+        let mut s = settled_sim(seed, off);
+        let no_job = job.is_none();
+        s.job = job;
+        for (v, k) in [("v1+wrong", kind), ("v1+right", Kind::Good)] {
+            s.kinds.insert(v.into(), k);
+        }
+        (s.wanted, s.secrets) = ("v1+wrong".into(), "+wrong".into());
+        s.run(5 * 3_600_000);
+        let at = format!("seed {seed}, {kind:?}: {:?}", s.row);
+        let n = s.began.iter().filter(|v| *v == "v1+wrong").count();
+        if off.is_empty() {
+            assert!(s.row.run.is_none() && s.row.rejected.len() == 1, "{at}");
+            assert!(matches!(s.said, Some(Step::Failed(_))), "{at}: {:?}", s.said);
+            s.job = s.job.map(|_| RunState::Succeeded);
+            (s.wanted, s.secrets) = ("v1+right".into(), "+right".into());
+            s.run(5 * 3_600_000);
+            assert_eq!(s.row.stable.as_ref().unwrap().version, "v1+right", "{at}");
+        }
+        assert!(n > 0 || !no_job, "{at}");
+        OFF.with_borrow_mut(Vec::clear);
+        n
+    };
+    for seed in 0..10 {
+        for kind in [Kind::NeverStarts, Kind::Errors, Kind::DiesLater] {
+            assert_eq!(began(seed, kind, None, &[]), 1, "seed {seed}");
+        }
+        assert!(began(seed, Kind::Good, Some(RunState::Failed), &[]) <= 1);
+    }
+    let n = began(1, Kind::NeverStarts, None, &[Rule::RememberBadSecrets]);
+    assert!(n > 5, "nobody notices that RememberBadSecrets is missing: {n}");
+}
+/// The old version does not start any more, for example because a job has changed its database.
+#[test]
+fn a_way_back_that_leads_nowhere_can_be_left() {
+    let world = |seed: u64, off: &[Rule]| {
+        let mut s = settled_sim(seed, off);
+        s.kinds.insert("v2".into(), Kind::DiesLater);
+        s.wanted = "v2".into();
+        // With steps it may fall over before that.
+        for _ in 0..720 {
+            if s.row.run.as_ref().is_some_and(|r| r.stage == Stage::Batch) {
+                break;
+            }
+            s.run(TICK);
+        }
+        s.kinds.insert("v1".into(), Kind::NeverStarts);
+        s.run(2 * 3_600_000);
+        s
+    };
+    let mut stuck = 0;
+    for seed in 0..40 {
+        let mut s = world(seed, &[]);
+        let at = format!("seed {seed}: {:?}", s.row);
+        if s.row.run.as_ref().is_none_or(|r| r.stage != Stage::Back) {
+            continue;
+        }
+        stuck += 1;
+        assert!(matches!(s.said, Some(Step::Failed(_))), "{at}: {:?}", s.said);
+        s.kinds.insert("v3".into(), Kind::Good);
+        s.wanted = "v3".into();
+        s.run(2 * 3_600_000);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v3", "{at}");
+        // The same with an order, once the version itself is right.
+        let mut s = world(seed, &[]);
+        s.kinds.insert("v2".into(), Kind::Good);
+        s.row.order = Some((kermanich_proto::change::RolloutOrder::Retry, "ann".into()));
+        s.run(2 * 3_600_000);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v2", "{at}");
+    }
+    assert!(stuck > 10, "{stuck}");
+    let missed = (0..40).any(|seed| {
+        let mut s = world(seed, &[Rule::LeaveAStuckWayBack]);
+        s.kinds.insert("v3".into(), Kind::Good);
+        s.wanted = "v3".into();
+        s.run(2 * 3_600_000);
+        s.row.stable.as_ref().unwrap().version != "v3"
+    });
+    OFF.with_borrow_mut(Vec::clear);
+    assert!(missed, "nobody notices that LeaveAStuckWayBack is missing");
+}
+/// A newer commit comes in the middle of a rollout. The copies of the version between must not all go
+/// at once.
+#[test]
+fn a_newer_version_in_the_middle_takes_no_copies_away() {
+    let fewest = |seed: u64, off: &[Rule]| {
+        let mut s = settled_sim(seed, off);
+        for v in ["v2", "v3"] {
+            s.kinds.insert(v.into(), Kind::Good);
+        }
+        (s.wanted, s.fewest) = ("v2".into(), usize::MAX);
+        let wait = s.dice.u64(0..1_500_000);
+        s.run(wait);
+        s.wanted = "v3".into();
+        s.run(5 * 3_600_000);
+        assert_eq!(s.row.stable.as_ref().unwrap().version, "v3", "seed {seed}: {:?}", s.row);
+        OFF.with_borrow_mut(Vec::clear);
+        s.fewest
+    };
+    for seed in 0..200 {
+        // With steps the old version may have given away what its share of the traffic does not need.
+        assert!(fewest(seed, &[]) >= 3, "seed {seed}: {}", fewest(seed, &[]));
+    }
+    let bad = (0..200).any(|s| fewest(s, &[Rule::EnoughServeMeanwhile]) < 3);
+    assert!(bad, "nobody notices that EnoughServeMeanwhile is missing");
 }

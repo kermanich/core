@@ -2,9 +2,10 @@
 //!
 //! All of it is made anew for each term and dropped with it, so nothing that an earlier leader
 //! remembered can act later. Its writes carry the term, and the store refuses them from then on.
-use crate::{github, members, others::others};
+use crate::{files::Watch, github, members, others};
 use kermanich_control::{
     api::Api,
+    archive::{self, Archive},
     builtin::{self, Context},
     clock,
     cloud::{budget::Budgets, lend, sweep},
@@ -30,10 +31,14 @@ pub struct Places {
     pub data: PathBuf,
     pub etc: PathBuf,
     pub installation: String,
+    /// Of this member.
+    pub name: String,
     /// What the courier of this machine decides from. One for the whole program, so that an older picture
     /// never replaces a newer one.
     pub placements: Arc<PlacementFile>,
     pub budgets: Budgets,
+    /// The old part of the audit log.
+    pub archive: Arc<Archive>,
 }
 /// What the doors need of the one who leads.
 pub struct Crown {
@@ -50,9 +55,16 @@ struct Parts {
     /// Only the leader speaks to other installations.
     promoter: Option<Arc<Promoter>>,
     github: Option<github::Work>,
+    files: Option<Watch>,
     wakes: tokio::sync::mpsc::UnboundedReceiver<kermanich_model::Id>,
 }
 
+/// What `state.yaml` asks for. Without it no commit may be applied, because it may ask for reviews.
+pub fn outside(at: &Places, db: &Db) -> Result<(Option<github::GitHub>, others::Others), String> {
+    let hub = github::read(&at.etc, db, &at.installation)?;
+    let opens = hub.as_ref().map(|h| h.opens());
+    Ok((hub, others::others(&at.etc, &at.data, &at.installation, db, opens)?))
+}
 fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, String> {
     let world = World::real();
     let db = Db::new(Arc::new(store.clone()), world.clone());
@@ -76,25 +88,34 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     let planner = Arc::new(Planner::new(db.clone(), engines.clone(), &at.installation));
     let sources = GitSources::new(at.etc.join("sources.yaml"), at.data.join("git"));
     let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), Arc::new(sources)));
-    let mut hub_work = None;
-    let promoter = match term {
-        None => None,
-        Some(_) => {
-            let hub = github::read(&at.etc, &db, &at.installation)?;
-            let opens = hub.as_ref().map(|h| h.opens());
-            let (alone, exchange, pins) = others(&at.etc, &at.data, &at.installation, &db, opens)?;
-            let p = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
-            hub_work = hub.map(|h| h.join(&c, &syncer, &p)).transpose()?;
-            Some(p)
-        }
-    };
+    let (mut hub_work, mut promoter, mut files) = (None, None, None);
+    if term.is_some() {
+        let trouble = match outside(at, &db) {
+            Ok((hub, (alone, exchange, pins))) => {
+                let p = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
+                hub_work = hub.map(|h| h.join(&c, &syncer, &p));
+                promoter = Some(p);
+                None
+            }
+            Err(why) => Some(why),
+        };
+        let mut w = Watch::new(db.clone(), syncer.clone(), at, trouble);
+        w.look();
+        files = Some(w);
+    }
     let context = c.clone();
-    let api = Arc::new(Api { c, planner, syncer: syncer.clone(), promoter: promoter.clone() });
+    let api = Arc::new(Api {
+        c,
+        planner,
+        syncer: syncer.clone(),
+        promoter: promoter.clone(),
+        archive: Some(at.archive.clone()),
+    });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
     let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
     let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
-    Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, wakes })
+    Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, files, wakes })
 }
 /// Every member keeps the table, because a node may ask the courier on any of their machines. The leader
 /// writes it before it needs a delivery. The others follow a moment later, and a node asks again.
@@ -146,12 +167,16 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                     eprintln!("core: the watch over nodes ended: {}", r.err().map_or_else(String::new, |e| e.to_string()));
                 }
                 () = async { p.syncer.run().await } => {}
+                () = async { match p.files { Some(w) => w.run(at).await, None => std::future::pending().await } } => {
+                    eprintln!("core: state.yaml is readable now, so everything is built again");
+                }
                 () = async { match p.github { Some(w) => w.run().await, None => std::future::pending().await } } => {}
                 () = clock::run(p.context.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
                 () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}
                 _ = strays => {}
                 () = tell_cores(store, &p.crown) => {}
+                () = trim_audit(store, &p.crown.links.db, &at.archive) => {}
                 _ = leading.wait_for(|l| l.me != Some(term)) => {}
             }
             crown.send_replace(None);
@@ -163,6 +188,22 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
         tokio::select! {
             r = leading.changed() => if r.is_err() { return "the store has closed".into() },
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+/// Old audit entries leave the table after every member that can be reached has applied them.
+async fn trim_audit(store: &DiskStore, db: &Db, archive: &Archive) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let has = |revision| {
+            store
+                .members()
+                .iter()
+                .all(|m| m.applied.is_some_and(|(r, _)| r >= revision) || m.id == store.id())
+        };
+        if let Err(e) = archive::trim(db, archive, has).await {
+            eprintln!("core: old audit entries stay for now: {e:?}");
         }
     }
 }

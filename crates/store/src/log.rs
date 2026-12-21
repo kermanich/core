@@ -23,6 +23,11 @@ pub enum LogError {
     /// A record that was confirmed is unreadable or missing.
     #[error("{} is damaged at byte {at}, record {record}: {what}", path.display())]
     Damaged { path: PathBuf, at: u64, record: u64, what: String },
+    #[error(
+        "it has format {format}, and this program reads formats up to {}",
+        kermanich_proto::version::FORMAT
+    )]
+    Newer { format: u32 },
 }
 
 /// Term and number of a record.
@@ -107,7 +112,13 @@ impl Records {
     /// Records `from..to`, as many as fit into one reading but at least one.
     pub fn read(&self, from: u64, to: u64) -> io::Result<Vec<Record>> {
         let begin = self.0.lock().unwrap().purged.map_or(0, |p| p.1 + 1);
-        self.read_raw(from.max(begin), to)
+        if from < begin && from < to {
+            // Whoever gets records from a later place and does not look has a gap.
+            return Err(io::Error::other(format!(
+                "the records before {begin} are gone, and {from} was asked for"
+            )));
+        }
+        self.read_raw(from, to)
     }
     /// The same, also for what has been given up but is still there.
     pub fn read_raw(&self, from: u64, to: u64) -> io::Result<Vec<Record>> {
@@ -190,6 +201,8 @@ pub struct Writer {
     broken: Option<String>,
     /// There are records of a store with members. Build 1 wrote only the other kind.
     pub raft: bool,
+    #[cfg(test)]
+    pub no_flush: bool,
     buf: Vec<u8>,
 }
 
@@ -268,6 +281,8 @@ impl Writer {
             file_bytes,
             broken: None,
             raft,
+            #[cfg(test)]
+            no_flush: false,
             buf: Vec::new(),
         };
         if next < begin.max(known + 1) {
@@ -289,8 +304,20 @@ impl Writer {
         if w.records.0.lock().unwrap().segments.is_empty() {
             w.start(next).map_err(io_at(dir))?;
         }
-        // Records that a crash left only in memory must be on disk before anyone counts on them.
-        let file = w.records.0.lock().unwrap().segments.last().expect("one exists").file.clone();
+        // Records that a crash left only in memory must be on disk before anyone counts on them. To flush is not
+        // enough: after an error Linux shows pages that never reached the disk, and the next flush says that
+        // all is well. So they are written once more. What the state knows was flushed without an error.
+        let (file, from, path) = {
+            let t = w.records.0.lock().unwrap();
+            let s = t.segments.last().expect("one exists");
+            let sure = (known + 1).saturating_sub(s.first).min(s.ends.len() as u64) as usize;
+            (s.file.clone(), sure.checked_sub(1).map_or(0, |i| s.ends[i]), s.path.clone())
+        };
+        let mut unsure = vec![0; (file.len().map_err(io_at(&path))? - from) as usize];
+        file.read_at(from, &mut unsure).map_err(io_at(&path))?;
+        if !unsure.is_empty() {
+            file.write_at(from, &unsure).map_err(io_at(&path))?;
+        }
         file.sync().map_err(io_at(dir))?;
         files.sync_dir(dir).map_err(io_at(dir))?;
         Ok(w)
@@ -342,6 +369,9 @@ impl Writer {
             Record { group: first, ..c.record.clone() }.encode(&mut self.buf);
             ends.push(size + self.buf.len() as u64);
         }
+        #[cfg(test)]
+        let file: Arc<dyn Handle> =
+            if self.no_flush { Arc::new(crate::sim::check::NoFlush(file)) } else { file };
         let r = file.write_at(size, &self.buf).and_then(|()| file.sync());
         self.guard("write", r)?;
         self.buf.shrink_to(4 << 20);
@@ -358,6 +388,7 @@ impl Writer {
     /// they are gone for good.
     pub fn truncate(&mut self, n: u64) -> io::Result<()> {
         self.whole()?;
+        crate::seen("records of an earlier leader taken back");
         loop {
             let (path, file, cut_at, only) = {
                 let mut t = self.records.0.lock().unwrap();
@@ -412,6 +443,7 @@ impl Writer {
 
 /// Cuts a torn end off, and keeps the bytes next to the log for whoever wants to look.
 fn cut(files: &dyn Files, path: &Path, file: &dyn Handle, tail: &[u8], at: u64) -> Result<(), LogError> {
+    crate::seen("a torn end cut off");
     if let Ok(f) = files.create(&path.with_extension("torn")) {
         let _ = f.write_at(0, tail);
     }

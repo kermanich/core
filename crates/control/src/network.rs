@@ -61,7 +61,7 @@ pub fn allows(v: &View, now: u64) -> Vec<Allow> {
     let mut add = |from: End, to: (Id, Option<u16>, bool), because: String| {
         out.insert(Allow { from, to: End::Workload(to.0), port: to.1, udp: to.2, because });
     };
-    let all: Vec<Object> = v.all_objects().into_iter().filter(|o| o.state != State::Retiring).collect();
+    let all: Vec<Object> = v.objects().filter(|o| o.state != State::Retiring).collect();
     for o in all.iter().filter(|o| workload(o)) {
         // Copies of one workload may talk to each other.
         let me = End::Workload(o.id.clone());
@@ -132,7 +132,7 @@ fn ends(v: &View, policy: &Object, end: &Value) -> Vec<End> {
     if let Some(path) = text(end, "namespace") {
         let below = |p: &str| p == path || p.starts_with(&format!("{}/", path.trim_end_matches('/')));
         let in_it = |o: &Object| workload(o) && below(&v.path(&o.namespace));
-        return v.all_objects().into_iter().filter(in_it).map(|o| End::Workload(o.id)).collect();
+        return v.objects().filter(in_it).map(|o| End::Workload(o.id)).collect();
     }
     let list = end.get("addresses").and_then(Value::as_list).unwrap_or_default();
     list.iter().filter_map(|a| Some(End::Addresses(a.as_text()?.into()))).collect()

@@ -55,6 +55,17 @@ struct Inner {
 }
 #[derive(Clone, Default)]
 pub struct MemoryStore(Arc<Mutex<Inner>>);
+impl MemoryStore {
+    /// One that the release `format` made. Without this it is one of the first release.
+    pub fn of_format(format: u32) -> MemoryStore {
+        let s = MemoryStore::default();
+        let mut i = s.0.lock().unwrap();
+        let e = Entry { revision: 0, value: format.to_le_bytes().as_slice().into() };
+        Arc::make_mut(&mut i.data).put(Key::new(crate::state::OWN, crate::state::FORMAT), e);
+        drop(i);
+        s
+    }
+}
 
 struct View(u64, Arc<Data>);
 impl Snapshot for View {

@@ -6,7 +6,7 @@ use crate::{
 };
 use kermanich_model::{Id, Object, State, Value, units};
 use kermanich_proto::node::{
-    Edge, EdgeHost, EdgeRule, HttpMode, Part, Role, Service, ServicePort, Services, Target,
+    Edge, EdgeHost, EdgeRule, HttpMode, Part, Role, Service, ServicePort, Services, Target, Tracing,
 };
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
@@ -168,7 +168,26 @@ pub fn edge(v: &View) -> Edge {
         https_port: port("httpsPort", 443),
         // A route whose service is not there yet joins as soon as it is.
         hosts: routes.filter_map(|r| edge_host(v, &r).ok()).collect(),
+        tracing: v
+            .of_kind("Telemetry")
+            .iter()
+            .filter(|t| t.state != State::Retiring)
+            .find_map(|t| tracing(&t.spec).ok().flatten()),
     }
+}
+/// What a `Telemetry` says about spans. `None`: they go nowhere.
+pub fn tracing(spec: &Value) -> Result<Option<Tracing>, (&'static str, String)> {
+    let share = spec.get("traces.sample").and_then(Value::as_text).unwrap_or("100%");
+    let sample = crate::builtin::service::millionths(share)
+        .ok_or_else(|| ("spec.traces.sample", "is no share such as 10% or 0.1%".to_owned()))?;
+    let places = spec.get("alsoSend").and_then(Value::as_list).unwrap_or_default();
+    if places.len() > 1 {
+        return Err(("spec.alsoSend", "has more than one place, and that is not supported yet".into()));
+    }
+    let Some(p) = places.first().filter(|_| sample > 0) else { return Ok(None) };
+    let to = p.get("to").and_then(Value::as_text).unwrap_or_default();
+    let http = p.get("protocol").and_then(Value::as_text) == Some("http");
+    Tracing::at(to, http, sample as u32).map(Some).map_err(|e| ("spec.alsoSend.0.to", e))
 }
 pub fn digest(h: &EdgeHost) -> String {
     Value::from_typed(h).expect("plain data").digest()

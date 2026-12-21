@@ -43,8 +43,8 @@ None in the end-to-end test. The simulated worlds count them, but nobody has loo
 
 ## For spec2
 
-1. **Memory:** the history for watchers keeps whole values, also of one very large batch. Keep keys and revisions, and read the value again.
-2. **Speed:** find out why 1,000 changes take 5 s among 10,000 objects. First suspect: `owners` reads the whole namespace for each child, and the placement table does so for each `Secret` after changes.
+1. **Memory** (done, see [`spec6-protection.md`](spec6-protection.md)): the history for watchers keeps whole values, also of one very large batch. Keep keys and revisions, and read the value again.
+2. **Speed** (done, see the same): find out why 1,000 changes take 5 s among 10,000 objects. First suspect: `owners` reads the whole namespace for each child, and the placement table does so for each `Secret` after changes.
 3. **A first version that can never start** shows "nothing to do: it goes on by itself". `why` should say what to correct, as it does for a stopped rollout.
 4. **Engines without a list:** Postgres has no way to list strays. `list` needs a list of known servers.
 5. **`Next` cannot set a condition,** so "storage is full" shows up only as a failed call.

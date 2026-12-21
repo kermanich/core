@@ -2,9 +2,12 @@
 //! and changes only what differs, so it can be repeated, and goes on after an interruption.
 //!
 //! A key or a value that exists is never made again: a new one would make the old data unreadable.
+pub mod bundle;
+pub mod disk;
 mod files;
 pub mod member;
 pub mod units;
+pub mod upgrade;
 
 use files::*;
 use kermanich_courier::bao::{Bao, Health};
@@ -12,7 +15,7 @@ use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
 use kermanich_courier::login::{LoginKey, Session};
 use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
 use kermanich_model::{Id, Value};
-use kermanich_proto::{Fault, cluster::MemberToken, secrets, wire};
+use kermanich_proto::{Fault, cluster::MemberToken, secrets, version::Program, wire};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -64,6 +67,7 @@ const PACKAGES: [&str; 13] = [
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
 const USERS: [&str; 5] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "kermanich-ui", "openbao"];
 pub const SOCKET: &str = "/run/openbao/bao.sock";
+const UNITS: &str = "/etc/systemd/system";
 const ETC: &str = "/etc/kermanich";
 const SEAL: &str = "/etc/openbao/seal.key";
 const LOGIN: &str = "/var/lib/kermanich-courier/login.key";
@@ -89,6 +93,28 @@ pub struct Options {
     pub member: Option<MemberToken>,
     /// File from `kermanich member kit`, which comes with it.
     pub kit: Option<PathBuf>,
+    /// An empty disk for the store and OpenBao alone.
+    pub store_disk: Option<PathBuf>,
+    /// This machine gets no copies until a person opens it.
+    pub no_programs: bool,
+}
+
+const DATA: &str = "/var/lib/kermanich";
+/// The core makes a new store only where it finds this, and removes it then.
+const NEW_STORE: &str = "new-store";
+/// In `/etc/kermanich`, once there is a store.
+const STORE: &str = "store";
+fn has_store(data: &Path) -> bool {
+    ["member", "log", "state.redb", "snapshots"].iter().any(|f| data.join(f).exists())
+}
+
+pub(crate) fn mark_store() -> Done {
+    let mark = Path::new(ETC).join(STORE);
+    if has_store(Path::new(DATA)) && !mark.exists() {
+        let text = b"There is a store in /var/lib/kermanich. Without it nothing new may begin there.\n";
+        write(&mark, text, "root", "root", 0o644)?;
+    }
+    Ok(())
 }
 
 fn fault(text: impl Into<String>) -> Fault {
@@ -108,16 +134,39 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let _lock = alone()?;
     let programs = s.programs_to_copy()?;
     s.installation()?;
+    let new = s.no_store_yet(Path::new(ETC), Path::new(DATA))?;
     s.packages()?;
     s.users()?;
+    s.store_disk()?;
     s.folders()?;
+    if new {
+        write(&Path::new(DATA).join(NEW_STORE), b"", "kermanich", "kermanich", 0o640)?;
+    }
     s.member()?;
+    s.without_programs()?;
     s.programs(programs)?;
     s.sources()?;
-    s.units()?;
+    s.units(&units::all().iter().map(|u| u.name).collect::<Vec<_>>())?;
     s.openbao().await?;
     s.node()?;
-    s.start().await
+    s.start().await?;
+    if new {
+        newest_format().await?;
+    }
+    Ok(())
+}
+
+/// A new installation has only programs of this release, so it begins with the newest format. Others raise it with
+/// `kermanich upgrade finish`.
+async fn newest_format() -> Done {
+    use kermanich_proto::{client::Request, cluster::ClusterRequest, version::FORMAT};
+    let q = Request::Cluster(ClusterRequest::RaiseFormat { to: FORMAT });
+    let at = Path::new("/run/kermanich/client.sock");
+    match wire::call::<_, kermanich_proto::client::Reply>(at, &q).await {
+        Ok(_) => Ok(()),
+        Err(f) => Err(fault(format!("the new store does not take format {FORMAT}: {}", f.text))
+            .fix("kermanich upgrade finish")),
+    }
 }
 
 /// Two at the same time would each make keys. The kernel gives the lock back, whatever ends us.
@@ -130,6 +179,10 @@ fn alone() -> Result<fs::File, Fault> {
     }
 }
 
+struct Copy {
+    manifest: bundle::Manifest,
+    programs: Vec<(String, Vec<u8>)>,
+}
 struct Setup<'a> {
     o: Options,
     say: &'a mut (dyn FnMut(String) + Send),
@@ -173,18 +226,50 @@ impl Setup<'_> {
     }
 
     /// Looks for all programs before anything is changed.
-    fn programs_to_copy(&mut self) -> Result<Vec<(&'static str, PathBuf)>, Fault> {
+    fn programs_to_copy(&mut self) -> Result<Option<Copy>, Fault> {
         let mut copy = vec![];
         let mut missing = vec![];
         for p in PROGRAMS {
             match self.o.from.as_ref().map(|f| f.join(p)).filter(|f| f.is_file()) {
-                Some(f) => copy.push((p, f)),
+                Some(_) => copy.push(p),
                 None if Path::new(LIB).join(p).is_file() => {}
                 None => missing.push(p),
             }
         }
+        if let (true, Some(from)) = (missing.is_empty(), self.o.from.clone()) {
+            let m = match bundle::Manifest::read(&from)? {
+                Some(m) => m,
+                None if copy.is_empty() => return Ok(None),
+                None => {
+                    self.changed(format!(
+                        "{} has no {}, so nothing is checked",
+                        from.display(),
+                        bundle::MANIFEST
+                    ));
+                    bundle::Manifest::of(&from, Program::this(), &PROGRAMS)?
+                }
+            };
+            if m.cpu != std::env::consts::ARCH {
+                return Err(fault(format!("these programs are for {}, and this machine is not", m.cpu)));
+            }
+            // In the middle of a cluster the order matters, and the way back.
+            if let Some(is) = upgrade::release()?.filter(|r| *r != m.program.release) {
+                return Err(fault(format!(
+                    "release {is} is installed here, and {} has release {}",
+                    from.display(),
+                    m.program.release
+                ))
+                .fix(format!(
+                    "{}/kermanich upgrade --from {}",
+                    from.display(),
+                    from.display()
+                )));
+            }
+            let programs = m.programs(&from, &copy)?;
+            return Ok(Some(Copy { manifest: m, programs }));
+        }
         if missing.is_empty() {
-            return Ok(copy);
+            return Ok(None);
         }
         let place = self
             .o
@@ -242,6 +327,25 @@ impl Setup<'_> {
         write(&path, text.as_bytes(), "root", "root", 0o644)?;
         self.changed(format!("{} for `{name}`", path.display()));
         Ok(())
+    }
+
+    /// Whether the core may make a new store. Not if there was one: it would lead, and build everything a second
+    /// time. `/etc` usually survives the disk with the data.
+    fn no_store_yet(&self, etc: &Path, data: &Path) -> Result<bool, Fault> {
+        let there = has_store(data);
+        let joins = self.o.member.is_some() || etc.join("join").exists();
+        match etc.join(STORE).exists() {
+            true if !there && !joins => Err(fault(format!(
+                "{} says that this machine has a store, and there is none in {}",
+                etc.join(STORE).display(),
+                data.display()
+            ))
+            .fix(
+                "mount its disk, or restore a backup. With other members: `kermanich member retire` and `member \
+                 add` there, and `--member` here",
+            )),
+            _ => Ok(!there && !joins),
+        }
     }
 
     fn packages(&mut self) -> Done {
@@ -309,16 +413,18 @@ impl Setup<'_> {
         Ok(())
     }
 
-    fn programs(&mut self, copy: Vec<(&'static str, PathBuf)>) -> Done {
-        for (name, from) in copy {
-            let new = fs::read(&from).map_err(|e| fault(format!("{}: {e}", from.display())))?;
-            if write(&Path::new(LIB).join(name), &new, "root", "root", 0o755)? {
-                self.changed(format!("{LIB}/{name}"));
+    fn programs(&mut self, copy: Option<Copy>) -> Done {
+        if let Some(Copy { manifest, programs }) = copy {
+            for (name, b) in programs {
+                let unit = units::all().iter().find(|u| u.program == name).map(|u| u.name);
                 // Copies keep the program that holds them. New ones take the new one.
-                if let Some(u) = units::all().iter().find(|u| u.program == name) {
-                    self.restarts(u.name);
+                if self.put(Path::new(LIB), vec![(name, b)])?
+                    && let Some(u) = unit
+                {
+                    self.restarts(u);
                 }
             }
+            upgrade::installs(&manifest)?;
         }
         for link in ["/usr/local/bin/kermanich", "/usr/local/bin/kerm"] {
             let to = format!("{LIB}/kermanich");
@@ -337,7 +443,7 @@ impl Setup<'_> {
         let Some((_, arch, archive, program)) = BAO_SUMS.into_iter().find(|s| s.0 == cpu) else {
             return Err(fault(format!("there is no OpenBao for the processor type {cpu}")));
         };
-        if read_if_there(Path::new(BAO))?.is_some_and(|b| sha256(&b) == program) {
+        if openbao_is_there()? {
             return Ok(());
         }
         let file = format!("openbao_{BAO_VERSION}_linux_{arch}.tar.gz");
@@ -444,10 +550,10 @@ impl Setup<'_> {
         Ok(())
     }
 
-    fn units(&mut self) -> Done {
-        let folder = Path::new("/etc/systemd/system");
+    fn units(&mut self, only: &[&str]) -> Done {
+        let folder = Path::new(UNITS);
         let mut reload = false;
-        for u in units::all_of(self.here.is_some()) {
+        for u in units::all_of(self.here.is_some()).into_iter().filter(|u| only.contains(&u.name)) {
             let file = format!("{}.service", u.name);
             if write(&folder.join(&file), u.text.as_bytes(), "root", "root", 0o644)? {
                 reload = true;
@@ -455,7 +561,9 @@ impl Setup<'_> {
                 self.changed(file);
             }
         }
-        for (file, text) in units::timer().into_iter().chain([units::copies()]) {
+        for (file, text) in
+            units::timer().into_iter().chain([units::copies(), (units::SLICE.0, units::SLICE.1.into())])
+        {
             reload |= write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
         }
         write(
@@ -511,6 +619,11 @@ impl Setup<'_> {
         }
         let mut health =
             wait_for(&bao, &[Health::NotInitialized, Health::Active, Health::Standby], 60).await?;
+        if health == Health::Standby {
+            // Just started: one alone is active a moment later, and it refuses every login before. One of
+            // several may stay a standby, and answers all the same.
+            health = wait_for(&bao, &[Health::Active], 30).await.unwrap_or(health);
+        }
         if health == Health::Active && Path::new(ASKED).exists() && !Path::new(BIRTH).exists() {
             // Interrupted before the keys were written down. Nobody has ever had access to this
             // OpenBao, so nothing can be in it. It is moved away and not deleted all the same.
@@ -639,6 +752,7 @@ impl Setup<'_> {
                 sockets.iter().filter(|s| std::os::unix::net::UnixStream::connect(s).is_err()).collect();
             let courier = if quiet.is_empty() { courier_health(&sockets[1]).await } else { Ok(()) };
             if off.is_empty() && quiet.is_empty() && courier.is_ok() {
+                mark_store()?;
                 (self.say)("Ready".into());
                 return Ok(());
             }
@@ -657,6 +771,18 @@ impl Setup<'_> {
     }
 }
 
+pub fn sum(b: &[u8]) -> String {
+    sha256(b)
+}
+/// Name of the archive with OpenBao for this processor.
+pub fn openbao_archive(cpu: &str) -> Option<String> {
+    let arch = BAO_SUMS.iter().find(|s| s.0 == cpu)?.1;
+    Some(format!("openbao_{BAO_VERSION}_linux_{arch}.tar.gz"))
+}
+fn openbao_is_there() -> Result<bool, Fault> {
+    let wanted = BAO_SUMS.iter().find(|s| s.0 == std::env::consts::ARCH).map(|s| s.3);
+    Ok(read_if_there(Path::new(BAO))?.is_some_and(|b| Some(&*sha256(&b)) == wanted))
+}
 fn gone(p: &str) -> Done {
     match fs::remove_file(p) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fault(format!("{p}: {e}"))),
@@ -706,4 +832,29 @@ pub fn rotate_audit(force: bool) -> Result<bool, Fault> {
         command(Command::new("systemctl").args(["kill", "--signal=HUP", "--kill-whom=main", "openbao"]))?;
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_store_does_not_begin_anew() {
+        let root = std::env::temp_dir().join(format!("kerm-setup-{}", std::process::id()));
+        let (etc, data) = (root.join("etc"), root.join("data"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&etc).unwrap();
+        let s = Setup { o: Options::default(), say: &mut |_: String| {}, restart: vec![], here: None };
+        assert!(s.no_store_yet(&etc, &data).unwrap(), "a new machine, or a setup that was cut off");
+        fs::create_dir_all(data.join("log")).unwrap();
+        fs::write(etc.join(STORE), "").unwrap();
+        assert!(!s.no_store_yet(&etc, &data).unwrap());
+        fs::remove_dir_all(&data).unwrap();
+        let f = s.no_store_yet(&etc, &data).unwrap_err();
+        assert!(f.text.contains("there is none"), "{f:?}");
+        // A machine that joins gets its store from the others.
+        fs::write(etc.join("join"), "").unwrap();
+        assert!(!s.no_store_yet(&etc, &data).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

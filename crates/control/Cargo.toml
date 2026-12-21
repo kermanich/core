@@ -16,7 +16,11 @@ serde.workspace = true
 tokio.workspace = true
 fastrand.workspace = true
 jiff.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 [dev-dependencies]
+libc = "0.2"
+kermanich-proto = { workspace = true, features = ["sample"] }
 kermanich-github = { workspace = true, features = ["sim"] }
 ed25519-dalek.workspace = true
 kermanich-sim.workspace = true

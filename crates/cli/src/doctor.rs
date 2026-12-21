@@ -66,6 +66,19 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
             Err(e) => add(Problem, d, e.to_string(), "kermanich setup"),
         }
     }
+    match kermanich_setup::disk::shared() {
+        Ok(l) if l.is_empty() => add(Good, "disk of the store", "programs do not use it".into(), ""),
+        Ok(l) => add(
+            Warning,
+            "disk of the store",
+            format!(
+                "the store and programs share {}: a program that writes much slows every change",
+                l.join(", ")
+            ),
+            "sudo kermanich setup --store-disk <an empty disk>",
+        ),
+        Err(why) => add(Warning, "disk of the store", why, ""),
+    }
     for f in kermanich_setup::AUDIT {
         match std::fs::metadata(f) {
             Ok(m) if m.len() > 256 << 20 => add(

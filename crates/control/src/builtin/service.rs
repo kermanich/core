@@ -12,7 +12,7 @@ use super::{
 use crate::{
     compile::{Compiled, compile},
     db::{CopyRow, RunState, View},
-    loads::Need,
+    loads::{Full, Need},
     rollout::{self, Amount, Copies, Facts, Known, Report, RolloutRow, Rules, STARTS, Say, Stage},
     traffic,
 };
@@ -26,7 +26,10 @@ use kermanich_proto::{
     wire,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::Ipv4Addr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+};
 
 /// `100.112.0.0/14`
 const FIRST_ADDRESS: u32 = 0x6470_0000;
@@ -56,6 +59,9 @@ pub struct Seen {
     /// A copy that would stand better on another node.
     #[serde(default)]
     crowded: Option<Id>,
+    /// Versions of a running rollout of which no other copy fits anywhere.
+    #[serde(default)]
+    full: BTreeMap<String, Full>,
 }
 
 impl Controller for Services {
@@ -101,7 +107,14 @@ impl Controller for Services {
                     let count = r.get("count").and_then(Value::as_int).unwrap_or(0) as usize;
                     let version = text("version");
                     let s = Start { version, count, run: None, env: vec![], deadline_seconds: None };
-                    place::start(c, p, s, |_, _| Ok(())).await
+                    match place::start(c, p, s, |_, _| Ok(())).await {
+                        Outcome::Refused { fault, permanent } if fault.code == "NoRoom" => {
+                            let rolls =
+                                c.db.view().row::<RolloutRow>(o.id.as_str()).is_some_and(|r| r.run.is_some());
+                            Outcome::Refused { fault: fault.fix(more_room(o, rolls)), permanent }
+                        }
+                        x => x,
+                    }
                 }
                 "stop" | "delete" => {
                     let which = ids(r.get("copies"));
@@ -179,6 +192,18 @@ impl Controller for Services {
     }
 }
 
+/// What helps when another copy fits nowhere.
+fn more_room(o: &Object, rolls: bool) -> String {
+    let always = "lower `resources`, stop something else or add a machine";
+    match count(o.spec.get("maxDown"), wanted_copies(o), false) {
+        _ if !rolls => always.into(),
+        0 => format!("`maxDown: 1` lets an old copy go before the new one starts. Or {always}"),
+        _ => format!("no old copy leaves enough room on its machine, so `maxDown` does not help. {always}"),
+    }
+}
+fn wanted_copies(o: &Object) -> usize {
+    o.spec.get("copies").and_then(Value::as_int).unwrap_or(1) as usize
+}
 /// The same template with today's versions of its secrets, if that makes a difference.
 fn refresh(v: &View, o: &Object, version: &str) -> Option<Assignment> {
     let old = v.template(&o.id, version)?;
@@ -224,7 +249,11 @@ fn base(a: &Assignment) -> String {
 pub fn wanted(v: &View, o: &Object, now: u64) -> usize {
     let claims = v.claims(&o.id, now).into_iter();
     let least = claims.filter(|c| c.0 == ClaimKind::Scale).map(|c| c.1).max().unwrap_or(0);
-    number(v, o).max(least) as usize
+    number(v, o).max(least.min(most(o))) as usize
+}
+/// What nobody may go beyond, whatever they claim. Without a `scale` the largest number that a file may have.
+pub fn most(o: &Object) -> u32 {
+    bounds(o).map_or(10_000, |b| b.1)
 }
 /// The same without what people claim.
 pub fn number(v: &View, o: &Object) -> u32 {
@@ -272,7 +301,8 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let reports = match &row.run {
         Some(r) => {
             let both = [Some(&r.to), r.from.as_ref()].into_iter().flatten();
-            both.map(|k| (k.version.clone(), reports(c, o, &k.version, (r.started, r.since), now))).collect()
+            both.map(|k| (k.version.clone(), reports(c, v, o, &k.version, (r.started, r.since), now)))
+                .collect()
         }
         None => BTreeMap::new(),
     };
@@ -299,6 +329,8 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let templates = v.templates(&o.id);
     let has = |k: ClaimKind| v.claims(&o.id, now).iter().any(|c| c.0 == k);
     let (confirmed, refused) = c.nodes.confirmed(row.rev);
+    let full = full(c, v, o, &row, &copies, compiled.as_ref().ok(), now);
+    let no_room = row.run.as_ref().and_then(|r| full.get(&r.to.version)).filter(|f| !f.soon);
     let facts = Facts {
         now,
         up_since: c.up_since,
@@ -318,10 +350,12 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         after: stage_jobs("after", "after"),
         paused: has(ClaimKind::Pause),
         frozen: has(ClaimKind::Freeze),
+        no_room: no_room.map(|f| f.why.clone()),
     };
     let calm = row.run.is_none() && !facts.frozen && !facts.rules.one_only;
     Seen {
         crowded: compiled.ok().filter(|_| calm).and_then(|t| crowded(c, o, &copies, &t)),
+        full,
         rev: row.rev,
         row,
         facts,
@@ -331,6 +365,30 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         templates,
         names: traffic::names(v, o, &c.installation),
     }
+}
+/// For each version that a rollout splits the copies between: whether no other copy of it fits.
+fn full(
+    c: &Context,
+    v: &View,
+    o: &Object,
+    row: &RolloutRow,
+    copies: &[Copy],
+    compiled: Option<&Compiled>,
+    now: u64,
+) -> BTreeMap<String, Full> {
+    if row.run.is_none() {
+        return BTreeMap::new();
+    }
+    let one = |p: &rollout::Part| {
+        let stored = || v.template(&o.id, &p.version).map(place::from_template);
+        let t = compiled.filter(|c| c.template.version == p.version).cloned().or_else(stored)?;
+        let others = copies.iter().filter(|c| c.live() && c.version != p.version);
+        let others: Vec<Id> = others.map(|c| c.id.clone()).collect();
+        // With a disk it goes where the disk is, and then only one version runs at a time anyway.
+        let f = place::full(c, &o.id, &t, None, &others, now).filter(|_| t.template.volumes.is_empty())?;
+        Some((p.version.clone(), f))
+    };
+    row.split.iter().filter_map(one).collect()
 }
 /// What build 1 left behind: the version that ran with all its copies.
 fn begin(o: &Object, v: &View, copies: &[Copy]) -> RolloutRow {
@@ -401,8 +459,15 @@ fn limits(o: &Object) -> Vec<(Measure, u64)> {
     }
     out
 }
-fn reports(c: &Context, o: &Object, version: &str, (started, since): (u64, u64), now: u64) -> Vec<Report> {
-    let nodes = c.nodes.each(|id, _| id.clone());
+fn reports(
+    c: &Context,
+    v: &View,
+    o: &Object,
+    version: &str,
+    (started, since): (u64, u64),
+    now: u64,
+) -> Vec<Report> {
+    let nodes = c.nodes.expected(v);
     let book = c.nodes.health.lock().unwrap();
     let report = |(measure, limit)| {
         let q = |window_ms: u64, min_events| Question {
@@ -447,18 +512,33 @@ pub async fn give_address(c: &Context, id: &Id) -> Outcome {
 
 /// How long a copy stays where it is before it may move for a better spread.
 const STAY_MS: u64 = 600_000;
+/// The same when the copies are on fewer machines than they could be: then the next machine that breaks
+/// takes more of them than it has to. The other machine must have been there for as long, so that one that
+/// comes and goes gets nothing.
+const STAY_SHORT_MS: u64 = 60_000;
 /// The youngest copy on the node that has too many. Only when all is calm: spreading is never worth a
 /// second change at the same time.
 fn crowded(c: &Context, o: &Object, copies: &[Copy], t: &Compiled) -> Option<Id> {
     let now = c.db.world.now();
-    let calm = |x: &Copy| x.live() && x.ready && !x.away && x.ready_since + STAY_MS <= now;
-    if copies.len() < 2 || !t.writes.is_empty() || !copies.iter().all(calm) {
+    if copies.len() < 2 || !t.writes.is_empty() || !copies.iter().all(|x| x.live() && x.ready && !x.away) {
         return None;
     }
-    let need = Need { cpu_milli: t.cpu_milli, memory: t.memory, node: None, workload: &o.id, avoid: &[] };
-    let node = c.db.loads().crowded(&need, now)?;
+    let need =
+        Need { cpu_milli: t.cpu_milli, memory: t.memory, node: None, workload: &o.id, avoid: &[], full: &[] };
+    let loads = c.db.loads();
+    let (node, there_since) = loads.crowded(&need, now)?;
+    let on: BTreeSet<&Id> = copies.iter().filter_map(|x| x.node.as_ref()).collect();
+    let stay = stay(on.len(), copies.len(), loads.open(&need, now));
+    let latest = copies.iter().map(|x| x.ready_since).max().unwrap_or(now).max(there_since);
+    if latest + stay > now {
+        return None;
+    }
     let there = copies.iter().filter(|x| x.node.as_ref() == Some(&node) && x.version == t.template.version);
     there.max_by_key(|x| &x.id).map(|x| x.id.clone())
+}
+/// `on`: machines that the copies are on. `open`: machines that take copies.
+fn stay(on: usize, copies: usize, open: usize) -> u64 {
+    if on < copies.min(open) { STAY_SHORT_MS } else { STAY_MS }
 }
 
 fn list(c: &[&Copy]) -> Value {
@@ -565,7 +645,11 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
         }
         Say::Calm => match &seen.crowded {
             Some(id) => change("move", Value::map([("copy", id.as_str().into())])),
-            None => settled(300),
+            // Nothing tells us that a machine has come, so whoever waits for one looks more often.
+            None => {
+                let on: BTreeSet<&Id> = live.iter().filter_map(|c| c.node.as_ref()).collect();
+                settled(if on.len() < live.len() { 60 } else { 300 })
+            }
         },
     }
 }
@@ -596,14 +680,41 @@ fn several(seen: &Seen, live: &[&Copy]) -> Option<Step> {
             return Some(stop(&surplus(all, *n), "the other version takes its place"));
         }
     }
-    if let Some((v, n)) = counts.iter().find(|(v, n)| mine(v).len() < *n && startable(seen, v)) {
-        return Some(start(v, n - mine(v).len()));
+    let to = seen.row.run.as_ref().map(|r| r.to.version.as_str());
+    let lacks = |(v, n): &&(String, usize)| mine(v).len() < *n && startable(seen, v);
+    // The new version first: room that an old copy left is meant for it.
+    let mut lacking: Vec<&(String, usize)> = counts.iter().filter(lacks).collect();
+    lacking.sort_by_key(|x| Some(x.0.as_str()) != to);
+    for (v, n) in lacking {
+        match seen.full.get(v) {
+            None => return Some(start(v, n - mine(v).len())),
+            Some(f) if Some(v.as_str()) == to => {
+                let old: Vec<&Copy> = live.iter().copied().filter(|c| c.version != *v).collect();
+                return Some(make_room(seen, f, live, &old).unwrap_or_else(|| start(v, n - mine(v).len())));
+            }
+            // An old copy that went to make room does not come back.
+            Some(_) => {}
+        }
     }
     let leaving = |v: &str| mine(v).iter().filter(|c| c.away).count();
     let (v, _) = counts
         .iter()
         .find(|(v, n)| leaving(v) > 0 && mine(v).len() == *n && !seen.writes && startable(seen, v))?;
     Some(start(v, leaving(v)))
+}
+/// Another copy fits nowhere, so an old one goes first, as far as `maxDown` allows. `None`: it does not.
+fn make_room(seen: &Seen, f: &Full, live: &[&Copy], old: &[&Copy]) -> Option<Step> {
+    if f.soon {
+        return Some(wait(5, "there is no room for another copy until those that are ending have gone"));
+    }
+    if rollout::is_off(rollout::Rule::MakeRoom) {
+        return None;
+    }
+    let least = seen.facts.want.saturating_sub(seen.facts.down);
+    let ready = live.iter().filter(|c| c.ready).count();
+    let mut can = old.iter().copied().filter(|c| f.instead.contains(&c.id));
+    let go = can.clone().find(|c| !c.ready).or_else(|| can.next().filter(|_| ready > least))?;
+    Some(stop(&[go], "there is no room for one copy more, and `maxDown` allows one less"))
 }
 enum Moved<'a> {
     Stop(Vec<&'a Copy>),
@@ -633,7 +744,10 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
     let (new, mut old): (Vec<&Copy>, Vec<&Copy>) = live.iter().partition(|c| c.version == target);
     let one_only = seen.facts.rules.one_only;
     let mut kept = 0;
-    if let Some(k) = seen.row.keep.as_ref().filter(|_| !one_only && want > 0) {
+    let full = seen.full.get(target);
+    // A quick way back is worth less than getting on.
+    let crammed = full.is_some() && new.len() < want;
+    if let Some(k) = seen.row.keep.as_ref().filter(|_| !one_only && want > 0 && !crammed) {
         old.retain(|c| {
             let stays = c.version == *k && c.ready && kept < extra;
             kept += usize::from(stays);
@@ -690,7 +804,10 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
     }
     let least = want.saturating_sub(seen.facts.down);
     let ready_new = new.iter().filter(|c| c.ready).count();
-    let ready_old: Vec<&Copy> = old.iter().copied().filter(|c| c.ready).collect();
+    let mut ready_old: Vec<&Copy> = old.iter().copied().filter(|c| c.ready).collect();
+    if let Some(f) = full {
+        ready_old.sort_by_key(|c| !f.instead.contains(&c.id));
+    }
     let spare = (ready_new + ready_old.len() + kept).saturating_sub(least);
     // Old copies that do not serve go first: nobody misses them. New ones that are not ready yet
     // count as missing, so that they cannot push out old ones that may come back.
@@ -702,6 +819,9 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
         return Some(stop(&go, "replaced by a new version"));
     }
     let add = want.saturating_sub(new.len()).min((want + extra).saturating_sub(live.len() + stopping));
+    if add > 0 && full.is_some_and(|f| f.soon) {
+        return Some(wait(5, "there is no room for another copy until those that are ending have gone"));
+    }
     (add > 0 && may).then(|| start(target, add))
 }
 fn failed(code: &str, text: &str, fix: &str) -> Step {

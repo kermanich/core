@@ -1,7 +1,8 @@
-//! A disk that forgets what was not flushed, also halves of writes, and that can lose power between any
-//! two of its operations.
+//! A disk that forgets what was not flushed, also parts of writes, that can lose power between any two of its
+//! operations, gets full, fails to flush, and whose bytes change while nobody looks.
 use crate::files::{Files, Handle};
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
@@ -45,9 +46,25 @@ struct State {
     fuse: Option<u32>,
     locked: bool,
     free: f64,
+    /// Nothing more fits, whatever `free` says.
+    full: bool,
+    /// Flushes until one fails.
+    bad_sync: Option<u32>,
+    /// Since the last start of the program some operation failed because of the disk itself.
+    failed: bool,
     /// Says "flushed" without doing it. Only to show that the checks notice.
     pub lies: bool,
 }
+thread_local! {
+    static LAST: RefCell<Option<SimDisk>> = const { RefCell::new(None) };
+}
+/// The machine whose disk was used last loses its power within the next few operations.
+pub fn burn_this_one() {
+    if let Some(d) = LAST.with_borrow(Option::clone) {
+        d.burn_after(fastrand::u32(0..10));
+    }
+}
+
 #[derive(Clone)]
 pub struct SimDisk {
     state: Arc<Mutex<State>>,
@@ -65,6 +82,7 @@ impl fmt::Debug for SimFile {
 fn gone() -> io::Error {
     io::Error::other("the machine is off")
 }
+const SECTOR: usize = 512;
 
 impl SimDisk {
     pub fn new() -> SimDisk {
@@ -72,6 +90,7 @@ impl SimDisk {
         SimDisk { state: Arc::new(Mutex::new(s)), life: 0 }
     }
     fn step<T>(&self, f: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
+        LAST.with_borrow_mut(|l| *l = Some(self.clone()));
         let mut s = self.state.lock().unwrap();
         super::trace(|| format!("disk {:p} {:?}", Arc::as_ptr(&self.state), s.fuse).replace("0x", ""));
         if s.life != self.life {
@@ -90,7 +109,46 @@ impl SimDisk {
         self.state.lock().unwrap().fuse = Some(n);
     }
     pub fn mend(&self) {
-        self.state.lock().unwrap().fuse = None;
+        let mut s = self.state.lock().unwrap();
+        (s.fuse, s.full, s.bad_sync) = (None, false, None);
+    }
+    pub fn fill_up(&self) {
+        self.state.lock().unwrap().full = true;
+    }
+    pub fn fail_sync_after(&self, n: u32) {
+        self.state.lock().unwrap().bad_sync = Some(n);
+    }
+    /// The disk itself gave errors to the program that runs now, or would.
+    pub fn troubled(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.failed || s.full
+    }
+    /// The program ends at once and the machine goes on: what was written but not flushed is still to be read,
+    /// and still not safe.
+    pub fn process_dies(&self) -> SimDisk {
+        let mut s = self.state.lock().unwrap();
+        s.life += 1;
+        (s.fuse, s.locked, s.failed) = (None, false, false);
+        SimDisk { state: self.state.clone(), life: s.life }
+    }
+    /// Some bits of one file are no longer what was written. `limit`: up to where, for a file by its name.
+    pub fn rot(&self, limit: impl Fn(&Path) -> usize) -> Option<PathBuf> {
+        let mut s = self.state.lock().unwrap();
+        let s = &mut *s;
+        let size = |p: &PathBuf, s: &HashMap<u64, File>, n: &u64| s[n].now.len().min(limit(p));
+        let all: Vec<(PathBuf, u64, usize)> =
+            s.names.iter().map(|(p, n)| (p.clone(), *n, size(p, &s.files, n))).filter(|x| x.2 > 0).collect();
+        let (path, id, size) = all.get(fastrand::usize(0..all.len().max(1)))?.clone();
+        let f = s.files.get_mut(&id).unwrap();
+        let at = fastrand::usize(0..size);
+        for i in at..(at + [1, 1, 40, 4096][fastrand::usize(0..4)]).min(size) {
+            let x = fastrand::u8(1..);
+            f.now[i] ^= x;
+            if let Some(b) = f.safe.get_mut(i) {
+                *b ^= x;
+            }
+        }
+        Some(path)
     }
     pub fn is_off(&self) -> bool {
         self.state.lock().unwrap().life != self.life
@@ -106,7 +164,7 @@ impl SimDisk {
         let mut s = self.state.lock().unwrap();
         let s = &mut *s;
         s.life += 1;
-        (s.fuse, s.locked) = (None, false);
+        (s.fuse, s.locked, s.failed) = (None, false, false);
         // Names change in order, as in the journal of a file system.
         let kept = fastrand::usize(0..=s.open_names.len());
         for (p, id) in s.open_names.drain(..).take(kept) {
@@ -125,10 +183,21 @@ impl SimDisk {
             for op in f.open.drain(..) {
                 match (fastrand::u8(0..4), op) {
                     (0 | 1, op) => op.onto(&mut f.safe),
-                    (2, Op::Write(at, mut b)) => {
-                        // Sectors arrive in any order; here a beginning and perhaps the end.
+                    (2, Op::Write(at, mut b)) if fastrand::bool() => {
                         b.truncate(fastrand::usize(0..=b.len()));
                         Op::Write(at, b).onto(&mut f.safe);
+                    }
+                    // Sectors arrive in any order.
+                    (2, Op::Write(at, b)) => {
+                        let mut i = 0;
+                        while i < b.len() {
+                            let end = ((at as usize + i) / SECTOR + 1) * SECTOR - at as usize;
+                            let end = end.min(b.len());
+                            if fastrand::bool() {
+                                Op::Write(at + i as u64, b[i..end].to_vec()).onto(&mut f.safe);
+                            }
+                            i = end;
+                        }
                     }
                     _ => {}
                 }
@@ -154,6 +223,10 @@ impl Files for SimDisk {
     }
     fn create(&self, p: &Path) -> io::Result<Arc<dyn Handle>> {
         let id = self.step(|s| {
+            if s.full {
+                s.failed = true;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             if let Some(id) = s.names.get(p) {
                 let f = s.files.get_mut(id).unwrap();
                 f.now.clear();
@@ -231,10 +304,18 @@ impl Handle for SimFile {
         })
     }
     fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
-        self.on(|f, _| {
-            let op = Op::Write(at, data.to_vec());
+        self.disk.step(|s| {
+            let f = s.files.get_mut(&self.id).ok_or_else(gone)?;
+            // Room that a file has already can be written again. The rest arrives in part.
+            let fits =
+                if s.full { f.now.len().saturating_sub(at as usize).min(data.len()) } else { data.len() };
+            let op = Op::Write(at, data[..fits].to_vec());
             op.onto(&mut f.now);
             f.open.push(op);
+            if fits < data.len() {
+                s.failed = true;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             Ok(())
         })
     }
@@ -246,10 +327,30 @@ impl Handle for SimFile {
         })
     }
     fn sync(&self) -> io::Result<()> {
-        self.on(|f, lies| {
-            if !lies {
-                let File { safe, open, .. } = f;
-                open.drain(..).for_each(|op| op.onto(safe));
+        self.disk.step(|s| {
+            let f = s.files.get_mut(&self.id).ok_or_else(gone)?;
+            if s.lies {
+                return Ok(());
+            }
+            let fails = match &mut s.bad_sync {
+                Some(0) => s.bad_sync.take().is_some(),
+                Some(n) => {
+                    *n -= 1;
+                    false
+                }
+                None => false,
+            };
+            for op in f.open.drain(..) {
+                // Linux says once that it could not write some pages. It drops its wish to write them, goes on
+                // showing them to readers, and the next flush says "fine".
+                if !fails || fastrand::bool() {
+                    op.onto(&mut f.safe);
+                }
+            }
+            if fails {
+                s.failed = true;
+                super::seen("a flush that failed");
+                return Err(io::Error::other("input/output error"));
             }
             Ok(())
         })

@@ -1,0 +1,10 @@
+{
+  "manage": true,
+  "on_drift": "Correct",
+  "place": {
+    "account": "shop-7",
+    "cloud": "shop-6",
+    "region": "shop-8"
+  },
+  "target": "01jfk3v8m20000000000000005"
+}

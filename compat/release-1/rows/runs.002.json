@@ -1,0 +1,23 @@
+{
+  "attempt": 32,
+  "cancel": "shop-42",
+  "cause": "shop-31",
+  "ended": 34,
+  "exit_code": 41,
+  "id": "01jfk3v8m2000000000000000x",
+  "job": "01jfk3v8m2000000000000000y",
+  "parameters": [
+    [
+      "shop-36",
+      "shop-37"
+    ],
+    [
+      "shop-38",
+      "shop-39"
+    ]
+  ],
+  "retry_after": 35,
+  "started": 33,
+  "state": "Failed",
+  "text": "shop-40"
+}

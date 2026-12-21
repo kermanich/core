@@ -52,6 +52,7 @@ pub struct Syncer {
     one: tokio::sync::Mutex<()>,
     expect: OnceLock<Arc<dyn Expect>>,
     applied: Mutex<BTreeMap<Folder, Vec<PlanLine>>>,
+    held: Mutex<Option<Fault>>,
 }
 impl Syncer {
     pub fn new(db: Db, planner: Arc<Planner>, sources: Arc<dyn Sources>) -> Syncer {
@@ -63,7 +64,15 @@ impl Syncer {
             one: Default::default(),
             expect: OnceLock::new(),
             applied: Mutex::default(),
+            held: Mutex::default(),
         }
+    }
+    /// As long as there is a reason, nothing is read and nothing applied, and the status shows the reason.
+    pub fn hold(&self, why: Option<Fault>) {
+        *self.held.lock().unwrap() = why;
+    }
+    pub fn held(&self) -> Option<Fault> {
+        self.held.lock().unwrap().clone()
     }
     /// Asked before every apply from now on.
     pub fn ask(&self, e: Arc<dyn Expect>) {
@@ -89,6 +98,20 @@ impl Syncer {
         let _one = self.one.lock().await;
         let rows: Vec<SourceRow> = self.db.view().rows("");
         let git = rows.iter().filter(|s| !s.repository.is_empty());
+        let held = self.held.lock().unwrap().clone();
+        if let Some(f) = held {
+            let wait = |s: &SourceRow| {
+                let now = SourceNow {
+                    state: "Waits".into(),
+                    text: f.text.clone(),
+                    fix: f.fix.clone(),
+                    ..SourceNow::default()
+                };
+                ((s.repository.clone(), s.folder.clone()), now)
+            };
+            *self.now.lock().unwrap() = git.map(wait).collect();
+            return;
+        }
         let applied: Vec<Applied> = git
             .map(|s| Applied {
                 repository: s.repository.clone(),

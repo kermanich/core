@@ -4,6 +4,7 @@ use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken},
     node::CoreAt,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
+    version::Program,
     wire,
 };
 use kermanich_store::{DiskStore, MemberState, Options, Place, Start, net::Tls};
@@ -33,6 +34,7 @@ impl Here {
     /// `member.yaml` has `name` and `address`. Without the file the machine stays alone. `join` has the
     /// token from `kermanich member add`, and counts only as long as there is no data.
     pub fn read(etc: &Path, data: &Path) -> Result<Here, String> {
+        expected(etc, data)?;
         fs::create_dir_all(data).map_err(|e| format!("cannot use {}: {e}", data.display()))?;
         let key = data.join("member.key");
         let key =
@@ -85,6 +87,7 @@ impl Here {
             name: self.name.clone(),
             address: address.to_string(),
             key: self.key.public(),
+            program: Program::this(),
         };
         let mut last = String::new();
         while !store.members().iter().any(|m| m.id == store.id()) {
@@ -119,6 +122,22 @@ impl Here {
         let late = || "no answer within 20 s".to_owned();
         tokio::time::timeout(Duration::from_secs(20), ask).await.map_err(|_| late())?.map_err(|f| f.text)
     }
+}
+/// Present while a new store may be made here. Only `kermanich setup` writes it, and only once.
+pub const NEW: &str = "new-store";
+/// A folder without a store would become a new store that leads, and it would build everything a second time beside
+/// what runs. Far more often the disk is missing.
+fn expected(etc: &Path, data: &Path) -> Result<(), String> {
+    let any = ["member", "log", "state.redb", "snapshots"].iter().any(|f| data.join(f).exists());
+    if any || data.join(NEW).exists() || etc.join("join").exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "there is no store in {0}. Is its disk mounted? If the data is lost, restore a backup, or with other \
+         members: `kermanich member retire` and `member add` there, and `kermanich setup --member` here. For a \
+         new installation `kermanich setup` allows an empty folder with {0}/{NEW}. Nothing was changed",
+        data.display()
+    ))
 }
 pub fn known(store: &DiskStore, key: &PublicKey) -> bool {
     store.members().iter().any(|m| m.place.key == *key)

@@ -4,7 +4,7 @@ use kermanich_courier::bootstrap::{CLUSTER_NAME, Cluster};
 use kermanich_model::Value;
 use kermanich_proto::Fault;
 use serde::{Deserialize, Serialize};
-use std::{fs, net::Ipv4Addr, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, net::Ipv4Addr, path::Path, process::Command};
 use zeroize::Zeroizing;
 
 const CERTIFICATE: &str = "/etc/openbao/members.pem";
@@ -28,7 +28,7 @@ impl Here {
         let Here { address, openbao, friends, .. } = self;
         Cluster { node: openbao, address: *address, join: friends, certificate: CERTIFICATE, key: KEY }
     }
-    fn read() -> Result<Option<Here>, Fault> {
+    pub(crate) fn read() -> Result<Option<Here>, Fault> {
         let path = Path::new(ETC).join("member.yaml");
         let Some(text) = read_if_there(&path)? else { return Ok(None) };
         let name = path.display().to_string();
@@ -76,7 +76,11 @@ struct Kit {
     certificate: String,
     key: Zeroizing<String>,
     state: Zeroizing<Vec<u8>>,
+    /// `sources.yaml` and `state.yaml`. The member that leads goes by its own, so all need the same.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
 }
+const SAME: [&str; 2] = ["sources.yaml", "state.yaml"];
 pub(crate) fn installation() -> Result<(String, String), Fault> {
     let path = format!("{ETC}/installation.yaml");
     let text = fs::read(&path).map_err(|e| crate::fault(format!("{path}: {e}")))?;
@@ -97,7 +101,15 @@ pub fn write_kit(to: &Path) -> Done {
         let seed = kermanich_proto::tls::SecretKey::fresh().seed();
         write(Path::new(STATE), &*seed, "kermanich", "kermanich", 0o600)?;
     }
+    let mut files = BTreeMap::new();
+    for f in SAME {
+        if let Some(b) = read_if_there(&Path::new(ETC).join(f))? {
+            let text = String::from_utf8(b).map_err(|_| crate::fault(format!("{f} is no text")))?;
+            files.insert(f.to_owned(), text);
+        }
+    }
     let kit = Kit {
+        files,
         installation: installation()?.0,
         seal: Zeroizing::new(read(SEAL)?),
         login: Zeroizing::new(read(LOGIN)?),
@@ -167,6 +179,12 @@ impl Setup<'_> {
                     (LOGIN, &kit.login[..], "kermanich-secrets"),
                 ] {
                     write(Path::new(p), content, user, user, 0o400)?;
+                }
+                for f in SAME {
+                    let path = Path::new(ETC).join(f);
+                    if let (Some(text), None) = (kit.files.get(f), read_if_there(&path)?) {
+                        write(&path, text.as_bytes(), "root", "kermanich", 0o640)?;
+                    }
                 }
                 let token = t.write().map_err(|e| crate::fault(e.to_string()))?;
                 write(&Path::new(ETC).join("join"), token.as_bytes(), "root", "kermanich", 0o640)?;

@@ -141,7 +141,10 @@ pub async fn keys(c: KeyCommand, json: bool) -> Out {
 pub async fn connect(what: &What) -> Result<(), Fault> {
     let here = !matches!(
         what,
-        What::Setup { .. } | What::Store(_) | What::Key(KeyCommand::New | KeyCommand::Use { .. })
+        What::Setup { .. }
+            | What::Machine(_)
+            | What::Store(_)
+            | What::Key(KeyCommand::New | KeyCommand::Use { .. })
     );
     if !here || std::env::var_os("KERMANICH_RUN").is_some() || Path::new("/run/kermanich").exists() {
         return Ok(());

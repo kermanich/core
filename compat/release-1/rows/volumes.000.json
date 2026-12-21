@@ -1,0 +1,19 @@
+{
+  "holder": "01jfk3v8m20000000000000009",
+  "node": "01jfk3v8m20000000000000002",
+  "order": 3,
+  "state": [
+    6,
+    "Ready"
+  ],
+  "text": "shop-7",
+  "trashed_at": 8,
+  "volume": "01jfk3v8m20000000000000001",
+  "want": {
+    "Exists": {
+      "bytes": 4,
+      "filesystem": "shop-5",
+      "first": true
+    }
+  }
+}

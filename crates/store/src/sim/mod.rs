@@ -29,9 +29,63 @@ fn trace(line: impl FnOnce() -> String) {
         let _ = writeln!(f.lock().unwrap(), "{t} {}", line());
     }
 }
+thread_local! {
+    static SEEN: RefCell<BTreeMap<&'static str, u64>> = const { RefCell::new(BTreeMap::new()) };
+}
+thread_local! {
+    static BURNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn burn_after_installs() {
+    BURNS.set(true);
+}
+const TAKEN_OVER: &str = "a snapshot of another member taken over";
+/// Counts that something happened. A run without faults in it proves nothing.
+pub fn seen(what: &'static str) {
+    SEEN.with_borrow_mut(|s| *s.entry(what).or_default() += 1);
+    // Between this and the end of the old log is a short moment that chance alone rarely hits. openraft 0.10.2
+    // has a known fault there (its commit 6185951e).
+    if what == TAKEN_OVER && BURNS.get() && fastrand::f64() < 0.3 {
+        disk::burn_this_one();
+    }
+}
+pub fn all_seen() -> BTreeMap<&'static str, u64> {
+    SEEN.take()
+}
+
+/// Mistakes that a test plants to show that they are noticed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flaw {
+    /// The disk reports writes as flushed that are not.
+    Lies,
+    /// Reads do not ask a majority.
+    StaleReads,
+    /// A member with an empty disk comes back under its old number.
+    OldIdentity,
+    /// A commit is reported as soon as the leader has it on its own disk.
+    BeforeMajority,
+    /// Records count as safe before they are flushed.
+    NoFlush,
+    /// A vote is given before it is written down.
+    VoteInMemory,
+    /// The leader looks at conditions when it takes a batch in, and nobody when it is applied.
+    EarlyConditions,
+    /// The term of a batch is not compared.
+    AnyTerm,
+    /// A watcher misses one change in a hundred.
+    WatchGap,
+    /// A watcher goes on after the state of another member was taken over.
+    WatchOverInstall,
+    /// A view says a revision that is newer than what it shows.
+    ViewAhead,
+    /// The state may know records that the log has not flushed.
+    StateBeforeLog,
+}
+
 /// Everything that runs on one machine.
 #[derive(Default)]
 pub struct Machine {
+    /// How much longer this machine takes for a second, in 1/1000. Clocks of real machines differ far less.
+    pub slow: std::sync::atomic::AtomicI64,
     frozen: AtomicBool,
     dead: AtomicBool,
     wakers: Mutex<BTreeMap<u64, Waker>>,
@@ -92,6 +146,11 @@ impl<T> Drop for On<T> {
     }
 }
 
+fn by_own_clock(d: Duration) -> Duration {
+    let slow = HERE.with_borrow(|h| h.as_ref().map_or(0, |m| m.slow.load(Ordering::SeqCst)));
+    d.mul_f64((1000 + slow) as f64 / 1000.0)
+}
+
 pub struct Dice;
 impl rand::TryRng for Dice {
     type Error = Infallible;
@@ -136,10 +195,12 @@ impl AsyncRuntime for Runtime {
         }
     }
     fn sleep(d: Duration) -> Self::Sleep {
-        tokio::time::sleep(d)
+        tokio::time::sleep(by_own_clock(d))
     }
     fn sleep_until(deadline: Self::Instant) -> Self::Sleep {
-        <TokioRuntime as AsyncRuntime>::sleep_until(deadline)
+        use openraft_rt::Instant as _;
+        let left = deadline.saturating_duration_since(TokioInstant::now());
+        tokio::time::sleep(by_own_clock(left))
     }
     fn timeout<R, F: Future<Output = R> + OptionalSend>(d: Duration, f: F) -> Self::Timeout<R, F> {
         tokio::time::timeout(d, f)
@@ -177,6 +238,7 @@ fn start<T>(f: impl Future<Output = T>) -> T {
 }
 /// Runs `f` with all chance taken from `seed`.
 pub fn with_seed<T>(seed: u64, f: impl Future<Output = T>) -> T {
+    BURNS.set(false);
     CHANCE.set(SmallRng::seed_from_u64(seed));
     fastrand::seed(seed);
     start(async {

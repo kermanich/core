@@ -1,11 +1,13 @@
 //! Real programs on this machine that form one store: growing, killing, freezing, and what a person
 //! sees meanwhile.
+mod cores;
+use cores::*;
 use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
-    node::{FromNode, Hello, PROTOCOL_MAX, Pulse, ToNode},
+    node::{FromNode, Hello, Pulse, ToNode},
     secrets,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
     wire::{self, Link},
@@ -17,164 +19,13 @@ use kermanich_store::{
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
-
-struct Core {
-    name: String,
-    dir: PathBuf,
-    child: Option<Child>,
-}
-impl Core {
-    fn new(root: &str, i: u16) -> Core {
-        let dir = std::env::temp_dir().join(format!("{root}{}", std::process::id())).join(i.to_string());
-        let _ = fs::remove_dir_all(&dir);
-        for d in ["run", "data", "etc"] {
-            fs::create_dir_all(dir.join(d)).unwrap();
-        }
-        fs::write(dir.join("etc/installation.yaml"), "installation: test\n").unwrap();
-        // Chosen by the process, so that two runs do not meet. One port below is for nodes and people.
-        static NEXT: AtomicU16 = AtomicU16::new(0);
-        let n = NEXT.fetch_add(2, Ordering::Relaxed);
-        let port = 20_001 + (std::process::id() % 1_000) as u16 * 40 + n;
-        let name = format!("m{i}");
-        let text = format!("name: {name}\naddress: 127.0.0.1:{port}\n");
-        fs::write(dir.join("etc/member.yaml"), text).unwrap();
-        Core { name, dir, child: None }
-    }
-    fn start(&mut self) {
-        let log = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("log")).unwrap();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_kermanich-core"));
-        for (k, d) in [("KERMANICH_RUN", "run"), ("KERMANICH_DATA", "data"), ("KERMANICH_ETC", "etc")] {
-            c.env(k, self.dir.join(d));
-        }
-        self.child = Some(c.stderr(log).stdout(Stdio::null()).spawn().unwrap());
-    }
-    fn signal(&self, s: &str) {
-        let pid = self.child.as_ref().unwrap().id().to_string();
-        assert!(Command::new("kill").args([s, &pid]).status().unwrap().success());
-    }
-    fn kill(&mut self) {
-        let mut c = self.child.take().unwrap();
-        c.kill().unwrap();
-        c.wait().unwrap();
-    }
-    async fn ask(&self, q: Request, limit: Duration) -> Result<Reply, Fault> {
-        let p = self.dir.join("run/client.sock");
-        let late = || Err(Fault::new("Timeout", "no answer"));
-        timeout(limit, wire::call(&p, &q)).await.unwrap_or_else(|_| late())
-    }
-    async fn cluster(&self, q: ClusterRequest) -> Result<ClusterReply, Fault> {
-        match self.ask(Request::Cluster(q), Duration::from_secs(12)).await? {
-            Reply::Cluster(r) => Ok(r),
-            r => panic!("{r:?}"),
-        }
-    }
-    async fn members(&self) -> Vec<MemberView> {
-        match self.cluster(ClusterRequest::Members).await {
-            Ok(ClusterReply::Members(m)) => m,
-            _ => vec![],
-        }
-    }
-    /// A label is the register that the test writes and reads.
-    async fn write(&self, n: u64) -> Result<(), Fault> {
-        let set = BTreeMap::from([("n".to_owned(), n.to_string())]);
-        let q = ClusterRequest::Label { name: "n1".into(), set, remove: vec![] };
-        self.cluster(q).await.map(|_| ())
-    }
-    async fn read(&self) -> Result<u64, Fault> {
-        let ClusterReply::Nodes(n) = self.cluster(ClusterRequest::Nodes).await? else { panic!() };
-        Ok(n[0].labels.get("n").map_or(0, |n| n.parse().unwrap()))
-    }
-    fn log(&self) -> String {
-        fs::read_to_string(self.dir.join("log")).unwrap_or_default()
-    }
-}
-impl Drop for Core {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        if std::thread::panicking() {
-            eprintln!("--- {} ---\n{}", self.name, self.log());
-        }
-    }
-}
-async fn until(what: &str, seconds: u64, mut f: impl AsyncFnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(seconds);
-    while !f().await {
-        assert!(Instant::now() < end, "not within {seconds} s: {what}");
-        sleep(Duration::from_millis(50)).await;
-    }
-}
-fn hello(name: &str, number: u8, key: Option<PublicKey>) -> Hello {
-    Hello {
-        node: Id::fresh(),
-        name: name.into(),
-        boot: "b1".into(),
-        agent_version: "t".into(),
-        protocol_min: 1,
-        protocol_max: PROTOCOL_MAX,
-        platform: "linux/arm64".into(),
-        kernel: "6.12".into(),
-        cpu_milli: 4000,
-        memory_bytes: 4 << 30,
-        slots: 100,
-        address: [100, 64, number, 1].into(),
-        key,
-        features: vec![],
-        tunnel_key: String::new(),
-        endpoint: None,
-        packet_size: 0,
-    }
-}
-async fn welcome(link: &mut Link<FromNode, ToNode>) -> u64 {
-    loop {
-        match timeout(Duration::from_secs(10), link.inn.recv()).await.unwrap() {
-            Some(ToNode::Welcome { term, .. }) => return term,
-            Some(ToNode::Cores(_)) => {}
-            x => panic!("{x:?}"),
-        }
-    }
-}
-
-/// One machine with a node `n1` that has said hello once.
-async fn one(root: &str) -> Core {
-    let mut a = Core::new(root, 1);
-    a.start();
-    let sock = a.dir.join("run/node.sock");
-    until("a leader", 20, async || !a.members().await.is_empty()).await;
-    let mut link: Link<FromNode, ToNode> = Link::new(tokio::net::UnixStream::connect(&sock).await.unwrap());
-    link.out.send(FromNode::Hello(hello("n1", 0, None))).await.unwrap();
-    welcome(&mut link).await;
-    until("the first write", 20, async || a.write(1).await.is_ok()).await;
-    a
-}
-fn key_of(c: &Core) -> PublicKey {
-    SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap().public()
-}
-async fn grow(a: &Core, i: u16, root: &str) -> Core {
-    let mut b = Core::new(root, i);
-    let ClusterReply::Token(t) = a.cluster(ClusterRequest::AddMember { name: b.name.clone() }).await.unwrap()
-    else {
-        panic!()
-    };
-    fs::write(b.dir.join("etc/join"), t).unwrap();
-    b.start();
-    b
-}
-async fn three(root: &str) -> Vec<Core> {
-    let a = one(root).await;
-    let b = grow(&a, 2, root).await;
-    let c = grow(&a, 3, root).await;
-    until("three voters", 90, async || a.members().await.iter().filter(|m| m.votes).count() == 3).await;
-    vec![a, b, c]
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn grows_survives_and_loses_nothing() {
@@ -259,6 +110,63 @@ async fn grows_survives_and_loses_nothing() {
     eprintln!("{confirmed} confirmed writes, the longest time without one was {slowest:?}");
 }
 
+/// Several clients at once, through all members, while these are killed and frozen. Judged only by what the
+/// clients saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_see_one_order() {
+    use register::{Op, Saw};
+    let mut all = three("kcr").await;
+    let (since, over) = (Instant::now(), Arc::new(AtomicBool::new(false)));
+    let next = Arc::new(AtomicU64::new(2));
+    let clients: Vec<_> = (0..6)
+        .map(|me| {
+            let doors: Vec<Core> = all.iter().map(Core::door).collect();
+            let (over, next) = (over.clone(), next.clone());
+            tokio::spawn(async move {
+                let mut ops = vec![];
+                let mut rng = fastrand::Rng::with_seed(me);
+                while !over.load(Ordering::SeqCst) {
+                    let door = &doors[rng.usize(..3)];
+                    let begin = since.elapsed().as_nanos() as u64;
+                    let saw = if rng.u8(..3) == 0 {
+                        let n = next.fetch_add(1, Ordering::SeqCst);
+                        Some(Saw::Wrote(n, door.write(n).await.is_ok()))
+                    } else {
+                        door.confirmed().await.map(Saw::Read)
+                    };
+                    let end = since.elapsed().as_nanos() as u64;
+                    ops.extend(saw.map(|saw| Op { begin, end, saw }));
+                }
+                ops
+            })
+        })
+        .collect();
+    let mut rng =
+        fastrand::Rng::with_seed(std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1));
+    for _ in 0..8 {
+        let i = rng.usize(..3);
+        if rng.bool() {
+            all[i].kill();
+            sleep(Duration::from_millis(rng.u64(100..3000))).await;
+            all[i].start();
+        } else {
+            all[i].signal("-STOP");
+            sleep(Duration::from_millis(rng.u64(100..4000))).await;
+            all[i].signal("-CONT");
+        }
+        sleep(Duration::from_millis(rng.u64(0..3000))).await;
+    }
+    over.store(true, Ordering::SeqCst);
+    let mut ops = vec![];
+    for c in clients {
+        ops.extend(c.await.unwrap());
+    }
+    let reads = ops.iter().filter(|o| matches!(o.saw, Saw::Read(_))).count();
+    eprintln!("{reads} reads, {} writes", ops.len() - reads);
+    assert!(reads > 100 && ops.len() - reads > 100);
+    register::check(1, &ops).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_of_three_gone() {
     let mut all = three("kcb").await;
@@ -311,7 +219,14 @@ async fn two_of_three_gone() {
     let says = async |c: &Core, from: u64| {
         let key = SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap();
         let place = Place { key: key_of(&all[0]), ..place.clone() };
-        let status = Status { id: from, applied: 0, room: Room::Enough, digests: vec![], places: vec![] };
+        let status = Status {
+            id: from,
+            applied: 0,
+            room: Room::Enough,
+            digests: vec![],
+            places: vec![],
+            program: Default::default(),
+        };
         let e = Envelope { from, to: to.id, history: None, ask: Ask::Status(status) };
         Tls::new(&key).unwrap().ask(&place, e).await.unwrap()
     };
@@ -327,6 +242,7 @@ async fn two_of_three_gone() {
         name: "m2".into(),
         address: "127.0.0.1:1".into(),
         key: key_of(&all[1]),
+        program: Default::default(),
     };
     let f = all[0].cluster(ClusterRequest::JoinMember(Box::new(old))).await.unwrap_err();
     assert_eq!(f.code, "BadToken", "{f:?}");
@@ -452,6 +368,7 @@ async fn strangers_get_little() {
     let ClusterReply::Token(t) = c.cluster(q).await.unwrap() else { panic!() };
     let core = kermanich_proto::node::JoinToken::read(&t).unwrap().cores.remove(0);
     let (at, key) = (core.address.to_string(), core.key);
+    let member = format!("127.0.0.1:{}", core.address.port() + 1);
     let dial = async |what| Dialer::new(&SecretKey::fresh()).unwrap().dial(&at, &[key], what).await;
     for what in [Purpose::Node, Purpose::Person] {
         // It only says how much is to come. Too much for a stranger, so nobody waits for the rest.
@@ -474,6 +391,121 @@ async fn strangers_get_little() {
     assert!((20..=32).contains(&good), "{good}");
     drop(open);
     until("room again", 10, async || dial(Purpose::Node).await.is_ok()).await;
+    // The port of the members: one question, and it says little.
+    let place = |key| Place { name: "m1".into(), address: member.clone(), key };
+    let m = Dialer::new(&SecretKey::fresh()).unwrap();
+    let mut s = m.dial(&member, &[key], Purpose::Member).await.unwrap();
+    s.write_all(&(wire::FIRST_FRAME as u32 + 1).to_be_bytes()).await.unwrap();
+    let ended = timeout(Duration::from_secs(3), s.read_to_end(&mut vec![])).await;
+    let _ = ended.expect("a large message ends it at once");
+    let status = || {
+        let program = Default::default();
+        let s = Status { id: 9, applied: 0, room: Room::Enough, digests: vec![], places: vec![], program };
+        Envelope { from: 9, to: 0, history: None, ask: Ask::Status(s) }
+    };
+    let wires = Tls::new(&SecretKey::fresh()).unwrap();
+    assert!(matches!(wires.ask(&place(key), status()).await, Ok(Answer::Refused(_))), "it hears why");
+    let mut open = vec![];
+    for _ in 0..40 {
+        open.push(m.dial(&member, &[key], Purpose::Member).await);
+    }
+    let good = open.iter().filter(|s| s.is_ok()).count();
+    assert!((20..=32).contains(&good), "{good}");
+    drop(open);
+    // Somebody whose key is known and who may do nothing does not get more than that.
+    let person = SecretKey::fresh();
+    let add = ClusterRequest::AddKey { person: "bob".into(), key: person.public() };
+    c.cluster(add).await.unwrap();
+    let mut s = Dialer::new(&person).unwrap().dial(&at, &[key], Purpose::Person).await.unwrap();
+    s.write_all(&(wire::FIRST_FRAME as u32 + 1).to_be_bytes()).await.unwrap();
+    let ended = timeout(Duration::from_secs(3), s.read_to_end(&mut vec![])).await;
+    let _ = ended.expect("a large message ends it at once");
+    let p = Dialer::new(&person).unwrap();
+    let mut open = vec![];
+    for _ in 0..80 {
+        // A connection that is refused ends a moment after it was made.
+        open.push(p.dial(&at, &[key], Purpose::Person).await);
+    }
+    sleep(Duration::from_secs(1)).await;
+    let mut alive = 0;
+    for s in open.iter_mut().flatten() {
+        alive += usize::from(timeout(Duration::from_millis(20), s.read_u8()).await.is_err());
+    }
+    assert!((30..=64).contains(&alive), "{alive}");
+    drop(open);
     // And the core has served its own people all the time.
     assert!(c.members().await.iter().any(|m| m.leads));
+}
+
+/// The data was on a disk that is not there any more. A new store would lead and build everything again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_folder_does_not_become_a_store() {
+    let mut c = Core::new("kce", 1);
+    c.start();
+    until("it leads", 20, async || c.members().await.iter().any(|m| m.leads)).await;
+    c.kill();
+    fs::rename(c.dir.join("data"), c.dir.join("lost")).unwrap();
+    fs::create_dir(c.dir.join("data")).unwrap();
+    c.start();
+    let mut end = None;
+    until("it refuses", 20, async || {
+        end = c.child.as_mut().unwrap().try_wait().unwrap();
+        end.is_some()
+    })
+    .await;
+    assert!(!end.unwrap().success());
+    let said = fs::read_to_string(c.dir.join("log")).unwrap();
+    assert!(said.contains("Is its disk mounted?"), "{said}");
+    for f in ["log", "state.redb", "member"] {
+        assert!(!c.dir.join("data").join(f).exists(), "{f}");
+    }
+    fs::remove_dir_all(c.dir.join("data")).unwrap();
+    fs::rename(c.dir.join("lost"), c.dir.join("data")).unwrap();
+    c.start();
+    until("it leads again", 20, async || c.members().await.iter().any(|m| m.leads)).await;
+}
+
+/// Redb panics when the length of its file changes while it opens it. The core ends on every panic, but this one
+/// only means that the state is built again from the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_redb_does_not_keep_the_core_down() {
+    let mut c = Core::new("kcp", 1);
+    c.start();
+    until("it leads", 20, async || c.members().await.iter().any(|m| m.leads)).await;
+    let (stop, path) = (Arc::new(AtomicBool::new(false)), c.dir.join("data/state.redb"));
+    let shakes = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                // Only a longer file, so nothing that is in it goes.
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+                    && let Ok(m) = f.metadata()
+                {
+                    let _ = f.set_len(m.len() + 4096);
+                    let _ = f.set_len(m.len());
+                }
+            }
+        }
+    });
+    let log = c.dir.join("log");
+    let panicked = || fs::read_to_string(&log).unwrap().contains("page_manager.rs");
+    let mut tries = 0;
+    while !panicked() {
+        tries += 1;
+        assert!(tries < 100, "redb did not panic in {tries} starts");
+        c.kill();
+        c.start();
+        let end = Instant::now() + Duration::from_millis(400);
+        while !panicked() && Instant::now() < end {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::SeqCst);
+    shakes.join().unwrap();
+    let ended = c.child.as_mut().unwrap().try_wait().unwrap();
+    assert_ne!(ended.and_then(|e| e.code()), Some(101), "the panic ended the core");
+    c.kill();
+    c.start();
+    until("it leads again", 20, async || c.members().await.iter().any(|m| m.leads)).await;
 }

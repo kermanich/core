@@ -1,0 +1,41 @@
+{
+  "after": 57,
+  "at": 53,
+  "attempt": 54,
+  "call": {
+    "again": "Harmless",
+    "effect": "Run",
+    "longest_seconds": 43,
+    "loss": "Nothing",
+    "request": {
+      "List": [
+        {
+          "Map": {
+            "shop-44": {
+              "Unknown": {
+                "until": "shop-45",
+                "why": "shop-46"
+              }
+            },
+            "shop-47": {
+              "Secret": {
+                "key": "shop-50",
+                "secret": "01jfk3v8m2000000000000001g",
+                "version": 49
+              }
+            }
+          }
+        },
+        "Null"
+      ]
+    },
+    "step": "shop-41",
+    "target": "shop-42"
+  },
+  "fresh_name": "shop-52",
+  "handle": "shop-55",
+  "object": "01jfk3v8m20000000000000018",
+  "spec": "Null",
+  "token": "shop-51",
+  "why": "shop-56"
+}

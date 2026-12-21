@@ -1,0 +1,22 @@
+{
+  "after": 11,
+  "at": 7,
+  "attempt": 8,
+  "call": {
+    "again": "Token",
+    "effect": "Create",
+    "longest_seconds": 4,
+    "loss": "Nothing",
+    "request": "Null",
+    "step": "shop-2",
+    "target": "shop-3"
+  },
+  "fresh_name": "shop-6",
+  "handle": "shop-9",
+  "object": "01jfk3v8m20000000000000001",
+  "spec": {
+    "Bool": true
+  },
+  "token": "shop-5",
+  "why": "shop-10"
+}

@@ -55,6 +55,7 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
     for d in ["run/engines", "data", "etc", "repo/targets/dev"] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
+    fs::write(root.join("data/new-store"), "").unwrap();
     let repo = root.join("repo");
     fs::write(root.join("etc/installation.yaml"), "installation: e2e\ncell: a1\n").unwrap();
     let sources = format!("sources:\n  - repository: file://{}\n    folders: [targets]\n", repo.display());
@@ -98,6 +99,9 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
         tunnel_key: String::new(),
         endpoint: None,
         packet_size: 0,
+        whole: None,
+        closed: false,
+        program: Default::default(),
     };
     let assigned = async || {
         let s = tokio::net::UnixStream::connect(root.join("run/node.sock")).await.unwrap();

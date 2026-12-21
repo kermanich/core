@@ -54,6 +54,8 @@ struct Settings {
     repositories: Vec<Repository>,
     webhook: Option<(String, PathBuf)>,
 }
+/// Address to listen on, and what checks the notices.
+type Hook = (String, Door);
 fn settings(name: &str, text: &[u8]) -> Result<Option<Settings>, String> {
     let docs = kermanich_file::parse(name, text).map_err(|e| e.to_string())?;
     let Some(g) = docs.first().and_then(|d| d.value.get("github")) else { return Ok(None) };
@@ -113,6 +115,7 @@ pub struct GitHub {
     s: Settings,
     client: Arc<Client>,
     installations: Vec<String>,
+    door: Option<Hook>,
 }
 /// `None`: `state.yaml` does not mention GitHub, or is not there.
 pub fn read(etc: &Path, db: &Db, me: &str) -> Result<Option<GitHub>, String> {
@@ -128,6 +131,15 @@ pub fn read(etc: &Path, db: &Db, me: &str) -> Result<Option<GitHub>, String> {
     if installations.is_empty() {
         installations.push(me.into());
     }
+    let door = match &s.webhook {
+        None => None,
+        Some((listen, file)) => {
+            let name = file.display().to_string();
+            let secret = fs::read(file).map_err(|e| format!("cannot read {name}: {e}"))?;
+            let door = Door::new(secret.trim_ascii()).map_err(|f| format!("{name}: {}", f.text))?;
+            Some((listen.clone(), door))
+        }
+    };
     let kept = kept(db);
     let options = Options {
         base: s.base.clone(),
@@ -138,32 +150,24 @@ pub fn read(etc: &Path, db: &Db, me: &str) -> Result<Option<GitHub>, String> {
     };
     let signer = Arc::new(KeyFile(s.key.clone()));
     let client = Client::new(s.app, signer, Arc::new(RealClock), options).map_err(|f| f.text)?;
-    Ok(Some(GitHub { s, client: Arc::new(client), installations }))
+    Ok(Some(GitHub { s, client: Arc::new(client), installations, door }))
 }
 impl GitHub {
     pub fn opens(&self) -> Arc<dyn PullRequests> {
         Arc::new(Opens(self.client.clone(), self.s.repositories.clone()))
     }
     /// From here on no commit is applied before GitHub was asked about it.
-    pub fn join(self, c: &Context, syncer: &Arc<Syncer>, promoter: &Arc<Promoter>) -> Result<Work, String> {
+    pub fn join(self, c: &Context, syncer: &Arc<Syncer>, promoter: &Arc<Promoter>) -> Work {
         let all = self.s.repositories;
         let p = Pulls::new(c.clone(), syncer.clone(), promoter.clone(), self.client, all, self.installations);
         let pulls = Arc::new(p);
         syncer.ask(pulls.clone());
-        let door = match self.s.webhook {
-            None => None,
-            Some((listen, file)) => {
-                let name = file.display().to_string();
-                let secret = fs::read(&file).map_err(|e| format!("cannot read {name}: {e}"))?;
-                Some((listen, Door::new(secret.trim_ascii()).map_err(|f| format!("{name}: {}", f.text))?))
-            }
-        };
-        Ok(Work { pulls, door })
+        Work { pulls, door: self.door }
     }
 }
 pub struct Work {
     pulls: Arc<Pulls>,
-    door: Option<(String, Door)>,
+    door: Option<Hook>,
 }
 impl Work {
     /// Ends when it is dropped, with everything in it.

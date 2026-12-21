@@ -46,7 +46,7 @@ The old installation may still be alive somewhere. So a restored installation ge
 
 ## 5. Telemetry
 
-Follows [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-resources/telemetry.md) for logs and metrics; traces come later.
+Follows [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-resources/telemetry.md) for logs and metrics. **Built already: traces of the proxy.** A `Telemetry` with `alsoSend: [{to: "http://10.0.0.5:4317"}]` makes the proxy of every node send one span for each request over OTLP (`grpc` or `http`), for the share `traces.sample`. `auth` is refused until the proxy can get a secret. A collector inside the cluster is named by an address that nodes reach. A span that cannot be sent is lost.
 
 - A worker per node sends to two independent copies of VictoriaMetrics and VictoriaLogs.
 - The health question gets a second source, the store. Standard checks of rollouts continue to use the live path and work without it.

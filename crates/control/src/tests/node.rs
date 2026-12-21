@@ -42,6 +42,11 @@ pub struct State {
     pub talks: BTreeMap<Id, Talk>,
     out: Vec<FromNode>,
     pub network: Option<NetworkState>,
+    /// The kernel takes no rules for the network. How many were refused.
+    pub refuses: Option<u32>,
+    /// Copies whose notes cannot be read, so it holds them with revision 0.
+    pub damaged: BTreeSet<Id>,
+    pub pool: Option<Pool>,
     /// No power: nothing runs, and nothing is said.
     pub off: bool,
 }
@@ -100,6 +105,9 @@ impl State {
     fn hear(&mut self, m: ToNode, now: u64, links: &Links) {
         match m {
             ToNode::Assign(a) => {
+                if self.damaged.remove(&a.copy) {
+                    return;
+                }
                 if self.copies.contains_key(&a.copy) {
                     return self.wrong.push(format!("{} was assigned twice", a.workload));
                 }
@@ -226,6 +234,11 @@ impl State {
             ToNode::Network(n) => {
                 if n.peers.is_empty() && n.copies.is_empty() && n.allows.is_empty() && !n.on_purpose_empty {
                     self.wrong.push("an empty network without a reason".into());
+                }
+                if let Some(k) = &mut self.refuses {
+                    *k += 1;
+                    let why = "nft says no".into();
+                    return self.out.push(FromNode::NetworkRefused { revision: n.revision, why });
                 }
                 self.network = Some(*n);
                 self.applied();
@@ -399,6 +412,9 @@ impl FakeNode {
             tunnel_key: if n == 0 { String::new() } else { format!("{n:0>43}=") },
             endpoint: None,
             packet_size: 0,
+            whole: None,
+            closed: false,
+            program: Default::default(),
         };
         let base = u32::from(hello.address);
         let state = State { base, ..State::default() };
@@ -458,14 +474,18 @@ impl FakeNode {
             s.out.clear();
             let ids: Vec<Id> = s.copies.keys().cloned().collect();
             ids.iter().for_each(|i| s.tell(i, now));
-            s.copies.values().map(|c| Held { copy: c.a.copy.clone(), revision: c.a.revision }).collect()
+            let revision = |c: &OnNode| if s.damaged.contains(&c.a.copy) { 0 } else { c.a.revision };
+            s.copies.values().map(|c| Held { copy: c.a.copy.clone(), revision: revision(c) }).collect()
         };
         let _ = l.out.send(FromNode::Holding(held)).await;
         let mut pulse = 0;
         loop {
             if self.world.now() >= pulse {
                 pulse = self.world.now() + 5_000;
-                let _ = l.out.send(FromNode::Pulse(Pulse::default())).await;
+                let _ = l
+                    .out
+                    .send(FromNode::Pulse(Pulse { pool: self.see(|s| s.pool), ..Pulse::default() }))
+                    .await;
             }
             let out = std::mem::take(&mut self.state.lock().unwrap().out);
             for m in out {

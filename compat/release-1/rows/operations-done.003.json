@@ -1,0 +1,55 @@
+{
+  "op": {
+    "asked": {
+      "by": "shop-94",
+      "from": "Controller",
+      "reason": "shop-95"
+    },
+    "created": 93,
+    "ended": 97,
+    "id": "shop-83",
+    "input": {
+      "Decimal": "shop-96"
+    },
+    "kind": {
+      "Claim": {
+        "kind": "Pause",
+        "until": 92,
+        "value": 91
+      }
+    },
+    "label": "shop-85",
+    "loses": [
+      "shop-88",
+      "shop-89"
+    ],
+    "lost": [
+      {
+        "kind": "shop-101",
+        "name": "shop-102",
+        "namespace": "shop-100",
+        "object": "01jfk3v8m20000000000000033",
+        "what": "shop-103"
+      },
+      {
+        "kind": "shop-106",
+        "name": "shop-107",
+        "namespace": "shop-105",
+        "object": "01jfk3v8m20000000000000038",
+        "what": "shop-108"
+      }
+    ],
+    "object": "01jfk3v8m2000000000000002m",
+    "operation": true,
+    "phase": "Done",
+    "plan": "shop-87",
+    "reason": "shop-90",
+    "result": "shop-98",
+    "signed_by": [
+      "shop-109",
+      "shop-110"
+    ],
+    "step": "shop-86",
+    "used": true
+  }
+}

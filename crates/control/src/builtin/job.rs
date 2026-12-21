@@ -83,6 +83,10 @@ pub fn schedule(o: &Object) -> Option<Result<Cron, String>> {
 fn at_most_once(o: &Object) -> bool {
     text(o, "guarantee") == Some("atMostOnce")
 }
+/// A copy of which nobody knows whether it still runs may get a second one beside it.
+fn may_run_twice(o: &Object) -> bool {
+    !matches!(text(o, "guarantee"), Some("atMostOnce" | "neverTwiceAtOnce"))
+}
 fn attempts(o: &Object) -> u32 {
     if at_most_once(o) { 1 } else { int(o, "attempts", 3) as u32 }
 }
@@ -247,6 +251,21 @@ fn unreachable(c: &Copy) -> String {
     let text = "It may still run there, so it does not start again. Once the machine is off for sure";
     format!("{}. {text}: `kermanich node confirm-dead`", c.text)
 }
+/// Nobody reaches the machine of this attempt. `late`: the deadline passed a minute ago. The machine ends a
+/// copy at its deadline by itself, so then nothing runs any more, unless its agent is dead too.
+fn lost(o: &Object, seen: &Seen, r: &Run, c: &Copy, stop: Option<String>, late: bool) -> Step {
+    // Its disks are there, and nobody else may write to them.
+    let again = may_run_twice(o) && !seen.disks;
+    match stop {
+        Some(why) if again => finish(r, RunState::Failed, &format!("{why}. {}", c.text), None),
+        Some(why) if late => {
+            finish(r, RunState::Unknown, &format!("{why}. {}, so nobody knows how it ended", c.text), None)
+        }
+        None if again && r.attempt >= attempts(o) => finish(r, RunState::Failed, &c.text, None),
+        None if again => run_step("retry", r, &[("why", c.text.as_str().into())]),
+        _ => wait(60, format!("attempt {}: {}", r.attempt, unreachable(c))),
+    }
+}
 /// One step of one active run.
 fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
     let copy = seen.copies.iter().find(|c| c.run.as_ref() == Some(&(r.id.clone(), r.attempt)));
@@ -278,9 +297,12 @@ fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
         // No copy of this attempt: it has not started, or its end is written down already.
         return between(r);
     };
+    if c.lost() && !c.finished {
+        return lost(o, seen, r, c, stop, now >= end + 60_000);
+    }
     let ended = c.finished || c.over;
     if c.stopping && !c.over {
-        return wait(60, if c.lost() { unreachable(c) } else { "waits until the copy has stopped".into() });
+        return wait(60, "waits until the copy has stopped");
     }
     if !ended {
         // The node ends it at the deadline, without us. This is for the case that it did not.
@@ -288,13 +310,7 @@ fn drive(o: &Object, seen: &Seen, r: &Run, now: u64) -> Step {
             let which = Value::List(vec![c.id.as_str().into()]);
             return run_step("stop", r, &[("copies", which), ("why", why.into())]);
         }
-        let why = if c.ready {
-            "it is running".into()
-        } else if c.lost() {
-            unreachable(c)
-        } else {
-            c.trouble()
-        };
+        let why = if c.ready { "it is running".into() } else { c.trouble() };
         return wait(((end.max(now) - now) / 1000 + 60).min(3600), format!("attempt {}: {why}", r.attempt));
     }
     match c.exit_code {
@@ -372,7 +388,8 @@ async fn act(c: &Context, p: &Perform) -> Outcome {
                 let Some(x) = copies.into_iter().find(|x| x.run == Some((r.id.clone(), r.attempt))) else {
                     return Ok(());
                 };
-                if x.stop.is_some() && !x.is_over() {
+                let gone = x.reason == "NodeLost" && may_run_twice(o);
+                if x.stop.is_some() && !x.is_over() && !gone {
                     return Ok(());
                 }
                 r.retry_after = tx.now + (10_000u64 << r.attempt.min(6)).min(600_000) / 2;
@@ -380,6 +397,10 @@ async fn act(c: &Context, p: &Perform) -> Outcome {
                 // From now on no copy belongs to the present attempt, and the old one is cleared away.
                 let mut x = x;
                 x.run = None;
+                if gone {
+                    // If the machine comes back, it ends there.
+                    x.stop.get_or_insert("another attempt has taken its place".into());
+                }
                 tx.put(x);
                 tx.put(r);
                 Ok(())

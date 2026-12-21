@@ -37,10 +37,57 @@ SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 LimitCORE=0
 ";
+/// What every program gets before any copy, as `(least memory, weight, OOM score)`. The kernel takes
+/// nothing below the least memory, a higher weight means more of a busy CPU or disk, and a low score keeps
+/// the kernel away when memory runs out. Without the store nothing goes on, the console can wait.
+const FIRST: &str = "\
+Slice=kermanich.slice
+MemoryMin=256M
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=-900
+";
+/// For the store: the state is read through the page cache, and that counts as memory of the program.
+const FIRST_STORE: &str = "\
+Slice=kermanich.slice
+MemoryMin=512M
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=-900
+";
+const THEN: &str = "\
+Slice=kermanich.slice
+MemoryMin=32M
+CPUWeight=200
+IOWeight=200
+OOMScoreAdjust=-500
+";
+/// All programs of kermanich together. Their least memory has to be named here too, because the kernel
+/// divides what the group above has. Copies are not in here: they lie in `/sys/fs/cgroup/kermanich`, which
+/// the node agent makes and limits.
+pub const SLICE: (&str, &str) = (
+    "kermanich.slice",
+    "# Written by `kermanich setup`. The text is that of `dist/kermanich.slice` in the node repository.
+[Unit]
+Description=The programs of kermanich itself, before any copy
+Before=slices.target
+
+[Slice]
+MemoryMin=1G
+CPUWeight=1000
+IOWeight=1000
+",
+);
 /// Values pass through these two, so their memory never goes to a disk.
 const NO_SWAP: &str = "MemorySwapMax=0\nMemoryZSwapMax=0\n";
 
 fn unit(name: &'static str, program: &'static str, about: &str, after: &str, service: &str) -> Unit {
+    // These may lie on a disk of their own: see `disk.rs`.
+    let mounts = match name {
+        "openbao" => "RequiresMountsFor=/var/lib/openbao /var/log/openbao\n",
+        "kermanich-core" => "RequiresMountsFor=/var/lib/kermanich\n",
+        _ => "",
+    };
     let text = format!(
         "# Written by `kermanich setup`. Put changes into `systemctl edit {name}`.
 [Unit]
@@ -48,7 +95,7 @@ Description={about}
 After={after}
 Wants={after}
 StartLimitIntervalSec=0
-
+{mounts}
 [Service]
 Restart=always
 RestartSec=1
@@ -91,7 +138,7 @@ LogsDirectory=openbao
 LogsDirectoryMode=0700
 {network}LimitNOFILE=65536
 MemoryMax=512M
-{NO_SWAP}{CLOSED}# For the owner of its socket. Without a capability it can only give what it may give anyway.
+{FIRST}{NO_SWAP}{CLOSED}# For the owner of its socket. Without a capability it can only give what it may give anyway.
 SystemCallFilter=@chown
 "
             ),
@@ -112,7 +159,7 @@ PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 UMask=0077
 MemoryMax=256M
-{NO_SWAP}{CLOSED}"
+{FIRST}{NO_SWAP}{CLOSED}"
             ),
         ),
         unit(
@@ -128,7 +175,7 @@ ReadWritePaths=/run/kermanich/engines
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 MemoryMax=256M
-{NO_SWAP}{CLOSED}"
+{THEN}{NO_SWAP}{CLOSED}"
             ),
         ),
         unit(
@@ -145,7 +192,7 @@ ReadWritePaths=/var/lib/kermanich /run/kermanich
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0027
 LimitNOFILE=65536
-{CLOSED}"
+{FIRST_STORE}{CLOSED}"
             ),
         ),
         unit(
@@ -158,10 +205,12 @@ LimitNOFILE=65536
             &format!(
                 "ExecStart={LIB}/kermanich-node
 KillMode=process
+Slice=kermanich.slice
 OOMScoreAdjust=-900
 MemoryMin=64M
 Environment=MALLOC_ARENA_MAX=2
 CPUWeight=1000
+IOWeight=1000
 LimitNOFILE=1048576
 LimitCORE=0
 TasksMax=infinity
@@ -190,7 +239,7 @@ InaccessiblePaths=-/var/lib/kermanich -/etc/kermanich/git -/etc/kermanich/recove
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 MemoryMax=512M
-{CLOSED}"
+{THEN}{CLOSED}"
             ),
         ),
     ]

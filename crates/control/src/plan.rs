@@ -485,6 +485,8 @@ impl Planner {
         }
         let foreign_entry = v.of_kind("Entry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
         let mut entries = usize::from(foreign_entry);
+        let foreign = v.of_kind("Telemetry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
+        let mut telemetry = usize::from(foreign);
         for (d, o) in wanted {
             for (path, label) in refs::uses(&o.kind, &o.spec) {
                 // Parts of an add-on can be used by name, although no file describes them.
@@ -560,6 +562,23 @@ impl Planner {
                     entries += 1;
                     if entries > 1 {
                         bad.at(d, "spec", "is the second Entry. Build 1 has one for the whole installation");
+                    }
+                }
+                "Telemetry" => {
+                    telemetry += 1;
+                    // Cores of the release before do not know this kind.
+                    if v.format() < 2 {
+                        bad.at(d, "kind", "finish the upgrade first: `kermanich upgrade finish`");
+                    }
+                    if telemetry > 1 {
+                        bad.at(
+                            d,
+                            "spec",
+                            "is the second Telemetry. For now one is for the whole installation",
+                        );
+                    }
+                    if let Err((path, text)) = traffic::tracing(&o.spec) {
+                        bad.at(d, path, text);
                     }
                 }
                 _ => {}

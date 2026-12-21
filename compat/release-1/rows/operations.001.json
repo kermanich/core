@@ -1,0 +1,47 @@
+{
+  "asked": {
+    "by": "shop-36",
+    "from": "Commit",
+    "reason": "shop-37"
+  },
+  "created": 35,
+  "ended": 38,
+  "id": "shop-27",
+  "input": {
+    "Bool": true
+  },
+  "kind": "Plain",
+  "label": "shop-29",
+  "loses": [
+    "shop-32",
+    "shop-33"
+  ],
+  "lost": [
+    {
+      "kind": "shop-42",
+      "name": "shop-43",
+      "namespace": "shop-41",
+      "object": "01jfk3v8m20000000000000018",
+      "what": "shop-44"
+    },
+    {
+      "kind": "shop-47",
+      "name": "shop-48",
+      "namespace": "shop-46",
+      "object": "01jfk3v8m2000000000000001d",
+      "what": "shop-49"
+    }
+  ],
+  "object": "01jfk3v8m2000000000000000w",
+  "operation": true,
+  "phase": "WaitsForPerson",
+  "plan": "shop-31",
+  "reason": "shop-34",
+  "result": "shop-39",
+  "signed_by": [
+    "shop-50",
+    "shop-51"
+  ],
+  "step": "shop-30",
+  "used": true
+}

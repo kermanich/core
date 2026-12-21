@@ -63,7 +63,8 @@ impl Shop {
                 return Ok(());
             }
             let mut first = line.split_whitespace();
-            let (method, path) = (first.next().unwrap_or("").to_owned(), first.next().unwrap_or("").to_owned());
+            let (method, path) =
+                (first.next().unwrap_or("").to_owned(), first.next().unwrap_or("").to_owned());
             let (mut length, mut close) = (0usize, false);
             loop {
                 let mut h = String::new();
@@ -78,7 +79,8 @@ impl Shop {
             }
             let mut body = vec![0; length.min(1 << 20)];
             s.read_exact(&mut body).await?;
-            let (code, text) = match timeout(Duration::from_secs(5), self.answer(&method, &path, &body)).await {
+            let (code, text) = match timeout(Duration::from_secs(5), self.answer(&method, &path, &body)).await
+            {
                 Ok(Ok(x)) => x,
                 Ok(Err(e)) => (503, format!("{e}\n")),
                 Err(_) => (504, "too slow\n".into()),
@@ -92,6 +94,41 @@ impl Shop {
     }
 }
 
+/// Takes everything that it can get: all CPUs, its memory up to the limit, and the disk.
+fn hog() {
+    use std::{hint::black_box, io::Write as _, thread};
+    for _ in 0..8 {
+        thread::spawn(|| (0u64..).for_each(|n| _ = black_box(n)));
+    }
+    thread::spawn(|| {
+        for n in 0u64.. {
+            let Ok(mut f) = std::fs::File::create(format!("/tmp/{n}")) else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            while f.write_all(&[7; 1 << 20]).and_then(|()| f.sync_data()).is_ok() {}
+        }
+    });
+    // Just below its own limit, so that it lives and keeps it. Together they press on the machine.
+    let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|m| m.trim().parse::<usize>().ok());
+    let most = limit.map_or(usize::MAX, |l| (l >> 20).saturating_sub(24));
+    let mut all: Vec<Vec<u8>> = vec![];
+    loop {
+        if all.len() < most {
+            all.push(vec![all.len() as u8 | 1; 1 << 20]);
+        }
+        // Not zeros, and touched again and again, so that it stays in memory.
+        for (i, m) in all.iter_mut().enumerate() {
+            let at = (i * 4096) % m.len();
+            m[at] ^= 2;
+            black_box(&m[0]);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     match env::args().nth(1).as_deref() {
@@ -102,6 +139,7 @@ async fn main() -> Result<(), Error> {
             println!("migrated");
             return Ok(());
         }
+        Some("hog") => return Ok(hog()),
         _ => return Err("this version is broken on purpose".into()),
     }
     let shop = Arc::new(Shop { db: Mutex::new(None) });

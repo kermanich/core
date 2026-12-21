@@ -1,5 +1,6 @@
 //! The control logic of the core: what should be, how to get there, and what must never happen.
 pub mod api;
+pub mod archive;
 pub mod builtin;
 pub mod clock;
 pub mod cloud;

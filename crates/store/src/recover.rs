@@ -38,8 +38,11 @@ pub fn recover(dir: &Path, o: &Options) -> Result<Recovered, OpenError> {
     if at.1 == 0 && sure == 0 {
         return Err(io(other("there is nothing to recover here")));
     }
-    replay(&d, &mut state, &hands.log, at.1, &hands.member.now.skip).map_err(|e| io(other(e)))?;
-    let time = records.read_raw(at.1.saturating_sub(100).max(1), at.1 + 1).map_err(io)?;
+    replay(&d, o.keeper.as_deref(), &mut state, &hands.log, at.1, &hands.member.now.skip)
+        .map_err(|e| io(other(e)))?;
+    // Only for people. After a snapshot of another member the log may be shorter, or empty.
+    let from = at.1.saturating_sub(100).max(records.first_file()).max(1);
+    let time = records.read_raw(from, at.1 + 1).unwrap_or_default();
     let time = time.iter().map(|r| r.time).max().unwrap_or(0);
     let view = state.view().map_err(|e| io(other(e)))?;
     let members = crate::disk::applied(&*view).map_err(|e| io(other(e)))?.1;

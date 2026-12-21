@@ -16,9 +16,10 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | `StatefulService`: `questions`, "leader last" | not built. Order is by number |
 | `NodeService`: host access under a signed grant, waves larger than one rule | not built |
 | `NetworkPolicy`: `deny`, names outside the cluster, report mode per namespace | not built |
-| Spreading by zone | copies are spread over machines, not zones. A `Service` moves one copy at a time when another machine has at least two fewer and all have been calm for 10 minutes. Copies with disks never move |
+| Spreading by zone | copies are spread over machines, not zones. A `Service` moves one copy at a time when another machine has at least two fewer and all have been calm (see `spec4.md` 13). Copies with disks never move |
 | Displacing `low` copies | not built |
 | Counting "more than a third" and the 10% per zone | counted over the whole cluster |
+| Quota per namespace | not built. A claim for more copies is refused when they do not fit, but one namespace can still take all that is free |
 | Repair of OpenBao after losing two of three | by hand, with `peers.json` as OpenBao describes it |
 
 ## Works, with a limit that one should know
@@ -33,15 +34,26 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 - **A leader whose own courier or OpenBao is down** waits with new secrets until it leads no longer.
 - **A mistake that two of three members share** is the truth for the store. The comparison finds a member that differs, not a wrong majority.
 - **`/etc/kermanich/join` stays** on a machine that was taken out. Its token opens nothing any more.
-- **redb panics on some files after `kill -9`.** It is caught, and the state is built again from the log.
-
-- **A request may fail in the first 3 s after a machine lost its power**, when the edge of another one still sends it there. It is not tried again at another copy.
+- **redb panics when the length of its file changes while it opens it** (5.0.1, `page_manager.rs:973`). The core used to end there again and again, because its panic hook ran before the place that catches this. Now the state is built again from the newest whole snapshot and the log, which always reaches back to the older one of two. Only if the state and both snapshots are damaged does the member say so and not start: replace it, or restore a backup if it is the only one.
+- **An upgrade needs SSH as root.** It runs from one place. Programs are compared with checksums, and nobody has signed them.
+- **OpenBao does not go back** with `kermanich upgrade back`.
+- **Requests may fail in the first seconds after a machine lost its power.** One that only reads is sent again to another copy after 3 s without any sign of life. One that may have changed something (`POST`, all of gRPC) fails, because nobody can know whether it was done. Plain TCP has no second attempt.
+- **A program with its own protocol over kept TCP connections** has to end them right after an answer when it gets `SIGTERM`. If it closes at any moment, a request may be on its way, and nothing outside the program can help.
+- **Copies that the proxy leaves out because they fail** are not shown in `why` or the console.
+- **A copy that answers with errors is found after about five of them, at each proxy.** Until then its requests fail: with one copy of three broken for a minute, 297 of 41,369 (connections broken) and 555 of 41,416 (answers `503`/`UNAVAILABLE`) failed, all POST and gRPC calls, which are not repeated. A gRPC error that follows after a message counts as success.
+- **Where all copies fail, each request arrives twice at most** (measured ×1.52 with three copies). The budget for second attempts counts what is open at one moment, so it holds only under load.
+- **`Telemetry` waits for `kermanich upgrade finish`** on an installation that was upgraded from the release before. Spans have no `auth` yet, and a collector behind a closed network was not tried.
 - **A machine that burnt down** can be forgotten only after `kermanich node confirm-dead`, the permits for its disks, and the days for which they are kept (7, or `keepAfterDelete`).
-- **After a machine comes back**, copies return to it one by one, after 10 calm minutes. Until then a `Service` may run on the other two only, and stops if both fail.
+- **After a machine comes back**, copies return to it one by one, after one calm minute, or 10 when the `Service` already runs on as many machines as it can.
+
+- **A member that loses its power within a few disk operations of its very first start** may not start again: openraft finds record 0 given up and nothing applied (simulator seeds 9313 and 10590 of 1,600). Nothing that anybody saw is wrong. Remove the member and add it again. Open, and the soak counts it apart.
+- **Credentials that `sources.yaml` names** are not in the kit for a new member. A member that leads without them says `Unreachable`.
+- **Local users have no limit of connections** to a socket that they may use. The group `kermanich` decides who may.
 
 ## Not tested
 
 - The end of a deletion on a machine that is confirmed dead: in the simulated world only.
 - More than three real members, more than three real nodes. Five members and 500 nodes were simulated.
 - A real power cut. Killing a VM loses what the guest had not flushed, and the Mac's own disk cache stays.
-- Members on different CPU types or program versions.
+- Members on different CPU types.
+- An upgrade that brings another OpenBao: this release has the same one as the release before. The order of the steps is tested without machines.

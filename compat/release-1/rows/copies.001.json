@@ -1,0 +1,73 @@
+{
+  "address": "56.57.58.59",
+  "cpu_milli": 65,
+  "created": 53,
+  "deadline_seconds": 81,
+  "env": [
+    [
+      "shop-77",
+      "shop-78"
+    ],
+    [
+      "shop-79",
+      "shop-80"
+    ]
+  ],
+  "exit_code": 61,
+  "id": "01jfk3v8m2000000000000001g",
+  "identity": "01jfk3v8m2000000000000002y",
+  "last_output": "shop-64",
+  "lost": true,
+  "memory": 66,
+  "moving": true,
+  "node": "01jfk3v8m2000000000000001k",
+  "phase": "Starting",
+  "ready": true,
+  "ready_since": 55,
+  "reason": "shop-62",
+  "restarts": 60,
+  "revision": 52,
+  "run": [
+    "01jfk3v8m2000000000000002b",
+    76
+  ],
+  "secrets": [
+    {
+      "namespace": "01jfk3v8m20000000000000025",
+      "secret": "01jfk3v8m20000000000000026",
+      "version": 71
+    },
+    {
+      "namespace": "01jfk3v8m20000000000000028",
+      "secret": "01jfk3v8m20000000000000029",
+      "version": 74
+    }
+  ],
+  "slot": {
+    "address": "84.85.86.87",
+    "mounts": [
+      {
+        "container": "shop-89",
+        "path": "shop-90",
+        "read_only": true,
+        "volume": "01jfk3v8m2000000000000002r"
+      },
+      {
+        "container": "shop-92",
+        "path": "shop-93",
+        "read_only": true,
+        "volume": "01jfk3v8m2000000000000002v"
+      }
+    ],
+    "name": "shop-83",
+    "number": 82
+  },
+  "stop": "shop-54",
+  "text": "shop-63",
+  "version": "shop-50",
+  "volumes": [
+    "01jfk3v8m20000000000000023",
+    "01jfk3v8m20000000000000024"
+  ],
+  "workload": "01jfk3v8m2000000000000001h"
+}

@@ -7,12 +7,21 @@ use kermanich_proto::{
     health::{Answer, Measure, Question, State},
     numbers::{HttpCounts, Measured, Numbers},
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const KEEP_MS: u64 = 16 * 60_000;
 
+/// How far the clock of a node may be ahead of ours.
+const AHEAD_MS: u64 = 60_000;
+/// A node sends every few seconds. More than this is a mistake, or not meant well.
+const MOST: usize = 1_000;
+
 #[derive(Default)]
-pub struct Book(BTreeMap<Id, VecDeque<Numbers>>);
+pub struct Book {
+    of: BTreeMap<Id, VecDeque<Numbers>>,
+    /// Nodes whose last message came from the future.
+    ahead: BTreeSet<Id>,
+}
 
 /// What happened within a window.
 #[derive(Default)]
@@ -27,21 +36,27 @@ struct Sum {
 impl Book {
     /// Numbers may come late and out of order, such as after a lost connection.
     pub fn add(&mut self, node: &Id, n: Numbers, now: u64) {
-        let all = self.0.entry(node.clone()).or_default();
+        // It would stay the newest one until that time comes.
+        if n.at > now + AHEAD_MS {
+            self.ahead.insert(node.clone());
+            return;
+        }
+        self.ahead.remove(node);
+        let all = self.of.entry(node.clone()).or_default();
         let at = all.partition_point(|x| x.at < n.at);
         if all.get(at).is_none_or(|x| x.at != n.at) {
             all.insert(at, n);
         }
-        while all.front().is_some_and(|x| x.at + KEEP_MS < now) {
+        while all.len() > MOST || all.front().is_some_and(|x| x.at + KEEP_MS < now) {
             all.pop_front();
         }
-        self.0.retain(|_, l| l.back().is_some_and(|x| x.at + KEEP_MS >= now));
+        self.of.retain(|_, l| l.back().is_some_and(|x| x.at + KEEP_MS >= now));
     }
     /// Requests that are open now for all versions of a service, and whether every node has told.
     /// `None`: nobody has.
     pub fn active(&self, service: &Id, nodes: &[Id], from: u64) -> (Option<u64>, bool) {
         let one = |n: &Id| {
-            let newest = self.0.get(n)?.back().filter(|x| x.at >= from)?;
+            let newest = self.of.get(n)?.back().filter(|x| x.at >= from)?;
             let mine = newest.versions.iter().filter(|v| v.service == *service);
             // A version that the proxy cannot count makes the sum unknown.
             mine.map(|v| v.http.known().map(|c| c.active)).sum::<Option<u64>>()
@@ -55,7 +70,10 @@ impl Book {
         let from = now.saturating_sub(q.window_ms);
         let (mut all, mut seen, mut missing) = (Sum::default(), 0, String::new());
         for n in nodes {
-            let s = match self.0.get(n).map(|l| window(l, q, from, now)) {
+            if self.ahead.contains(n) {
+                missing = "the clock of a node is more than a minute ahead".into();
+            }
+            let s = match self.of.get(n).map(|l| window(l, q, from, now)) {
                 Some(Ok(s)) => s,
                 Some(Err(why)) => {
                     missing = why;
@@ -111,11 +129,14 @@ impl Book {
             return a(
                 State::Partial,
                 Some(value),
-                format!("only {seen} of {} nodes sent numbers", q.reporters),
+                format!("only {seen} of {} nodes sent numbers{}", q.reporters, because(&missing)),
             );
         }
         a(State::Value, Some(value), String::new())
     }
+}
+fn because(why: &str) -> String {
+    if why.is_empty() { String::new() } else { format!(": {why}") }
 }
 /// Requests whose time is known. The proxy counts it later than the requests themselves.
 fn timed(s: &Sum) -> u64 {
@@ -131,7 +152,7 @@ fn window(l: &VecDeque<Numbers>, q: &Question, from: u64, now: u64) -> Result<Su
     let mut out = Sum::default();
     let mut missing = None;
     let mut last: BTreeMap<u16, (u64, &HttpCounts)> = BTreeMap::new();
-    for n in l.iter().filter(|n| n.at <= now + 60_000) {
+    for n in l.iter().filter(|n| n.at <= now + AHEAD_MS) {
         for v in n.versions.iter().filter(|v| v.service == q.object && v.version == q.version) {
             let c = match &v.http {
                 Measured::Known(c) => c,
@@ -221,6 +242,25 @@ mod tests {
         assert_eq!(ask(400, 200, 300), (State::Value, Some(u32::MAX.into())), "some really are slow");
         assert_eq!(ask(400, 99, 99), (State::NoData, None));
         assert_eq!(ask(400, 0, 0), (State::NoData, None));
+    }
+    /// A machine started with its clock a day ahead. What it sent then must not stay the newest number.
+    #[test]
+    fn numbers_from_the_future_do_not_count() {
+        let (node, now) = ([Id::from_parts(1, 7)], 1_000_000);
+        let q = Question { reporters: 1, ..question(Measure::Errors) };
+        let mut book = Book::default();
+        let open = |at, active| {
+            version(at, Measured::Known(HttpCounts { since: 7, active, ..HttpCounts::default() }))
+        };
+        book.add(&node[0], open(now + 24 * 3_600_000, 99), now);
+        assert_eq!(book.active(&q.object, &node, now - 60_000), (None, false));
+        assert!(book.ask(&q, &node, now).reason.contains("clock"));
+        book.add(&node[0], open(now, 3), now);
+        assert_eq!(book.active(&q.object, &node, now - 60_000), (Some(3), true));
+        for i in 0..5_000 {
+            book.add(&node[0], open(now + i, 3), now);
+        }
+        assert!(book.of[&node[0]].len() <= MOST);
     }
     #[test]
     fn five_answers() {

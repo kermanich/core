@@ -517,3 +517,20 @@ fn an_engine_that_cannot_list() {
         s.fine();
     });
 }
+
+/// Cores of the release before do not know `Telemetry`, so it waits for `kermanich upgrade finish`.
+#[test]
+fn telemetry_waits_for_the_end_of_an_upgrade() {
+    paused(async {
+        let mut m = Machine::new(1);
+        // A store that the release before made.
+        m.store = kermanich_store::MemoryStore::default();
+        let c = m.run();
+        let refused = c.apply(&one("Telemetry"), "t").await.map(|_| ()).unwrap_err();
+        assert!(format!("{refused:?}").contains("finish the upgrade first"), "{refused:?}");
+        let key = kermanich_store::Key::new("_raft", "format");
+        let to = kermanich_store::Write::Put(key, 2u32.to_le_bytes().to_vec());
+        m.store.commit(kermanich_store::Batch { writes: vec![to], ..Default::default() }).await.unwrap();
+        c.apply(&one("Telemetry"), "t").await.unwrap();
+    });
+}

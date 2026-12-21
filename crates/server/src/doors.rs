@@ -24,10 +24,9 @@ use kermanich_proto::{
     tls::{Accepted, Answerer, Dialer, PublicKey, Purpose},
     wire::{self, Link},
 };
-use kermanich_store::{DiskStore, MemberError, Place};
+use kermanich_store::{DiskStore, MemberError, Place, Store, net::Strangers};
 use std::{
     collections::BTreeMap,
-    net::IpAddr,
     os::unix::fs::MetadataExt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,25 +41,28 @@ use tokio::{
 const PATIENCE: Duration = Duration::from_secs(8);
 const LEADER: Duration = Duration::from_secs(1);
 
-/// Connections whose key says nothing to us yet: so many in all, and from one address.
-const STRANGERS: (usize, usize) = (256, 32);
+/// Connections at once with one key that we know. A member passes on what people ask it.
+const EACH_KEY: usize = 64;
+const MEMBER: usize = 1024;
+/// What one node says at once. The output of programs comes in pieces.
+const NODE_FRAME: usize = 8 << 20;
 
 #[derive(Clone, Default)]
-struct Strangers(Arc<Mutex<BTreeMap<IpAddr, usize>>>);
+struct Known(Arc<Mutex<BTreeMap<PublicKey, usize>>>);
 /// Is given back when it goes.
-struct Room(Strangers, IpAddr);
-impl Strangers {
-    fn enter(&self, from: IpAddr) -> Option<Room> {
+struct Line(Known, PublicKey);
+impl Known {
+    fn enter(&self, key: PublicKey, limit: usize) -> Option<Line> {
         let mut all = self.0.lock().unwrap();
-        let here = all.get(&from).copied().unwrap_or(0);
-        if all.values().sum::<usize>() >= STRANGERS.0 || here >= STRANGERS.1 {
+        let n = all.entry(key).or_default();
+        if *n >= limit {
             return None;
         }
-        all.insert(from, here + 1);
-        Some(Room(self.clone(), from))
+        *n += 1;
+        Some(Line(self.clone(), key))
     }
 }
-impl Drop for Room {
+impl Drop for Line {
     fn drop(&mut self) {
         let mut all = self.0.0.lock().unwrap();
         if let Some(n) = all.get_mut(&self.1) {
@@ -130,7 +132,7 @@ impl Doors {
             Ok(a) => a,
             Err(e) => return format!("cannot use the key of this machine: {e}"),
         };
-        let strangers = Strangers::default();
+        let (strangers, known) = (Strangers::default(), Known::default());
         let others = async {
             loop {
                 let Ok((tcp, from)) = for_others.accept().await else {
@@ -138,12 +140,19 @@ impl Doors {
                     continue;
                 };
                 let Some(place) = strangers.enter(from.ip()) else { continue };
-                let (me, answerer) = (self.clone(), answerer.clone());
+                let (me, answerer, known) = (self.clone(), answerer.clone(), known.clone());
                 tokio::spawn(async move {
                     if let Ok((s, key, what)) = answerer.accept(tcp).await {
+                        if !me.knows(&key) {
+                            me.guest(s, key, what, true).await;
+                            drop(place);
+                            return;
+                        }
                         // Somebody known makes room, so that strangers cannot keep them out for long.
-                        let place = (!me.knows(&key)).then_some(place);
-                        me.guest(s, key, what, place.is_some()).await;
+                        drop(place);
+                        let limit = if members::known(&me.store, &key) { MEMBER } else { EACH_KEY };
+                        let Some(_line) = known.enter(key, limit) else { return };
+                        me.guest(s, key, what, false).await;
                     }
                 });
             }
@@ -166,7 +175,7 @@ impl Doors {
             || people::by_key(&v, key).is_some()
     }
     async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose, stranger: bool) {
-        let limit = if stranger { wire::FIRST_FRAME } else { wire::MAX_FRAME };
+        let limit = if stranger { wire::FIRST_FRAME } else { NODE_FRAME };
         match what {
             Purpose::Node => self.node(Link::up_to(s, limit), Some(key)).await,
             Purpose::Person => {
@@ -199,7 +208,8 @@ impl Doors {
     /// The courier takes our word for who asks, so a node gets only what belongs to it. Everything else
     /// that the courier does for the core stays closed.
     async fn courier(&self, s: UnixStream, node: &Id) {
-        let Some((mut s, q)) = wire::question::<secrets::Request>(s).await else { return };
+        let q = wire::question_up_to::<secrets::Request>(s, wire::FIRST_FRAME);
+        let Some((mut s, q)) = q.await else { return };
         if !own_question(&q, node) {
             return wire::refuse(s, Fault::new("NotAllowed", "a node may not ask this")).await;
         }
@@ -243,12 +253,17 @@ impl Doors {
     }
 
     async fn person(&self, s: UnixStream, who: Caller, stranger: bool) {
-        let q = if stranger {
-            let first = wire::question_up_to::<Request>(s, wire::FIRST_FRAME);
-            tokio::time::timeout(FIRST, first).await.ok().flatten()
-        } else {
-            wire::question::<Request>(s).await
+        // Only who may change what runs may say much.
+        let known = match &who {
+            Caller::Member => true,
+            Caller::Local(name) => people::sends_files(&self.view(), name),
+            Caller::Stranger(key) => {
+                let v = self.view();
+                !stranger && people::by_key(&v, key).is_some_and(|name| people::sends_files(&v, &name))
+            }
         };
+        let limit = if known { wire::MAX_FRAME } else { wire::FIRST_FRAME };
+        let q = wire::question_up_to::<Request>(s, limit).await;
         let Some((s, q)) = q else { return };
         let checked = match who {
             Caller::Local(name) => on_behalf(name, q),
@@ -295,7 +310,10 @@ impl Doors {
         let end = tokio::time::Instant::now() + patience;
         loop {
             let now = self.crown.borrow().clone();
-            if let Some(c) = now {
+            // One that slept through an election still believes that it leads, and would answer with old data.
+            if let Some(c) = now
+                && matches!(tokio::time::timeout_at(end, self.store.confirmed()).await, Ok(Ok(_)))
+            {
                 return self.answer(s, &c, name, q).await;
             }
             // A leader that is alive gives up its place before anybody else takes it, so this cannot go
@@ -430,7 +448,7 @@ impl Doors {
                 return t.write().map(ClusterReply::Token).map_err(|e| Fault::new("Bug", e.to_string()));
             }
             ClusterRequest::JoinMember(j) => {
-                let JoinMember { secret, id, name, address, key } = *j;
+                let JoinMember { secret, id, name, address, key, program } = *j;
                 let mut allowed = Ok(false);
                 let member = self.store.members().iter().any(|m| m.place.key == key);
                 change(db, who, |v, tx| {
@@ -438,7 +456,7 @@ impl Doors {
                 })
                 .await?;
                 allowed?;
-                self.store.add_member(id, Place { name, address, key }).await.map_err(no)?;
+                self.store.add_member(id, Place { name, address, key }, &program).await.map_err(no)?;
                 let members = self.store.members().iter().map(|m| m.place.key).collect();
                 return Ok(ClusterReply::Joined { installation: self.at.installation.clone(), members });
             }
@@ -472,6 +490,19 @@ impl Doors {
                 }
             }
             ClusterRequest::HandOver => self.store.hand_over().await.map_err(no)?,
+            ClusterRequest::Format => {
+                return Ok(ClusterReply::Format { now: self.store.format(), members: self.known_members() });
+            }
+            ClusterRequest::RaiseFormat { to } => {
+                let before = self.store.format();
+                let now = self.store.raise_format(to).await.map_err(no)?;
+                if now > before {
+                    let detail =
+                        Value::map([("from", i64::from(before).into()), ("to", i64::from(now).into())]);
+                    change(db, who, |_, tx| tx.audit(None, "newer format allowed", detail.clone())).await?;
+                }
+                return Ok(ClusterReply::Format { now, members: self.known_members() });
+            }
             _ => {}
         }
         Ok(ClusterReply::Members(self.known_members()))
@@ -484,6 +515,7 @@ impl Doors {
             leads: m.leads,
             votes: m.voter,
             applied: m.applied.map(|(r, ago)| (r, ago.as_millis() as u64)),
+            program: m.program,
         };
         self.store.members().into_iter().map(view).collect()
     }
@@ -523,8 +555,17 @@ fn own_question(q: &secrets::Request, me: &Id) -> bool {
     matches!(q, Envelope { node, .. } | Certificate { node, .. } | NodeKey { node, .. } if node == me)
 }
 fn about_members(q: &ClusterRequest) -> bool {
-    use ClusterRequest::{AddMember, HandOver, JoinMember, Members, RetireMember};
-    matches!(q, Members | AddMember { .. } | JoinMember(_) | RetireMember { .. } | HandOver)
+    use ClusterRequest::{AddMember, Format, HandOver, JoinMember, Members, RaiseFormat, RetireMember};
+    matches!(
+        q,
+        Members
+            | Format
+            | RaiseFormat { .. }
+            | AddMember { .. }
+            | JoinMember(_)
+            | RetireMember { .. }
+            | HandOver
+    )
 }
 async fn change(
     db: &kermanich_control::db::Db,

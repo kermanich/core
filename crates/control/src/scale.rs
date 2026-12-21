@@ -186,7 +186,7 @@ fn load(c: &Context, v: &View, o: &Object, now: u64) -> Option<Load> {
         }
         if let Some(n) = s.get("inFlight").and_then(Value::as_int) {
             let (active, complete) = {
-                let nodes = c.nodes.each(|id, _| id.clone());
+                let nodes = c.nodes.expected(v);
                 c.nodes.health.lock().unwrap().active(&o.id, &nodes, now.saturating_sub(FRESH_MS))
             };
             let total = active.map(|a| a * 1000 / n.max(1) as u64);

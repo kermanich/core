@@ -1,0 +1,65 @@
+{
+  "connection": {
+    "default_role": "shop-91",
+    "roles": {
+      "shop-85": {
+        "shop-86": "Null",
+        "shop-87": "Null"
+      },
+      "shop-88": {
+        "shop-89": "Null",
+        "shop-90": "Null"
+      }
+    }
+  },
+  "done": [
+    {
+      "at": 81,
+      "step": "shop-80"
+    },
+    {
+      "at": 83,
+      "step": "shop-82"
+    }
+  ],
+  "expected": [
+    {
+      "action": "Replace",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 95,
+      "loss": "Nothing",
+      "object": "shop-92",
+      "path": "shop-93",
+      "why": "shop-94"
+    },
+    {
+      "action": "Delete",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 99,
+      "loss": "Nothing",
+      "object": "shop-96",
+      "path": "shop-97",
+      "why": "shop-98"
+    }
+  ],
+  "failed": [
+    100,
+    {
+      "code": "shop-101",
+      "fix": "shop-103",
+      "text": "shop-102"
+    }
+  ],
+  "given_up": "shop-78",
+  "handle": "shop-77",
+  "object": "01jfk3v8m2000000000000002b",
+  "operation": "shop-79",
+  "plan": "shop-76",
+  "removed": "shop-84",
+  "settled": 104,
+  "surprise": true
+}

@@ -1,0 +1,12 @@
+{
+  "stray": {
+    "object": "shop-5",
+    "place": {
+      "account": "shop-2",
+      "cloud": "shop-1",
+      "region": "shop-3"
+    },
+    "since": 6,
+    "what": "shop-4"
+  }
+}

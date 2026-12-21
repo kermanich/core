@@ -2,7 +2,7 @@
 //! begins. The file is replaced as a whole.
 use crate::files::{Files, read, replace};
 use crate::log::LogError;
-use kermanich_proto::{tls::PublicKey, wire};
+use kermanich_proto::{tls::PublicKey, version, wire};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 pub const FILE: &str = "member";
 const MAGIC: &[u8; 8] = b"KERMMEM1";
+/// Once newer formats may be written. Programs that cannot read those stop here: the file is the first that they
+/// look at, so they change nothing else.
+const FENCE: &[u8; 8] = b"KERMMEM2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
@@ -26,6 +29,15 @@ pub struct Member {
     pub skip: Vec<u64>,
     /// The members that may fill a new member. Once it knows the list itself, that one counts.
     pub friends: Vec<PublicKey>,
+    /// Formats up to this one may stand in this folder.
+    #[serde(default = "first", skip_serializing_if = "is_first")]
+    pub format: u32,
+}
+fn first() -> u32 {
+    1
+}
+fn is_first(f: &u32) -> bool {
+    *f <= 1
 }
 
 pub struct MemberFile {
@@ -49,6 +61,9 @@ impl MemberFile {
                    its folder and add it as a new one"
                     .into(),
         })?;
+        if now.format > version::FORMAT {
+            return Err(LogError::Newer { format: now.format });
+        }
         Ok(Some(MemberFile { files: files.clone(), path, now }))
     }
     pub fn create(files: &Arc<dyn Files>, dir: &Path, now: Member) -> io::Result<MemberFile> {
@@ -58,7 +73,7 @@ impl MemberFile {
     }
     /// Returns once the file is safe.
     pub fn save(&mut self, new: Member) -> io::Result<()> {
-        let mut b = MAGIC.to_vec();
+        let mut b = if new.format > 1 { FENCE } else { MAGIC }.to_vec();
         b.extend(wire::encode(&new)?);
         b.extend(crc32c::crc32c(&b).to_le_bytes());
         replace(&*self.files, &self.path, &b)?;
@@ -71,5 +86,6 @@ fn decode(b: &[u8]) -> Option<Member> {
     if crc32c::crc32c(body).to_le_bytes() != crc {
         return None;
     }
-    wire::decode(body.strip_prefix(MAGIC)?).ok()
+    let body = body.strip_prefix(MAGIC).or_else(|| body.strip_prefix(FENCE))?;
+    wire::decode(body).ok()
 }

@@ -13,10 +13,40 @@ The control plane: store, plans, deletion gate, Git sync and the command line. A
 - [`spec3.md`](spec3.md): build 3
 - [`spec4.md`](spec4.md): build 4
 - [`spec5.md`](spec5.md): build 5
+- [`spec6-protection.md`](spec6-protection.md): what keeps programs away from the control plane, machines without programs, and the audit log in files
+
+## A new release
+
+The folder of a release has all programs for one kind of processor and `manifest.json` with their checksums (`kermanich upgrade pack <folder>` writes it).
+
+```
+./kermanich upgrade --from . --plan    # what would be done, in which order
+./kermanich upgrade --from .           # one machine after the other, and it stops when something is not well
+kermanich upgrade back                 # the programs from before
+kermanich upgrade finish               # ends the way back, and allows new formats
+```
+
+Run it as root on a member, or anywhere with a key (`kermanich key`). It reaches the other machines over SSH as root, or as `--user` with `sudo`. Programs in containers go on, requests too. OpenBao does not go back, so keep a backup from before. How it works: [`spec4.md`](spec4.md), section 14. Tests with old files and programs: [`compat`](compat).
+
+## The disk with the data is gone
+
+A core in an empty `/var/lib/kermanich` does not start: a new store would lead and build everything again beside what runs. Mount the disk, restore a backup, or with other members take this one out (`kermanich member retire m2`) and let it join again. `/etc/kermanich/store` remembers that there was a store. Remove it only if this machine really begins a new installation.
+
+## Traces
+
+```yaml
+kind: Telemetry
+name: default
+spec:
+  traces: {sample: 10%}
+  alsoSend: [{to: "http://10.0.0.5:4317"}]     # takes OTLP over gRPC; `protocol: http` for the other way
+```
+
+The built-in proxy then sends a span for each request to a port of type `http` or `grpc`, and for each that comes in through a `Route`. Programs only have to pass on the header `traceparent`. Without this object nothing is sent.
 
 ## Several installations (build 2)
 
-`/etc/kermanich/state.yaml`, readable for the core, the same list in each installation:
+`/etc/kermanich/state.yaml`, readable for the core, the same list in each installation, and the same file on each member of one:
 
 ```yaml
 repository: ssh://git@git.example/state.git    # where installations tell each other how runs go

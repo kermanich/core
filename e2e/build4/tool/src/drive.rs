@@ -806,6 +806,135 @@ async fn people(t: &mut Test) {
     t.check("people: the roles are gone", r.map(|_| String::new()));
 }
 
+// ---- another release ----
+
+/// `KERM_NEW`: folder with the programs of the new release. `KERM_OUT` has those from before.
+const UPGRADE: &str = "/root/new/kermanich upgrade --ssh 'ssh -i /root/.ssh/upgrade -o StrictHostKeyChecking=accept-new' ";
+async fn holders(i: usize) -> Result<String, String> {
+    // With the moment of their start, so that a number that is used again is noticed.
+    on(i, "ps -eo pid,lstart,comm | grep kermanich-hold | sort -n").await
+}
+async fn releases() -> Result<String, String> {
+    let m = json(1, "kermanich member list --json").await?;
+    let n = json(1, "kermanich node list --json").await?;
+    let all = [m, n].into_iter().flat_map(|l| l.as_array().cloned().unwrap_or_default());
+    Ok(all.map(|x| format!("{} {}", x["name"], x["program"]["name"])).collect::<Vec<_>>().join(", "))
+}
+async fn upgrade(t: &mut Test) {
+    let new = PathBuf::from(std::env::var_os("KERM_NEW").expect("KERM_NEW: folder with the new programs"));
+    let key = async {
+        on(1, "test -f /root/.ssh/upgrade || ssh-keygen -qt ed25519 -N '' -f /root/.ssh/upgrade").await?;
+        let public = on(1, "cat /root/.ssh/upgrade.pub").await?;
+        for i in VMS {
+            let line = format!(
+                "mkdir -p -m 700 /root/.ssh; echo '{}' >> /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys",
+                public.trim()
+            );
+            on(i, &line).await?;
+        }
+        Ok(String::new())
+    };
+    let r: Result<String, String> = key.await;
+    t.check("upgrade: SSH between the machines", r);
+    let line = format!(
+        "rm -rf /root/new /root/broken /root/damaged; mkdir /root/new; cp {}/kermanich* /root/new/; cp -r /root/new \
+         /root/broken; cp -r /root/new /root/damaged; cp /bin/false /root/broken/kermanich-core; \
+         for d in new broken damaged; do /root/new/kermanich upgrade pack /root/$d; done; \
+         printf x >> /root/damaged/kermanich-ui",
+        new.display()
+    );
+    if !t.check("upgrade: the bundles", on_for(120, 1, &line).await) {
+        return;
+    }
+    let before = on(1, "kermanich member check").await;
+    let refused = |r: Result<String, String>, word: &str| match r {
+        Err(e) if e.contains(word) => Ok(e.lines().last().unwrap_or_default().to_owned()),
+        r => Err(format!("{r:?}")),
+    };
+    let r = on_for(120, 1, &format!("{UPGRADE} --from /root/damaged --yes 2>&1")).await;
+    t.check("upgrade: a damaged bundle is refused", refused(r, "checksum"));
+    let plan = on_for(120, 1, &format!("{UPGRADE} --from /root/new --plan 2>&1")).await;
+    if let Ok(p) = &plan {
+        println!("{p}");
+    }
+    t.check("upgrade: a plan", plan.map(|p| format!("{} lines", p.lines().count())));
+    let same = async {
+        let all: Result<Vec<String>, String> = async {
+            let mut v = vec![];
+            for i in VMS {
+                v.push(on(i, "ls /usr/local/lib/kermanich/*.json 2>/dev/null | wc -l").await?.trim().to_owned());
+            }
+            Ok(v)
+        }
+        .await;
+        all.and_then(|v| if v.iter().all(|x| x == "0") { Ok(String::new()) } else { Err(format!("{v:?}")) })
+    };
+    let r = same.await;
+    t.check("upgrade: and nothing was changed by it", r.and(before));
+
+    let mut held = vec![];
+    for i in VMS {
+        held.push(holders(i).await.unwrap_or_default());
+    }
+    let since = clocks(&VMS).await;
+    // The new core ends at once: the first machine stays ill, and no other one is touched.
+    let r = on_for(400, 1, &format!("{UPGRADE} --from /root/broken --yes --patience 40 2>&1")).await;
+    if let Err(e) = &r {
+        println!("{e}");
+    }
+    t.check("upgrade: a core that does not start stops it", r.map_or_else(|e| Ok(e.lines().last().unwrap_or_default().into()), Err));
+    let up = async {
+        let mut up = 0;
+        for i in VMS {
+            up += usize::from(on(i, "systemctl is-active kermanich-core").await.is_ok());
+        }
+        if up == 2 { Ok("two cores go on".to_owned()) } else { Err(format!("{up} cores run")) }
+    };
+    let r = up.await;
+    t.check("upgrade: the others were not touched", r);
+    let r = on_for(400, 1, &format!("{UPGRADE} back --yes 2>&1")).await;
+    t.check("upgrade: back heals it", r.map(|_| String::new()));
+    t.check("upgrade: three members again", until(60, async || healthy(1, 3).await).await);
+
+    for round in ["first", "second"] {
+        let from = Instant::now();
+        let r = on_for(1500, 1, &format!("{UPGRADE} --from /root/new --yes 2>&1")).await;
+        println!("{}", r.as_ref().unwrap_or_else(|e| e));
+        t.check(&format!("upgrade: forward, the {round} time"), r.map(|_| format!("{} s", from.elapsed().as_secs())));
+        t.check("upgrade: all have the new release", releases().await.and_then(|r| {
+            if r.matches("0.2").count() == 6 { Ok(r) } else { Err(r) }
+        }));
+        t.check("upgrade: healthy", until(60, async || healthy(1, 3).await).await);
+        if round == "first" {
+            let from = Instant::now();
+            let r = on_for(1500, 1, &format!("{UPGRADE} back --yes 2>&1")).await;
+            println!("{}", r.as_ref().unwrap_or_else(|e| e));
+            t.check("upgrade: back", r.map(|_| format!("{} s", from.elapsed().as_secs())));
+            t.check("upgrade: healthy with the programs from before", until(60, async || healthy(1, 3).await).await);
+        }
+    }
+    let r = on_for(300, 1, &format!("{UPGRADE} finish --yes 2>&1")).await;
+    if let Ok(p) = &r {
+        println!("{p}");
+    }
+    t.check("upgrade: finished", r.map(|_| String::new()));
+    let r = on_for(120, 1, &format!("{UPGRADE} back --yes 2>&1")).await;
+    t.check("upgrade: no way back after that", r.map_or_else(|e| Ok(e), |t| if t.contains("Nothing is left") { Ok(t) } else { Err(t) }));
+    t.check("upgrade: the same content everywhere", until(60, async || same_content(&VMS).await).await);
+    let r = heard(&VMS, &since).await;
+    t.check("upgrade: every request was answered", quiet(&VMS, &since).await);
+    if let Ok(h) = r {
+        t.say(format!("longest time without a good answer: {:.2} s", h.gap));
+    }
+    for (i, before) in VMS.iter().zip(held) {
+        let now = holders(*i).await.unwrap_or_default();
+        let lost = before.lines().filter(|l| !now.contains(*l)).count();
+        let n = before.lines().count();
+        let r = if lost == 0 && n > 0 { Ok(format!("{n} go on")) } else { Err(format!("{lost} of {n} are gone")) };
+        t.check(&format!("upgrade: no program on {i} was restarted"), r);
+    }
+}
+
 pub async fn run(what: &[&str]) -> i32 {
     let mut t = Test { failed: 0, since: Some(Instant::now()) };
     let mut what = what.iter();
@@ -838,6 +967,8 @@ pub async fn run(what: &[&str]) -> i32 {
             "replace" => replace(&mut t).await,
             "policy" => policy(&mut t).await,
             "people" => people(&mut t).await,
+            // Only with the programs from before in KERM_OUT.
+            "upgrade" => upgrade(&mut t).await,
             "down" => {
                 for i in [1, 2, 3, 4] {
                     let _ = lima(120, &["delete", "-f", &vm(i)]).await;

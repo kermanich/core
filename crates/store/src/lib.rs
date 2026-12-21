@@ -17,13 +17,21 @@ mod recover;
 mod saved;
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+use sim::seen;
+/// The simulator counts what its runs went through.
+#[cfg(not(test))]
+#[inline(always)]
+fn seen(_: &'static str) {}
 mod state;
-pub use disk::{DiskStore, Leading, MemberState, OpenError, Options, Room, Start};
+pub use disk::{DiskStore, Leading, MemberState, OpenError, Options, Room, Start, format_of};
 pub use member::Member;
 pub use memory::MemoryStore;
 pub use net::MemberError;
 pub use raft::Place;
 pub use recover::{Recovered, recover, skip};
+pub use state::Step;
+pub use state::catches;
 #[cfg(test)]
 mod tests;
 
@@ -89,6 +97,9 @@ pub enum CommitError {
     Conflict { key: Key, found: Option<u64> },
     #[error("the disk is nearly full")]
     Full,
+    /// Nothing was written. No pause makes this batch smaller.
+    #[error("the change has {} MiB, and one may have {}", .0.div_ceil(1 << 20), record::MAX_RECORD >> 20)]
+    TooLarge(usize),
     /// Nothing was written: another member leads, or none does right now.
     #[error("{}", leader.as_ref().map_or("there is no leader at the moment".into(), |l| format!("{l} leads")))]
     NotLeader { leader: Option<String> },
@@ -136,6 +147,14 @@ pub trait Snapshot: Send + Sync {
     fn get(&self, table: Table, key: &str) -> Option<Entry>;
     /// Keys that start with `prefix` and come after `after`, in order, at most `limit`.
     fn scan(&self, table: Table, prefix: &str, after: Option<&str>, limit: usize) -> Vec<(String, Entry)>;
+}
+
+/// Somebody who must have seen what a change removes before it is gone from this machine. It sees a change
+/// again when a crash took the state back. After an error the change is not applied and the store stops.
+pub trait Keeper: Send + Sync {
+    fn before(&self, now: &dyn Snapshot, steps: &[Step]) -> Result<(), String>;
+    /// The whole state of another member takes the place of ours.
+    fn replaced(&self, old: &dyn Snapshot, new: &dyn Snapshot) -> Result<(), String>;
 }
 
 pub type Commit<'a> = Pin<Box<dyn Future<Output = Result<u64, CommitError>> + Send + 'a>>;

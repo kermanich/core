@@ -1,0 +1,23 @@
+{
+  "attempt": 60,
+  "cancel": "shop-70",
+  "cause": "shop-59",
+  "ended": 62,
+  "exit_code": 69,
+  "id": "01jfk3v8m2000000000000001s",
+  "job": "01jfk3v8m2000000000000001t",
+  "parameters": [
+    [
+      "shop-64",
+      "shop-65"
+    ],
+    [
+      "shop-66",
+      "shop-67"
+    ]
+  ],
+  "retry_after": 63,
+  "started": 61,
+  "state": "Skipped",
+  "text": "shop-68"
+}

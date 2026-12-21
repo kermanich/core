@@ -56,6 +56,9 @@ pub struct Where {
     state: String,
     /// A person has confirmed that the machine is off.
     dead: bool,
+    /// Why a copy cannot start there now.
+    #[serde(default)]
+    blocked: Option<String>,
 }
 /// Kept between turns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -103,22 +106,33 @@ impl Controller for Sets {
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
-            let (v, o) = (c.db.view(), &s.object);
-            let mut places = BTreeMap::new();
+            let (v, o, now) = (c.db.view(), &s.object, c.db.world.now());
+            let compiled = compile(&v, o, &c.installation);
+            let mut places: BTreeMap<u32, Where> = BTreeMap::new();
             for d in v.children(&o.id).iter().filter(|d| d.kind == "Volume") {
                 let number = d.name.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
                 let row = v.row::<VolumeRow>(d.id.as_str());
-                let m = row.and_then(|r| v.row::<MachineRow>(r.node.as_str()));
+                let m = row.as_ref().and_then(|r| v.row::<MachineRow>(r.node.as_str()));
                 if let (Some(n), Some(m)) = (number, m) {
-                    let w = Where { node: m.name.clone(), state: m.word().into(), dead: m.dead.is_some() };
+                    let holder = row.and_then(|r| r.holder).and_then(|h| v.copy(&h)).filter(|h| !h.is_over());
+                    let taken = holder.map(|_| "another copy still writes to its disk".to_owned());
+                    let room = || {
+                        let t = compiled.as_ref().ok()?;
+                        Some(place::full(c, &o.id, t, Some(&m.node), &[], now)?.why)
+                    };
+                    let before = places.get(&n).and_then(|w| w.blocked.clone());
+                    let w = Where {
+                        blocked: before.or(taken).or_else(room),
+                        node: m.name.clone(),
+                        state: m.word().into(),
+                        dead: m.dead.is_some(),
+                    };
                     places.insert(n, w);
                 }
             }
             Ok(Seen {
-                version: compile(&v, o, &c.installation)
-                    .map(|c| c.template.version)
-                    .map_err(|b| (b.text, b.later)),
-                copies: Copy::all(&v, &o.id, c.db.world.now()),
+                version: compiled.map(|c| c.template.version).map_err(|b| (b.text, b.later)),
+                copies: Copy::all(&v, &o.id, now),
                 templates: v.templates(&o.id),
                 names: traffic::names(&v, o, &c.installation),
                 places,
@@ -376,6 +390,19 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
             }
             if !disks_ready(*n) {
                 waits.get_or_insert(format!("waits for the disks of number {n}"));
+                continue;
+            }
+            // The others do not have to wait for it, unless one has to come after the other.
+            if let Some(w) = seen.places.get(n)
+                && let Some(why) = &w.blocked
+            {
+                waits.get_or_insert(format!(
+                    "number {n} cannot start on {}, where its disks are: {why}",
+                    w.node
+                ));
+                if in_order {
+                    break;
+                }
                 continue;
             }
             let r = Value::map([("version", target.as_str().into()), ("number", i64::from(*n).into())]);

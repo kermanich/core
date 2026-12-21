@@ -10,6 +10,7 @@ mod show;
 mod status;
 mod store;
 mod terminal;
+mod upgrade;
 
 use clap::{Args, Parser, Subcommand};
 use kermanich_model::{Id, Value};
@@ -68,7 +69,18 @@ enum What {
         /// File from `kermanich member kit`.
         #[arg(long)]
         kit: Option<PathBuf>,
+        /// Empty disk for the store and OpenBao alone, such as /dev/vdb. It is formatted. Also later, for
+        /// an installation that is in use: the core is off while its files are copied.
+        #[arg(long, value_name = "DEVICE")]
+        store_disk: Option<PathBuf>,
+        /// A new machine that only keeps the store. Later: `kermanich node close` and `open`.
+        #[arg(long)]
+        no_programs: bool,
     },
+    /// Replace the programs of all machines with those of a new release, one machine after the other.
+    Upgrade(upgrade::Upgrade),
+    #[command(subcommand, hide = true)]
+    Machine(upgrade::MachineCommand),
     /// What is applied, what waits and what is broken.
     Status {
         /// `aws`: calls, waiting times and changes made outside, by account.
@@ -393,7 +405,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         _ => Err(unexpected()),
     };
     match what {
-        What::Setup { from, installation, sources, address, member, kit } => {
+        What::Setup { from, installation, sources, address, member, kit, store_disk, no_programs } => {
             let member = match member {
                 Some(t) => Some(
                     kermanich_proto::cluster::MemberToken::read(&t)
@@ -401,10 +413,21 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                 ),
                 None => None,
             };
-            let o = kermanich_setup::Options { from, installation, sources, address, member, kit };
+            let o = kermanich_setup::Options {
+                from,
+                installation,
+                sources,
+                address,
+                member,
+                kit,
+                store_disk,
+                no_programs,
+            };
             kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
             text(String::new())
         }
+        What::Upgrade(u) => upgrade::run(u).await,
+        What::Machine(c) => upgrade::machine(c).await,
         What::RotateAudit { force } => {
             kermanich_setup::rotate_audit(force)?;
             text(String::new())

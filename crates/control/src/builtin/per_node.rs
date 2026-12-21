@@ -35,8 +35,18 @@ pub struct Place {
     name: String,
     /// Takes new copies.
     open: bool,
+    /// It takes no programs, and this service has not asked for such machines. What runs there stays until
+    /// there is a new version: Kubernetes does the same for a taint with `NoSchedule`.
+    #[serde(default)]
+    closed: bool,
     /// It is being emptied, and nothing else runs on it any more.
     empty: bool,
+    /// Why another copy does not fit there.
+    #[serde(default)]
+    full: Option<String>,
+    /// It fits once the copy that is there has gone.
+    #[serde(default)]
+    instead: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,20 +67,33 @@ impl Controller for PerNode {
         Box::pin(async move {
             let (v, o, now) = (c.db.view(), &s.object, c.db.world.now());
             let same_kind = |w: &Id| *w == o.id || v.object(w).is_some_and(|x| x.kind == "NodeService");
-            let place = |m: nodes::MachineRow| Place {
-                open: m.open(now).is_ok(),
-                empty: m.draining(now) && nodes::on(&v, &m.node).iter().all(|c| same_kind(&c.workload)),
-                node: m.node,
-                name: m.name,
+            let also = o.spec.get("nodes.alsoClosed").and_then(Value::as_bool).unwrap_or(false);
+            let (compiled, copies) = (compile(&v, o, &c.installation), Copy::all(&v, &o.id, now));
+            let place = |m: nodes::MachineRow| {
+                let open = m.open(now).is_ok();
+                let here = copies.iter().filter(|c| c.node.as_ref() == Some(&m.node) && !c.over);
+                let here: Vec<Id> = here.map(|c| c.id.clone()).collect();
+                let t = compiled.as_ref().ok().filter(|_| open);
+                let full = t.and_then(|t| place::full(c, &o.id, t, Some(&m.node), &here, now));
+                Place {
+                    closed: m.closed.is_some() && !also,
+                    open,
+                    empty: m.draining(now) && nodes::on(&v, &m.node).iter().all(|c| same_kind(&c.workload)),
+                    instead: full.as_ref().is_some_and(|f| !f.instead.is_empty()),
+                    full: full.map(|f| f.why),
+                    node: m.node,
+                    name: m.name,
+                }
             };
             let all = nodes::machines(&v).into_iter();
+            let has =
+                |m: &nodes::MachineRow| copies.iter().any(|c| c.live() && c.node.as_ref() == Some(&m.node));
+            let all = all.filter(|m| also || m.closed.is_none() || has(m));
             let all = all.filter(|m| m.state != nodes::NodeState::Lost && matches(o, &m.labels));
             Ok(Seen {
-                version: compile(&v, o, &c.installation)
-                    .map(|c| c.template.version)
-                    .map_err(|b| (b.text, b.later)),
-                copies: Copy::all(&v, &o.id, now),
                 nodes: all.map(place).collect(),
+                version: compiled.map(|c| c.template.version).map_err(|b| (b.text, b.later)),
+                copies,
                 names: traffic::names(&v, o, &c.installation),
             })
         })
@@ -175,7 +198,8 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Wave) -> Step {
     }
     let on =
         |p: &Place| live.iter().copied().filter(|c| c.node.as_ref() == Some(&p.node)).collect::<Vec<_>>();
-    let (mut missing, mut outdated, mut done, mut busy) = (vec![], vec![], vec![], vec![]);
+    let (mut missing, mut outdated, mut done, mut busy, mut full) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut last = vec![];
     for p in seen.nodes.iter().filter(|p| !p.empty) {
         let here = on(p);
         let new = here.iter().find(|c| c.version == target);
@@ -185,11 +209,19 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Wave) -> Step {
             Some(n) if n.ready && old.is_empty() => done.push(*n),
             Some(n) if n.ready => return change("stop", copies(&old, "replaced by a new version")),
             Some(n) => busy.push((p, n.trouble(), n.restarts)),
+            None if p.closed => last.extend(old),
             None if !p.open => {}
+            None if leaving && replace_first(o) && old.is_empty() => {
+                busy.push((p, "the old copy is stopping".into(), 0));
+            }
+            // One node without room must not keep the others waiting.
+            None if p.full.is_some() && old.is_empty() => full.push(p),
+            None if p.full.is_some() && !(p.instead && replace_first(o)) && old.iter().any(|c| c.ready) => {
+                full.push(p);
+            }
             None if old.iter().any(|c| c.ready) => outdated.push((p, old)),
             // Nothing works there, so nothing is lost by going first.
             None if !old.is_empty() => return change("stop", copies(&old, "it does not work")),
-            None if leaving && replace_first(o) => busy.push((p, "the old copy is stopping".into(), 0)),
             None => missing.push(p),
         }
     }
@@ -222,12 +254,24 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Wave) -> Step {
         }
         return start(p);
     }
+    if !last.is_empty() && busy.is_empty() {
+        let why = "this machine is closed for programs, and there is a new version";
+        return change("stop", copies(&last, why));
+    }
     let ready: BTreeSet<&Id> = done.iter().filter_map(|c| c.node.as_ref()).collect();
     match seen.nodes.iter().find(|p| !p.empty && !ready.contains(&p.node)) {
         None => Step::Settled { recheck_seconds: 300 },
         Some(p) => {
+            let many = format!("{} of {} nodes are ready", done.len(), seen.nodes.len());
+            if let Some(f) = full.first() {
+                let why = f.full.as_deref().unwrap_or_default();
+                let more =
+                    if full.len() > 1 { format!(" and {} more", full.len() - 1) } else { String::new() };
+                let fix = if f.instead { ". `update: replace` needs no room for a second copy" } else { "" };
+                return wait(30, format!("{many}: no room on {}{more}: {why}{fix}", f.name));
+            }
             let why = busy.iter().find(|b| b.0.node == p.node).map_or("takes nothing new now", |b| &b.1);
-            wait(30, format!("{} of {} nodes are ready: {} {why}", done.len(), seen.nodes.len(), p.name))
+            wait(30, format!("{many}: {} {why}", p.name))
         }
     }
 }

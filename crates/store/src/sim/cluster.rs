@@ -1,13 +1,13 @@
 //! A cluster with members that crash, freeze, lose messages and come and go, under load.
 use super::check::{Did, Event, Truth, check};
 use super::disk::SimDisk;
-use super::{Machine, Runtime, with_seed};
+use super::{Flaw, Machine, Runtime, all_seen, seen, with_seed};
 use crate::disk::{Start, whole_of};
 use crate::net::{Answer, Envelope, Wires};
 use crate::raft::Place;
 use crate::*;
 use futures_util::future::BoxFuture;
-use kermanich_proto::tls::PublicKey;
+use kermanich_proto::{tls::PublicKey, version::Program};
 use openraft::AsyncRuntime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -18,17 +18,6 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 const DIR: &str = "/data";
-
-/// Protections that a test switches off to show that their absence is noticed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Flaw {
-    /// The disk reports writes as flushed that are not.
-    Lies,
-    /// Reads do not ask a majority.
-    StaleReads,
-    /// A member with an empty disk comes back under its old number.
-    OldIdentity,
-}
 
 struct Slot {
     place: Place,
@@ -43,6 +32,8 @@ struct Slot {
     /// The number that it takes again with an empty disk, wrongly.
     old_id: Option<u64>,
     differs: Option<u64>,
+    /// Bits of a file have changed. It may refuse to start, and then it is replaced.
+    rotten: Option<String>,
 }
 struct Net {
     loss: f64,
@@ -59,6 +50,8 @@ pub struct Cluster {
     clock: AtomicU64,
     options: Options,
     flaw: Option<Flaw>,
+    /// Machines that were replaced, for new names and keys.
+    round: AtomicU64,
 }
 /// The network as one member sees it.
 struct Wired {
@@ -134,13 +127,14 @@ impl Cluster {
         let truth = Arc::new(Mutex::new(Truth::default()));
         let options = Options {
             threads: false,
+            flaw,
             truth: Some(truth.clone()),
             cache: 1 << 16,
             file_bytes: fastrand::u64(500..20_000),
             snapshot_records: fastrand::u64(15..400),
             keep_records: fastrand::u64(0..50),
             compare: [7, 25, 100][fastrand::usize(0..3)],
-            state_every: Duration::from_millis(fastrand::u64(100..5000)),
+            state_every: Duration::from_millis(fastrand::u64(0..[10, 500, 5000][fastrand::usize(0..3)])),
             commit_wait: Duration::from_secs(2),
             check_every: Duration::from_secs(20),
             ..Options::default()
@@ -155,6 +149,7 @@ impl Cluster {
             fresh: i > 0,
             old_id: None,
             differs: None,
+            rotten: None,
         };
         let c = Arc::new(Cluster {
             slots: Mutex::new((0..machines).map(slot).collect()),
@@ -164,6 +159,7 @@ impl Cluster {
             clock: AtomicU64::new(1),
             options,
             flaw,
+            round: AtomicU64::new(1),
         });
         if flaw == Some(Flaw::Lies) {
             c.slots.lock().unwrap().iter().for_each(|s| s.disk.lie());
@@ -182,6 +178,7 @@ impl Cluster {
                 return;
             }
             s.machine = Arc::default();
+            s.machine.slow.store(fastrand::i64(-50..=50), Ordering::SeqCst);
             s.frozen = false;
             let disk = s.disk.clone();
             let free = disk.clone();
@@ -203,11 +200,26 @@ impl Cluster {
         };
         let opened = machine.run(|| Runtime::spawn(async move { DiskStore::open(Path::new(DIR), o).await }));
         match tokio::time::timeout(Duration::from_secs(30), opened).await {
-            Ok(Ok(Ok(store))) => self.slots.lock().unwrap()[i].store = Some(store),
-            Ok(Ok(Err(e))) => {
-                if !self.slots.lock().unwrap()[i].disk.is_off() {
-                    panic!("member {i} does not start: {e}");
+            Ok(Ok(Ok(store))) => {
+                let mut s = self.slots.lock().unwrap();
+                if s[i].rotten.take().is_some() {
+                    seen("a start in spite of damage");
                 }
+                s[i].store = Some(store);
+            }
+            Ok(Ok(Err(e))) => {
+                let (off, troubled, rotten) = {
+                    let s = &self.slots.lock().unwrap()[i];
+                    (s.disk.is_off(), s.disk.troubled(), s.rotten.clone())
+                };
+                if matches!(e, crate::OpenError::Damaged { .. }) && rotten.is_some() && !off {
+                    super::trace(|| format!("{i} is damaged: {rotten:?}: {e}"));
+                    seen("a damaged member that did not start");
+                    let round = self.round.fetch_add(1, Ordering::SeqCst) as u8;
+                    self.replace(i, round);
+                    return;
+                }
+                assert!(off || troubled, "member {i} does not start ({rotten:?}): {e}");
                 self.crash(i);
             }
             Ok(Err(_)) if self.slots.lock().unwrap()[i].disk.is_off() => self.crash(i),
@@ -217,15 +229,52 @@ impl Cluster {
     }
     /// The power of one machine fails.
     pub fn crash(&self, i: usize) {
+        self.ends(i, SimDisk::power_cut);
+    }
+    /// Only the program ends, without any warning.
+    pub fn kill(&self, i: usize) {
+        self.ends(i, SimDisk::process_dies);
+    }
+    fn ends(&self, i: usize, how: impl Fn(&SimDisk) -> SimDisk) {
         let old = {
             let mut s = self.slots.lock().unwrap();
             let s = &mut s[i];
             s.machine.kill();
-            s.disk = s.disk.power_cut();
+            s.disk = how(&s.disk);
             s.frozen = false;
             s.store.take()
         };
         drop(old);
+    }
+    /// The power fails, and some bits of one file have changed when it is back. Not in the last records: whether
+    /// one of those was torn or damaged later cannot be told apart until something else shows that it was
+    /// confirmed.
+    fn rot(&self, i: usize) {
+        self.crash(i);
+        let mut all = self.slots.lock().unwrap();
+        let s = &mut all[i];
+        let dir = Path::new(DIR);
+        let known = crate::state::Redb::open(&s.disk, &dir.join("state.redb"), 1 << 16);
+        let known = known.map_or(0, |r| crate::state::State::revision(&r));
+        let last =
+            crate::files::numbered(&s.disk, &dir.join("log"), "seg").ok().and_then(|l| l.last().cloned());
+        let old = last.as_ref().map_or(0, |(_, p)| {
+            let b = crate::files::read(&s.disk, p).unwrap_or_default();
+            let mut at = 0;
+            while let Ok((r, n)) = crate::record::Record::decode(&b[at..]) {
+                if r.number > known {
+                    break;
+                }
+                at += n;
+            }
+            at
+        });
+        let limit = |p: &Path| if last.as_ref().is_some_and(|l| l.1 == p) { old } else { usize::MAX };
+        s.rotten = s.disk.rot(limit).map(|p| p.display().to_string());
+        super::trace(|| format!("rot {i} {:?}, known {known}", s.rotten));
+        if s.rotten.is_some() {
+            seen("bits that changed on a disk");
+        }
     }
     /// Somebody puts a new machine with an empty disk in the place of this one.
     pub fn replace(&self, i: usize, round: u8) {
@@ -233,6 +282,7 @@ impl Cluster {
         self.crash(i);
         let mut s = self.slots.lock().unwrap();
         s[i].disk = SimDisk::new();
+        s[i].rotten = None;
         if self.flaw == Some(Flaw::OldIdentity) {
             s[i].old_id = old.or(s[i].old_id);
             return;
@@ -254,22 +304,38 @@ impl Cluster {
             sleep(Duration::from_millis(200)).await;
             let n = self.slots.lock().unwrap().len();
             for i in 0..n {
-                let (off, stopped) = {
+                let (off, troubled, stopped) = {
                     let s = self.slots.lock().unwrap();
                     let stopped = s[i].store.as_ref().and_then(|s| s.stopped().map(String::from));
-                    (s[i].disk.is_off(), stopped)
+                    (s[i].disk.is_off(), s[i].disk.troubled(), stopped)
                 };
                 if off {
                     self.crash(i);
                 } else if let Some(why) = stopped {
                     assert!(
-                        self.flaw.is_some() || why.contains("the machine is off"),
+                        self.flaw.is_some() || troubled || why.contains("the machine is off"),
                         "member {i} stopped by itself: {why}"
                     );
-                    self.crash(i);
+                    seen("a member that stopped because of its disk");
+                    // systemd starts the program again. The machine itself goes on.
+                    if chance(0.7) { self.kill(i) } else { self.crash(i) }
                 }
             }
             let Some((_, leader)) = self.leader() else { continue };
+            // Taken out, although whoever asked for it got no answer. Only who leads for sure can tell.
+            if matches!(tokio::time::timeout(Duration::from_secs(3), leader.confirmed()).await, Ok(Ok(_)))
+                && leader.settled()
+            {
+                let members: BTreeSet<u64> = leader.members().iter().map(|m| m.id).collect();
+                let out = |s: &Slot| !s.fresh && s.store.as_ref().is_some_and(|x| !members.contains(&x.id()));
+                let out: Vec<usize> = {
+                    let s = self.slots.lock().unwrap();
+                    s.iter().enumerate().filter(|x| out(x.1)).map(|x| x.0).collect()
+                };
+                for i in out {
+                    self.replace(i, self.round.fetch_add(1, Ordering::SeqCst) as u8);
+                }
+            }
             let wanted: Vec<(usize, u64, Place)> = {
                 let s = self.slots.lock().unwrap();
                 let id = |s: &Slot| s.store.as_ref().map(|x| x.id());
@@ -285,9 +351,11 @@ impl Cluster {
                 let limit = Duration::from_secs(3);
                 if let Some(old) = old {
                     // Not possible as long as it would leave two or four.
-                    let _ = tokio::time::timeout(limit, leader.add_member(id, p.clone())).await;
+                    let _ =
+                        tokio::time::timeout(limit, leader.add_member(id, p.clone(), &Program::this())).await;
                     let _ = tokio::time::timeout(limit, leader.retire_members(&[old.id])).await;
-                } else if let Ok(Ok(())) = tokio::time::timeout(limit, leader.add_member(id, p.clone())).await
+                } else if let Ok(Ok(())) =
+                    tokio::time::timeout(limit, leader.add_member(id, p.clone(), &Program::this())).await
                     && leader.members().iter().any(|m| m.id == id)
                 {
                     self.slots.lock().unwrap()[i].fresh = false;
@@ -310,7 +378,27 @@ impl Cluster {
             };
             let Some((_, store)) = target else { continue };
             let begin = self.now();
-            let did = if chance(0.35) {
+            let what = fastrand::u8(0..100);
+            let did = if what < 15 {
+                // Any member, whether it knows that it is behind or not.
+                let mut s = self.stores();
+                if s.is_empty() {
+                    continue;
+                }
+                let (i, store) = s.swap_remove(fastrand::usize(0..s.len()));
+                let v = store.snapshot();
+                let look =
+                    || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.scan("t", "", None, 1000)));
+                let Ok(saw) = look() else { continue };
+                // The same view shows the same for ever, and a later one is never older.
+                sleep(between(0, 300_000)).await;
+                if let Ok(again) = look() {
+                    assert!(saw == again, "a view of member {i} has changed");
+                }
+                let later = store.snapshot().revision();
+                assert!(later >= v.revision(), "member {i} went back from {} to {later}", v.revision());
+                Did::Look { view: v.revision(), saw }
+            } else if what < 40 {
                 let view = match self.flaw {
                     Some(Flaw::StaleReads) => Ok(store.snapshot()),
                     _ => store.confirmed().await,
@@ -343,13 +431,63 @@ impl Cluster {
                     batch.term = store.leading().borrow().me;
                     sleep(between(0, 400_000)).await;
                 }
-                let got = store.commit(batch.clone()).await;
+                // What an earlier leader had begun reaches the next one.
+                let late = chance(0.2).then(|| self.leader()).flatten().map(|l| l.1);
+                let got = late.unwrap_or(store).commit(batch.clone()).await;
                 if let Ok(r) = got {
                     batch.writes.iter().for_each(|w| _ = seen.insert(w.key().key.clone(), r));
                 }
                 Did::Write { batch, got }
             };
             let end = self.now();
+            self.events.lock().unwrap().push(Event { begin, end, did });
+        }
+    }
+    /// Follows one member after another, and notes what it was told.
+    async fn watcher(self: Arc<Self>, until: Instant) {
+        while Instant::now() < until {
+            sleep(between(100, 500_000)).await;
+            let mut s = self.stores();
+            if s.is_empty() {
+                continue;
+            }
+            let (_, store) = s.swap_remove(fastrand::usize(0..s.len()));
+            // From now, or from a moment ago out of the history.
+            let mut from = store.snapshot().revision().saturating_sub([0, 0, 5, 60][fastrand::usize(0..4)]);
+            let mut changes = match store.watch(from) {
+                Ok(c) => c,
+                Err(TooOld { oldest }) => {
+                    from = oldest;
+                    let Ok(c) = store.watch(from) else { continue };
+                    c
+                }
+            };
+            let begin = self.now();
+            let (mut saw, mut complete) = (vec![], from);
+            let end = Instant::now() + between(100_000, 12_000_000);
+            while Instant::now() < end {
+                // Whatever the member shows now has been told a moment later, as long as the line is open.
+                let shown = store.snapshot().revision();
+                match tokio::time::timeout(between(1_000, 400_000), async {
+                    loop {
+                        match changes.recv().await {
+                            Some(c) => saw.push(c),
+                            None => return,
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(()) => {
+                        seen("a watcher that was cut off");
+                        break;
+                    }
+                    Err(_) => complete = complete.max(shown),
+                }
+            }
+            drop(store);
+            let end = self.now();
+            let did = Did::Watched { from, until: complete, saw };
             self.events.lock().unwrap().push(Event { begin, end, did });
         }
     }
@@ -372,12 +510,11 @@ impl Cluster {
     /// Everything that can go wrong, one after another and at once.
     async fn trouble(self: &Arc<Self>, until: Instant) {
         let n = self.slots.lock().unwrap().len();
-        let mut round = 0;
         while Instant::now() < until {
             sleep(between(50_000, 2_500_000)).await;
             let i = fastrand::usize(0..n);
             let j = fastrand::usize(0..n);
-            let what = fastrand::u8(0..15);
+            let what = fastrand::u8(0..20);
             super::trace(|| format!("trouble {what} {i} {j}"));
             match what {
                 0 | 1 => self.crash(i),
@@ -423,13 +560,29 @@ impl Cluster {
                     s[i].disk.set_free([0.5, 0.08, 0.02][fastrand::usize(0..3)]);
                 }
                 // Never a second one before the first has been replaced.
-                11 if n > 2 && self.slots.lock().unwrap().iter().all(|s| !s.fresh) && self.spare() => {
-                    round += 1;
+                11 if n > 2 && self.all_whole() && self.spare() => {
+                    let round = self.round.fetch_add(1, Ordering::SeqCst) as u8;
                     self.replace(i, round);
+                    seen("a machine replaced by an empty one");
                 }
                 12 => {
                     (0..n).for_each(|i| self.crash(i));
                 }
+                13 | 14 => self.kill(i),
+                15 => {
+                    let s = self.slots.lock().unwrap();
+                    s[i].disk.fill_up();
+                    seen("a disk without any room");
+                }
+                16 => {
+                    let s = self.slots.lock().unwrap();
+                    s[i].disk.fail_sync_after(fastrand::u32(0..60));
+                }
+                // Whoever has a damaged disk may have to be replaced, so one at a time here too.
+                17 if n > 2 && self.all_whole() && self.spare() => {
+                    self.rot(i);
+                }
+                18 if n == 5 && self.all_whole() => self.shrink(i, j).await,
                 _ => self.heal(),
             }
             if chance(0.5) {
@@ -440,6 +593,33 @@ impl Cluster {
                 }
             }
         }
+    }
+    /// Two members leave in order, and come back later as new ones.
+    async fn shrink(&self, i: usize, j: usize) {
+        let Some((l, leader)) = self.leader() else { return };
+        if i == j
+            || i == l
+            || j == l
+            || !leader.settled()
+            || leader.members().iter().filter(|m| m.voter).count() != 5
+        {
+            return;
+        }
+        let gone: Vec<u64> = {
+            let s = self.slots.lock().unwrap();
+            [i, j].iter().filter_map(|i| s[*i].store.as_ref().map(DiskStore::id)).collect()
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(3), leader.retire_members(&gone)).await;
+        if gone.len() == 2 && matches!(asked, Ok(Ok(()))) {
+            seen("two of five members taken out");
+            for i in [i, j] {
+                self.replace(i, self.round.fetch_add(1, Ordering::SeqCst) as u8);
+            }
+        }
+    }
+    /// Nobody is waiting to be replaced, or may have to be.
+    fn all_whole(&self) -> bool {
+        self.slots.lock().unwrap().iter().all(|s| !s.fresh && s.rotten.is_none())
     }
     /// One voter may be lost for good.
     fn spare(&self) -> bool {
@@ -480,10 +660,11 @@ impl Cluster {
                 }
             }
             if Instant::now() > end {
-                for (i, s) in &stores {
-                    super::trace(|| format!("{i} {} {}", s.id(), s.why_alone()));
-                }
                 let l = self.leader().map(|(i, _)| i);
+                for (i, s) in &stores {
+                    let list: Vec<_> = s.members().into_iter().map(|m| (m.id, m.voter, m.applied)).collect();
+                    eprintln!("{i} {} at {}: {}, {list:?}", s.id(), s.snapshot().revision(), s.why_alone());
+                }
                 panic!("no common state after two minutes: applied {applied:?}, leader {l:?}");
             }
         }
@@ -506,6 +687,11 @@ pub struct Report {
     pub unclear: usize,
     pub reads: usize,
     pub records: u64,
+    pub looks: usize,
+    /// Changes that watchers were told.
+    pub told: usize,
+    pub conflicts: usize,
+    pub seen: BTreeMap<&'static str, u64>,
     /// The same for the same seed.
     #[allow(dead_code, reason = "shown with Debug")]
     pub trace: u64,
@@ -513,10 +699,12 @@ pub struct Report {
 pub fn run(seed: u64, machines: usize, seconds: u64, flaw: Option<Flaw>) -> Result<Report, String> {
     with_seed(seed, async move {
         let c = Cluster::new(machines, flaw);
+        super::burn_after_installs();
         c.grow().await;
         let until = Instant::now() + Duration::from_secs(seconds);
         let work = async {
-            let clients: Vec<_> = (0..4).map(|me| tokio::spawn(c.clone().client(me, until))).collect();
+            let mut clients: Vec<_> = (0..4).map(|me| tokio::spawn(c.clone().client(me, until))).collect();
+            clients.extend((0..2).map(|_| tokio::spawn(c.clone().watcher(until))));
             if fastrand::bool() {
                 sleep(Duration::from_secs(8)).await;
             }
@@ -555,6 +743,13 @@ pub fn run(seed: u64, machines: usize, seconds: u64, flaw: Option<Flaw>) -> Resu
             unclear: count(|d| matches!(d, Did::Write { got: Err(CommitError::Unclear(_)), .. })),
             reads: count(|d| matches!(d, Did::Read { .. })),
             records: truth.last(),
+            looks: count(|d| matches!(d, Did::Look { .. })),
+            told: events
+                .iter()
+                .map(|e| if let Did::Watched { saw, .. } = &e.did { saw.len() } else { 0 })
+                .sum(),
+            conflicts: count(|d| matches!(d, Did::Write { got: Err(CommitError::Conflict { .. }), .. })),
+            seen: all_seen(),
             trace: fastrand::u64(..) ^ c.now(),
         })
     })
@@ -577,32 +772,84 @@ fn report(seed: u64, machines: usize, seconds: u64, flaw: Option<Flaw>) -> Resul
     })
 }
 
+impl Report {
+    fn add(&mut self, r: Report) {
+        self.written += r.written;
+        self.unclear += r.unclear;
+        self.reads += r.reads;
+        self.records += r.records;
+        self.looks += r.looks;
+        self.told += r.told;
+        self.conflicts += r.conflicts;
+        r.seen.into_iter().for_each(|(k, n)| *self.seen.entry(k).or_default() += n);
+    }
+}
+/// Machines and seconds. Longer and shorter lives find different things.
+fn life(seed: u64) -> (usize, u64) {
+    ([5, 5, 5, 3, 1][seed as usize % 5], [30, 30, 30, 120, 10][(seed / 5) as usize % 5])
+}
+
 /// `SEED=1 SEEDS=10000 cargo test --release -p kermanich-store five_members`
 #[test]
 fn five_members_under_every_fault() {
     let (mut total, mut failed) = (Report::default(), vec![]);
     let all = seeds();
     for seed in all.clone() {
-        let machines = [5, 5, 5, 3, 1][seed as usize % 5];
         if std::env::var_os("SHOW").is_some() {
             eprintln!("now {seed}");
         }
-        match report(seed, machines, 30, None) {
-            Ok(r) => {
-                total.written += r.written;
-                total.unclear += r.unclear;
-                total.reads += r.reads;
-                total.records += r.records;
-            }
+        let (machines, seconds) = life(seed);
+        match report(seed, machines, seconds, None) {
+            Ok(r) => total.add(r),
             Err(e) => {
                 eprintln!("SEED={seed}: {e}");
                 failed.push(seed);
             }
         }
     }
-    eprintln!("{} seeds: {total:?}", all.end - all.start);
+    eprintln!("{} seeds: {total:#?}", all.end - all.start);
     assert!(failed.is_empty(), "failed seeds: {failed:?}");
-    assert!(total.written > 0 && total.reads > 0);
+    assert!(total.written > 0 && total.reads > 0 && total.looks > 0 && total.told > 0);
+}
+/// Runs until something is wrong, or for `HOURS`. See `soak.sh`.
+#[test]
+#[ignore = "runs for hours"]
+fn soak() {
+    let hours: f64 = std::env::var("HOURS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.01);
+    let (first, since) = (seeds().start, std::time::Instant::now());
+    let (mut total, mut said, mut starts, mut stuck) = (Report::default(), since, 0, 0);
+    println!("soak: from SEED={first} for {hours} hours");
+    for seed in first.. {
+        let (machines, seconds) = life(seed);
+        match report(seed, machines, seconds, None) {
+            Ok(r) => total.add(r),
+            // Known and open: a member that loses its power right after it was made may not start again. Nothing
+            // that anybody saw is wrong then, so the search goes on.
+            Err(e) if e.contains(" does not start ") && e.contains("are lost on this node") => {
+                println!("soak: a member does not start at SEED={seed}: {e}");
+                starts += 1;
+            }
+            // Also open: no leader for two minutes. Slow is not wrong, so only the seed is noted.
+            Err(e) if e.starts_with("no common state after two minutes") => {
+                println!("soak: STUCK at SEED={seed} with {machines} members for {seconds} s: {e}");
+                stuck += 1;
+            }
+            Err(e) => {
+                println!("soak: VIOLATION at SEED={seed} with {machines} members for {seconds} s: {e}");
+                panic!("seed {seed}: {e}");
+            }
+        }
+        if said.elapsed() > Duration::from_secs(600) || since.elapsed().as_secs_f64() > hours * 3600.0 {
+            said = std::time::Instant::now();
+            let s = since.elapsed().as_secs();
+            println!(
+                "soak: {s} s, seeds {first} to {seed} are correct. {stuck} stuck, {starts} with a member that did not start: {total:?}"
+            );
+        }
+        if since.elapsed().as_secs_f64() > hours * 3600.0 {
+            return println!("soak: done without a violation");
+        }
+    }
 }
 #[cfg(tokio_unstable)]
 #[test]
@@ -613,13 +860,33 @@ fn a_seed_does_the_same_again() {
     }
 }
 fn notices(flaw: Flaw) {
-    for seed in 1..300 {
+    // Without `tokio_unstable` a seed is not the same run each time. The rarest one needs some hundred.
+    for seed in 1..5000 {
         if let Err(e) = report(seed, 3, 30, Some(flaw)) {
             eprintln!("{flaw:?} noticed with seed {seed}: {}", &e[..e.len().min(300)]);
             return;
         }
     }
     panic!("nobody noticed {flaw:?}");
+}
+macro_rules! planted {
+    ($($name:ident: $flaw:ident),* $(,)?) => {
+        $(#[test]
+        fn $name() {
+            notices(Flaw::$flaw);
+        })*
+    };
+}
+planted! {
+    a_commit_before_the_majority_has_it_is_noticed: BeforeMajority,
+    a_log_that_is_not_flushed_is_noticed: NoFlush,
+    a_vote_in_memory_only_is_noticed: VoteInMemory,
+    conditions_that_are_decided_early_are_noticed: EarlyConditions,
+    a_batch_of_an_earlier_leader_is_noticed: AnyTerm,
+    a_change_that_a_watcher_misses_is_noticed: WatchGap,
+    a_watcher_that_goes_on_over_a_gap_is_noticed: WatchOverInstall,
+    a_view_with_the_wrong_revision_is_noticed: ViewAhead,
+    a_state_that_is_ahead_of_the_log_is_noticed: StateBeforeLog,
 }
 #[test]
 fn a_disk_that_lies_is_noticed() {
@@ -670,7 +937,7 @@ fn a_member_that_differs_is_found_and_heals() {
                         s[3 - left].store.as_ref().map(|x| (x.id(), s[3 - left].place.clone()))
                     };
                     if let Some((id, p)) = next
-                        && l.add_member(id, p).await.is_ok()
+                        && l.add_member(id, p, &Program::this()).await.is_ok()
                     {
                         c.slots.lock().unwrap()[3 - left].fresh = false;
                         left -= 1;

@@ -24,7 +24,6 @@ use std::{
 const TOKEN_MS: u64 = 15 * 60_000;
 const LONGEST_DRAIN_MS: u64 = 30 * 86_400_000;
 /// Label that says which nodes fail together.
-pub const ZONE: &str = "zone";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeState {
@@ -50,6 +49,14 @@ pub struct Dead {
     pub reason: String,
     pub at: u64,
 }
+/// No programs here, for as long as a person wants: for machines that only keep the store. Kubernetes has
+/// the taint `node-role.kubernetes.io/control-plane:NoSchedule` for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Closed {
+    pub reason: String,
+    pub by: String,
+    pub at: u64,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineRow {
     #[serde(skip)]
@@ -73,6 +80,8 @@ pub struct MachineRow {
     /// with them, it has to stop them: others may have their place.
     #[serde(default)]
     pub over: Vec<Id>,
+    #[serde(default)]
+    pub closed: Option<Closed>,
 }
 impl Row for MachineRow {
     const TABLE: &'static str = "machines";
@@ -84,7 +93,12 @@ impl Row for MachineRow {
     }
 }
 impl MachineRow {
-    /// Takes new copies.
+    /// Takes new copies of programs that could as well run elsewhere.
+    pub fn free(&self, now: u64) -> Result<(), String> {
+        let closed = |c: &Closed| Err(format!("is closed for programs: {}", c.reason));
+        self.open(now).and_then(|()| self.closed.as_ref().map_or(Ok(()), closed))
+    }
+    /// Takes copies that belong on this machine, because their disk lies there or they run on every node.
     pub fn open(&self, now: u64) -> Result<(), String> {
         match (&self.drain, &self.blocked) {
             (_, Some(why)) => Err(why.clone()),
@@ -95,9 +109,6 @@ impl MachineRow {
     }
     pub fn draining(&self, now: u64) -> bool {
         self.drain.as_ref().is_some_and(|d| d.until > now)
-    }
-    pub fn zone(&self) -> &str {
-        self.labels.get(ZONE).map_or("", String::as_str)
     }
     pub fn word(&self) -> &'static str {
         match self.state {
@@ -126,6 +137,9 @@ pub struct TokenRow {
     /// What the machine said about itself.
     pub asks: Option<Box<JoinRequest>>,
     pub refused: Option<String>,
+    /// The machine begins closed.
+    #[serde(default)]
+    pub closed: Option<Closed>,
 }
 impl Row for TokenRow {
     const TABLE: &'static str = "join_tokens";
@@ -170,23 +184,29 @@ fn free_address(v: &View) -> Option<Ipv4Addr> {
     (1..=255).map(|n| Ipv4Addr::new(100, 64, n, 1)).find(|a| !taken.contains(&range(*a)))
 }
 
+/// Every node gets every key, and a list with a wrong or a double one is refused by all of them. Also, all
+/// would send to one of the two what belongs to the other.
+fn tunnel_key_is_free(v: &View, key: &str, me: Option<&Id>) -> Result<(), String> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    if !is_tunnel_key(key) {
+        return Err("its tunnel key is not a key".into());
+    }
+    let same = |n: &NodeRow| Some(&n.hello.node) != me && n.hello.tunnel_key == key;
+    let taken = v.rows::<NodeRow>("").into_iter().filter(same);
+    match taken.filter_map(|n| v.row::<MachineRow>(n.hello.node.as_str())).next() {
+        Some(m) => Err(format!("its tunnel key belongs to the node {}", m.name)),
+        None => Ok(()),
+    }
+}
 /// A node that says hello. `key` is what TLS has proven; without it the node came over the socket of
 /// this machine, which only the administrator can open.
 pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Result<(), String> {
     if key.is_some() && key != h.key.as_ref() {
         return Err("this connection does not belong to the key that the node names".into());
     }
-    if !h.tunnel_key.is_empty() {
-        if !is_tunnel_key(&h.tunnel_key) {
-            return Err("its tunnel key is not a key".into());
-        }
-        // All nodes would send to one of the two what belongs to the other.
-        let same = |n: &NodeRow| n.hello.node != h.node && n.hello.tunnel_key == h.tunnel_key;
-        let taken = v.rows::<NodeRow>("").into_iter().filter(same);
-        if let Some(m) = taken.filter_map(|n| v.row::<MachineRow>(n.hello.node.as_str())).next() {
-            return Err(format!("its tunnel key belongs to the node {}", m.name));
-        }
-    }
+    tunnel_key_is_free(v, &h.tunnel_key, Some(&h.node))?;
     let old = v.row::<MachineRow>(h.node.as_str());
     match (old, key) {
         (Some(m), k) => {
@@ -235,12 +255,16 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
                 dead: None,
                 blocked: None,
                 over: vec![],
+                closed: h.closed.then(|| by_its_settings(tx.now)),
             });
             Ok(())
         }
     }
 }
 
+fn by_its_settings(at: u64) -> Closed {
+    Closed { reason: "set up without programs".into(), by: "setup".into(), at }
+}
 /// Why this machine cannot take part, apart from who it is.
 fn unfit(q: &JoinRequest) -> Option<String> {
     let overlaps = |r: &&String| {
@@ -295,7 +319,7 @@ pub fn join(
         }
         None => {}
     }
-    if let Some(why) = unfit(q) {
+    if let Some(why) = unfit(q).or_else(|| tunnel_key_is_free(v, &q.facts.tunnel_key, None).err()) {
         return no(&why);
     }
     tx.audit(
@@ -342,6 +366,7 @@ pub fn token(
         used: None,
         asks: None,
         refused: None,
+        closed: None,
     });
     let what = if member { "token for a member of the store" } else { "token for a node" };
     tx.audit(None, what, Value::map([("name", name.into())]));
@@ -393,6 +418,11 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
         let text = format!("the machine that asks has the key {key}. Compare it with the machine's screen");
         return Err(Fault::new("WrongKey", text));
     }
+    // Another one may have come with the same key since it asked.
+    tunnel_key_is_free(v, &q.facts.tunnel_key, None).map_err(|why| Fault::new("BadTunnelKey", why))?;
+    if q.facts.closed {
+        may_close(v)?;
+    }
     let address = free_address(v).ok_or_else(|| Fault::new("Full", "all ranges of addresses are in use"))?;
     let node = Id::from_parts(tx.now, u128::from_be_bytes(key.0[..16].try_into().expect("16 bytes")));
     // Says what it can do before it connects for the first time, so that a plan can count on it.
@@ -413,6 +443,7 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
         dead: None,
         blocked: None,
         over: vec![],
+        closed: t.closed.clone().or_else(|| q.facts.closed.then(|| by_its_settings(tx.now))),
     });
     tx.audit(None, "node accepted", Value::map([("name", name.into()), ("key", key.fingerprint().into())]));
     tx.drop_row(t);
@@ -459,6 +490,34 @@ fn confirm_dead(v: &View, tx: &mut Tx, name: &str, boot: &str, reason: &str, who
     tx.put(MachineRow { dead: Some(dead), state: NodeState::Lost, why: reason.into(), over, ..m });
     Ok(())
 }
+/// A core of the release before would drop the mark without a word when it writes the row again, and programs
+/// would come to a machine that must have none.
+fn may_close(v: &View) -> Result<(), Fault> {
+    if v.format() >= 2 {
+        return Ok(());
+    }
+    let text = "members of the release before may still run, and they do not know machines without programs";
+    Err(Fault::new("UpgradeNotFinished", text).fix("finish the upgrade first: kermanich upgrade finish"))
+}
+/// For a machine, or for one that has a token and has not joined yet.
+fn close(v: &View, tx: &mut Tx, name: &str, reason: &str, who: &str) -> Result<(), Fault> {
+    if reason.trim().is_empty() {
+        return Err(Fault::new("NoReason", "closing a machine needs a reason"));
+    }
+    may_close(v)?;
+    let c = Some(Closed { reason: reason.into(), by: who.into(), at: tx.now });
+    match named(v, name) {
+        Ok(m) if m.closed.as_ref().is_some_and(|c| c.reason == reason) => return Ok(()),
+        Ok(m) => tx.put(MachineRow { closed: c, ..m }),
+        Err(f) => {
+            let its = |t: &TokenRow| !t.member && t.name == name && t.until > tx.now;
+            let t = v.rows::<TokenRow>("").into_iter().find(its).ok_or(f)?;
+            tx.put(TokenRow { closed: c, ..t });
+        }
+    }
+    tx.audit(None, "node closed", Value::map([("node", name.into()), ("reason", reason.into())]));
+    Ok(())
+}
 fn remove(v: &View, tx: &mut Tx, name: &str) -> Result<(), Fault> {
     let m = named(v, name)?;
     let mut left: Vec<String> = on(v, &m.node).iter().map(|c| label(v, &c.workload)).collect();
@@ -502,9 +561,18 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
             () if m.state == NodeState::Ready && draining => {
                 ("draining".into(), m.drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default())
             }
+            () if m.state == NodeState::Ready && m.closed.is_some() => {
+                let c = m.closed.as_ref().expect("just checked");
+                let stay = match here.len() {
+                    0 => String::new(),
+                    n => format!(". {n} copies stay until they are replaced or drained"),
+                };
+                ("closed".into(), format!("no new programs, says {}: {}{stay}", c.by, c.reason))
+            }
             () => (m.word().to_owned(), m.why.clone()),
         };
         let (cpu, memory) = hello.as_ref().map_or((0, 0), |h| (h.cpu_milli, h.memory_bytes));
+        let program = hello.as_ref().map(|h| h.program.clone()).unwrap_or_default();
         out.push(NodeView {
             name: m.name.clone(),
             id: m.node.to_string(),
@@ -519,6 +587,7 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
             boot: hello.map(|h| h.boot).unwrap_or_default(),
             fingerprint: m.key.map(|k| k.fingerprint()).unwrap_or_default(),
             left,
+            program,
         });
     }
     for t in v.rows::<TokenRow>("").into_iter().filter(|t| !t.member && t.until > now) {
@@ -528,7 +597,10 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
             name: t.name.clone(),
             id: String::new(),
             state: "joining".into(),
-            why: "waits until a person has compared its key".into(),
+            why: match t.closed.is_some() || facts.as_ref().is_some_and(|f| f.closed) {
+                true => "waits until a person has compared its key. It will be closed for programs".into(),
+                false => "waits until a person has compared its key".into(),
+            },
             since: t.until - TOKEN_MS,
             labels: t.labels.clone(),
             copies: 0,
@@ -538,6 +610,7 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
             boot: facts.map(|f| f.boot).unwrap_or_default(),
             fingerprint: key.fingerprint(),
             left: vec![],
+            program: Default::default(),
         });
     }
     let _ = live;
@@ -591,6 +664,15 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
                 let m = named(v, name)?;
                 tx.audit(None, "drain ended", Value::map([("node", name.as_str().into())]));
                 tx.put(MachineRow { drain: None, blocked: None, ..m });
+                Ok(())
+            }
+            ClusterRequest::CloseNode { name, reason } => close(v, tx, name, reason, who),
+            ClusterRequest::OpenNode { name } => {
+                let m = named(v, name)?;
+                if m.closed.is_some() {
+                    tx.audit(None, "node opened", Value::map([("node", name.as_str().into())]));
+                    tx.put(MachineRow { closed: None, ..m });
+                }
                 Ok(())
             }
             ClusterRequest::ConfirmDead { name, boot, reason } => {

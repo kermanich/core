@@ -288,6 +288,17 @@ pub struct NamespaceRow {
 }
 row!(NamespaceRow, "namespaces", self => self.id.to_string());
 
+/// What `sources.yaml` and `state.yaml` said on the member that led last. Each member has its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilesRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub member: String,
+    /// File and digest.
+    pub files: BTreeMap<String, String>,
+}
+row!(FilesRow, "member_files", self => "now".to_owned());
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceRow {
     #[serde(skip)]
@@ -527,6 +538,11 @@ impl View {
     pub fn revision(&self) -> u64 {
         self.0.revision()
     }
+    /// The newest format that may be written. Whatever the programs of the release before could not read waits
+    /// for it: new kinds of rows, and new words in old ones. New optional fields may be written at once.
+    pub fn format(&self) -> u32 {
+        kermanich_store::format_of(&*self.0)
+    }
     pub fn row<T: Row>(&self, key: &str) -> Option<T> {
         self.0.get(T::TABLE, key).map(|e| {
             let mut t: T = decode(T::TABLE, key, &e.value);
@@ -560,8 +576,23 @@ impl View {
             o
         })
     }
+    /// One after the other, because all of them together may need gigabytes.
+    pub fn objects(&self) -> impl Iterator<Item = Object> + '_ {
+        let (mut after, mut part) = (String::new(), Vec::new().into_iter());
+        std::iter::from_fn(move || {
+            if part.len() == 0 {
+                let next = self.0.scan(OBJECTS, "", Some(&after), 200);
+                after.clone_from(&next.last()?.0);
+                part = next.into_iter();
+            }
+            let (key, e) = part.next()?;
+            let mut o: Object = decode(OBJECTS, &key, &e.value);
+            o.revision = e.revision;
+            Some(o)
+        })
+    }
     pub fn all_objects(&self) -> Vec<Object> {
-        self.ids(OBJECTS, "").iter().filter_map(|i| self.object(i)).collect()
+        self.objects().collect()
     }
     pub fn named(&self, namespace: &Id, label: &str) -> Option<Object> {
         let id: Id = self.plain(BY_NAME, &format!("{namespace}/{label}"))?;
@@ -685,6 +716,10 @@ impl View {
         let left = self.0.scan(BY_TARGET, &format!("{target}/"), None, ALL).len() as u64;
         DeleteCounts { deletes, objects: left + gone }
     }
+    /// The key of the oldest entry that is still here.
+    pub fn first_audit(&self) -> Option<String> {
+        self.0.scan(AUDIT, "", None, 1).pop().map(|e| e.0)
+    }
     /// The last `limit` entries, oldest first.
     pub fn history(&self, object: &Id, limit: usize) -> Vec<AuditEntry> {
         let keys = self.tails(AUDIT_OF, &format!("{object}/"));
@@ -759,6 +794,8 @@ pub enum WriteError {
     /// Somebody else was faster. Read again.
     Conflict(String),
     Full,
+    /// Nothing was written, and the same change never will be.
+    TooLarge(String),
     /// Nothing was written: this member does not lead any more. Whoever leads now goes on.
     NotLeader(String),
     /// Nobody knows whether it was written. Read again before doing anything about it.
@@ -771,6 +808,7 @@ impl std::fmt::Display for WriteError {
         match self {
             WriteError::Conflict(what) => write!(f, "{what} was changed by someone else"),
             WriteError::Full => f.write_str("the disk is nearly full"),
+            WriteError::TooLarge(why) => f.write_str(why),
             WriteError::NotLeader(why) => f.write_str(why),
             WriteError::Unclear(why) => write!(f, "nobody knows yet whether this was written: {why}"),
             WriteError::Stopped(why) => write!(f, "the store has stopped: {why}"),
@@ -782,6 +820,7 @@ impl From<WriteError> for Fault {
         let code = match e {
             WriteError::Conflict(_) => "Conflict",
             WriteError::Full => "DiskFull",
+            WriteError::TooLarge(_) => "TooLarge",
             WriteError::NotLeader(_) => "NotLeader",
             WriteError::Unclear(_) => "Unclear",
             WriteError::Stopped(_) => "StoreStopped",
@@ -877,6 +916,7 @@ impl Db {
         self.store.commit(b).await.map_err(|e| match e {
             CommitError::Conflict { key, .. } => WriteError::Conflict(format!("{}/{}", key.table, key.key)),
             CommitError::Full => WriteError::Full,
+            e @ CommitError::TooLarge(_) => WriteError::TooLarge(e.to_string()),
             e @ (CommitError::NotLeader { .. } | CommitError::OldTerm) => {
                 WriteError::NotLeader(e.to_string())
             }
@@ -960,6 +1000,17 @@ impl Tx {
         if let Some(o) = o {
             self.write(AUDIT_OF, &format!("{}/{key}", o.id), &());
         }
+    }
+
+    /// Only the archive removes entries, and only whole days that are in files.
+    pub(crate) fn forget_audit(&mut self, entries: &[(String, AuditEntry)]) {
+        for (key, e) in entries {
+            self.erase(AUDIT, key);
+            if let Some(o) = &e.object {
+                self.erase(AUDIT_OF, &format!("{o}/{key}"));
+            }
+        }
+        self.urgent = true;
     }
 
     /// Writes an object and every index that follows from it.
@@ -1166,11 +1217,11 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             // These two count nodes themselves.
             let all =
                 |o: &Object| !o.is_ready() || matches!(o.kind.as_str(), "NodeService" | "StatefulService");
-            out.extend(view.all_objects().into_iter().filter(all).map(|o| o.id));
+            out.extend(view.objects().filter(all).map(|o| o.id));
             out
         }
         "nodes" => {
-            let waiting = view.all_objects().into_iter().filter(|o| !o.is_ready());
+            let waiting = view.objects().filter(|o| !o.is_ready());
             waiting.map(|o| o.id).collect()
         }
         _ => vec![],

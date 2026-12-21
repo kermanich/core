@@ -1,0 +1,24 @@
+{
+  "after": 24,
+  "at": 19,
+  "attempt": 20,
+  "call": {
+    "again": "Name",
+    "effect": "Change",
+    "longest_seconds": 15,
+    "loss": "Data",
+    "request": {
+      "Int": 16
+    },
+    "step": "shop-13",
+    "target": "shop-14"
+  },
+  "fresh_name": "shop-18",
+  "handle": "shop-22",
+  "object": "01jfk3v8m2000000000000000c",
+  "spec": {
+    "Decimal": "shop-21"
+  },
+  "token": "shop-17",
+  "why": "shop-23"
+}

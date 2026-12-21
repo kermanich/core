@@ -2,7 +2,7 @@
 use super::{node::FakeNode, *};
 use crate::{
     builtin::place,
-    db::{CopyRow, NodeRow},
+    db::{CopyRow, NodeRow, VolumeRow},
     loss::{self, Known, judge},
     nodes::{self, MachineRow, NodeState},
     world::sleep_ms,
@@ -12,7 +12,7 @@ use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, NodeView},
     engine::{Again, Call, Effect, Outcome, Perform},
     network::End,
-    node::{JoinAnswer, JoinRequest, JoinToken, Phase},
+    node::{Hello, JoinAnswer, JoinRequest, JoinToken, Phase, Pool},
     tls::SecretKey,
 };
 
@@ -200,11 +200,10 @@ impl World4 {
 // ---- when a node counts as lost ----
 
 const NOW: u64 = 10_000_000;
-/// Nodes of one zone by the seconds since their last pulse.
+/// Nodes by the seconds since their last pulse.
 fn known(quiet: &[u64]) -> Vec<Known> {
     let one = |(i, q): (usize, &u64)| Known {
         node: Id::from_parts(START, i as u128),
-        zone: "a".into(),
         state: NodeState::Ready,
         heard: true,
         last: NOW - q * 1000,
@@ -232,7 +231,7 @@ fn when_a_node_is_lost() {
     assert_eq!(states(&known(&[1, 31, 33])), [Ready, Silent, Silent]);
     assert_eq!(states(&known(&[1, 1, 1, 1, 40, 50])), [Ready, Ready, Ready, Ready, Lost, Silent]);
     assert_eq!(states(&known(&[1, 40, 400]))[1..], [Lost, Silent]);
-    // One at a time, or a tenth of the zone.
+    // One at a time, or a tenth of all.
     let mut k = known(&[1, 1, 31]);
     k.push(Known { state: Lost, open: true, last: NOW - 900_000, ..k[2].clone() });
     k.extend(known(&[1, 1]));
@@ -242,10 +241,11 @@ fn when_a_node_is_lost() {
     let mut k = known(&[1; 40]);
     k[..6].iter_mut().for_each(|k| k.last = NOW - 31_000);
     assert_eq!(states(&k).iter().filter(|s| **s == Lost).count(), 4);
-    // Another zone is another matter.
-    let mut k = known(&[31, 1, 1, 31, 1, 1]);
-    k[3..].iter_mut().for_each(|k| k.zone = "b".into());
-    assert_eq!(states(&k), [Lost, Ready, Ready, Lost, Ready, Ready]);
+    // One of three zones with three machines each: exactly a third, so they are replaced in turn.
+    let mut k = known(&[31, 31, 31, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(states(&k)[..3], [Lost, Silent, Silent]);
+    (k[0].state, k[0].open) = (Lost, false);
+    assert_eq!(states(&k)[..3], [Lost, Lost, Silent]);
     // Lost is only over when it speaks itself.
     let mut k = known(&[1, 1, 100]);
     k[2].state = Lost;
@@ -303,7 +303,7 @@ fn one_version_only_is_replaced_and_a_job_says_what_it_needs() {
         let mut w = World4::new(4, 3).await;
         w.apply(
             &(program("Service", "one", "web", "  oneVersionOnly: true\n")
-                + &program("Job", "long", "web", "  runOnce: a\n")
+                + &program("Job", "long", "web", "  runOnce: a\n  guarantee: neverTwiceAtOnce\n")
                     .replace("args: [web]", "args: [sleep, \"3000\"]")
                     .replace("  ports: [{name: web, port: 80, to: web}]\n", "")),
         )
@@ -327,6 +327,139 @@ fn one_version_only_is_replaced_and_a_job_says_what_it_needs() {
         let name = format!("n{}", j + 1);
         w.ask(ClusterRequest::ConfirmDead { name, boot: "b".into(), reason: "burnt".into() }).await.unwrap();
         w.until(120, "a second attempt", || w.on("Job/long").iter().any(|n| *n != j)).await;
+    });
+}
+
+/// Labels say where a machine is. They must not keep it from being replaced.
+#[test]
+fn a_zone_with_one_machine_can_be_lost() {
+    paused(async {
+        let mut w = World4::new(21, 3).await;
+        for (i, zone) in ["a", "b", "c"].iter().enumerate() {
+            let set = BTreeMap::from([("zone".to_owned(), (*zone).to_owned())]);
+            let name = format!("n{}", i + 1);
+            w.ask(ClusterRequest::Label { name, set, remove: vec![] }).await.unwrap();
+        }
+        w.apply(&program("Service", "web", "web", WEB)).await;
+        w.ready(120, "Service/web").await;
+        w.power_off(1);
+        w.until(60, "lost", || w.state(1) == NodeState::Lost).await;
+        w.until(60, "three again", || w.on("Service/web").len() == 3).await;
+    });
+}
+/// `big` has no room any more after the first loss and will never be whole again.
+#[test]
+fn a_service_that_stays_broken_holds_up_no_other_loss() {
+    paused(async {
+        let mut w = World4::new(22, 5).await;
+        let big = program("Service", "big", "web", "  copies: 5\n").replace("100Mi", "6Gi");
+        w.apply(&(big + &program("Service", "web", "web", "  copies: 5\n"))).await;
+        w.ready(200, "Service/web").await;
+        w.ready(200, "Service/big").await;
+        w.power_off(0);
+        w.until(60, "lost", || w.state(0) == NodeState::Lost).await;
+        sleep_ms(200_000).await;
+        w.power_off(1);
+        // The first is still being replaced, as far as anybody knows.
+        sleep_ms(200_000).await;
+        assert_eq!(w.state(1), NodeState::Silent);
+        w.until(300, "lost as well", || w.state(1) == NodeState::Lost).await;
+        w.until(60, "five again", || w.on("Service/web").len() == 5).await;
+    });
+}
+/// Number 0 cannot start where its disk is. The others do not wait for it.
+#[test]
+fn a_number_that_cannot_start_holds_up_no_other() {
+    paused(async {
+        let w = World4::new(23, 3).await;
+        w.apply(&program("StatefulService", "db", "db", DB)).await;
+        w.ready(200, "StatefulService/db").await;
+        let o = w.object("StatefulService/db");
+        let copies = w.core().db.view().copies(&o.id);
+        let of = |n: u32| copies.iter().find(|c| c.slot.as_ref().unwrap().number == n).unwrap();
+        let name = w.core().db.view().row::<MachineRow>(of(0).node.as_str()).unwrap().name;
+        w.ask(ClusterRequest::Drain { name, reason: "x".into(), for_ms: 3_600_000 }).await.unwrap();
+        let db = &w.core().db;
+        let mut tx = db.tx("test");
+        place::stop(&db.view(), &mut tx, &[of(0).id.clone(), of(2).id.clone()], "test");
+        db.commit(tx).await.unwrap();
+        sleep_ms(90_000).await;
+        let i = |n: u32| w.nodes.iter().position(|x| x.0.id == of(n).node).unwrap();
+        let mut two = vec![i(1), i(2)];
+        two.sort_unstable();
+        assert_eq!(w.on("StatefulService/db"), two, "{}", w.why("StatefulService/db"));
+        assert!(
+            w.why("StatefulService/db").contains("number 0 cannot start"),
+            "{}",
+            w.why("StatefulService/db")
+        );
+    });
+}
+#[test]
+fn one_full_node_stops_no_other() {
+    paused(async {
+        let mut w = World4::new(24, 1).await;
+        w.apply(&program("Service", "big", "web", "  copies: 1\n").replace("100Mi", "6Gi")).await;
+        w.ready(100, "Service/big").await;
+        w.add(2);
+        w.add(3);
+        sleep_ms(3_000).await;
+        let big = program("Service", "big", "web", "  copies: 1\n").replace("100Mi", "6Gi");
+        let agent = |m: &str, more: &str| {
+            big.clone() + &program("NodeService", "agent", "agent", more).replace("100Mi", m)
+        };
+        // It starts everywhere else.
+        w.apply(&agent("3Gi", "")).await;
+        w.until(60, "two", || w.on("NodeService/agent") == [1, 2]).await;
+        sleep_ms(60_000).await;
+        let why = w.why("NodeService/agent");
+        assert!(why.contains("no room on n1") && why.contains("a copy needs"), "{why}");
+        // And an update gets to the others, also when there is no room beside the old copy.
+        w.apply(&agent("100Mi", "")).await;
+        w.ready(400, "NodeService/agent").await;
+        w.until(60, "one on each", || w.on("NodeService/agent") == [0, 1, 2]).await;
+        w.apply(&agent("3Gi", "")).await;
+        let version = |i: usize| {
+            let all = w.core().db.view().copies(&w.object("NodeService/agent").id);
+            let c = all.into_iter().find(|c| c.node == w.nodes[i].0.id && c.stop.is_none());
+            c.map(|c| c.memory >> 20)
+        };
+        w.until(400, "the others", || {
+            [version(0), version(1), version(2)] == [Some(100), Some(3072), Some(3072)]
+        })
+        .await;
+    });
+}
+/// The default guarantee: what was lost with its machine runs again on another one.
+#[test]
+fn a_job_on_a_lost_machine_goes_on_elsewhere() {
+    paused(async {
+        let mut w = World4::new(25, 3).await;
+        let job = |name: &str, more: &str| {
+            program("Job", name, "web", more)
+                .replace("args: [web]", "args: [sleep, \"300\"]")
+                .replace("  ports: [{name: web, port: 80, to: web}]\n", "")
+        };
+        let never = "  deadline: 10m\n  guarantee: neverTwiceAtOnce\n  schedule: {cron: \"*/15 * * * *\"}\n";
+        w.apply(&(job("again", "  runOnce: a\n") + &job("never", never))).await;
+        w.until(60, "it runs", || w.on("Job/again").len() == 1).await;
+        let i = w.on("Job/again")[0];
+        w.power_off(i);
+        w.until(150, "elsewhere", || w.on("Job/again").iter().any(|n| *n != i)).await;
+        w.until(400, "it ends", || w.object("Job/again").is_ready()).await;
+        w.power_on(i);
+        w.until(60, "back", || w.state(i) == NodeState::Ready).await;
+        w.until(60, "ended there", || w.on("Job/again").iter().all(|n| *n != i)).await;
+
+        // The other one never runs twice at once. Its schedule goes on after the deadline.
+        w.until(1_000, "it runs", || w.on("Job/never").len() == 1).await;
+        let i = w.on("Job/never")[0];
+        w.power_off(i);
+        w.until(150, "lost", || w.state(i) == NodeState::Lost).await;
+        sleep_ms(120_000).await;
+        assert_eq!(w.on("Job/never"), Vec::<usize>::new());
+        assert!(w.why("Job/never").contains("confirm-dead"), "{}", w.why("Job/never"));
+        w.until(1_000, "the next one", || w.on("Job/never").len() == 1).await;
     });
 }
 
@@ -737,6 +870,8 @@ fn a_token_admits_one_machine_once() {
             x => panic!("{x:?}"),
         };
         let facts = w.core().db.view().rows::<NodeRow>("")[0].hello.clone();
+        // The real one has its own.
+        let facts = Hello { tunnel_key: String::new(), ..facts };
         let ask = async |secret: &str, key: &SecretKey, route: &str| {
             let q = JoinRequest {
                 secret: secret.into(),
@@ -804,9 +939,9 @@ fn copies_move_to_new_machines_one_at_a_time() {
             }
         });
         // Not at once: a machine that has just come may go again.
-        sleep_ms(300_000).await;
+        sleep_ms(50_000).await;
         assert_eq!(w.on("Service/web"), [0, 0, 0]);
-        w.until(1_800, "spread", || w.on("Service/web") == [0, 1, 2]).await;
+        w.until(400, "spread", || w.on("Service/web") == [0, 1, 2]).await;
         assert_eq!(*seen.lock().unwrap(), (3, 4), "never fewer, and one more at most");
         // Then it is quiet, and what has a disk has not moved.
         let started = || w.nodes.iter().map(|n| n.0.see(|s| s.started)).sum::<usize>();
@@ -1122,5 +1257,214 @@ fn a_node_cannot_take_the_tunnel_of_another() {
         for bad in [other, more, "key".into()] {
             assert!(admit(bad).unwrap_err().contains("tunnel key"));
         }
+    });
+}
+
+async fn shut(w: &World4, name: &str) {
+    let reason = "only for the control plane".to_owned();
+    w.ask(ClusterRequest::CloseNode { name: name.into(), reason }).await.unwrap();
+}
+#[test]
+fn a_closed_machine_gets_no_new_copies() {
+    paused(async {
+        let mut w = World4::new(11, 3).await;
+        shut(&w, "n1").await;
+        let all = program("Service", "web", "web", "  copies: 4\n")
+            + &program("NodeService", "agent", "web", "")
+            + &program("NodeService", "logs", "web", "  nodes: {alsoClosed: true}\n");
+        w.apply(&all).await;
+        for label in ["Service/web", "NodeService/agent", "NodeService/logs"] {
+            w.ready(120, label).await;
+        }
+        assert!(!w.on("Service/web").contains(&0), "{:?}", w.on("Service/web"));
+        assert_eq!((w.on("NodeService/agent"), w.on("NodeService/logs")), (vec![1, 2], vec![0, 1, 2]));
+        let said = w.ask(ClusterRequest::Nodes).await.unwrap();
+        let n1 = said.iter().find(|n| n.name == "n1").unwrap();
+        assert!(n1.state == "closed" && n1.why.contains("only for the control plane"), "{n1:?}");
+
+        // It stays so when the core starts again, also while the others are gone.
+        w.start();
+        w.power_off(1);
+        // It began to wait for each of them anew.
+        w.until(180, "lost", || w.state(1) == NodeState::Lost).await;
+        w.ready(120, "Service/web").await;
+        sleep_ms(30_000).await;
+        assert!(w.on("Service/web").iter().all(|n| *n == 2), "{:?}", w.on("Service/web"));
+
+        // The only one left is closed too: the copies there stay, and new ones say what they wait for.
+        shut(&w, "n3").await;
+        let before = w.on("Service/web").len();
+        w.apply(&all.replace("copies: 4", "copies: 5")).await;
+        w.until(60, "says why", || w.why("Service/web").contains("is closed for programs")).await;
+        assert_eq!(w.on("Service/web").len(), before);
+        w.ask(ClusterRequest::OpenNode { name: "n1".into() }).await.unwrap();
+        w.until(120, "opened", || w.on("Service/web").contains(&0)).await;
+        w.until(60, "its agent", || w.on("NodeService/agent").contains(&0)).await;
+        let what: Vec<String> = w.core().db.view().audit().into_iter().map(|a| a.what).collect();
+        for (k, n) in [("node closed", 2), ("node opened", 1)] {
+            assert_eq!(what.iter().filter(|w| *w == k).count(), n, "{k}");
+        }
+        w.fine();
+    });
+}
+#[test]
+fn copies_that_are_there_stay_until_their_next_version() {
+    paused(async {
+        let w = World4::new(12, 3).await;
+        let all = |tag: &str| {
+            program("Service", "web", tag, WEB)
+                + &program("StatefulService", "db", tag, DB)
+                + &program("NodeService", "agent", tag, "")
+        };
+        let labels = ["Service/web", "StatefulService/db", "NodeService/agent"];
+        w.apply(&all("one")).await;
+        for l in labels {
+            w.ready(180, l).await;
+        }
+        shut(&w, "n1").await;
+        sleep_ms(120_000).await;
+        for l in labels {
+            assert_eq!(w.on(l), [0, 1, 2], "{l}");
+        }
+        w.apply(&all("two")).await;
+        // The disk lies there, so this copy has nowhere else to go.
+        w.until(300, "new versions", || {
+            !w.on("Service/web").contains(&0) && w.on("NodeService/agent") == [1, 2]
+        })
+        .await;
+        for l in labels {
+            w.ready(180, l).await;
+        }
+        assert_eq!((w.on("Service/web").len(), w.on("StatefulService/db")), (3, vec![0, 1, 2]));
+        w.fine();
+    });
+}
+
+/// A permission that was taken back stays open on a node that refused the new rules. People must see that,
+/// and the node gets them again although nothing else changes.
+#[test]
+fn a_node_that_refuses_the_network_is_seen_and_told_again() {
+    paused(async {
+        let w = World4::new(31, 2).await;
+        let refuse = |r| w.nodes[1].0.state.lock().unwrap().refuses = r;
+        refuse(Some(0));
+        w.apply(&(program("Service", "web", "web", WEB)
+            + "---\nkind: NetworkPolicy\nname: p\nspec:\n  allow: [{from: outside, to: Service/web, port: 80, why: test}]\n"))
+            .await;
+        w.until(60, "refused", || w.nodes[1].0.see(|s| s.refuses.unwrap() > 0)).await;
+        w.until(90, "said", || w.why("NetworkPolicy/p").contains("nft says no")).await;
+        let status = w.core().status().await.to_json().unwrap().to_string();
+        assert!(status.contains("n2 refused the last rules for the network"), "{status}");
+        let before = w.nodes[1].0.see(|s| s.refuses.unwrap());
+        sleep_ms(600_000).await;
+        let more = w.nodes[1].0.see(|s| s.refuses.unwrap()) - before;
+        assert!((2..=10).contains(&more), "told again {more} times in ten minutes");
+        refuse(None);
+        w.until(600, "in force", || w.nodes[1].0.see(|s| s.network.as_ref().is_some_and(|n| n.enforce)))
+            .await;
+        w.ready(90, "NetworkPolicy/p").await;
+        w.fine();
+    });
+}
+#[test]
+fn a_blocked_node_hears_nothing_more() {
+    paused(async {
+        let w = World4::new(32, 2).await;
+        let id = w.nodes[1].0.id.clone();
+        let there = || w.core().links.nodes.each(|i, _| i.clone()).contains(&id);
+        assert!(there());
+        let db = &w.core().db;
+        let mut tx = db.tx("test");
+        let m = db.view().row::<MachineRow>(id.as_str()).unwrap();
+        tx.put(MachineRow { blocked: Some("looks taken over".into()), ..m });
+        db.commit(tx).await.unwrap();
+        w.until(5, "cut off", || !there()).await;
+        sleep_ms(60_000).await;
+        assert!(!there());
+    });
+}
+#[test]
+fn a_tunnel_key_belongs_to_one_machine() {
+    paused(async {
+        let w = World4::new(33, 2).await;
+        let db = &w.core().db;
+        let theirs = db.view().rows::<NodeRow>("")[0].hello.clone();
+        assert!(!theirs.tunnel_key.is_empty(), "or this shows nothing");
+        for (tunnel_key, fine) in
+            [(theirs.tunnel_key.clone(), false), ("not a key".into(), false), ("".into(), true)]
+        {
+            let mut tx = db.tx("test");
+            let secret = nodes::token(&db.view(), &mut tx, "n8", BTreeMap::new(), false).unwrap();
+            db.commit(tx).await.unwrap();
+            let facts = Hello { tunnel_key: tunnel_key.clone(), ..theirs.clone() };
+            let q = JoinRequest { secret, name: "n8".into(), facts, routes: vec![] };
+            let a = nodes::join(&db.view(), &mut db.tx("test"), &q, &SecretKey::fresh().public(), "e2e", &[]);
+            assert_eq!(matches!(a, JoinAnswer::Pending { .. }), fine, "{tunnel_key}");
+        }
+    });
+}
+#[test]
+fn a_disk_gets_only_what_it_has_room_for() {
+    paused(async {
+        let w = World4::new(34, 2).await;
+        let pool = |i: usize, bytes: u64, promised: u64, used| {
+            w.nodes[i].0.state.lock().unwrap().pool =
+                Some(Pool { bytes: bytes << 30, promised: promised << 30, used });
+        };
+        pool(0, 10, 0, 0);
+        pool(1, 100, 0, 0);
+        sleep_ms(6_000).await;
+        let disk = |n: &str, size| format!("kind: Volume\nname: {n}\nspec:\n  size: {size}Gi\n");
+        w.apply(&disk("a", 40)).await;
+        w.ready(60, "Volume/a").await;
+        let at = |n: &str| w.core().db.view().row::<VolumeRow>(w.object(n).id.as_str()).map(|r| r.node);
+        assert_eq!(at("Volume/a"), Some(w.nodes[1].0.id.clone()));
+        pool(1, 100, 40, 0);
+        sleep_ms(6_000).await;
+        w.apply(&(disk("a", 40) + "---\n" + &disk("b", 70))).await;
+        w.until(60, "refused", || w.why("Volume/b").contains("disk for volumes")).await;
+        assert_eq!(at("Volume/b"), None);
+        // There is room, but the disk is nearly full of data.
+        pool(1, 1000, 40, 95);
+        pool(0, 10, 0, 0);
+        sleep_ms(120_000).await;
+        assert_eq!(at("Volume/b"), None);
+        let status = w.core().status().await.to_json().unwrap().to_string();
+        assert!(status.contains("the disk for volumes of n2 is 95 % full"), "{status}");
+        pool(1, 1000, 40, 50);
+        w.ready(600, "Volume/b").await;
+    });
+}
+#[test]
+fn a_damaged_copy_gets_its_assignment_again() {
+    paused(async {
+        let mut w = World4::new(35, 1).await;
+        w.apply(&program("Service", "web", "web", WEB)).await;
+        w.ready(120, "Service/web").await;
+        let started = w.nodes[0].0.see(|s| s.started);
+        {
+            let mut s = w.nodes[0].0.state.lock().unwrap();
+            s.damaged = s.copies.keys().take(1).cloned().collect();
+            assert_eq!(s.damaged.len(), 1);
+        }
+        w.cut(0);
+        w.connect(0);
+        w.until(30, "repaired", || w.nodes[0].0.see(|s| s.damaged.is_empty())).await;
+        assert_eq!(w.nodes[0].0.see(|s| s.started), started, "nothing else was sent again");
+        w.fine();
+    });
+}
+
+/// Cores of the release before drop the mark when they write the row again, so it waits for the upgrade.
+#[test]
+fn machines_are_closed_only_after_the_upgrade() {
+    paused(async {
+        let close = || Request::Cluster(ClusterRequest::CloseNode { name: "n7".into(), reason: "x".into() });
+        let mut m = Machine::new(36);
+        m.store = kermanich_store::MemoryStore::default();
+        let f = m.run().ask(close()).await.unwrap_err();
+        assert_eq!(f.code, "UpgradeNotFinished", "{f:?}");
+        let f = Machine::new(36).run().ask(close()).await.unwrap_err();
+        assert_eq!(f.code, "NotFound", "{f:?}");
     });
 }

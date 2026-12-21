@@ -62,15 +62,14 @@ pub async fn watch(db: &Db, to: &mpsc::Sender<Reply>) -> Result<Reply, Fault> {
         };
         let mut open = waiting(&v);
         let mut first = true;
-        let all = v.all_objects();
-        let mut parts = all.chunks(AT_ONCE).peekable();
+        let mut all = v.objects().peekable();
         loop {
             let asks: BTreeSet<&Id> = open.values().collect();
-            let part = parts.next().unwrap_or_default();
+            let part: Vec<Object> = all.by_ref().take(AT_ONCE).collect();
             let c = Changes {
                 revision: v.revision(),
                 restart: first,
-                more: parts.peek().is_some(),
+                more: all.peek().is_some(),
                 objects: part.iter().map(|o| brief(&v, o, asks.contains(&o.id))).collect(),
                 gone: vec![],
             };

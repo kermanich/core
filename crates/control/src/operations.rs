@@ -8,6 +8,8 @@ use crate::{
     db::{ApproverRow, DoneRow, OpKind, OpRow, RolloutRow, Tx, UsedRow, View},
     driver::{ask_gate, loses, lost},
     gate::Verdict,
+    loads::Need,
+    rollout::Stage,
     runs::{self, WorkflowRow},
 };
 use kermanich_model::{Id, Loss, Object, State, Value, definition::BUILD};
@@ -260,6 +262,9 @@ impl Api {
                     let text = format!("`{}` is not for a {}", kind.name(), o.kind);
                     return Err(Fault::new("NotPossible", text));
                 }
+                if kind == ClaimKind::Scale {
+                    self.room_for(v, &o, value, tx.now)?;
+                }
                 let asked = Asked { by: who.into(), from: AskedFrom::Person, reason: reason.into() };
                 let until = tx.now + for_ms;
                 let id = new_id(tx, &o.id, kind.name());
@@ -276,6 +281,30 @@ impl Api {
             })
             .await?;
         Ok(Reply::Done(format!("{id} holds `{}` of {label}. `kermanich cancel {id}` ends it", kind.name())))
+    }
+    /// A slip of the finger must not take the room of everybody else.
+    fn room_for(&self, v: &View, o: &Object, copies: u32, now: u64) -> Result<(), Fault> {
+        let most = crate::builtin::service::most(o);
+        if copies > most {
+            let text = format!("{} may have {most} copies at most", o.label());
+            return Err(Fault::new("TooMany", text).fix("raise `scale.max` in the files"));
+        }
+        let more = copies.saturating_sub(v.copies(&o.id).iter().filter(|c| c.stop.is_none()).count() as u32);
+        let Ok(t) = crate::compile::compile(v, o, &self.c.installation) else { return Ok(()) };
+        let need = Need {
+            cpu_milli: t.cpu_milli,
+            memory: t.memory,
+            node: None,
+            workload: &o.id,
+            avoid: &[],
+            full: &[],
+        };
+        let fit = self.db().loads().fit(&need, now);
+        if u64::from(more) > fit {
+            let text = format!("there is room for {fit} more copies, and {more} would be needed");
+            return Err(Fault::new("NoRoom", text).fix("claim fewer, or add a machine first"));
+        }
+        Ok(())
     }
     pub async fn cancel(&self, who: &str, id: &str) -> Result<Reply, Fault> {
         self.change(who, |v, tx| {
@@ -312,6 +341,11 @@ impl Api {
                     return no("there is no version before this one");
                 }
                 RolloutOrder::Skip if r.run.is_none() => return no("no rollout is running"),
+                RolloutOrder::Skip | RolloutOrder::Back
+                    if r.run.as_ref().is_some_and(|x| x.stage == Stage::Back) =>
+                {
+                    return no("it goes back already. `kermanich rollout retry` tries the new version again");
+                }
                 RolloutOrder::Retry if r.rejected.is_empty() && r.untested.is_none() => {
                     return no("no version was rejected");
                 }

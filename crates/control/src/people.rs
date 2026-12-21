@@ -155,6 +155,11 @@ impl Rights {
     }
 }
 
+/// Whether somebody may send files. The console asks for others, who are checked afterwards.
+pub fn sends_files(v: &View, who: &str) -> bool {
+    who == "kermanich-ui" || Rights::of(v, who).0.is_none_or(|l| l.iter().any(|g| g.role >= Role::Developer))
+}
+
 /// What a request needs. `None`: whoever answers it looks itself, because the place is inside the files,
 /// or leaves out what the person may not see.
 fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
@@ -222,11 +227,14 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             ClusterRequest::Nodes
             | ClusterRequest::Members
             | ClusterRequest::Content
+            | ClusterRequest::Format
             | ClusterRequest::Grants
             | ClusterRequest::Keys => (Viewer, root()),
-            ClusterRequest::Drain { .. } | ClusterRequest::Undrain { .. } | ClusterRequest::HandOver => {
-                (Operator, root())
-            }
+            ClusterRequest::Drain { .. }
+            | ClusterRequest::Undrain { .. }
+            | ClusterRequest::CloseNode { .. }
+            | ClusterRequest::OpenNode { .. }
+            | ClusterRequest::HandOver => (Operator, root()),
             ClusterRequest::AddNode { .. }
             | ClusterRequest::AcceptNode { .. }
             | ClusterRequest::Label { .. }
@@ -234,6 +242,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::RemoveNode { .. }
             | ClusterRequest::AddMember { .. }
             | ClusterRequest::RetireMember { .. }
+            | ClusterRequest::RaiseFormat { .. }
             | ClusterRequest::Grant { .. }
             | ClusterRequest::Ungrant { .. }
             | ClusterRequest::AddKey { .. }

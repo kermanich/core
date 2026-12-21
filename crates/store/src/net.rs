@@ -7,7 +7,7 @@ use crate::saved;
 use crate::*;
 use futures_util::future::BoxFuture;
 use kermanich_proto::tls::{Answerer, Dialer, PublicKey, Purpose, SecretKey};
-use kermanich_proto::wire;
+use kermanich_proto::{version::Program, wire};
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
@@ -19,6 +19,7 @@ use openraft::{AsyncRuntime, ChangeMembers, ServerState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
@@ -32,6 +33,8 @@ const NEAR: u64 = 1000;
 /// How long the order to take over may travel.
 const PASS: Duration = Duration::from_secs(1);
 const LOOK: Duration = Duration::from_secs(1);
+/// What a member said longer ago may not be true any more.
+const FRESH: Duration = Duration::from_secs(5);
 
 // ---- messages ----
 
@@ -92,6 +95,8 @@ pub struct Status {
     pub digests: Vec<(u64, u128)>,
     /// All members, so that one that was away learns who may talk to it.
     pub places: Vec<Place>,
+    #[serde(default)]
+    pub program: Program,
 }
 
 /// How to reach another member. The simulator has its own.
@@ -285,6 +290,11 @@ impl Inner {
         if let Some(p) = m.get_node(&from) {
             return p.key == *key;
         }
+        self.knows(key)
+    }
+    /// A member, or somebody who may be one for all that we know.
+    fn knows(&self, key: &PublicKey) -> bool {
+        let m = self.raft.metrics().borrow_watched().membership_config.clone();
         let applied = self.shared.applied().map(|x| x.1).unwrap_or_default();
         let known = m.nodes().chain(applied.nodes()).any(|(_, p)| p.key == *key);
         known
@@ -441,6 +451,10 @@ impl DiskStore {
                 true => Some((self.0.shared.view().revision(), Duration::ZERO)),
                 false => seen.get(id).map(|s| (s.status.applied, s.at.elapsed())),
             },
+            program: match *id == m.id {
+                true => Some(self.0.shared.o.program.clone()),
+                false => seen.get(id).map(|s| s.status.program.clone()),
+            },
         };
         m.membership_config.nodes().map(|(id, p)| state(id, p)).collect()
     }
@@ -461,9 +475,17 @@ impl DiskStore {
     }
     /// Adds a member that copies everything and counts for nothing. Once two of them have caught up, they
     /// become voters together.
-    pub async fn add_member(&self, id: u64, place: Place) -> Result<(), MemberError> {
+    pub async fn add_member(&self, id: u64, place: Place, program: &Program) -> Result<(), MemberError> {
         self.leads()?;
         let _one = self.0.peers.changing.lock().await;
+        let format = self.format();
+        if program.format < format {
+            return Err(refused(format!(
+                "the store has format {format}, and the program of {} reads formats up to {}. Install the release \
+                 that the others have",
+                place.name, program.format
+            )));
+        }
         let m = self.0.raft.metrics().borrow_watched().membership_config.clone();
         if let Some(old) = m.get_node(&id) {
             return match old.key == place.key {
@@ -476,6 +498,33 @@ impl DiskStore {
         }
         self.0.raft.add_learner(id, place, false).await.map_err(refused)?;
         Ok(())
+    }
+    /// The newest format that may be written, as this member has it.
+    pub fn format(&self) -> u32 {
+        crate::format_of(&*self.0.shared.view().as_snapshot())
+    }
+    /// Lets everybody write this format. After it no program comes back that cannot read it. Every member has to
+    /// have said a moment ago that it can, also those that only learn.
+    pub async fn raise_format(&self, to: u32) -> Result<u32, MemberError> {
+        let term = self.leads()?;
+        // Nobody is taken in meanwhile. A new leader does not take this order any more: it carries the term.
+        let _one = self.0.peers.changing.lock().await;
+        let now = self.format();
+        if to <= now {
+            return Ok(now);
+        }
+        for m in self.members() {
+            let why = match (&m.program, m.applied) {
+                (Some(p), _) if p.format < to => {
+                    format!("{} runs {}, which reads formats up to {}", m.place.name, p.name, p.format)
+                }
+                (Some(_), Some((_, ago))) if ago < FRESH => continue,
+                _ => format!("{} does not answer, so nobody knows what it reads", m.place.name),
+            };
+            return Err(refused(format!("format {to} is not allowed yet: {why}")));
+        }
+        self.0.write(crate::disk::raises_format(to, term)).await.map_err(refused)?;
+        Ok(to)
     }
     /// Takes members out for good, in one step. Others that have caught up take their place. Refused
     /// when two or four voters would remain.
@@ -743,27 +792,77 @@ impl Wires for Tls {
     }
 }
 
+/// Connections whose key says nothing to us yet, or may not do much: so many in all, and from one address.
+#[derive(Clone)]
+pub struct Strangers {
+    now: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    all: usize,
+    each: usize,
+}
+impl Default for Strangers {
+    fn default() -> Strangers {
+        Strangers { now: Arc::default(), all: 256, each: 32 }
+    }
+}
+/// Is given back when it goes.
+pub struct Seat(Strangers, IpAddr);
+impl Strangers {
+    pub fn enter(&self, from: IpAddr) -> Option<Seat> {
+        let mut now = self.now.lock().unwrap();
+        let here = now.get(&from).copied().unwrap_or(0);
+        if now.values().sum::<usize>() >= self.all || here >= self.each {
+            return None;
+        }
+        now.insert(from, here + 1);
+        Some(Seat(self.clone(), from))
+    }
+}
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut now = self.0.now.lock().unwrap();
+        if let Some(n) = now.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                now.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// Answers other members until the store stops.
 pub async fn serve(listener: tokio::net::TcpListener, key: &SecretKey, store: DiskStore) -> io::Result<()> {
     let answerer = Arc::new(Answerer::new(key, &[Purpose::Member])?);
+    let strangers = Strangers::default();
     loop {
         if store.stopped().is_some() {
             return Ok(());
         }
-        let tcp = match tokio::time::timeout(LOOK, listener.accept()).await {
+        let (tcp, from) = match tokio::time::timeout(LOOK, listener.accept()).await {
             Err(_) => continue,
-            Ok(Ok((tcp, _))) => tcp,
+            Ok(Ok(x)) => x,
             Ok(Err(e)) => {
                 eprintln!("store: cannot take a connection: {e}");
                 tokio::time::sleep(LOOK).await;
                 continue;
             }
         };
+        let Some(seat) = strangers.enter(from.ip()) else { continue };
         let (answerer, store) = (answerer.clone(), store.clone());
         tokio::spawn(async move {
             let hello = tokio::time::timeout(Duration::from_secs(5), answerer.accept(tcp)).await;
             let Ok(Ok((stream, key, _))) = hello else { return };
-            talk(stream, key, store).await;
+            if store.0.knows(&key) {
+                drop(seat);
+                talk(stream, key, store).await;
+            } else {
+                // Perhaps a member that we have not heard of. It gets an answer, and dials again.
+                let (mut r, mut w) = tokio::io::split(stream);
+                let ask = wire::receive_up_to::<(u64, Envelope)>(&mut r, wire::FIRST_FRAME);
+                if let Ok(Ok(Some((n, e)))) = tokio::time::timeout(Duration::from_secs(5), ask).await {
+                    let a = store.answer(&key, e).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), wire::send(&mut w, &(n, a))).await;
+                }
+            }
         });
     }
 }
@@ -804,7 +903,7 @@ mod tests {
         let status = |applied, keys: &[u8]| {
             let place = |n: &u8| Place { name: format!("m{n}"), address: "127.0.0.1:1".into(), key: key(*n) };
             let places = keys.iter().map(place).collect();
-            Status { id: 1, applied, room: Room::Enough, digests: vec![], places }
+            Status { id: 1, applied, room: Room::Enough, digests: vec![], places, program: Program::this() }
         };
         let mut t = Told::default();
         t.hear(&status(10, &[1, 2, 3]));

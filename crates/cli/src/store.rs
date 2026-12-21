@@ -47,7 +47,11 @@ fn sure(yes: bool, what: &str) -> Result<(), Fault> {
 pub fn run(c: StoreCommand) -> Out {
     let dir = folder()?;
     let no = |e: OpenError| Fault::new("Store", e.to_string()).fix("systemctl stop kermanich-core");
-    let o = Options::default();
+    // Records that are applied now may remove audit entries.
+    let audit = kermanich_control::archive::Archive::open(&dir.join("audit"), Default::default())
+        .map_err(|e| Fault::new("Store", format!("{}/audit: {e}", dir.display())))?;
+    let mut o = Options::default();
+    o.keeper = Some(audit);
     match c {
         StoreCommand::Recover { yes } => {
             sure(

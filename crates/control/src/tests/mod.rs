@@ -1,5 +1,7 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
+mod archive;
+mod before;
 mod changes;
 mod cloud;
 mod cluster;
@@ -161,7 +163,7 @@ pub struct Core {
 impl Machine {
     pub fn new(seed: u64) -> Machine {
         Machine {
-            store: MemoryStore::default(),
+            store: MemoryStore::of_format(kermanich_proto::version::FORMAT),
             world: World::simulated(START, seed),
             engines: vec![],
             remote: None,
@@ -220,7 +222,13 @@ impl Machine {
             history: String::new(),
         };
         Core {
-            api: Arc::new(Api { c, planner: planner.clone(), syncer, promoter: Some(promoter) }),
+            api: Arc::new(Api {
+                c,
+                planner: planner.clone(),
+                syncer,
+                promoter: Some(promoter),
+                archive: None,
+            }),
             db,
             planner,
             links,

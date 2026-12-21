@@ -3,7 +3,9 @@
 //! Compared with Kubernetes 1218fe6f, pkg/controller/nodelifecycle/node_lifecycle_controller.go
 //! (`monitorNodeHealth`, `handleDisruption`): the same stop when too many are silent at once, and the
 //! same new start of all clocks when we were blind ourselves. Different: neighbours are asked before a
-//! node counts as lost, the share is a third, and it holds for three nodes too.
+//! node counts as lost, the share is a third, it holds for three nodes too, and it is counted over the
+//! whole cluster. Kubernetes counts by zone, stops nothing in a zone that is silent as a whole, and slows
+//! down where more than half are. With zones of one or two machines a share says nothing.
 use crate::{
     db::{CopyRow, Db, Tx, View, WriteError},
     link::Nodes,
@@ -11,10 +13,7 @@ use crate::{
     world::sleep_ms,
 };
 use kermanich_model::{Id, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub const SILENT_MS: u64 = 15_000;
 pub const LOST_MS: u64 = 30_000;
@@ -22,12 +21,14 @@ pub const LOST_MS: u64 = 30_000;
 pub const GRACE_MS: u64 = 60_000;
 /// Nodes that went silent within this time of each other went together.
 const TOGETHER_MS: u64 = 120_000;
+/// How long the next lost node waits for the replacement of an earlier one. A service that is not well
+/// for other reasons must not keep all others from being replaced.
+pub const REPLACE_MS: u64 = 600_000;
 
 /// One node, as the leader knows it now.
 #[derive(Clone, Debug)]
 pub struct Known {
     pub node: Id,
-    pub zone: String,
     pub state: NodeState,
     /// It has spoken to this leader.
     pub heard: bool,
@@ -35,17 +36,14 @@ pub struct Known {
     pub last: u64,
     /// What its neighbours said: `None` if none of them answered.
     pub seen: Option<bool>,
-    /// It is lost, and something that ran on it has no replacement yet.
+    /// It was lost a short time ago, and something that ran on it has no replacement yet.
     pub open: bool,
 }
 
 /// The new state of every node that changes it, and the reason in words.
 pub fn judge(all: &[Known], now: u64) -> Vec<(Id, NodeState, String)> {
     let mut out = vec![];
-    let mut replacing: BTreeMap<&str, usize> = BTreeMap::new();
-    for k in all.iter().filter(|k| k.state == NodeState::Lost && k.open) {
-        *replacing.entry(&k.zone).or_default() += 1;
-    }
+    let mut busy = all.iter().filter(|k| k.state == NodeState::Lost && k.open).count();
     for k in all {
         let quiet = now.saturating_sub(k.last);
         if quiet < SILENT_MS {
@@ -63,26 +61,24 @@ pub fn judge(all: &[Known], now: u64) -> Vec<(Id, NodeState, String)> {
             }
             continue;
         }
-        let zone: Vec<&Known> = all.iter().filter(|o| o.zone == k.zone).collect();
-        let silent = |o: &&&Known| now.saturating_sub(o.last) >= SILENT_MS;
-        let together = zone.iter().filter(silent).filter(|o| o.last.abs_diff(k.last) <= TOGETHER_MS).count();
-        let busy = replacing.entry(&k.zone).or_default();
+        let silent = |o: &&Known| now.saturating_sub(o.last) >= SILENT_MS;
+        let together = all.iter().filter(silent).filter(|o| o.last.abs_diff(k.last) <= TOGETHER_MS).count();
         let (state, why) = match k.seen {
-            _ if together * 3 > zone.len() => {
+            _ if together * 3 > all.len() => {
                 let why = format!(
                     "{together} of {} nodes went silent together, so the fault is probably not theirs. \
                      Nothing moves",
-                    zone.len()
+                    all.len()
                 );
                 (NodeState::Silent, why)
             }
             None => (NodeState::Silent, "no neighbour could be asked about it. Nothing moves".into()),
             Some(true) => (NodeState::Unreachable, "a neighbour still sees it, so its copies stay".into()),
-            Some(false) if *busy >= (zone.len() / 10).max(1) => {
+            Some(false) if busy >= (all.len() / 10).max(1) => {
                 (NodeState::Silent, "another node is being replaced. This one comes after it".into())
             }
             Some(false) => {
-                *busy += 1;
+                busy += 1;
                 (NodeState::Lost, "it has not been heard for 30 s, and no neighbour sees it".into())
             }
         };
@@ -120,12 +116,11 @@ pub async fn look(db: &Db, live: &Nodes, start: u64) -> Result<(), WriteError> {
             let last = live.last_pulse(&m.node);
             let since = if m.state == NodeState::Ready || now < start { start } else { m.since };
             Known {
-                zone: m.zone().into(),
                 state: m.state,
                 heard: last.is_some(),
                 last: last.unwrap_or(since),
                 seen: None,
-                open: m.state == NodeState::Lost && waits_for(&v, &m.node),
+                open: m.state == NodeState::Lost && now < m.since + REPLACE_MS && waits_for(&v, &m.node),
                 node: m.node,
             }
         })

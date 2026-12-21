@@ -9,9 +9,12 @@ use crate::net::{Factory, Peers, Status, Wires};
 use crate::raft::*;
 use crate::record::{Content, MAX_RECORD, Record, size_of_batch};
 use crate::saved::{self, Known, SaveError};
-use crate::state::{HISTORY, MEMBERS, OWN, Redb, State, Step, TERM, View, check, whole};
+use crate::state::{FORMAT, HISTORY, MEMBERS, OWN, Redb, State, Step, TERM, View, check, whole};
 use crate::*;
-use kermanich_proto::tls::PublicKey;
+use kermanich_proto::{
+    tls::PublicKey,
+    version::{self, Program},
+};
 use openraft::async_runtime::Instant as _;
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
@@ -70,13 +73,19 @@ pub struct Options {
     pub cache: usize,
     /// New keys in this table are refused below 10% of free space.
     pub objects: &'static str,
+    /// Looks at every change before this member applies it.
+    pub keeper: Option<Arc<dyn Keeper>>,
     /// Entries of this table are kept in `audit/` when their log file goes.
     pub audit: &'static str,
+    /// What this member tells the others about its program.
+    pub program: Program,
     pub free: FreeSpace,
     pub(crate) files: Arc<dyn Files>,
     /// Slow work gets threads of its own. The simulator does everything in one.
     pub(crate) threads: bool,
     pub(crate) compare: u64,
+    #[cfg(test)]
+    pub(crate) flaw: Option<crate::sim::Flaw>,
     #[cfg(test)]
     pub(crate) truth: Option<Arc<Mutex<crate::sim::check::Truth>>>,
     /// This member writes something of its own with this record, or the next one that writes.
@@ -103,11 +112,15 @@ impl Default for Options {
             state_every: Duration::from_secs(5),
             cache: 32 << 20,
             objects: "objects",
+            keeper: None,
             audit: "audit",
+            program: Program::this(),
             free: Arc::new(|p| Disk.free(p)),
             files: Arc::new(Disk),
             threads: true,
             compare: COMPARE,
+            #[cfg(test)]
+            flaw: None,
             #[cfg(test)]
             truth: None,
             #[cfg(test)]
@@ -115,6 +128,15 @@ impl Default for Options {
             #[cfg(test)]
             old_id: None,
         }
+    }
+}
+
+#[cfg(test)]
+use crate::sim::Flaw;
+#[cfg(test)]
+impl Options {
+    pub(crate) fn has(&self, f: Flaw) -> bool {
+        self.flaw == Some(f)
     }
 }
 
@@ -131,6 +153,13 @@ pub enum OpenError {
         dir.display()
     )]
     Damaged { what: String, good: u64, dir: PathBuf, snapshot: String },
+    #[error(
+        "the store in {} has format {format}, and this program reads formats up to {}. Nothing was changed. \
+         Install the newer programs again: after `kermanich upgrade finish` there is no way back",
+        dir.display(),
+        version::FORMAT
+    )]
+    Newer { dir: PathBuf, format: u32 },
 }
 
 /// Who leads, as this member knows it.
@@ -151,6 +180,7 @@ pub struct MemberState {
     /// Last applied record, and how long ago the member said so. `None`: it has not answered since
     /// this one started.
     pub applied: Option<(u64, Duration)>,
+    pub program: Option<Program>,
 }
 
 struct Told {
@@ -295,6 +325,12 @@ impl Shared {
             let failed = |e| other(format!("cannot update the state file: {e}"));
             #[cfg(test)]
             let changes = self.spoil(changes);
+            if let Some(k) = &self.o.keeper {
+                k.before(&*view.clone().as_snapshot(), &changes).map_err(|e| {
+                    self.stop(e.clone());
+                    other(e)
+                })?;
+            }
             let r = state.apply(&changes, last, false).map_err(failed);
             let new = r.and_then(|()| state.view().map_err(failed)).inspect_err(|e| {
                 self.stop(e.to_string());
@@ -340,6 +376,10 @@ impl Shared {
             if c.keys.is_empty() {
                 continue;
             }
+            #[cfg(test)]
+            if self.o.has(Flaw::WatchGap) && fastrand::u8(..) < 3 {
+                continue;
+            }
             hub.bytes += c.keys.iter().map(|t| 64 + t.key.key.len() as u64).sum::<u64>();
             hub.history.push_back(Told { change: c.clone(), bytes: hub.bytes });
             // The first entry's own bytes do not count: what matters is how far its reader is behind.
@@ -371,14 +411,19 @@ impl Shared {
             self.stop(e.to_string());
         })
     }
-    /// Writes a snapshot of what is applied now.
+    /// Writes a snapshot of what is applied now. An error changes nothing, and it can be tried again. openraft
+    /// has to be told afterwards: only then does it give up the beginning of the log.
     pub async fn saved(self: &Arc<Self>) -> io::Result<(Meta, SnapFile)> {
         let _one = self.saving.lock().await;
-        {
-            let mut u = self.unsaved.lock().unwrap();
-            (u.records, u.bytes) = (0, 0);
-        }
+        let (records, bytes) = {
+            let u = self.unsaved.lock().unwrap();
+            (u.records, u.bytes)
+        };
         let view = self.view();
+        // openraft would count record 0 as gone, and a member that starts with it finds nothing applied.
+        if view.revision() == 0 {
+            return Err(io::Error::other("nothing is applied yet"));
+        }
         self.flush().await?;
         let me = self.clone();
         let r = self
@@ -391,7 +436,13 @@ impl Shared {
         match r {
             Ok(s) => {
                 *self.newest.lock().unwrap() = Some(s.clone());
-                self.clean().await?;
+                {
+                    let mut u = self.unsaved.lock().unwrap();
+                    (u.records, u.bytes) = (u.records.saturating_sub(records), u.bytes.saturating_sub(bytes));
+                }
+                if let Err(e) = self.clean().await {
+                    eprintln!("store: cannot remove old files: {e}");
+                }
                 Ok(s)
             }
             Err(SaveError::State(e)) => {
@@ -402,7 +453,10 @@ impl Shared {
                 self.stop(why.clone());
                 Err(io::Error::other(why))
             }
-            Err(SaveError::File(e)) => Err(other(e)),
+            Err(SaveError::File(e)) => {
+                let _ = self.o.files.remove(&self.d.snapshots.join("new.tmp"));
+                Err(other(e))
+            }
         }
     }
     /// Keeps two snapshots and every log file that the older one needs.
@@ -449,7 +503,17 @@ impl Shared {
         let me = self.clone();
         self.blocking(move || me.switch(meta, snap, n)).await.inspect_err(|e| {
             self.stop(format!("cannot take over the state of another member: {e}"));
-        })
+        })?;
+        let format = format_of(&*self.view());
+        self.log()
+            .order(|done| Job::Remember(Box::new(move |m| m.format = m.format.max(format)), done))
+            .await?;
+        if format > version::FORMAT {
+            let why = LogError::Newer { format }.to_string();
+            self.stop(format!("cannot use the state of another member: {why}"));
+            return Err(other(why));
+        }
+        Ok(())
     }
     fn switch(&self, meta: Meta, snap: SnapFile, n: u64) -> io::Result<()> {
         let files = &*self.o.files;
@@ -461,10 +525,20 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         // The old one stays open and readable for whoever still looks at it.
         let new = filled(files, &self.d, &self.o, Some(&path)).map_err(other)?;
-        *self.view.lock().unwrap() = new.view().map_err(other)?;
+        let (was, now) = (self.view(), new.view().map_err(other)?);
+        if let Some(k) = &self.o.keeper {
+            k.replaced(&*was.as_snapshot(), &*now.clone().as_snapshot()).map_err(other)?;
+        }
+        *self.view.lock().unwrap() = now;
         *state = Box::new(new);
         *self.newest.lock().unwrap() = Some((meta, SnapFile { path, ..snap }));
         self.digests.lock().unwrap().clear();
+        crate::seen("a snapshot of another member taken over");
+        #[cfg(test)]
+        if self.o.has(Flaw::WatchOverInstall) {
+            self.hub.lock().unwrap().revision = n;
+            return Ok(());
+        }
         let mut hub = self.hub.lock().unwrap();
         // Nobody can be told what changed in between, so everybody looks again.
         hub.watchers.clear();
@@ -492,9 +566,6 @@ impl Shared {
         r
     }
     fn refuses(&self, b: &Batch) -> bool {
-        if size_of_batch(b) > MAX_RECORD {
-            return true;
-        }
         let room = self.room();
         let urgent = b.urgent || b.writes.iter().all(|w| matches!(w, Write::Delete(_)));
         match room {
@@ -513,7 +584,8 @@ impl Shared {
         let members = self.applied().map(|x| x.1).unwrap_or_default();
         let digests = self.digests.lock().unwrap().iter().copied().collect();
         let places = members.nodes().map(|(_, p)| p.clone()).collect();
-        Status { id: self.id, applied: self.view().revision(), room: self.room(), digests, places }
+        let (applied, room) = (self.view().revision(), self.room());
+        Status { id: self.id, applied, room, digests, places, program: self.o.program.clone() }
     }
     /// This member applied something differently. The next start goes back to where all were equal.
     pub fn differs(&self, at: u64) {
@@ -607,6 +679,26 @@ pub(crate) fn applied(v: &dyn View) -> Result<(Option<LogId>, StoredMembers), St
     let m = MembersAt::read(&k.members).ok_or("the state file has an unreadable list of members")?;
     Ok((id, m))
 }
+/// The newest format that may be written, as of this revision.
+pub fn format_of(v: &dyn Snapshot) -> u32 {
+    let row = v.get(OWN, FORMAT).and_then(|e| e.value[..].try_into().ok());
+    row.map_or(1, u32::from_le_bytes)
+}
+pub(crate) fn raises_format(to: u32, term: u64) -> Batch {
+    let writes = vec![Write::Put(Key::new(OWN, FORMAT), to.to_le_bytes().to_vec())];
+    Batch { writes, urgent: true, term: Some(term), ..Batch::default() }
+}
+/// The format that this record allows, if it does.
+pub(crate) fn raised_by(r: &Record) -> Option<u32> {
+    let Content::Batch(b) = &r.content else { return None };
+    let row = |w: &Write| match w {
+        Write::Put(k, v) if k.table == OWN && k.key == FORMAT => {
+            Some(u32::from_le_bytes(v[..].try_into().ok()?))
+        }
+        _ => None,
+    };
+    b.term.is_none_or(|t| t == r.term).then(|| b.writes.iter().find_map(row)).flatten()
+}
 fn history(v: &dyn View) -> Option<u64> {
     v.get(OWN, HISTORY).and_then(|e| e.value[..].try_into().ok()).map(u64::from_le_bytes)
 }
@@ -674,6 +766,7 @@ pub(crate) fn take_lock(files: &dyn Files, dir: &Path) -> Result<Box<dyn Any + S
 pub(crate) fn open_files(d: &Dirs, o: &Options) -> Result<Opened, OpenError> {
     read_files(d, o).map_err(|e| match e {
         LogError::Io { path, error } => OpenError::Io { path, error },
+        LogError::Newer { format } => OpenError::Newer { dir: d.root.clone(), format },
         e @ LogError::Damaged { record, .. } => {
             let last = numbered(&*o.files, &d.snapshots, "snap").ok().and_then(|s| s.last().cloned());
             let snapshot = match last {
@@ -706,6 +799,7 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
             Ok((r, _)) if r == *n => break,
             r => {
                 let why = r.err().unwrap_or_else(|| "its name is wrong".into());
+                crate::seen("a damaged snapshot");
                 eprintln!("store: the snapshot {} cannot be used: {why}", path.display());
                 files.rename(path, &path.with_extension("damaged")).map_err(io_at(path))?;
                 snapshots.pop();
@@ -737,6 +831,7 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
         Ok(s) => s,
         Err(why) => {
             if first.is_some() || !snapshots.is_empty() || files.exists(&d.state) {
+                crate::seen("the state built again");
                 eprintln!("store: building the state again, because {why}");
             }
             if files.exists(&d.state) {
@@ -765,17 +860,30 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
     let known = state.revision().max(newest_name);
     let file_bytes = o.file_bytes;
     let mut log = Writer::open(&o.files, &d.log, known, installed, purged, file_bytes)?;
+    #[cfg(test)]
+    {
+        log.no_flush = o.has(Flaw::NoFlush);
+    }
     let until = match &now {
         Some(_) => floor,
         // The log of build 1: one machine, so everything in it was confirmed.
         None => log.records.ends().1.map_or(0, |l| l.1),
     };
     let skip = now.as_ref().map_or(&[][..], |m| &m.skip);
-    replay(d, &mut state, &log, until, skip)?;
-    let member = match member {
+    replay(d, o.keeper.as_deref(), &mut state, &log, until, skip)?;
+    let mut member = match member {
         Some(m) => m,
         None => found(d, o, &mut state, &mut log)?,
     };
+    let format = state.view().map(|v| format_of(&*v)).map_err(state_io)?;
+    if format > member.now.format {
+        // A snapshot of another member said so, and we ended before that was written down.
+        let path = d.root.join(FILE);
+        member.save(Member { format, ..member.now.clone() }).map_err(io_at(&path))?;
+    }
+    if format > version::FORMAT {
+        return Err(LogError::Newer { format });
+    }
     let _ = files.remove(&d.rebuild);
     let _ = files.sync_dir(&d.root);
 
@@ -808,6 +916,7 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
 /// Applies records that are confirmed for sure.
 pub(crate) fn replay(
     d: &Dirs,
+    keeper: Option<&dyn Keeper>,
     state: &mut Redb,
     log: &Writer,
     until: u64,
@@ -822,7 +931,11 @@ pub(crate) fn replay(
         };
         let records = log.records.read_raw(from, until + 1).map_err(|e| missing(e.to_string()))?;
         let last = records.last().map(|r| r.number).ok_or_else(|| missing("it is not there".into()))?;
-        let (changes, _) = decide(&*state.view().map_err(failed)?, &records, skip);
+        let view = state.view().map_err(failed)?;
+        let (changes, _) = decide(&*view, &records, skip);
+        if let Some(k) = keeper {
+            k.before(&*view.as_snapshot(), &changes).map_err(failed)?;
+        }
         state.apply(&changes, last, last >= until).map_err(failed)?;
     }
     Ok(())
@@ -866,8 +979,15 @@ fn found(d: &Dirs, o: &Options, state: &mut Redb, log: &mut Writer) -> Result<Me
     }
     #[cfg(test)]
     let new_id = || o.old_id.unwrap_or_else(new_id);
-    let mut member =
-        Member { id: new_id(), vote: None, purged: None, installed: 0, skip: vec![], friends: vec![] };
+    let mut member = Member {
+        id: new_id(),
+        vote: None,
+        purged: None,
+        installed: 0,
+        skip: vec![],
+        friends: vec![],
+        format: format_of(&*view),
+    };
     let last = log.records.ends().1;
     match &o.start {
         Start::Join { friends } if last.is_none() && view.revision() == 0 => member.friends = friends.clone(),
@@ -913,6 +1033,8 @@ impl DiskStore {
             records: hands.log.records.clone(),
             jobs,
             vote: Arc::new(Mutex::new(m.vote.map(vote_of))),
+            #[cfg(test)]
+            flaw: o.flaw,
         };
         let saved = newest.as_ref().and_then(|n| n.0.last_log_id.as_ref().map(|l| l.index())).unwrap_or(0);
         let shared = Arc::new(Shared {
@@ -1005,6 +1127,14 @@ impl DiskStore {
         crate::state::check(&*v)?;
         Ok((v.revision(), crate::state::whole(v.sums())))
     }
+    /// Writes everything that is applied now into one file, reads it back and gives its path and revision.
+    /// The file stays until two newer ones exist.
+    pub async fn save(&self) -> io::Result<(PathBuf, u64)> {
+        let (meta, file) = self.0.shared.saved().await?;
+        // It finds what was just written, and shortens the log.
+        let _ = self.0.raft.trigger().snapshot().await;
+        Ok((file.path, meta.last_log_id.map_or(0, |l| l.index())))
+    }
     /// Who leads. Work that must run once runs only while `me` is there, with its term in every batch.
     pub fn leading(&self) -> watch::Receiver<Leading> {
         self.0.leading.clone()
@@ -1025,6 +1155,9 @@ impl DiskStore {
         }
         // A snapshot on its way would land in the folder of the next one who opens it.
         let _ = s.busy.subscribe().wait_for(|n| *n == 0).await;
+        // Redb writes once more when it ends, so this comes before anybody else may open the file.
+        let state = std::mem::replace(&mut *s.state.lock().unwrap(), Box::new(crate::state::Closed));
+        drop(state);
         s.lock.lock().unwrap().take();
     }
 }
@@ -1145,6 +1278,8 @@ async fn watch_leader(raft: Raft, shared: Arc<Shared>, tell: watch::Sender<Leadi
 
 async fn housekeeping(raft: Raft, shared: Arc<Shared>) {
     let mut next_check = Instant::now() + shared.o.check_every;
+    const PAUSE: Duration = Duration::from_secs(10);
+    let (mut next_save, mut pause) = (Instant::now(), PAUSE);
     loop {
         let stop = shared.wake.notified();
         tokio::select! {
@@ -1161,10 +1296,22 @@ async fn housekeeping(raft: Raft, shared: Arc<Shared>) {
             let save = u.records >= shared.o.snapshot_records || u.bytes >= shared.o.snapshot_bytes;
             (save, u.since.is_some_and(|t| t.elapsed() >= shared.o.state_every))
         };
-        if save {
-            // A saved copy compares the checksums too.
-            next_check = Instant::now() + shared.o.check_every;
-            let _ = raft.trigger().snapshot().await;
+        if save && Instant::now() >= next_save && shared.view().revision() > 0 {
+            match shared.saved().await {
+                Ok(_) => {
+                    // A saved copy compares the checksums too.
+                    next_check = Instant::now() + shared.o.check_every;
+                    pause = PAUSE;
+                    let _ = raft.trigger().snapshot().await;
+                }
+                // Often a full disk. Deletes and status still work, and they are what helps.
+                Err(e) => {
+                    crate::seen("a snapshot that could not be written");
+                    eprintln!("store: no snapshot, and the log stays longer: {e}");
+                    next_save = Instant::now() + pause;
+                    pause = (pause * 2).min(Duration::from_secs(600));
+                }
+            }
         } else if flush {
             let _ = shared.flush().await;
         }
@@ -1198,13 +1345,63 @@ impl Inner {
     fn ended(&self, e: impl std::fmt::Display) -> CommitError {
         self.shared.stop(format!("the part that talks to the other members ended: {e}"))
     }
-    async fn write(&self, b: Batch) -> Result<u64, CommitError> {
+    /// Mistakes on purpose. `Err`: this is the answer already.
+    #[cfg(test)]
+    async fn careless(&self, mut b: Batch, time: u64) -> Result<(Batch, u64), Result<u64, CommitError>> {
+        let s = &self.shared;
+        if s.o.has(Flaw::AnyTerm) {
+            b.term = None;
+        }
+        if s.o.has(Flaw::EarlyConditions) {
+            let v = s.view();
+            for c in std::mem::take(&mut b.conditions) {
+                let (key, want) = match c {
+                    Condition::Is(k, r) => (k, Some(r)),
+                    Condition::Absent(k) => (k, None),
+                };
+                let found = v.get(fixed(&key.table), &key.key).map(|e| e.revision);
+                if found != want {
+                    return Err(Err(CommitError::Conflict { key, found }));
+                }
+            }
+        }
+        if s.o.has(Flaw::BeforeMajority) && b.conditions.is_empty() && b.term.is_none() {
+            let records = s.log().records.clone();
+            let first = records.ends().1.map_or(1, |l| l.1 + 1);
+            let batch = Arc::new(b);
+            let (raft, p) = (self.raft.clone(), Proposal { time, batch: batch.clone() });
+            let asked = Runtime::spawn(async move { raft.client_write(p).await });
+            for _ in 0..500 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let mine = |r: &Record| matches!(&r.content, Content::Batch(x) if Arc::ptr_eq(x, &batch));
+                let found = records.read_raw(first, u64::MAX).unwrap_or_default().into_iter().find(mine);
+                if let Some(n) = found.map(|r| r.number).filter(|n| *n <= records.safe()) {
+                    return Err(Ok(n));
+                }
+                if asked.is_finished() {
+                    break;
+                }
+            }
+            return Err(Err(CommitError::Unclear("the careless one does not know".into())));
+        }
+        Ok((b, time))
+    }
+    pub(crate) async fn write(&self, b: Batch) -> Result<u64, CommitError> {
         self.stopped()?;
+        let size = size_of_batch(&b);
+        if size > MAX_RECORD {
+            return Err(CommitError::TooLarge(size));
+        }
         if self.shared.refuses(&b) {
             return Err(CommitError::Full);
         }
-        // The simulator must do the same again tomorrow.
-        let time = if self.shared.o.threads { now_ms() } else { 1 };
+        // The simulator must do the same again tomorrow, and nothing may depend on this clock.
+        let time = if self.shared.o.threads { now_ms() } else { fastrand::u64(..) };
+        #[cfg(test)]
+        let (b, time) = match self.careless(b, time).await {
+            Ok(x) => x,
+            Err(done) => return done,
+        };
         let p = Proposal { time, batch: Arc::new(b) };
         let asked = tokio::time::timeout(self.shared.o.commit_wait, self.raft.client_write(p));
         let leader = |l: Option<Place>| CommitError::NotLeader { leader: l.map(|p| p.name) };
@@ -1243,6 +1440,10 @@ impl Store for DiskStore {
         Box::pin(self.0.write(b))
     }
     fn snapshot(&self) -> Arc<dyn Snapshot> {
+        #[cfg(test)]
+        if self.0.shared.o.has(Flaw::ViewAhead) {
+            return Arc::new(crate::sim::check::Ahead(self.0.shared.view().as_snapshot()));
+        }
         self.0.shared.view().as_snapshot()
     }
     fn confirmed(&self) -> Confirmed<'_> {

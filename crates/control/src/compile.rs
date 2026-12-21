@@ -10,6 +10,7 @@ use kermanich_proto::{
 use kermanich_types::pod;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 pub struct Compiled {
     pub template: Assignment,
     pub cpu_milli: u64,

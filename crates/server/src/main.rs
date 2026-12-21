@@ -1,12 +1,18 @@
 //! `kermanich-core`: the store, the plans and the controllers behind two sockets. No options;
 //! paths come from the environment.
 mod doors;
+mod files;
 mod github;
 mod leader;
 mod members;
 mod others;
 use doors::Doors;
-use kermanich_control::{cloud::budget::Budgets, courier::PlacementFile, world::World};
+use kermanich_control::{
+    archive::{self, Archive},
+    cloud::budget::Budgets,
+    courier::PlacementFile,
+    world::World,
+};
 use kermanich_proto::{
     Fault,
     client::Request,
@@ -20,7 +26,10 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::Duration,
 };
 use tokio::{net::UnixListener, sync::watch};
@@ -82,23 +91,34 @@ async fn run() -> Result<(), String> {
         kermanich_types::install_from(&list).map_err(|e| format!("{}: {e}", list.display()))?;
     }
     // Refused when another core runs, before anything is touched.
-    let store = DiskStore::open(&data, here.options().map_err(|e| e.to_string())?).await;
+    let audit = data.join("audit");
+    let archive = Archive::open(&audit, Archive::read_limits(&etc.join("audit.yaml"))?)
+        .map_err(|e| format!("cannot use {}: {e}", audit.display()))?;
+    let mut options = here.options().map_err(|e| e.to_string())?;
+    options.keeper = Some(archive.clone());
+    let store = DiskStore::open(&data, options).await;
     let store = store.map_err(|e| e.to_string())?;
+    match std::fs::remove_file(data.join(members::NEW)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {e}", data.join(members::NEW).display()));
+        }
+        _ => {}
+    }
     let client = listen(&run.join("client.sock"), 0o660)?;
     // One owner of the calls to each account, also when the lead of the cores comes and goes.
     let budgets = Budgets::new(World::real());
     let calls = listen(&run.join("budget.sock"), 0o660)?;
     let asked = budgets.clone();
-    tokio::spawn(wire::serve(calls, move |_, r: BudgetRequest, _| {
+    let budget = wire::serve(calls, move |_, r: BudgetRequest, _| {
         let budgets = asked.clone();
         async move {
             budgets.ask(r).await;
             Ok(BudgetReply::Go)
         }
-    }));
+    });
     let node = listen(&run.join("node.sock"), 0o600)?;
     let placements = Arc::new(PlacementFile::new(Some(data.join("placements.cbor"))));
-    let at = Places { run, data, etc, installation, placements, budgets };
+    let at = Places { name: here.name.clone(), run, data, etc, installation, placements, budgets, archive };
     eprintln!(
         "core: listening in {}, the store is at revision {}",
         at.run.display(),
@@ -108,11 +128,13 @@ async fn run() -> Result<(), String> {
     let (crown, seen) = watch::channel(None);
     let all = Doors { store: store.clone(), crown: seen, at: at.clone(), here: here.clone() };
     tokio::spawn(give_memory_back(store.clone()));
+    tokio::spawn(archive::keep_writing(Arc::new(store.clone()), at.archive.clone()));
     tokio::spawn(leader::keep_placements(store.clone(), at.clone()));
     let end = tokio::select! {
         why = leader::reign(&store, &at, crown) => Err(why),
         why = all.clone().sockets(client, node) => Err(why),
         why = all.network() => Err(why),
+        r = budget => Err(format!("nobody answers on budget.sock any more: {r:?}")),
         why = here.join(&store) => Err(why),
         () = stop_signal() => {
             eprintln!("core: stopping");
@@ -123,9 +145,13 @@ async fn run() -> Result<(), String> {
     let since = std::time::Instant::now();
     let r = tokio::time::timeout(Duration::from_secs(5), store.hand_over()).await;
     eprintln!("core: handed over after {:?}: {r:?}", since.elapsed());
+    ENDING.store(true, SeqCst);
     store.close().await;
     end
 }
+/// What still runs finds the store closed, and that is no mistake.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 /// Planning thousands of objects needs much memory for a moment, and glibc keeps what was freed.
 /// Only looks at the store, so a quiet hour still writes nothing.
 async fn give_memory_back(store: DiskStore) {
@@ -155,7 +181,13 @@ fn main() -> ExitCode {
     // starts it again, and the start needs nothing but the store.
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
+        if ENDING.load(SeqCst) {
+            return;
+        }
         print(p);
+        if kermanich_store::catches() {
+            return;
+        }
         std::process::exit(101);
     }));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("threads");

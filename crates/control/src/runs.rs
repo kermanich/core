@@ -394,7 +394,8 @@ async fn group(
     ask: impl FnOnce(String, String, Vec<String>) -> Ask,
 ) -> Found {
     let failed = |t: String| Found::Over(Phase::Failed, t);
-    let Some(p) = p else { return failed("this core has no target sets".into()) };
+    // Nothing about other installations is known while `state.yaml` cannot be read.
+    let Some(p) = p else { return Found::NotYet };
     let sets: Vec<Object> =
         v.in_namespace(&r.namespace).into_iter().filter(|o| o.kind == "TargetSet").collect();
     let set = match sets.as_slice() {

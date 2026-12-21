@@ -1,5 +1,6 @@
 //! Answers to the command line.
 use crate::{
+    archive::Archive,
     builtin::{Context, job, secret, service, set},
     compile::compile,
     db::{
@@ -16,7 +17,7 @@ use crate::{
     why::why,
     world::sleep_ms,
 };
-use kermanich_model::{Answer, Field, Id, Object, State, Type, Value};
+use kermanich_model::{Answer, Condition, Field, Id, Object, State, Type, Value};
 use kermanich_proto::{
     Fault,
     client::{CopyUsage, Files, Input, Listed, NodeUsage, Point, Reply, Request, Usage},
@@ -39,6 +40,8 @@ pub struct Api {
     pub planner: Arc<Planner>,
     pub syncer: Arc<Syncer>,
     pub promoter: Option<Arc<Promoter>>,
+    /// Audit entries that are not in the store any more.
+    pub archive: Option<Arc<Archive>>,
 }
 type Answered = Result<Reply, Fault>;
 
@@ -50,6 +53,20 @@ pub use crate::operations::describe as operation;
 impl Api {
     pub fn db(&self) -> &Db {
         &self.c.db
+    }
+    /// Reads the audit log. Old parts of it are in files, so not on a thread that others wait for.
+    async fn past<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(Option<&Archive>, &View) -> T + Send + 'static,
+    ) -> T {
+        let (a, v) = (self.archive.clone(), self.db().view());
+        match a {
+            None => f(None, &v),
+            Some(a) => {
+                let done = tokio::task::spawn_blocking(move || f(Some(&a), &v)).await;
+                done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+            }
+        }
     }
     pub fn find(&self, v: &View, namespace: &str, label: &str) -> Result<Object, Fault> {
         let ns = v
@@ -166,7 +183,14 @@ impl Api {
             }
             Request::History { namespace, label, limit } => {
                 let o = self.find(&v, &namespace, &label)?;
-                Ok(Reply::History(v.history(&o.id, limit.clamp(1, 10_000) as usize)))
+                let limit = limit.clamp(1, 10_000) as usize;
+                Ok(Reply::History(
+                    self.past(move |a, v| match a {
+                        Some(a) => a.history(v, &o.id, limit),
+                        None => v.history(&o.id, limit),
+                    })
+                    .await,
+                ))
             }
             Request::Explain { path } => explain(&path).map(Reply::Text),
             Request::Run { namespace, job, parameters } => self.run(who, &namespace, &job, parameters).await,
@@ -235,7 +259,14 @@ impl Api {
             Request::Watch => watch(self.db(), early).await,
             Request::Activity { before, limit } => {
                 let before = if before == 0 { self.db().world.now() + 1 } else { before };
-                Ok(Reply::History(v.activity(before, limit.clamp(1, 1000) as usize)))
+                let limit = limit.clamp(1, 1000) as usize;
+                Ok(Reply::History(
+                    self.past(move |a, v| match a {
+                        Some(a) => a.activity(v, before, limit),
+                        None => v.activity(before, limit),
+                    })
+                    .await,
+                ))
             }
             Request::Runs { namespace, label } => {
                 let o = self.find(&v, &namespace, &label)?;
@@ -549,7 +580,8 @@ impl Api {
             for n in v.rows::<NodeRow>("") {
                 let l = h.nodes.get(&n.hello.node);
                 let used = |mut p: Point| {
-                    p.memory_kib = ((n.hello.memory_bytes >> 10) as u32).saturating_sub(p.memory_kib);
+                    let whole = n.hello.whole.map_or(n.hello.memory_bytes, |w| w.1);
+                    p.memory_kib = ((whole >> 10) as u32).saturating_sub(p.memory_kib);
                     p
                 };
                 out.nodes.push(NodeUsage {
@@ -580,12 +612,33 @@ impl Api {
     }
 
     fn status(&self, v: &View) -> Value {
-        let objects = v.all_objects();
         let ops: Vec<OpRow> = v.rows("");
         let text = |s: &str| Value::text(s);
         let count = |n: usize| Value::Int(n as i64);
-        let moving: Vec<&Object> =
-            objects.iter().filter(|o| !self.rests(v, o, &mut BTreeSet::new())).collect();
+        let (mut total, mut ready, mut detached, mut failed, mut moving) = (0, 0, 0, 0, 0);
+        let mut problems: Vec<Value> = vec![];
+        let is_problem = |c: &&Condition| match c.name.as_str() {
+            "Ready" => c.answer != Answer::Yes && c.reason != "Waiting",
+            _ => c.answer == Answer::Yes,
+        };
+        for o in v.objects() {
+            total += 1;
+            ready += usize::from(o.is_ready());
+            detached += usize::from(o.state == State::Detached);
+            failed += usize::from(parked(&o));
+            moving += usize::from(!self.rests(v, &o, &mut BTreeSet::new()));
+            if o.state == State::Detached {
+                continue;
+            }
+            problems.extend(o.conditions.iter().filter(is_problem).map(|c| {
+                Value::map([
+                    ("object", o.label().into()),
+                    ("namespace", v.path(&o.namespace).into()),
+                    ("text", text(&c.text)),
+                    ("fix", text(&c.fix)),
+                ])
+            }));
+        }
 
         let now = self.syncer.state();
         let rows: Vec<SourceRow> =
@@ -637,34 +690,30 @@ impl Api {
                 ])
             })
             .collect();
-        let problems: Vec<Value> = objects
-            .iter()
-            .filter(|o| o.state != State::Detached)
-            .flat_map(|o| o.conditions.iter().map(move |c| (o, c)))
-            .filter(|(_, c)| {
-                if c.name == "Ready" {
-                    c.answer != Answer::Yes && c.reason != "Waiting"
-                } else {
-                    c.answer == Answer::Yes
-                }
-            })
-            .map(|(o, c)| {
-                Value::map([
-                    ("object", o.label().into()),
-                    ("namespace", v.path(&o.namespace).into()),
-                    ("text", text(&c.text)),
-                    ("fix", text(&c.fix)),
-                ])
-            })
-            .collect();
-        let live = self.c.nodes.each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len()));
+        let live = self
+            .c
+            .nodes
+            .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len(), l.network_refused.clone()));
         let mut notes = crate::people::alerts(v, self.db().world.now());
         let nodes: Vec<Value> = v
             .rows::<NodeRow>("")
             .iter()
             .map(|n| {
                 let l = live.iter().find(|l| l.0 == n.hello.node);
-                if let Some((_, p, strays)) = l {
+                if let Some((_, p, strays, refused)) = l {
+                    if let Some((_, why)) = refused {
+                        notes.push(format!(
+                            "{} refused the last rules for the network, still has older ones and takes no new \
+                             copies: {why}",
+                            n.hello.name
+                        ));
+                    }
+                    if let Some(p) = p.pool.filter(|p| p.used >= 80) {
+                        notes.push(format!(
+                            "the disk for volumes of {} is {} % full. At 100 % every volume there fails",
+                            n.hello.name, p.used
+                        ));
+                    }
                     if *strays > 0 {
                         notes.push(format!(
                             "{} runs {strays} copies that the core does not know. They are left alone",
@@ -683,16 +732,13 @@ impl Api {
             })
             .collect();
         let intents = v.rows::<crate::db::Intent>("").len();
-        let settled = applied && intents == 0 && moving.is_empty();
-        let ready = objects.iter().filter(|o| o.is_ready()).count();
-        let detached = objects.iter().filter(|o| o.state == State::Detached).count();
-        let failed = objects.iter().filter(|o| parked(o)).count();
+        let settled = applied && intents == 0 && moving == 0;
         let counts = [
-            ("total", count(objects.len())),
+            ("total", count(total)),
             ("ready", count(ready)),
             ("detached", count(detached)),
             ("failed", count(failed)),
-            ("waiting", count(objects.len() - ready - detached - failed)),
+            ("waiting", count(total - ready - detached - failed)),
         ];
         Value::map([
             ("installation", text(&self.c.installation)),

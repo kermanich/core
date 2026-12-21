@@ -1,4 +1,5 @@
-//! `Route` and `Entry`: what the proxy of a node serves to the outside.
+//! `Route` and `Entry`: what the proxy of a node serves to the outside. And `Telemetry`: where it sends
+//! what it saw.
 use super::{Context, Controller, next, one_role, refused, retiring, set, wait};
 use crate::traffic;
 use kermanich_model::Value;
@@ -79,5 +80,21 @@ impl Controller for Entries {
     }
     fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async { refused("Bug", "an Entry has no steps") })
+    }
+}
+
+/// The nodes hear of it with everything else for the proxy (`traffic::edge`).
+pub struct Telemetries;
+impl Controller for Telemetries {
+    const KIND: &'static str = "Telemetry";
+    type Seen = ();
+    fn look<'a>(&'a self, _: &'a Context, _: &'a Subject) -> BoxFuture<'a, Result<(), Reading>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn next(&self, s: &Subject, (): ()) -> Next {
+        next(s, if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } })
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "a Telemetry has no steps") })
     }
 }

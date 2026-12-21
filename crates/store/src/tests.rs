@@ -195,6 +195,19 @@ fn reopen(dir: &Path, bytes: &[u8], known: u64) -> Result<Vec<Record>, String> {
     Ok(w.records.read(1, u64::MAX).unwrap())
 }
 
+/// openraft 0.10.2 does not look whether what it gets begins where it asked.
+#[test]
+fn records_that_are_gone_are_an_error_and_no_gap() {
+    let (bytes, records, _) = little_log();
+    let dir = Dir::new("gone");
+    std::fs::write(dir.join(name(1, "seg")), bytes).unwrap();
+    let files: Arc<dyn Files> = Arc::new(Disk);
+    let w = Writer::open(&files, &dir, 0, 0, None, 1 << 20).unwrap();
+    w.records.purge((1, 3));
+    assert!(w.records.read(3, 6).unwrap_err().to_string().contains("gone"));
+    assert_eq!(w.records.read(4, 6).unwrap(), records[3..5]);
+}
+
 #[test]
 fn log_cut_at_every_byte() {
     let (bytes, records, ends) = little_log();
@@ -359,6 +372,10 @@ async fn a_full_disk_still_takes_deletes_and_status() {
         free.store(n, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(1100));
     };
+    // A full disk gets room again, a batch that is too large never fits. So they are told apart.
+    let huge = vec![0; crate::record::MAX_RECORD + 1];
+    let large = s.commit(batch(vec![put("objects", "old", &huge)])).await;
+    assert!(matches!(large, Err(CommitError::TooLarge(_))), "{large:?}");
     set(8);
     assert_eq!(s.commit(batch(vec![put("objects", "new", b"1")])).await, Err(CommitError::Full));
     assert!(s.commit(batch(vec![put("objects", "old", b"2")])).await.is_ok());
@@ -422,6 +439,7 @@ async fn snapshots_clean_up_and_keep_the_audit() {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
+    let entry = s.snapshot().scan("audit", "", None, 9999).into_iter().map(|(_, e)| e.revision);
     s.close().await;
     let snaps = numbered(&dir.join("snapshots"), "snap").unwrap();
     let files = numbered(&dir.join("log"), "seg").unwrap();
@@ -434,7 +452,6 @@ async fn snapshots_clean_up_and_keep_the_audit() {
         .map(|r| r.number)
         .collect();
     // Everything that is no longer in the log, except the few records that were no batch.
-    let entry = s.snapshot().scan("audit", "", None, 9999).into_iter().map(|(_, e)| e.revision);
     let mut want: Vec<u64> = entry.filter(|r| *r < files[0].0).collect();
     want.sort();
     // Closing may come between copying the entries and removing the file.
@@ -539,6 +556,58 @@ async fn one_goes_on_alone_under_another_history() {
     assert!(recover(&empty, &small()).is_err());
 }
 
+/// Backups save by themselves, so the store never has many records that are in no snapshot.
+#[tokio::test]
+async fn saving_for_a_backup_shortens_the_log() {
+    let dir = Dir::new("often");
+    let o = || Options { snapshot_records: 1 << 40, keep_records: 5, file_bytes: 500, ..small() };
+    let s = DiskStore::open(&dir, o()).await.unwrap();
+    let first = || numbered(&dir.join("log"), "seg").unwrap()[0].0;
+    let (mut last, end) = (0, Instant::now() + Duration::from_secs(60));
+    while first() < 100 {
+        assert!(Instant::now() < end, "the log still begins with {}", first());
+        for i in 0..20 {
+            last = s.commit(batch(vec![put("a", &i.to_string(), &[7; 100])])).await.unwrap();
+        }
+        s.save().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    s.close().await;
+    // Such a short log is enough to go on alone.
+    let from = first();
+    assert!(from > last.saturating_sub(100), "{from} {last}");
+    let r = recover(&dir, &o()).unwrap();
+    assert!(r.last >= last && r.time > 0, "{r:?}");
+    let s = DiskStore::open(&dir, o()).await.unwrap();
+    assert_eq!(s.snapshot().scan("a", "", None, usize::MAX).len(), 20);
+}
+
+/// Like a disk that others have filled: what is there can be read, and deletes still go through.
+#[tokio::test]
+async fn a_snapshot_that_cannot_be_written_stops_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("nosnap");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    let folder = dir.join("snapshots");
+    let allow = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    allow(0o500);
+    for i in 0..600 {
+        s.commit(batch(vec![put("a", &(i % 9).to_string(), &[7; 60])])).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(s.save().await.is_err());
+    s.commit(Batch {
+        writes: vec![Write::Delete(Key { table: "a".into(), key: "1".into() })],
+        ..Batch::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.stopped(), None);
+    allow(0o700);
+    assert!(s.save().await.unwrap().0.exists());
+    s.commit(batch(vec![put("a", "x", b"on")])).await.unwrap();
+}
+
 /// Not a test of its own: `killed_at_random_moments` runs it as another process and kills it.
 #[test]
 #[ignore]
@@ -618,6 +687,151 @@ fn killed_at_random_moments() {
     }
     assert!(total > 100, "the children did nearly nothing: {total}");
     println!("{rounds} kills, {total} confirmed batches, none lost");
+}
+
+/// Everything in a folder, to see that nothing was touched.
+fn all_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        match p.is_dir() {
+            true => all.extend(all_files(&p)),
+            false => _ = all.insert(p.clone(), std::fs::read(p).unwrap()),
+        }
+    }
+    all
+}
+#[tokio::test]
+async fn a_newer_format_stops_a_program_that_cannot_read_it() {
+    use kermanich_proto::version::{FORMAT, Program};
+    let dir = Dir::new("format");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    s.commit(batch(vec![put("a", "x", b"1")])).await.unwrap();
+    let member = dir.join("member");
+    assert_eq!((s.format(), &std::fs::read(&member).unwrap()[..8]), (1, &b"KERMMEM1"[..]));
+    // Nobody can read a format that does not exist yet, this program neither.
+    assert!(s.raise_format(FORMAT + 1).await.is_err());
+    assert_eq!(s.raise_format(FORMAT).await.unwrap(), FORMAT);
+    assert_eq!(s.raise_format(1).await.unwrap(), FORMAT, "it never goes down");
+    s.commit(batch(vec![put("a", "x", b"2")])).await.unwrap();
+    assert_eq!(&std::fs::read(&member).unwrap()[..8], b"KERMMEM2");
+    s.close().await;
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    assert_eq!(s.format(), FORMAT);
+    // A machine with an old program cannot join any more.
+    let place = Place {
+        name: "old".into(),
+        address: "127.0.0.1:1".into(),
+        key: kermanich_proto::tls::PublicKey([1; 32]),
+    };
+    let no = s.add_member(7, place, &Program::default()).await.unwrap_err();
+    assert!(no.to_string().contains("format 2"), "{no}");
+    s.close().await;
+
+    // The same folder, as if a later release had allowed the next format.
+    let files: Arc<dyn Files> = Arc::new(Disk);
+    let mut f = crate::member::MemberFile::load(&files, &dir).unwrap().unwrap();
+    let mut new = f.now.clone();
+    new.format = FORMAT + 1;
+    f.save(new).unwrap();
+    let before = all_files(&dir);
+    match DiskStore::open(&dir, small()).await.map(drop) {
+        Err(OpenError::Newer { format, .. }) => assert_eq!(format, FORMAT + 1),
+        r => panic!("{r:?}"),
+    }
+    assert!(all_files(&dir) == before, "it has changed something");
+}
+
+/// Redb writes once more when its last user lets go. By then the file may belong to somebody else.
+#[tokio::test]
+async fn closing_lets_go_of_the_file() {
+    let dir = Dir::new("close");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    for i in 0..300 {
+        s.commit(batch(vec![put("a", &i.to_string(), &[7; 500])])).await.unwrap();
+    }
+    let (other, view) = (s.clone(), s.snapshot());
+    s.close().await;
+    let b = DiskStore::open(&dir, small()).await.unwrap();
+    for i in 0..300 {
+        b.commit(batch(vec![put("ab", &i.to_string(), &[8; 900])])).await.unwrap();
+    }
+    b.close().await;
+    let file = dir.join("state.redb");
+    let before = std::fs::read(&file).unwrap();
+    drop((s, other, view));
+    assert!(std::fs::read(&file).unwrap() == before, "an old user has written into the file of a new one");
+}
+
+/// Looks for damage on which redb panics instead of giving an error. Such a file goes to the test of the core.
+#[tokio::test]
+#[ignore = "a search, for a new version of redb"]
+async fn files_that_redb_panics_on() {
+    let dir = Dir::new("panics");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    for i in 0..300 {
+        s.commit(batch(vec![put("a", &i.to_string(), &[7; 500])])).await.unwrap();
+    }
+    s.close().await;
+    let good = std::fs::read(dir.join("state.redb")).unwrap();
+    let path = dir.join("bad.redb");
+    let mut found = vec![];
+    let mut look = |what: String, b: &[u8]| {
+        std::fs::write(&path, b).unwrap();
+        if crate::state::Redb::open(&Disk, &path, 1 << 20).err().as_deref() == Some("it cannot be read") {
+            found.push(what);
+        }
+    };
+    for n in [512, 4096, good.len() / 2, good.len() - 4096, good.len() - 1] {
+        look(format!("cut to {n} of {}", good.len()), &good[..n]);
+    }
+    look("one page more".into(), &[&good[..], &[0; 4096]].concat());
+    for at in (0..400).chain((4096..4700).step_by(7)).chain((400..good.len()).step_by(997)) {
+        for mask in [1, 0x80, 0xff] {
+            let mut b = good.clone();
+            b[at] ^= mask;
+            look(format!("byte {at} ^ {mask}"), &b);
+        }
+    }
+    eprintln!("{} of them, such as {:?}", found.len(), &found[..found.len().min(60)]);
+}
+
+/// Redb 5.0.1 asks for the length of the file twice and panics if it is another one (page_manager.rs:973).
+/// A program that reads a file in use by another one gets there within seconds.
+#[test]
+fn a_panic_in_redb_is_a_reason_and_no_end() {
+    #[derive(Debug)]
+    struct Odd(Arc<dyn Handle>, AtomicU64);
+    impl Handle for Odd {
+        fn len(&self) -> io::Result<u64> {
+            let more = if self.1.fetch_sub(1, Ordering::SeqCst) == 1 { 4096 } else { 0 };
+            self.0.len().map(|n| n + more)
+        }
+        fn read_at(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+            self.0.read_at(at, out)
+        }
+        fn write_at(&self, at: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write_at(at, data)
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.set_len(len)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.0.sync()
+        }
+    }
+    let dir = Dir::new("odd");
+    let path = dir.join("state.redb");
+    let mut said = vec![];
+    for n in 1..8 {
+        let _ = std::fs::remove_file(&path);
+        drop(crate::state::Redb::open(&Disk, &path, 1 << 20).unwrap());
+        let file: Arc<dyn Handle> = Arc::new(Odd(Disk.open(&path).unwrap(), AtomicU64::new(n)));
+        assert!(!catches());
+        said.push(crate::state::Redb::open_backend(file, 1 << 20).err());
+        assert!(!catches(), "the end of a panic in another place must end the program again");
+    }
+    assert!(said.contains(&Some("it cannot be read".into())), "nothing panicked: {said:?}");
 }
 
 /// `cargo test --release -p kermanich-store -- --ignored --nocapture speed`, with

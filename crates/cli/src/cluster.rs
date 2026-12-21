@@ -24,7 +24,19 @@ pub enum NodeCommand {
         /// Such as zone=a. Decides where copies may go, and only people change it.
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
+        /// It shall run no programs. `kermanich node open` changes that later.
+        #[arg(long)]
+        no_programs: bool,
     },
+    /// Give a machine no new copies from now on, also after restarts. What runs there stays. Copies whose
+    /// disk lies there may start there again. For maintenance use `drain`, which ends by itself.
+    Close {
+        name: String,
+        #[arg(long)]
+        why: String,
+    },
+    /// End `close`.
+    Open { name: String },
     /// Take in a machine that asks, after comparing its key with its screen.
     Accept { name: String, fingerprint: String },
     /// Change labels. KEY- removes one.
@@ -62,6 +74,9 @@ pub enum MemberCommand {
     /// Print a token for one more member. Two that have caught up become voters together.
     Add {
         name: String,
+        /// It only keeps the store and runs no programs.
+        #[arg(long)]
+        no_programs: bool,
     },
     /// Write a file with the keys that a new member needs. Whoever has it and a disk reads every secret.
     Kit {
@@ -130,21 +145,38 @@ fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
     all.iter().map(pair).collect()
 }
 pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
-    match ask(Request::Cluster(q), 30.0).await? {
+    let new = matches!(q, ClusterRequest::CloseNode { .. } | ClusterRequest::OpenNode { .. });
+    let r = ask(Request::Cluster(q), 30.0).await;
+    let r = r.map_err(|f| match f.code == "BadRequest" && new {
+        true => {
+            Fault::new("OldCore", "the core is older than this program and cannot close or open machines")
+                .fix("upgrade all members first. A machine that was just added can get programs until then")
+        }
+        false => f,
+    });
+    match r? {
         Reply::Cluster(r) => Ok(r),
         _ => Err(unexpected()),
     }
+}
+/// Before anybody has seen the token, so the machine never gets a copy.
+async fn without_programs(name: String) -> Result<(), Fault> {
+    let reason = "added without programs".into();
+    cluster(ClusterRequest::CloseNode { name, reason }).await.map(drop)
 }
 pub async fn nodes(c: NodeCommand, json: bool) -> Out {
     let mut wait_for = None;
     let q = match c {
         NodeCommand::List => ClusterRequest::Nodes,
-        NodeCommand::Add { name, labels: l } => {
+        NodeCommand::Add { name, labels: l, no_programs } => {
             let ClusterReply::Token(t) =
-                cluster(ClusterRequest::AddNode { name, labels: labels(&l)? }).await?
+                cluster(ClusterRequest::AddNode { name: name.clone(), labels: labels(&l)? }).await?
             else {
                 return Err(unexpected());
             };
+            if no_programs {
+                without_programs(name).await?;
+            }
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
                 false => (
@@ -168,6 +200,8 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
             wait_for = wait.then(|| name.clone());
             ClusterRequest::Drain { name, reason: why, for_ms }
         }
+        NodeCommand::Close { name, why } => ClusterRequest::CloseNode { name, reason: why },
+        NodeCommand::Open { name } => ClusterRequest::OpenNode { name },
         NodeCommand::Undrain { name } => ClusterRequest::Undrain { name },
         NodeCommand::ConfirmDead { name, boot, why } => {
             ClusterRequest::ConfirmDead { name, boot, reason: why }
@@ -203,10 +237,14 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
 pub async fn members(c: MemberCommand, json: bool) -> Out {
     let q = match c {
         MemberCommand::List => ClusterRequest::Members,
-        MemberCommand::Add { name } => {
-            let ClusterReply::Token(t) = cluster(ClusterRequest::AddMember { name }).await? else {
+        MemberCommand::Add { name, no_programs } => {
+            let ClusterReply::Token(t) = cluster(ClusterRequest::AddMember { name: name.clone() }).await?
+            else {
                 return Err(unexpected());
             };
+            if no_programs {
+                without_programs(name).await?;
+            }
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
                 false => (
@@ -281,8 +319,9 @@ fn show_members(all: &[MemberView]) -> String {
             Some((at, _)) if at + 100 < newest => format!("{} records behind", newest - at),
             Some(_) => "up to date".to_owned(),
         };
-        rows.push(vec![m.name.clone(), role.into(), state, m.address.clone()]);
+        let release = m.program.as_ref().map_or("?".to_owned(), |p| clean(&p.name));
+        rows.push(vec![m.name.clone(), role.into(), state, m.address.clone(), release]);
     }
-    rows.insert(0, ["NAME", "ROLE", "STATE", "ADDRESS"].map(str::to_owned).to_vec());
+    rows.insert(0, ["NAME", "ROLE", "STATE", "ADDRESS", "RELEASE"].map(str::to_owned).to_vec());
     table(&rows)
 }

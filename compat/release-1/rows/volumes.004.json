@@ -1,0 +1,19 @@
+{
+  "holder": "01jfk3v8m20000000000000019",
+  "node": "01jfk3v8m20000000000000012",
+  "order": 35,
+  "state": [
+    38,
+    "Failed"
+  ],
+  "text": "shop-39",
+  "trashed_at": 40,
+  "volume": "01jfk3v8m20000000000000011",
+  "want": {
+    "Exists": {
+      "bytes": 36,
+      "filesystem": "shop-37",
+      "first": true
+    }
+  }
+}

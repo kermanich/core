@@ -139,6 +139,9 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 | a rejected version is never tried again | a version that differs only in its secrets counts as the same, unless the secrets were the only difference | rotation would try it again |
 | – | only copies that started *again* speak against a version. New ones, after scaling or because a node is emptied, do not | 127 of 1,000 simulated worlds rejected a good version |
 | – | a version that could not be tested, because no copy could be started, is tried three times | the cause was elsewhere |
+| – | secrets that a version was rejected for are not tried again either. `status` says so, and the next ones are | one wrong password was rolled out again and again |
+| – | a way back that does not get on reports trouble after the deadline (or after three starts in vain). From then on a newer version begins at once, and `kermanich rollout retry` tries the newest one again | the old version may not work any more, for example after a job has changed its database |
+| – | a newer commit in the middle of the replacement: the rollout under way is finished first. If that one does not get on, the newer one replaces copies in batches at once, without a first copy and steps | going back to the old version first would take away copies that serve |
 | one commit per finished step | the same, with names of everything outside made from run and step | a repeated step finds what it made |
 | an installation writes to the run's branch | each installation has its own branch per run and signs its commits. A foreign or unsigned file counts as missing | a push right for the repository is not a right to decide |
 | the repository | its address has to be written the same way in every installation | it is part of the name of a run |

@@ -10,7 +10,7 @@ use crate::{
     db::{CopyRow, Db, NodeRow, View, VolumeRow, WriteError},
     health::Book,
     network,
-    nodes::{self, MachineRow},
+    nodes::{self, MachineRow, NodeState},
     traffic::{self, Routes},
     usage::History,
 };
@@ -23,6 +23,7 @@ use kermanich_proto::{
     },
     numbers::ProxyState,
     tls::PublicKey,
+    version::Program,
     wire::Link,
 };
 use std::{
@@ -70,6 +71,8 @@ pub struct Live {
     confirmed: u64,
     /// Why it could not do what it was told about services.
     services_refused: Option<String>,
+    /// Why it keeps older rules for the network than it was told, and the revision of those that it refused.
+    pub network_refused: Option<(u64, String)>,
     pub proxy: Option<ProxyState>,
     sessions: BTreeMap<Id, mpsc::Sender<SessionEvent>>,
 }
@@ -148,6 +151,14 @@ impl Nodes {
             let _ = to.try_send(seen);
         }
     }
+    /// Nodes whose numbers belong to an answer: all that are connected, and those that are not but may still
+    /// send requests. One that is lost does not count any more, or it would hold up everything.
+    pub fn expected(&self, v: &View) -> Vec<Id> {
+        let mut all: BTreeSet<Id> = self.each(|id, _| id.clone()).into_iter().collect();
+        let there = |m: &MachineRow| !matches!(m.state, NodeState::Lost) && m.dead.is_none();
+        all.extend(crate::nodes::machines(v).into_iter().filter(there).map(|m| m.node));
+        all.into_iter().collect()
+    }
     pub fn each<T>(&self, mut f: impl FnMut(&Id, &Live) -> T) -> Vec<T> {
         self.live.lock().unwrap().iter().map(|(i, l)| f(i, l)).collect()
     }
@@ -160,6 +171,22 @@ impl Nodes {
         let served = live.values().find_map(|l| l.served.as_ref());
         let refused = live.values().find_map(|l| l.refused.clone());
         (served.map(|s| s.get(id).cloned().unwrap_or_default()), refused)
+    }
+    /// A node that goes on with older rules for the network, and why.
+    pub fn behind(&self) -> Option<String> {
+        let live = self.live.lock().unwrap();
+        live.values().find_map(|l| Some(format!("{}: {}", l.name, l.network_refused.as_ref()?.1)))
+    }
+    /// Nodes that have no room for a new volume of this size, as far as they have told. `coming`: what was
+    /// ordered there and is not made yet.
+    pub fn without_room(&self, bytes: u64, coming: impl Fn(&Id) -> u64) -> Vec<Id> {
+        let live = self.live.lock().unwrap();
+        let full = |(id, l): (&Id, &Live)| {
+            let p = l.pulse.pool?;
+            let free = p.bytes.saturating_sub(p.promised).saturating_sub(coming(id));
+            (bytes > free || p.used >= 90).then(|| id.clone())
+        };
+        live.iter().filter_map(full).collect()
     }
     /// Have all connected nodes confirmed the services as the store had them at this revision? With it:
     /// why one of them could not.
@@ -230,6 +257,10 @@ struct Conversation {
     services: Option<Services>,
     edge: Option<Edge>,
     network: Option<NetworkState>,
+    /// When it is sent again after a refusal, and how often that was done.
+    network_again: Option<(Instant, u32)>,
+    /// The key in its row when it came. `None`: it has no row.
+    key: Option<Option<PublicKey>>,
     protocol: u32,
     applied: u64,
     /// Newest revision at which the services were the same as in `services`.
@@ -309,6 +340,14 @@ impl Links {
         };
         let protocol = hello.protocol_max.min(PROTOCOL_MAX);
         let mut refusal = None;
+        if !hello.program.works_with(&Program::this()) {
+            refusal = Some(format!(
+                "the agent is release {} and this core release {}. Only neighbours work together. Nothing on the \
+                 node changes",
+                hello.program.release,
+                Program::this().release
+            ));
+        }
         if protocol < hello.protocol_min.max(PROTOCOL) {
             refusal = Some(format!(
                 "this core speaks protocol {PROTOCOL} to {PROTOCOL_MAX}, the node {} to {}. Nothing on the node \
@@ -336,6 +375,8 @@ impl Links {
             now,
             term: self.db.term(),
             history: self.history.clone(),
+            program: Program::this(),
+            format: self.db.view().format(),
         };
         link.out.send(welcome).await.map_err(gone)?;
         let held = match link.inn.recv().await {
@@ -364,6 +405,7 @@ impl Links {
                 refused: None,
                 confirmed: 0,
                 services_refused: None,
+                network_refused: None,
                 proxy: None,
                 sessions: BTreeMap::new(),
             },
@@ -373,18 +415,28 @@ impl Links {
         if protocol >= 2 && !cores.is_empty() {
             link.out.send(ToNode::Cores(cores)).await.map_err(gone)?;
         }
+        // A node that holds an older revision, or cannot read what it has, gets the assignment again.
+        let there = {
+            let v = self.db.view();
+            let fine =
+                |h: &&Held| v.copy(&h.copy).is_none_or(|r| r.stop.is_some() || r.revision <= h.revision);
+            held.iter().filter(fine).map(|h| h.copy.clone()).collect()
+        };
+        let proven = self.db.view().row::<MachineRow>(node.as_str()).map(|m| m.key);
         let mut c = Conversation {
             links: self.clone(),
             node: node.clone(),
             connection,
             out: link.out.clone(),
-            there: held.iter().map(|h| h.copy.clone()).collect(),
+            there,
             stopped: BTreeSet::new(),
             drained: BTreeMap::new(),
             volumes: BTreeMap::new(),
             services: None,
             edge: None,
             network: None,
+            network_again: None,
+            key: proven,
             protocol,
             applied: 0,
             same_until: 0,
@@ -406,6 +458,7 @@ impl Links {
             c.send(ToNode::AllSent { revision: v.revision() }).await?;
             loop {
                 let waiting = c.drained.iter().filter(|(i, _)| !c.stopped.contains(*i)).map(|(_, d)| d.1 + CONFIRM);
+                let waiting = waiting.chain(c.network_again.map(|a| a.0));
                 let next = waiting.min().unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
                 tokio::select! {
                     m = link.inn.recv() => match m {
@@ -485,6 +538,10 @@ impl Links {
     }
 }
 
+/// 30 s, then longer up to 8 minutes. The node itself tries sooner.
+fn again_after(n: u32) -> Duration {
+    Duration::from_secs(30 << n.min(4))
+}
 impl Conversation {
     async fn send(&self, m: ToNode) -> Result<(), Over> {
         self.out.send(m).await.map_err(gone)
@@ -492,6 +549,7 @@ impl Conversation {
     /// Sends everything that the node does not have yet.
     async fn refresh(&mut self) -> Result<(), Over> {
         let v = self.links.db.view();
+        self.still_ours(&v)?;
         let placements = self.links.placements.update(&v);
         placements.map_err(|e| format!("cannot write the placement table: {e}"))?;
         for r in traffic::volume_orders(&v, &self.node) {
@@ -550,6 +608,17 @@ impl Conversation {
         self.drained.retain(|i, _| mine.iter().any(|c| c.id == *i));
         Ok(())
     }
+    /// A machine that was taken out or blocked must hear nothing more about the others.
+    fn still_ours(&self, v: &View) -> Result<(), Over> {
+        match v.row::<MachineRow>(self.node.as_str()) {
+            Some(m) if m.blocked.is_some() => Err(format!("{} is blocked", m.name)),
+            Some(m) if self.key.as_ref().is_some_and(|k| *k != m.key) => {
+                Err(format!("{} has another key now", m.name))
+            }
+            None if self.key.is_some() => Err("the node was removed".into()),
+            _ => Ok(()),
+        }
+    }
     async fn services(&mut self, v: &View) -> Result<(), Over> {
         let mut new = traffic::services(v, &self.links.installation);
         let targets = new.services.iter_mut().flat_map(|s| &mut s.ports).flat_map(|p| &mut p.targets);
@@ -577,6 +646,11 @@ impl Conversation {
         }
         let all = network::picture(v, &self.links.installation, self.links.db.world.now());
         let mut new = network::for_node(all, &self.node);
+        if let Some((at, n)) = self.network_again.filter(|a| a.0 <= Instant::now()) {
+            // It refused the last one. Nothing has to change here for its reason to pass.
+            self.network = None;
+            self.network_again = Some((at + again_after(n + 1), n + 1));
+        }
         if let Some(old) = &self.network {
             let revision = std::mem::replace(&mut new.revision, old.revision);
             if *old == new {
@@ -590,7 +664,8 @@ impl Conversation {
     async fn edge(&mut self, v: &View) -> Result<(), Over> {
         let new = traffic::edge(v);
         let same = self.edge.as_ref().is_some_and(|e| {
-            (&e.hosts, e.http_port, e.https_port) == (&new.hosts, new.http_port, new.https_port)
+            // All but the revision.
+            *e == Edge { revision: e.revision, ..new.clone() }
         });
         if !same {
             let d = (new.revision, traffic::digests(&new));
@@ -616,7 +691,15 @@ impl Conversation {
                 nodes.with(&self.node, self.connection, |l| l.pulse = p);
                 Ok(false)
             }
-            FromNode::Applied { services, edge, .. } => {
+            FromNode::Applied { services, edge, network } => {
+                let fits = nodes.with(&self.node, self.connection, |l| {
+                    let fits = l.network_refused.as_ref().is_some_and(|r| network >= r.0);
+                    fits.then(|| l.network_refused = None).is_some()
+                });
+                if fits == Some(true) {
+                    self.network_again = None;
+                    self.wake_policies();
+                }
                 let more = services > self.applied;
                 self.applied = self.applied.max(services);
                 if more {
@@ -673,7 +756,13 @@ impl Conversation {
                 nodes.health.lock().unwrap().add(&self.node, *n, self.links.db.world.now());
                 Ok(false)
             }
-            FromNode::NetworkRefused { .. } | FromNode::SendWhole(_) => Ok(false),
+            FromNode::NetworkRefused { revision, why } => {
+                nodes.with(&self.node, self.connection, |l| l.network_refused = Some((revision, why)));
+                self.network_again.get_or_insert_with(|| (Instant::now() + again_after(0), 0));
+                self.wake_policies();
+                Ok(false)
+            }
+            FromNode::SendWhole(_) => Ok(false),
             FromNode::Seen { question, seen, .. } => {
                 nodes.answered(question, &self.node, seen);
                 Ok(false)
@@ -682,6 +771,10 @@ impl Conversation {
                 Err("the node introduced itself twice".into())
             }
         }
+    }
+    fn wake_policies(&self) {
+        let all = self.links.db.view().of_kind("NetworkPolicy");
+        all.into_iter().for_each(|o| drop(self.links.nodes.wake.send(o.id)));
     }
     fn wake(&self, routes: Vec<String>) {
         for r in routes.iter().filter_map(|r| Id::parse(r)) {

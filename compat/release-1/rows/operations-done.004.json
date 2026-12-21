@@ -1,0 +1,55 @@
+{
+  "op": {
+    "asked": {
+      "by": "shop-2",
+      "from": "Person",
+      "reason": "shop-3"
+    },
+    "created": 1,
+    "ended": 5,
+    "id": "shop-111",
+    "input": {
+      "Text": "shop-4"
+    },
+    "kind": {
+      "Claim": {
+        "kind": "Freeze",
+        "until": 120,
+        "value": 119
+      }
+    },
+    "label": "shop-113",
+    "loses": [
+      "shop-116",
+      "shop-117"
+    ],
+    "lost": [
+      {
+        "kind": "shop-9",
+        "name": "shop-10",
+        "namespace": "shop-8",
+        "object": "01jfk3v8m20000000000000007",
+        "what": "shop-11"
+      },
+      {
+        "kind": "shop-14",
+        "name": "shop-15",
+        "namespace": "shop-13",
+        "object": "01jfk3v8m2000000000000000c",
+        "what": "shop-16"
+      }
+    ],
+    "object": "01jfk3v8m2000000000000003g",
+    "operation": true,
+    "phase": "Failed",
+    "plan": "shop-115",
+    "reason": "shop-118",
+    "result": "shop-6",
+    "signed_by": [
+      "shop-17",
+      "shop-18"
+    ],
+    "step": "shop-114",
+    "used": true
+  }
+}

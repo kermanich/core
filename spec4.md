@@ -128,6 +128,7 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 - "A leader with a full disk hands over first" holds for a leader that other members can replace. A single one still takes deletes and status.
 - Replacing a member: the new one is added first and learns, then `member retire` takes the old one out. Two that learn become voters together, so that there are never two or four for long.
 - A failed flush stops the member for good. It is opened again from the log.
+- What people ask is answered after a majority has confirmed the leader. Plans use the plain view: they write under the number of the term and with conditions, so a plan on old data is refused.
 - `kermanich member check` reads everything that a member has and prints one hash, to compare members by hand.
 - `store skip` and `store recover` need no signature yet.
 
@@ -139,9 +140,16 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 - Each member keeps the courier's table from its own copy of the store, so a node may ask any courier.
 
 **Nodes and placing**
-- One third is counted over the whole cluster, not per zone.
-- When a machine has at least two copies of a `Service` more than another that would fit, one copy moves, the new one first. All copies have to be ready for 10 minutes, with no rollout going on and nothing frozen. Copies with disks stay.
+- One third is counted over the whole cluster, not per zone. So one of three zones of the same size can be lost and is replaced; with two zones nothing moves when one is lost, because nobody can tell it from a broken link. The label `zone` changes nothing here.
+- A lost node waits at most 10 minutes for the replacement of the one before it. So a wrong picture of the world moves the copies of one node (or a tenth of them) at once, and those of a further one every 10 minutes. It never moves more than a third that went silent together.
+- A `NodeService` and a `StatefulService` pass over a node on which a copy does not fit, go on with the others, and name it in the status.
+- `Job` on a lost node: with `atLeastOnce` (the default) and without disks the next attempt starts elsewhere, and the old copy is stopped when its node comes back. With the other guarantees nothing starts until the node is back or confirmed dead. One minute after the deadline the run ends as `Unknown`, so that a schedule goes on: an agent ends its copies at their deadline by itself. If that agent is dead and the program still runs, two could run at once.
+- Claiming copies (`kermanich claim <object> scale`): at most `scale.max`, or 10,000 without one, and only as many as fit now. There is no quota per namespace.
+- When a machine has at least two copies of a `Service` more than another that would fit, one copy moves, the new one first. All copies have to be ready for 10 minutes, with no rollout going on and nothing frozen. Copies with disks stay. **One minute is enough while the `Service` runs on fewer machines than it could**: then the next loss hurts more than a move. The machine that takes the copy must have been there as long.
 - A node elsewhere reaches the courier through the leader, which lets only `Envelope`, `Certificate` and `NodeKey` through, with the node's own ID.
+- **No room for the extra copy of a change:** if `maxDown` allows one copy less, and one old copy whose end really makes room is found, that one ends first. Room that ending copies are about to free is waited for instead. Nothing ends when its end would not help. Without permission (`maxDown: 0`, the default with one copy) the rollout says what a copy needs, which machine comes closest and what it lacks, and that `maxDown: 1` helps. At its deadline it goes back; the version is not marked as rejected, because it was never tried.
+- **Copies on machines that do not answer** make the numbers of a step incomplete, and an incomplete answer never passes. Only when the machine counts as lost are its copies left out.
+- **One number for memory, on purpose.** `resources.memory` is reserved and is the limit. Kubernetes has two (`requests`, `limits`), so that a machine can promise more than it has; the price is that a copy can be killed for what another one does, and which one depends on the moment ([node-pressure eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/), `oom_score_adj` by class in `pkg/kubelet/qos/policy.go`). With one number a copy dies only of its own use, and a plan that fits today fits tomorrow. The reason to want two was the full machine during a change, and the rule above solves that. CPU can be shared without killing anybody, so there the second number exists: `cpuMax`.
 - The scheduler samples 100 machines that fit. Measured: 10,000 copies on 500 nodes in 0.7 s with commits, on an M4.
 
 **People**
@@ -163,3 +171,98 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 | (both etcd texts) | | read after the store was written, as a check. Nothing had to change |
 | Kubernetes `1218fe6f`: `pkg/controller/nodelifecycle/node_lifecycle_controller.go` | nothing moves when many are silent; clocks start again when the controller was blind | the neighbours are asked before a node counts as lost |
 | OpenBao 2.7.4 `d4c90227aed1`: raft storage, PKI | `retry_join`, `static` seal, roles that fix the name | the courier checks the placement before it asks for a signature |
+
+## 14. Upgrades
+
+**Two numbers** (`sdk/crates/proto/src/version.rs`), because they change for different reasons.
+- A **release** is a set of programs that were tested together. Neighbouring releases work together, others refuse each other. Cores and agents say theirs whenever they connect. Whoever says nothing has release 1.
+- A **format** is what stands on disks and in the store. The store holds in `_raft/format` which one may be written.
+
+| What a new program wants to write | When it may |
+|---|---|
+| a new optional field | at once. An old core passes over it, and loses it when it writes the row again |
+| a new optional field that protects something | from the new format on, as losing it would be silent |
+| a new table | at once, if nothing breaks when an old core leads and does not look at it |
+| a new kind of row or a new word in an old one | from the new format on: `View::format()` |
+| a new message, or a new word in one | when the other side has the release or names the feature |
+
+**The way back is open until `kermanich upgrade finish`.** It raises the format, which is refused unless every member has said within the last 5 s that it reads it. The record for it is an ordinary one, so members of both releases apply it alike. From then on the member file begins with another word. It is the first file that a core reads, so an old one stops there and has touched nothing. etcd raises its cluster version by itself as soon as all members are new, and has a command that prepares the way back. Here a person decides when the way back ends, so nothing has to be prepared for it.
+
+**`kermanich upgrade --from <folder>`** runs on a member, or on any machine with a key for the cluster, and reaches the others over SSH as root.
+1. It reads all programs and compares them with `manifest.json`. Each machine compares again what it got, before it replaces anything. The sums find broken copies. They do not prove who made the programs.
+2. It looks at all machines and shows every step with its order. `--plan` ends here.
+3. OpenBao first, the active one last, if this release has another one. Then core, courier, engines and console, member by member. The one that leads hands over and is the last. Then the node agents.
+4. After each step everything has to be well twice in a row: services run and systemd did not start them again, OpenBao is open, every member votes and is at most 100 records behind, nodes that were ready are ready, and what was settled is settled. Otherwise it waits (`--patience`, 300 s), stops, and says on which machine and why.
+5. At the end members with the same revision must have the same content.
+
+It keeps no state. Before each step it looks at all machines and takes the next step from what it sees, so it can be cut off anywhere and started again. While one machine is ill, only work on that machine goes on, because it may be what heals it. While two are, nothing does.
+
+- `kermanich upgrade back` brings programs and units from `/usr/local/lib/kermanich/before` back, agents first. OpenBao stays: it gives no promise that an older one reads its files.
+- Copies go on under the `kermanich-hold` that started them. An upgrade restarts no program.
+- `kermanich setup --from` refuses another release than the one that is installed.
+- With one member there is no core for some seconds. Programs go on.
+
+| Source, read for this | Take | Different here |
+|---|---|---|
+| etcd `2288f747`: `server/etcdserver/version/monitor.go:66-104`, `downgrade.go:41-60` | the lowest version of all members decides. A server that is older than the cluster version refuses to start | raised by a person, and not as soon as it is possible |
+| Kubernetes `5a0d3e2f`: `cmd/kubeadm/app/phases/upgrade/staticpods.go:190-280`, `health.go:70-105` | look before anything, control plane before nodes, keep what was there, wait for each part | it stops and leaves the decision to a person. kubeadm puts a component back by itself |
+| k0sctl `8ce01759`: `phase/upgrade_controllers.go` | over SSH, one controller after the other, ready before the next | the one that leads is last, and the cluster as a whole is asked |
+| OpenBao `212185b8`: `website/content/docs/guides/upgrade/{index,ha}.mdx` | standbys first, never from a newer one to an older one, no way back with the same data | |
+
+**Files and programs of earlier releases** stay as tests: see `compat/README.md`.
+
+## 15. How we know that the store is correct
+
+**The simulator** (`crates/store/src/sim`) runs the real store with one, three or five members in one thread, with its own clock, network and disks. All chance comes from one seed, which a failure prints.
+- Faults: lost, doubled and late messages, cuts in one or both directions, frozen machines, clocks that run 5% too fast or slow, killed programs, lost power also between any two operations of a disk, torn writes, failed flushes, full disks, changed bits, machines replaced by empty ones, two of five members taken out, and power lost right after a snapshot of another member was taken over.
+- Clients write with conditions on what they saw, read with confirmation, look without it, and watch.
+
+**The checker** (`sim/check.rs`) does not search for an order. The store names one, the revisions, and the checker proves that it explains everything that clients saw: each write had its conditions at its place, each read saw exactly the content of its revision, nothing that had ended before another thing began has a higher revision, every watch got each change once and in order, and an unclear write happened once or never. Searching, as porcupine does (`97cd067d`, `checker.go`), would be needed only if the store named no order. `crates/server/tests/cores/register.rs` checks real programs from outside, without trusting revisions.
+
+**Planted mistakes.** Twelve are in the code for tests only (`sim::Flaw`), and a test each shows that it is noticed: a disk that lies, reads without a majority, a lost identity, commits before a majority has them, missing flushes, votes only in memory, conditions decided too early, an old leader that writes, a gap in a watch, a watch that goes on over a snapshot, a view that is ahead of its revision, and a state that is ahead of its log.
+
+**Real mistakes that this found**
+- After a failed flush the kernel may forget what it could not write and still show it. The store read its log again at the next start, found it whole and flushed it with success, and a later loss of power left a hole. Now everything after the last record that is known to be safe is written anew first.
+- `close` gave the folder free before redb had written for the last time.
+- The panic hook of the core ended the program where a panic of redb should have been caught.
+- Nothing asked for a confirmed read. A leader that woke up after others had chosen a new one answered people with old data. Now it asks a majority before it answers.
+
+**Known faults of what we build on**, looked up on 2026-12-20. These are the newest releases.
+
+| Fault | Can it touch us? |
+|---|---|
+| redb 5.0.1 panics when the file has another length than a moment ago (`page_manager.rs:973`) | two users of one file do it, 34 times in our race without a lock. None in 500 kills and 2,300 simulated losses of power. Caught, and the state is built again |
+| redb opens a file with a damaged header at the commit before | yes, 39 of 800. The revision in the same transaction shows it, and the log fills the rest |
+| redb #1717, #1721 to #1726 | speed of repair and of writing, or parts that we do not use |
+| openraft 0.10.2, fixed after it in `6185951e`: a crash between taking over a snapshot and shortening the log leaves a log that does not fit | yes. Simulated on purpose, see above |
+| openraft `184a9025`, `cce681fd`, `9241ffe1`, `22f7100d`, `5d63eed1` | an assertion of debug builds, delays, and calls that we do not make |
+| openraft `729b4875`: a snapshot that was begun before another one was taken over ends after it | no: one lock for both |
+| openraft #2806: a reader of the log gets a gap when the log is shortened meanwhile | it could. Reading what is gone is now an error on our side |
+
+Take openraft 0.10.3 and redb 5.0.2 when they are released.
+
+**Open:** 2 of 1,600 new seeds (9313, 10590) leave a member that does not start: power lost right after its first start, a snapshot at revision 0, and openraft finds record 0 given up but nothing applied. No client saw anything wrong. Two plain attempts made it worse and were taken back.
+
+**Is building the state again always possible?** The state file is only a cache of snapshot and log. Two snapshots are kept, and the log back to the older one. So it works with the state damaged, with the newest snapshot damaged too, and after the log was shortened. It does not if the state and both snapshots are damaged. A member that has just taken over a snapshot has only that one, but then there are others to fill it again. In these cases it refuses to start and changes nothing: an empty store must never look like a whole one. The test is `snapshots_clean_up_and_keep_the_audit`.
+
+## 16. Limits for callers, files of each member, and a lost disk
+
+**Who may make the core work how much**
+
+| Who | First message | Connections | Then |
+|---|---|---|---|
+| A key that nobody knows, on any port | 64 KiB, 10 s | 256 in all, 32 per address, for each port | one question. A node with a token goes on |
+| A known key, or a local user, that may only look | 64 KiB, 10 s | 64 per key | |
+| A person who may change what runs | 64 MiB, 60 s, 1 million values | 64 per key | |
+| A node | 8 MiB per message | 64 per key | |
+| A member, for what people asked it | 64 MiB | 1024 per key | |
+| The courier's socket | 8 MiB, 60 s | only the core and engines are read at all | |
+| An engine's socket | 64 MiB, 60 s | only `KERMANICH_CALLERS` are read at all | |
+
+The number of values is limited before anything is made of them: 64 MiB of empty texts would need 1.6 GB.
+
+**`sources.yaml` and `state.yaml` lie on each member**, and the one that leads goes by its own. The store notes which digests the last leader had (`member_files`, from format 2). Another member that begins to lead with other files holds all syncs, and `status` says so. A change of the file on the one that leads counts. Comments do not. The kit for a new member has both files. A `state.yaml` that cannot be used holds the syncs and promotions until it can, and nothing else.
+
+**A folder without a store** becomes one only where `kermanich setup` left `new-store`, or with a token to join.
+
+**A snapshot that cannot be written** is tried again after 10 s, then less often, up to every 10 minutes. Until then the log stays longer.

@@ -14,6 +14,9 @@ pub struct Policies;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Seen {
     missing: Vec<String>,
+    /// A node that goes on with older rules.
+    #[serde(default)]
+    behind: Option<String>,
 }
 impl Controller for Policies {
     const KIND: &'static str = "NetworkPolicy";
@@ -25,7 +28,7 @@ impl Controller for Policies {
             let ends = rules.iter().flat_map(|r| [r.get("from"), r.get("to")]).flatten();
             let names = ends.filter_map(Value::as_text).filter(|t| t.contains('/'));
             let missing = names.filter(|n| v.named(&o.namespace, n).is_none()).map(str::to_owned);
-            Ok(Seen { missing: missing.collect() })
+            Ok(Seen { missing: missing.collect(), behind: c.nodes.behind() })
         })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
@@ -36,6 +39,10 @@ impl Controller for Policies {
             s,
             match seen.missing.first() {
                 Some(m) => wait(60, format!("{m} does not exist, so its rule opens nothing")),
+                None if seen.behind.is_some() => {
+                    let who = seen.behind.unwrap_or_default();
+                    wait(60, format!("a node refused the last rules and still has older ones: {who}"))
+                }
                 None => Step::Settled { recheck_seconds: 3600 },
             },
         )

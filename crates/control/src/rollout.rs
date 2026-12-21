@@ -28,6 +28,8 @@ const UNDECIDED_MS: u64 = 3_600_000;
 /// How often a version that could not be tested is tried again by itself.
 const TRIES: u32 = 3;
 const TRY_AGAIN_MS: u64 = 600_000;
+/// A rollout in which another copy got ready within this time is finished before a newer one begins.
+const SOON_MS: u64 = 60_000;
 /// A share of failed requests that is bad even when there were only a few of them.
 const CLEARLY_BAD: u64 = 200_000;
 /// Versions that went back and are remembered.
@@ -100,6 +102,10 @@ pub struct Run {
     /// Why it went back, if the old version had no numbers to compare with at that time.
     #[serde(default)]
     pub compare: Option<(Measure, Blame)>,
+    /// How often copies of the new version had started in vain before this run. They are left from an earlier
+    /// one that a person wants to try again.
+    #[serde(default)]
+    pub restarts: u32,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rejected {
@@ -199,6 +205,9 @@ pub struct Facts {
     pub after: Vec<(String, Option<RunState>)>,
     pub paused: bool,
     pub frozen: bool,
+    /// Another copy of the new version fits nowhere: what it needs, and what there is.
+    #[serde(default)]
+    pub no_room: Option<String>,
 }
 
 /// What comes out of one look.
@@ -225,6 +234,11 @@ pub enum Rule {
     StableTellsTheirs,
     Both,
     HoldAgainAfterRestart,
+    MakeRoom,
+    NoRoomIsNoFault,
+    LeaveAStuckWayBack,
+    RememberBadSecrets,
+    EnoughServeMeanwhile,
 }
 
 const CORRECT: &str = "correct the version or take the change back, and commit";
@@ -240,6 +254,13 @@ thread_local! {
     pub static OFF: std::cell::RefCell<Vec<Rule>> = const { std::cell::RefCell::new(vec![]) };
 }
 
+/// Always `false` outside of tests.
+pub fn is_off(_rule: Rule) -> bool {
+    #[cfg(test)]
+    return OFF.with_borrow(|off| off.contains(&_rule));
+    #[cfg(not(test))]
+    false
+}
 pub fn advance(row: &RolloutRow, f: &Facts, id: &Id) -> (RolloutRow, Say) {
     #[cfg(test)]
     return OFF.with_borrow(|off| advance_without(row, f, id, off));
@@ -258,9 +279,10 @@ fn advance_without(row: &RolloutRow, f: &Facts, id: &Id, off: &[Rule]) -> (Rollo
     let refused = f.wanted.as_ref().ok().and_then(|w| r.rejected.iter().find(|x| x.hits(w))).cloned();
     let refused = refused.filter(|_| !l.off(Rule::RememberRejected));
     // Instead of a rejected version, the stable one is kept up to date with its secrets.
+    let known_bad = |x: &Known| !l.off(Rule::RememberBadSecrets) && r.rejected.iter().any(|b| b.hits(x));
     let target = match (&refused, &f.wanted) {
         (None, Ok(w)) => Some(w.clone()),
-        _ => f.fresh.clone().filter(|_| r.run.is_none()),
+        _ => f.fresh.clone().filter(|x| r.run.is_none() && !known_bad(x)),
     };
     let say = match r.run.take() {
         None => l.idle(&mut r, target, refused, order, id),
@@ -358,7 +380,6 @@ impl Look<'_> {
         let name = kermanich_model::Value::text(format!("{id}/{}/{now}", to.version)).digest();
         Run {
             id: name[..16].into(),
-            to,
             from,
             stage: Stage::Before,
             step: 0,
@@ -367,6 +388,8 @@ impl Look<'_> {
             note: String::new(),
             stuck: None,
             compare: None,
+            restarts: self.copies(&to.version).restarts,
+            to,
         }
     }
     fn enter(&self, run: &mut Run, s: Stage) {
@@ -378,15 +401,18 @@ impl Look<'_> {
             return;
         }
         run.step = 0;
-        (r.avoid, r.keep) = (None, None);
         let to = run.to.version.clone();
+        let straight = run.from.as_ref().is_some_and(|from| !self.can_carry(from, &to));
+        let bad = r.avoid.take().filter(|a| straight && *a != to);
+        (r.avoid, r.keep) = (bad, None);
         match &run.from {
             None => {
                 r.split = vec![part(&to, None, Amount::All)];
                 self.enter(run, Stage::Begin);
             }
             // Two versions may never run at once, so there is nothing to try out beside the old one.
-            Some(_) if self.f.rules.one_only || self.f.want == 0 => {
+            // And when others serve in place of the old version, it cannot take over while one tries.
+            Some(_) if self.f.rules.one_only || self.f.want == 0 || straight => {
                 r.split = vec![part(&to, None, Amount::All)];
                 self.enter(run, Stage::Batch);
             }
@@ -397,25 +423,41 @@ impl Look<'_> {
             }
         }
     }
+    /// Not if copies of a third version serve, which an earlier run left, and too few of the old one.
+    fn can_carry(&self, from: &Known, to: &str) -> bool {
+        let third = self.f.copies.iter().any(|(v, c)| *v != from.version && v != to && c.ready > 0);
+        // With steps the old version has given copies away on purpose.
+        let want = self.f.want;
+        let least =
+            if self.f.rules.steps.is_empty() { want.saturating_sub(self.f.down) } else { want.div_ceil(2) };
+        let enough = self.copies(&from.version).ready >= least;
+        enough || !third || self.off(Rule::EnoughServeMeanwhile)
+    }
+    /// Remembers that this version is bad. `than`: what it would have replaced.
+    fn reject(&self, r: &mut RolloutRow, bad: &Known, than: Option<&Known>, why: &str) {
+        // Where only the secrets differ they are to blame, and the next ones may be right.
+        let base = if than.is_some_and(|t| t.base == bad.base) { String::new() } else { bad.base.clone() };
+        r.rejected.push(Rejected { version: bad.version.clone(), base, why: why.into(), at: self.f.now });
+        let many = r.rejected.len().saturating_sub(REJECTED);
+        r.rejected.drain(..many);
+    }
     /// Orders the way back. It goes on even when somebody paused the rollout.
     fn back(&self, r: &mut RolloutRow, run: &mut Run, why: &str, reject: bool) {
         let Some(from) = run.from.clone() else { return };
         // Old secrets may have been revoked, unless the new ones are what is wrong.
         let only_secrets = run.to.base == from.base;
         let to = match &self.f.fresh {
-            Some(x) if !only_secrets && x.base == from.base => x.clone(),
-            _ => from,
+            Some(x) if !only_secrets && x.base == from.base && !r.rejected.iter().any(|b| b.hits(x)) => {
+                x.clone()
+            }
+            _ => from.clone(),
         };
         r.split = vec![part(&to.version, None, Amount::All)];
         r.avoid = Some(run.to.version.clone());
         r.keep = None;
         r.last = format!("version {} went back: {why}", short(&run.to.version));
         if reject {
-            let base = if only_secrets { String::new() } else { run.to.base.clone() };
-            let x = Rejected { version: run.to.version.clone(), base, why: why.into(), at: self.f.now };
-            r.rejected.push(x);
-            let many = r.rejected.len().saturating_sub(REJECTED);
-            r.rejected.drain(..many);
+            self.reject(r, &run.to, Some(&from), why);
         }
         run.from = Some(to);
         run.note = why.into();
@@ -454,7 +496,27 @@ impl Look<'_> {
         let f = self.f;
         let say = (|| {
             if run.stage == Stage::Back {
-                return self.going_back(r, &mut run);
+                let say = self.going_back(r, &mut run);
+                // Over, or nothing else to go to.
+                let Some(t) = target.filter(|_| !run.id.is_empty() && !self.off(Rule::LeaveAStuckWayBack))
+                else {
+                    return say;
+                };
+                let old = run.from.as_ref().map_or("", |x| &x.version);
+                let asked = matches!(order, Some(RolloutOrder::Retry | RolloutOrder::Skip));
+                let newer = t.version != run.to.version && t.version != old;
+                let stuck = matches!(say, Say::Trouble(..)) && !f.frozen && !f.paused;
+                if t.version != old && (asked || (newer && stuck)) {
+                    run = self.new_run(t, run.from.clone(), id);
+                    self.begin(r, &mut run);
+                    return Say::Wait("the way back does not get on, so a newer version begins".into());
+                }
+                return match say {
+                    Say::Wait(w) if newer => {
+                        Say::Wait(format!("{w}. Version {} follows afterwards", short(&t.version)))
+                    }
+                    say => say,
+                };
             }
             if order == Some(RolloutOrder::Back) && run.from.is_some() {
                 self.back(r, &mut run, "a person sent it back", true);
@@ -467,7 +529,13 @@ impl Look<'_> {
                     return Say::Wait("the change was taken back".into());
                 }
                 let watched = matches!(run.stage, Stage::Watch | Stage::After);
-                if watched && !self.off(Rule::WatchSurvivesNewVersion) {
+                let to = self.copies(&run.to.version);
+                // Copies are being replaced and that works. Then it is quicker and safer to finish.
+                let soon = run.stage == Stage::Batch
+                    && run.from.as_ref().is_some_and(|from| !self.can_carry(from, &t.version))
+                    && to.restarts <= run.restarts
+                    && self.lasts(run.since.max(to.ready_since)) < SOON_MS;
+                if soon || watched && !self.off(Rule::WatchSurvivesNewVersion) {
                     later = Some(t);
                 } else if !f.frozen && !f.paused {
                     // Between two steps the newer one takes its place, and starts at the first step.
@@ -499,7 +567,7 @@ impl Look<'_> {
 
         // What is bad is bad in every stage, also in a paused one.
         if !matches!(run.stage, Stage::Before | Stage::After) && !skip {
-            if to.restarts >= STARTS && to.ready < to.live {
+            if to.restarts >= run.restarts + STARTS && to.ready < to.live {
                 let why =
                     format!("a copy started {} times and does not stay ready: {}", to.restarts, to.trouble);
                 return self.fail(r, run, &why);
@@ -531,8 +599,15 @@ impl Look<'_> {
             if !late {
                 return Say::Wait(what);
             }
-            if to.live == 0 && run.from.is_some() {
-                return self.give_up(r, run, "no copy of it could be started in time");
+            // All copies of it work. What is missing is not its fault, so it is not rejected.
+            let only_room =
+                f.no_room.as_ref().filter(|_| to.ready == to.live && !self.off(Rule::NoRoomIsNoFault));
+            if (to.live == 0 || only_room.is_some()) && run.from.is_some() {
+                let why = match &f.no_room {
+                    Some(w) => format!("there was no room for its copies: {w}"),
+                    None => "no copy of it could be started in time".into(),
+                };
+                return self.give_up(r, run, &why);
             }
             let why = format!("it did not get ready within {}: {}", minutes(f.rules.deadline_ms), to.trouble);
             self.fail(r, run, &why)
@@ -558,8 +633,7 @@ impl Look<'_> {
                         let why = format!("{job}, which comes first, ended as {s:?}");
                         // No copy of it ever ran, so there is nothing to take back.
                         r.last = format!("version {name} was rejected: {why}");
-                        let (version, base) = (run.to.version.clone(), run.to.base.clone());
-                        r.rejected.push(Rejected { version, base, why: why.clone(), at: f.now });
+                        self.reject(r, &run.to, run.from.as_ref(), &why);
                         run.id.clear();
                         Say::Wait(why)
                     }
@@ -722,10 +796,22 @@ impl Look<'_> {
             return Say::Wait(r.last.clone());
         }
         let what = format!("{}. {} of {} old copies serve: {}", r.last, old.ready, self.f.want, old.words());
-        if old.restarts >= STARTS && old.ready < old.live {
-            return Say::Trouble(what, "both versions fail: look at what they depend on".into());
+        let fails = old.restarts >= STARTS && old.ready < old.live;
+        let late = self.lasts(run.since.max(old.ready_since)) > self.f.rules.deadline_ms;
+        if !fails && !late {
+            return Say::Wait(what);
         }
-        Say::Wait(what)
+        // It went back to the old template with the secrets of today, and they do not work.
+        if let Some(s) = r.stable.clone().filter(|s| s.version != from.version && s.base == from.base) {
+            self.reject(r, &from, Some(&s), "the old version does not work with these secrets");
+            r.split = vec![part(&s.version, None, Amount::All)];
+            run.from = Some(s);
+            run.since = self.f.now;
+            return Say::Wait(format!("{what}. Now with the secrets from before"));
+        }
+        let fix = "commit a version that works: it begins at once. `kermanich rollout retry` tries the newest \
+                   one again. If both versions fail, look at what they depend on";
+        Say::Trouble(what, fix.into())
     }
 
     /// The old version serves again, alone. Now it shows whether the new one was to blame.
@@ -753,12 +839,7 @@ impl Look<'_> {
                 let why = "it gives no numbers, and the old version does".to_owned();
                 r.untested = None;
                 r.last = format!("version {} was rejected: {why}", short(&to.version));
-                r.rejected.push(Rejected {
-                    version: to.version.clone(),
-                    base: if to.base == old.base { String::new() } else { to.base.clone() },
-                    why,
-                    at: self.f.now,
-                });
+                self.reject(r, to, Some(old), &why);
             }
             _ => {}
         }

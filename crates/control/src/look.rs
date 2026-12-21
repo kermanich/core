@@ -280,7 +280,7 @@ fn ways(v: &View, o: &Object, now: u64) -> NetworkView {
 fn on_machine(v: &View, name: &str) -> Vec<OnMachine> {
     let Some(m) = crate::nodes::machines(v).into_iter().find(|m| m.name == name) else { return vec![] };
     let mut all = vec![];
-    for o in v.all_objects() {
+    for o in v.objects() {
         for c in v.copies(&o.id).into_iter().filter(|c| c.node == m.node && !c.lost) {
             let state = match &c.stop {
                 Some(why) => format!("stops: {why}"),

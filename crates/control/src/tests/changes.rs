@@ -155,6 +155,12 @@ fn claims_hold_what_they_say() {
         s.until(120, "five copies", async || s.node.ready(SHOP_SERVICE).len() == 5).await;
         s.until(900, "three copies", async || s.node.ready(SHOP_SERVICE).len() == 3).await;
 
+        // A slip of the finger takes no room from others.
+        for (n, code) in [(40_000, "TooMany"), (9_000, "NoRoom")] {
+            let e = claim(&s, SHOP_SERVICE, ClaimKind::Scale, n, 600_000).await.unwrap_err();
+            assert_eq!(e.code, code, "{e:?}");
+        }
+
         // Hold: it is not deleted, and the plan says so.
         let hold = claim(&s, "Volume/uploads", ClaimKind::Hold, 0, 0).await.unwrap();
         let text = String::from_utf8(s.files[SHOP].clone()).unwrap();

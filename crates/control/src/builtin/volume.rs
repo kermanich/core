@@ -186,6 +186,7 @@ impl Controller for Volumes {
                         node: near.node.as_ref(),
                         workload: &near.workload,
                         avoid: &near.avoid,
+                        full: &c.nodes.without_room(bytes(o), |n| coming(v, n)),
                     };
                     let node = c.db.loads().choose(&need, &[], 0, tx.now);
                     let node = node.map_err(|why| refused("NoNode", why))?;
@@ -226,6 +227,14 @@ impl Controller for Volumes {
                         format!("the copy {} still writes to it", h.id.short()),
                     ));
                 }
+                if let (VolumeWant::Exists { bytes: new, .. }, VolumeWant::Exists { bytes: old, .. }) =
+                    (&order, &r.want)
+                    && new > old
+                    && c.nodes.without_room(new - old, |n| coming(v, n)).contains(&r.node)
+                {
+                    let text = "the disk of its node has no room for a larger volume";
+                    return Err(refused("NoRoom", text));
+                }
                 r.order += 1;
                 if order == VolumeWant::Trashed {
                     r.trashed_at = tx.now;
@@ -237,6 +246,11 @@ impl Controller for Volumes {
             .await
         })
     }
+}
+/// Bytes of volumes that this node was told to make and has not answered for yet.
+fn coming(v: &View, node: &Id) -> u64 {
+    let open = v.rows::<VolumeRow>("").into_iter().filter(|r| r.node == *node && r.state.is_none());
+    open.map(|r| if let VolumeWant::Exists { bytes, .. } = r.want { bytes } else { 0 }).sum()
 }
 /// Where a new disk belongs: beside the other disks of the program that will use it, where that
 /// program has room, and for a copy with a number away from the others.

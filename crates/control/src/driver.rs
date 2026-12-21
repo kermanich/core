@@ -46,6 +46,8 @@ const TOKEN_MS: u64 = 12 * 3_600_000;
 /// Pause between two looks at everything that exists outside.
 const SWEEP_MS: u64 = 600_000;
 const MAX_CALLS: usize = 64;
+/// Turns without a call to anything outside.
+const AT_ONCE: usize = 256;
 /// Objects in a cloud that are looked at at once. The budget decides how fast that goes.
 const LOOKS: usize = 8;
 pub const BY_ITSELF: &str = "nothing to do: it goes on by itself";
@@ -93,6 +95,9 @@ pub struct Driver {
     pub placements: Arc<PlacementFile>,
     memory: Mutex<HashMap<Id, Memory>>,
     calls: Semaphore,
+    /// Turns that only read and write the store. All of 100,000 at once would hold 100,000 objects in memory,
+    /// and the store writes them one after the other anyway.
+    few: Semaphore,
     /// Looks at objects in a cloud.
     line: cloud::line::Line,
     #[cfg(test)]
@@ -311,6 +316,7 @@ impl Driver {
             placements,
             memory: Mutex::default(),
             calls: Semaphore::new(4),
+            few: Semaphore::new(AT_ONCE),
             line: cloud::line::Line::new(LOOKS),
             #[cfg(test)]
             off: vec![],
@@ -327,6 +333,15 @@ impl Driver {
     }
     fn with<T>(&self, id: &Id, f: impl FnOnce(&mut Memory) -> T) -> T {
         f(self.memory.lock().unwrap().entry(id.clone()).or_default())
+    }
+
+    /// What was read is of use for a moment only, and for a million objects it would be gigabytes.
+    fn forget(&self, running: &HashSet<Id>) {
+        let old = self.now().saturating_sub(FRESH_MS);
+        let mut all = self.memory.lock().unwrap();
+        for (_, m) in all.iter_mut().filter(|(id, _)| !running.contains(*id)) {
+            m.reading.take_if(|r| r.1 <= old);
+        }
     }
 
     /// Runs until the store stops or another member leads. Dropping it at any moment is safe.
@@ -346,6 +361,7 @@ impl Driver {
             background.spawn(async move { me.sweep().await });
         }
         let mut grow = tokio::time::interval(Duration::from_secs(1));
+        let mut forgot = self.now();
         loop {
             let now = self.now();
             if watch.is_none() {
@@ -354,10 +370,14 @@ impl Driver {
                 let Ok(w) = self.db.store().watch(v.revision()) else { continue };
                 watch = Some(w);
                 let open: HashSet<Id> = v.rows::<Intent>("").into_iter().map(|i| i.object).collect();
-                for o in v.all_objects() {
+                for o in v.objects() {
                     let late = if open.contains(&o.id) { 0 } else { 1 + self.db.world.below(500) };
                     q.set(o.id, now + late);
                 }
+            }
+            if now > forgot + FRESH_MS {
+                forgot = now;
+                self.forget(&running);
             }
             while let Some(id) = q.pop(now) {
                 if !running.insert(id.clone()) {
@@ -382,7 +402,7 @@ impl Driver {
                         Ok(Pause::After(ms)) => Some(now + ms.max(1)),
                         Ok(Pause::Idle) => None,
                         Err(WriteError::Conflict(_)) => Some(now + 5 + self.db.world.below(50)),
-                        Err(WriteError::Full) => Some(now + 30_000),
+                        Err(WriteError::Full | WriteError::TooLarge(_)) => Some(now + 30_000),
                         // Nothing is known about this write, so the next turn reads everything again.
                         Err(WriteError::Unclear(_)) => Some(now + 100 + self.db.world.below(400)),
                         Err(WriteError::NotLeader(why) | WriteError::Stopped(why)) => return why,
@@ -417,15 +437,23 @@ impl Driver {
     pub async fn turn(&self, id: &Id) -> Result<Pause, WriteError> {
         // In the line before anything is read from the store: what is seen there after hours would be
         // old, and an old view of the store costs memory.
-        let urgency = {
+        let few = self.few.acquire().await;
+        let (urgency, local) = {
             let v = self.db.view();
-            let o = v.object(id).filter(|o| cloud::in_cloud(&o.kind));
-            o.filter(|_| v.row::<Intent>(id.as_str()).is_none()).map(|o| cloud::urgency(&o))
+            let o = v.object(id);
+            let local = o.as_ref().is_some_and(|o| self.engines.of(&o.kind).is_ok_and(|b| b.local));
+            let o = o.filter(|o| cloud::in_cloud(&o.kind));
+            let o = o.filter(|_| v.row::<Intent>(id.as_str()).is_none());
+            (o.map(|o| cloud::urgency(&o)), local)
         };
+        // Whatever may wait for somebody outside must not keep the others waiting.
+        let _few = few.ok().filter(|_| local);
         let place = match urgency {
             Some(u) => Some(self.line.enter(u).await),
             None => None,
         };
+        // A turn needs 24 KiB while it runs. All that wait in the lines above do without.
+        Box::pin(async move {
         let Some(mut r) = Round::load(self.db.view(), id) else {
             self.memory.lock().unwrap().remove(id);
             return Ok(Pause::Idle);
@@ -589,6 +617,8 @@ impl Driver {
                 self.trouble(r, &f, Answer::Unknown).await
             }
         }
+        })
+        .await
     }
     fn intent(&self, r: &Round, call: Call) -> Intent {
         Intent {

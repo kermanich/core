@@ -3,7 +3,7 @@ use super::{Context, refused, write};
 use crate::{
     compile::{Compiled, compile},
     db::{CopyRow, NodeRow, Slot, Tx, View, VolumeRow},
-    loads::Need,
+    loads::{Full, Need},
     nodes::MachineRow,
 };
 use kermanich_model::{Id, Object};
@@ -91,6 +91,19 @@ fn copy_id(token: &str, n: usize) -> Id {
     Id::from_parts(Id::parse(token).map_or(0, |t| crate::driver::millis(&t)), random)
 }
 
+/// `None`: another copy fits, on this node or on any. `mine`: copies that could go before it.
+pub(super) fn full(
+    c: &Context,
+    workload: &Id,
+    t: &Compiled,
+    node: Option<&Id>,
+    mine: &[Id],
+    now: u64,
+) -> Option<Full> {
+    let need = Need { cpu_milli: t.cpu_milli, memory: t.memory, node, workload, avoid: &[], full: &[] };
+    c.db.loads().full(&need, mine, now)
+}
+
 pub struct Start<'a> {
     pub version: &'a str,
     pub count: usize,
@@ -176,12 +189,15 @@ pub async fn start_as(
                 node: node.as_ref(),
                 workload: &o.id,
                 avoid: &[],
+                full: &[],
             };
             let mut chosen = vec![];
             for _ in 0..count {
                 match loads.choose(&need, &chosen, from, tx.now) {
                     Ok(n) => chosen.push(n),
-                    Err(why) if chosen.is_empty() => {
+                    Err(closed) if chosen.is_empty() => {
+                        let why =
+                            Some(loads.missing(&need, tx.now)).filter(|w| !w.is_empty()).unwrap_or(closed);
                         return Err(refused("NoRoom", format!("no room for another copy: {why}")));
                     }
                     Err(_) => break,
@@ -253,7 +269,7 @@ pub async fn start_as(
     c.db.loads().end(&held);
     done
 }
-fn from_template(template: kermanich_proto::node::Assignment) -> Compiled {
+pub(super) fn from_template(template: kermanich_proto::node::Assignment) -> Compiled {
     let writes = template.volumes.iter().filter(|m| !m.read_only).map(|m| m.volume.clone()).collect();
     Compiled {
         cpu_milli: template.containers.iter().map(|c| c.cpu_milli).sum(),

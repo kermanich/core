@@ -23,6 +23,8 @@ pub const TERM: &str = "term";
 pub const MEMBERS: &str = "members";
 /// Which store this is. A new number after a recovery keeps the old members away.
 pub const HISTORY: &str = "history";
+/// The newest format that may be written. Missing: the first one.
+pub const FORMAT: &str = "format";
 
 /// All writes of one revision, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,17 +133,57 @@ impl StorageBackend for Backend {
     }
 }
 
+thread_local! {
+    static CAUGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// This thread is at a place that catches panics. A hook that ends the program on every panic runs before
+/// anybody can catch it, so it has to ask here first.
+pub fn catches() -> bool {
+    CAUGHT.get()
+}
+
+/// Stands where a store was that is closed. The file belongs to nobody then.
+pub struct Closed;
+impl State for Closed {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn apply(&mut self, _: &[Step], _: u64, _: bool) -> Result<(), String> {
+        Err("the store is closed".into())
+    }
+    fn sums(&self) -> &Sums {
+        static NONE: Sums = Sums::new();
+        &NONE
+    }
+    fn fill(&mut self, _: u64, _: &mut dyn Iterator<Item = Pair>) -> Result<Sums, String> {
+        Err("the store is closed".into())
+    }
+    fn view(&self) -> Result<Arc<dyn View>, String> {
+        Err("the store is closed".into())
+    }
+}
+
 impl Redb {
     /// Opens or makes the file. Every page is checked, so damage is found here and not later. The
     /// folder's lock keeps other programs away.
     pub fn open(files: &dyn Files, path: &Path, cache: usize) -> Result<Redb, String> {
-        // Redb 5.0.1 panics on some files that a killed program leaves behind. The log has everything, so
-        // that is one more reason to build the state again, and none to stop.
-        let open = std::panic::AssertUnwindSafe(|| Redb::open_file(files, path, cache));
-        std::panic::catch_unwind(open).unwrap_or_else(|_| Err("it cannot be read".into()))
+        let file = if files.exists(path) { files.open(path) } else { files.create(path) };
+        Redb::open_backend(file.map_err(e)?, cache)
     }
-    fn open_file(files: &dyn Files, path: &Path, cache: usize) -> Result<Redb, String> {
-        let file = if files.exists(path) { files.open(path) } else { files.create(path) }.map_err(e)?;
+    pub(crate) fn open_backend(file: Arc<dyn Handle>, cache: usize) -> Result<Redb, String> {
+        // Redb 5.0.1 panics if the length of the file changes while it looks, and may have other checks of
+        // this kind. The log or a snapshot has everything, so that is one more reason to build the state
+        // again, and none to stop.
+        let open = std::panic::AssertUnwindSafe(|| Redb::open_file(file, cache));
+        CAUGHT.set(true);
+        let opened = std::panic::catch_unwind(open);
+        CAUGHT.set(false);
+        opened.unwrap_or_else(|_| {
+            crate::seen("redb panicked at the start");
+            Err("it cannot be read".into())
+        })
+    }
+    fn open_file(file: Arc<dyn Handle>, cache: usize) -> Result<Redb, String> {
         let mut b = Database::builder();
         b.set_cache_size(cache).set_check_integrity_on_open(true);
         let db = b.create_with_backend(Backend(file)).map_err(e)?;

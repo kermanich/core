@@ -56,6 +56,7 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Identity", Arc::new(Local { c: c.clone(), k: identity::Identities }));
     engines.local("Domain", Arc::new(Local { c: c.clone(), k: domain::Domains }));
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
+    engines.local("Telemetry", Arc::new(Local { c: c.clone(), k: route::Telemetries }));
     engines.local("Route", Arc::new(Local { c: c.clone(), k: route::Routes }));
     engines.local("Secret", Arc::new(Local { c: c.clone(), k: secret::Secrets }));
     engines.local("Workflow", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<0> }));
@@ -198,6 +199,7 @@ pub async fn write(c: &Context, mut f: impl FnMut(&View, &mut Tx) -> Result<(), 
             Ok(_) => return done(),
             Err(WriteError::Conflict(_)) => crate::world::sleep_ms(1 + c.db.world.below(1 << (n / 4))).await,
             Err(WriteError::Full) => return refused("DiskFull", "the disk of the core is nearly full"),
+            Err(WriteError::TooLarge(why)) => return refused("TooLarge", &why),
             Err(e) => return Outcome::Unclear { why: e.to_string() },
         }
     }

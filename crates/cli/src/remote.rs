@@ -54,6 +54,24 @@ fn folder() -> Result<PathBuf, Fault> {
     let home = std::env::var_os("HOME").ok_or_else(|| usage("HOME is not set"))?;
     Ok(Path::new(&home).join(".config/kermanich"))
 }
+/// The key of this computer, made when there is none.
+pub fn new_key() -> Result<PublicKey, Fault> {
+    let (dir, mut b) = (folder()?, fs::DirBuilder::new());
+    b.recursive(true).mode(0o700).create(&dir).map_err(io(&dir))?;
+    let file = dir.join("key");
+    Ok(SecretKey::load_or_create(&file).map_err(io(&file))?.public())
+}
+/// From now on every command on this machine goes to the cores of this token.
+pub fn use_token(token: &str) -> Result<(), Fault> {
+    let t = JoinToken::read(token).ok_or_else(|| usage("this does not say where the cores are"))?;
+    if !t.secret.is_empty() || t.cores.is_empty() {
+        return Err(usage("this token is for a node"));
+    }
+    let file = folder()?.join("cores");
+    let mut o = fs::OpenOptions::new();
+    let mut f = o.write(true).create(true).truncate(true).mode(0o600).open(&file).map_err(io(&file))?;
+    std::io::Write::write_all(&mut f, token.trim().as_bytes()).map_err(io(&file))
+}
 fn io(what: &Path) -> impl Fn(std::io::Error) -> Fault {
     let name = what.display().to_string();
     move |e| Fault::new("File", format!("{name}: {e}"))
@@ -61,10 +79,7 @@ fn io(what: &Path) -> impl Fn(std::io::Error) -> Fault {
 pub async fn keys(c: KeyCommand, json: bool) -> Out {
     let q = match c {
         KeyCommand::New => {
-            let (dir, mut b) = (folder()?, fs::DirBuilder::new());
-            b.recursive(true).mode(0o700).create(&dir).map_err(io(&dir))?;
-            let file = dir.join("key");
-            let key = SecretKey::load_or_create(&file).map_err(io(&file))?.public().hex();
+            let key = new_key()?.hex();
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"key": key})), 0),
                 false => (
@@ -99,15 +114,7 @@ pub async fn keys(c: KeyCommand, json: bool) -> Out {
             ));
         }
         KeyCommand::Use { token } => {
-            let t = JoinToken::read(&token).ok_or_else(|| usage("this is not what `key add` printed"))?;
-            if !t.secret.is_empty() || t.cores.is_empty() {
-                return Err(usage("this token is for a node"));
-            }
-            let file = folder()?.join("cores");
-            let mut o = fs::OpenOptions::new();
-            let mut f =
-                o.write(true).create(true).truncate(true).mode(0o600).open(&file).map_err(io(&file))?;
-            std::io::Write::write_all(&mut f, token.trim().as_bytes()).map_err(io(&file))?;
+            use_token(&token)?;
             return Ok(("Every command on this machine now goes there.\n".into(), 0));
         }
         KeyCommand::Add { person, key } => {
@@ -148,13 +155,19 @@ pub async fn connect(what: &What) -> Result<(), Fault> {
             | What::Machine(_)
             | What::Store(_)
             | What::Key(KeyCommand::New | KeyCommand::Use { .. })
+            // It opens the way itself.
+            | What::Signin(_)
     );
-    if !here || std::env::var_os("KERMANICH_RUN").is_some() || Path::new("/run/kermanich").exists() {
-        return Ok(());
+    if here { open().await.map(drop) } else { Ok(()) }
+}
+/// `false`: there is a core here, or nobody has said where one is.
+pub async fn open() -> Result<bool, Fault> {
+    if std::env::var_os("KERMANICH_RUN").is_some() || Path::new("/run/kermanich").exists() {
+        return Ok(false);
     }
     let (dir, list) = (folder()?, folder()?.join("cores"));
     let text = match fs::read_to_string(&list) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         r => r.map_err(io(&list))?,
     };
     let cores = JoinToken::read(&text).ok_or_else(|| usage(format!("{} is damaged", list.display())))?.cores;
@@ -206,7 +219,7 @@ pub async fn connect(what: &What) -> Result<(), Fault> {
             });
         }
     });
-    Ok(())
+    Ok(true)
 }
 pub fn clean_up() {
     if let Some(p) = SOCKETS.get() {

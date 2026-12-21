@@ -62,7 +62,7 @@ Spreading is counted per version, looked at again after 10 minutes, and correcte
 
 ## 7. People and roles
 
-- Sign-in through OpenID Connect, and one local administrator key for emergencies, kept in the recovery kit. Its use raises an alert.
+- Sign-in through OpenID Connect (as built: section 12), and one local administrator key for emergencies, kept in the recovery kit. Its use raises an alert.
 - Roles: `viewer`, `developer` (change in a namespace), `operator` (operations), `owner` (access), each on a namespace and everything below. Guardrails from above can only be tightened.
 - Reading a secret, `exec` and changing `access` are rights of their own and part of no role but `owner`.
 - AI agents get their own identity with at most `developer`. They can never sign.
@@ -157,6 +157,25 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 - Setting a secret needs `operator`. `exec` needs `owner`.
 - From a machine outside, a person proves a key over TLS: `kermanich key new` there, `key add <login>` by an owner, `key use` there. A key without a role opens nothing, also when there are no grants at all.
 - `kermanich key administrator <folder>`, as root on a member, makes the key for emergencies: it needs no role and no working sign-in. `status` shows its use to everybody for a week.
+
+**Sign-in with a provider (OpenID Connect)**
+- One provider for the installation. `kermanich person provider` sets it, only as `owner` of `/` and not from a sign-in. It is no object in files, because whoever may commit could otherwise name a provider of their own and become anybody. The client secret is a `Secret`; the core reads it from the courier for each sign-in and keeps it nowhere.
+- The core does the flow, and the console only shows pages. Authorization code with PKCE (S256), `state` and `nonce`, good once and for 10 minutes. The browser keeps a word whose hash the core knows from the beginning, so an answer that belongs to another browser is refused. Checked on the ID token: signature (RS256 or ES256, chosen by the key and not by the token), `iss`, `aud`, `azp`, `exp`, `iat`, `nbf`, `nonce`, with 60 s for clocks, and the claims named with `--require`. An unknown key makes the core read the keys again, at most every 10 s. The token is thrown away afterwards.
+- **Who somebody is:** issuer and subject. The e-mail address is only shown. Somebody unknown gets a code; an owner says who that is with `kermanich person accept <code> --as <name>`. If a group of the token has a role (`kermanich role grant group:<name> …`), they come in by themselves, under a name that ends with a part of a hash. The groups are those of the last sign-in.
+- **What they may do:** only what a role gives, also when there are no roles yet and everybody on the machines may do everything. The log shows `ann (sso)`. A name is also a login: with the same name both have the same roles. The console shows one picture to all, so it needs the role `viewer` in `/`.
+- **What a sign-in never opens**, whatever the role: adding a key that approves deletions, adding a key of a person, a machine or a member, and changing the provider. An approval stays a signature.
+- **How long:** 12 hours, or 5 minutes to 7 days (`--for`), and 30 minutes without use at the console. A sign-in is a row in the store. Without the row a request is refused, so signing out, `person block`, `person remove` and taking the role away count for the next change at once, and within 5 s for what only looks (pages, logs, terminals, open connections). **Somebody who is blocked only at the provider stays until the sign-in ends**: we do not hear of it. Block them here as well.
+- **Another computer:** `kermanich signin` there shows a code, and the person types it at the console, which shows name and key of the computer. That key is theirs until the sign-in at the console would have ended. So there is one client at the provider, and no secret on computers.
+- **When the provider is down**, whoever is signed in stays, nobody new comes in, and `kermanich ui`, keys and the administrator key work as before.
+- Codes, begun sign-ins and people who wait are in the memory of the one that leads. After an election they begin again.
+- After a restore from a backup, sign-ins from then count until their end. `kermanich person provider …` with the same settings ends all of them.
+
+| Source for the sign-in | Taken | Different, and why |
+|---|---|---|
+| kubernetes/kubernetes `6554a3ac262b`: `staging/src/k8s.io/apiserver/plugin/pkg/authenticator/token/oidc/oidc.go` | required claims, groups by a named claim, names of the system refused | Kubernetes takes the token of the provider with each request, so nobody can end it early, and it makes a name from a claim. Here the store decides, and an owner gives the name |
+| coreos/go-oidc `6b5e2102c9c1`: `oidc/verify.go`, `oidc/jwks.go` | the order of checks, keys read again when none fits, Google's issuer without `https://` | written new, on `ring`; only RS256 and ES256 |
+| RFC 7636, RFC 9207, OpenID Connect Core 1.0 section 3.1.3.7 | PKCE, `iss` in the answer, the list of checks | |
+| RFC 8628 (device flow) | the letters of the code, 10 minutes, the text that warns of codes from others | the core is the authorization server for computers, because Google offers its device flow only to another type of client |
 
 **Setup of a further machine**
 - `kermanich member add <name>` prints a token; `kermanich member kit <file>` writes the keys; `kermanich setup --address … --kit … --member …` on the new machine uses both; then a person compares the fingerprint: `kermanich node accept`.

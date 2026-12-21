@@ -53,6 +53,9 @@ pub struct Seen {
     copies: Vec<Copy>,
     /// Its disk stays where it is, and so does its copy.
     writes: bool,
+    /// Its disks can all go to another machine, and one has room (class `aws`).
+    #[serde(default)]
+    follows: bool,
     /// Versions that can still be started.
     templates: Vec<String>,
     names: Vec<String>,
@@ -364,6 +367,9 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         no_room: no_room.map(|f| f.why.clone()),
     };
     let calm = row.run.is_none() && !facts.frozen && !facts.rules.one_only;
+    let follows = writes
+        && copies.iter().any(|c| c.away)
+        && compiled.as_ref().is_ok_and(|x| x.writes.iter().all(|id| super::aws::volume::can_move(c, v, id, now)));
     Seen {
         crowded: compiled.ok().filter(|_| calm).and_then(|t| crowded(c, o, &copies, &t)),
         full,
@@ -373,6 +379,7 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         blocked,
         copies,
         writes,
+        follows,
         templates,
         names: traffic::names(v, o, &c.installation),
     }
@@ -833,6 +840,9 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
             return may.then(|| start(target, want - new.len()));
         }
         let leaving: Vec<&Copy> = new.iter().copied().filter(|c| c.away).collect();
+        if seen.follows && !leaving.is_empty() {
+            return Some(stop(&leaving, "its node is being emptied, and its disk goes to another one"));
+        }
         if leaving.is_empty() || seen.writes || new.len() > want {
             return None;
         }

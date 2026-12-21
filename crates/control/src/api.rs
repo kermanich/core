@@ -45,6 +45,7 @@ pub struct Api {
     /// Reads what is published for outsiders.
     pub reader: Arc<dyn crate::issuer::Reader>,
     pub alerts: Arc<crate::alerts::Alerts>,
+    pub signin: Arc<crate::signin::SignIn>,
 }
 type Answered = Result<Reply, Fault>;
 /// How long a terminal or a stream can outlive the role that allowed it.
@@ -109,6 +110,8 @@ impl Api {
         more: mpsc::Receiver<Input>,
     ) -> Answered {
         let v = self.db().view();
+        let (who, r) = crate::signin::unwrap(&v, self.db().world.now(), who, r)?;
+        let who = who.as_str();
         crate::people::check(&v, who, &r)?;
         crate::people::note(self.db(), who).await?;
         // These go on for as long as the caller likes, so the right to them is looked at again.
@@ -265,7 +268,8 @@ impl Api {
                 };
                 self.session(&v, &o, container, copy, Some(talk), early, order).await
             }
-            Request::As { .. } => {
+            Request::SignIn(q) => self.signin.answer(who, q).await.map(Reply::SignIn),
+            Request::As { .. } | Request::AsSignedIn { .. } => {
                 Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
             }
             Request::Approval { id } => self.approval(&v, &id),
@@ -297,6 +301,9 @@ impl Api {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = self.issuer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = self.signin.manage(who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = self.alerts.answer(who, &q).await {

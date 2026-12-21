@@ -627,8 +627,9 @@ impl Conversation {
         placements.map_err(|e| format!("cannot write the placement table: {e}"))?;
         for r in traffic::volume_orders(v, &self.node) {
             if self.volumes.get(&r.volume).is_none_or(|sent| *sent < r.order) {
+                let Some(want) = crate::builtin::aws::volume::order(v, &r) else { continue };
                 self.volumes.insert(r.volume.clone(), r.order);
-                let o = VolumeOrder { volume: r.volume, revision: r.order, want: r.want };
+                let o = VolumeOrder { volume: r.volume, revision: r.order, want };
                 self.send(ToNode::Volume(o)).await?;
             }
         }

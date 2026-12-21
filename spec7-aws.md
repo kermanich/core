@@ -123,18 +123,55 @@ spec:
 
 **Not built:** `access`, `lock`, `expire`, `quota`, `public`, `copyFrom`, our own proxy in front, other classes. A file that names them is refused.
 
-## 5. Not built: `Volume` on EBS and machine groups
+## 5. `Volume`: a disk of EBS
 
-Nothing of these two exists in the code. A `Volume` stays a local disk, and machines join one by one with a token.
+`class: aws` makes a disk that is not tied to a machine. It has LUKS and a key of its own like a local one, and follows its program to other machines **of the same zone**.
+
+| Part | From |
+|---|---|
+| `AWS::EC2::Volume` | `size` and 16 MiB for LUKS, rounded up to GiB, and `aws: {type, iops, throughput}`. `gp3` is usual |
+| `AWS::EC2::VolumeAttachment` | the machine that the placement chose |
+
+**Machines.** A machine can have such disks when a person gave it two labels: `ec2-instance: i-…` and `zone: eu-central-1a`. Nothing else makes a machine one of EC2, because the label also says which instance may be stopped. Two machines with the same instance get no disk. A machine takes 20 disks, or the number in the label `ec2-disks`. The zone is chosen with the first machine and stays.
+
+**On the machine.** The agent (feature `ebs`) finds the disk by the serial number of the NVMe device. It makes a file system only if the core says that the disk never had one, and only if the disk can be read and is blank. While it does so, the LUKS label is `new-<id>`, and `vol-<id>` when it is complete, so an attempt that was cut off is known. Anything else on a disk is left as it is and reported. A blank disk that had content is `Missing`, and a person is asked.
+
+**Moving.** The disk leaves a machine that is drained, lost, blocked or whose labels changed, in this order: no copy writes to it, the agent is told to let go, the attachment goes, another machine is chosen, the disk is attached there. The attachment goes only with one of two proofs, read right before the call:
+1. The agent says that the disk is unmounted and closed, as the answer to exactly this order.
+2. AWS says that the instance is `stopped` or `terminated`.
+
+"Not found", silence, time and `confirm-dead` are no proof. There is no detach by force.
+
+**Stopping a machine** is the third way, and makes the second proof. It is **asked of a person by signature and not named in a plan**: a machine that falls silent is not part of any change of files, so no plan would show it. The question names the instance and the machine. Only the instance in the label of a machine of this installation can be stopped, never by force (`Force` of `StopInstances`). Machines without the label are refused.
+
+With a proof, taking off the attachment needs no signature. The data types say that this can lose what was not written yet, and that is what the proof excludes.
+
+**Growing** works while the program runs. AWS allows four changes of one disk in 24 hours, one after the other. After that the Volume says so and tries again, and the program goes on with the old size. It never gets smaller.
+
+**Deleting.** Two signatures: the first takes the disk off its machine, and `keepAfterDelete` begins. The second, when that time is over, deletes the disk in AWS. The key goes last.
+
+**Refused in the plan:** `snapshots` and `from` (no EBS snapshots yet), `mode: shared`, disks of a `StatefulService`, a local disk that becomes one of EBS, and sizes and speeds that EBS does not have.
+
+**Limits.** A disk does not move because its machine is full. A disk cannot change its zone. Between the last reading `stopped` and the detach somebody could start the instance by hand.
+
+## 6. Not built: machine groups
+
+Machines join one by one with a token.
 
 **`Volume` on EBS** needs, in this order:
 1. An order for the node beside `VolumeOrder`: find the attached device, make a file system only the first time, and say `Missing` when it is empty later. LVM is the only kind of disk that the node knows.
 2. The place of a disk that can move. Today a `VolumeRow` names one node for good.
 3. A call that stops an instance, and the reading `stopped` as proof, before the disk is taken from it (`design/base-resources/volume.md`, Fencing). The engine for AWS has no such operation. "Not found" is no proof.
 
-**Machine groups** need:
+They need:
 1. Proof that a new machine is the one that we ordered. The design asks for the signed identity document of the instance, accepted once, and no token in its metadata. Joining knows only tokens and a person who compares keys.
-2. A rule for removing machines. `AWS::EC2::Instance` counts as holding data, so each delete waits for a signature. A group that shrinks by itself needs an exception in the gate for a machine that was drained, has no volume and was taken out of the list of nodes. The gate has no exceptions today.
+2. The rule for removing machines, not built yet. `AWS::EC2::Instance` counts as holding data, so each delete waits for a signature today.
+   **Decided by the owner on 2026-12-21:** a cloud machine may be deleted without a signature only if all four hold: a machine group created it, it has been drained, it holds no volume, and it is off the list of machines. Every other deletion of a machine still needs a signature.
+   - The exception is in the gate, in one place, and is checked again right before the call to AWS, from state that was read again. Missing, empty or unreadable input for one of the four means that a signature is needed.
+   - "Created by a machine group" comes from our own record of the creation and the owner tag together, never from the tag or the name alone.
+   - "Holds no volume" covers local volumes, volumes in the trash, snapshots, and attached EBS disks, also those that kermanich does not know.
+   - A smaller number in a file shrinks the group one machine at a time, with the brakes for lost and drained machines. The plan names the machines that would go. Deleting the group, or an empty or missing file, does not use the exception.
+   - A machine that hosts a member of the core is never removed this way.
 3. Parts: a launch template (it can ask for spot, `AWS::EC2::Instance` cannot) and one instance for each machine, so that we choose which one goes. An Auto Scaling group chooses by itself.
 
 ## 8. Prior art read
@@ -145,6 +182,8 @@ Nothing of these two exists in the code. A `Volume` stays a local disk, and mach
 | aws-load-balancer-controller `6915c742`: `pkg/service/model_build_target_group.go`, `pkg/targetgroupbinding/resource_manager.go` | `Port` of a target group is not in the data path. The group of the balancer is what the machines let in | client addresses are lost there by default for `ip` targets. Ours stay. It deletes all targets when the service is not found |
 | external-dns `fa795355`: `provider/aws/aws.go` (`ApplyChanges`, `submitChanges`), `plan/plan.go` (`calculateChanges`) | alias records with the zone of the balancer, a TXT record that says whose a name is | it looks for the owner in the TXT record and changes with `UPSERT`. We know our records from our store, read before writing, and never follow the TXT record |
 | cert-manager `815909b0`: `pkg/controller/acmechallenges/sync.go` (present, check, accept), `pkg/controller/certificates/trigger/trigger_controller.go` (`shouldBackoffReissuingOnFailure`) | the authority is told only after the record is in force, and tries get rarer | it asks the name servers itself. We rely on Route 53, whose change is `INSYNC` before the part counts as ready, and wait 30 s more. It deletes the record after each order. Ours stays |
+| aws-ebs-csi-driver `88a60b2c`: `pkg/cloud/cloud.go` (`DetachDisk`), `pkg/cloud/devicemanager/allocator.go` | the detach is read back. Names for devices are not used again at once | it detaches on the word of Kubernetes, which after six minutes stops waiting for a node that does not answer. We need a proof, however long it takes |
+| EC2 API reference `2016-11-15`: `StopInstances`, `AttachVolume`, `DetachVolume`, `ModifyVolume`, `CreateVolume`, `DescribeInstances` | states, limits, and that a mounted disk hangs in `busy` | |
 | our own S3 types of build 3 (`aws/crates/engine/src/depth.rs`) and the [S3 user guide on blocking public access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html) | what counts as a loss is decided there once, for files with `AWS::S3::Bucket` as well | |
 
 ## 9. In a real account
@@ -168,3 +207,7 @@ Nothing of these two exists in the code. A `Volume` stays a local disk, and mach
 | `Domain`: is the TXT record at all servers when Cloud Control says `SUCCESS`? | nothing |
 | Let's Encrypt staging: a whole order, and a renewal that is brought forward | nothing |
 | Let's Encrypt itself, once, for one name | nothing |
+| `Volume`: a disk of 1 GiB that is made, attached, moved by a drain and deleted. Which texts does Cloud Control give for "in use", "wrong zone" and "too many changes"? How long do attach and detach take? | gp3 about 0.095 dollars per GiB and month, so less than 0.01; two spot machines 0.02 an hour |
+| `Volume`: a machine that falls silent is stopped after a signature, and the disk moves. **A spot machine can be stopped only if it was asked for as `persistent`** | same run |
+| `Volume`: five changes of size in a day, to see the refusal | same run |
+| `Volume`: how long is `terminated` still told? After that the disk waits for a person | same run |

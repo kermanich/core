@@ -5,6 +5,7 @@ pub mod bucket;
 pub mod certificate;
 pub mod domain;
 pub mod entry;
+pub mod volume;
 
 use crate::{cloud, db::View};
 use kermanich_model::{Action, Answer, Object, PlanLine, State, Value};
@@ -75,13 +76,14 @@ pub fn check(v: &View, old: Option<&Object>, o: &Object, account: Option<&str>) 
         Some(KIND) => {}
         Some(other) => say("spec.class", &format!("is aws, and the account of this target is of {other}")),
     }
-    if o.kind != "Bucket" && o.spec.get(KIND).is_none() {
+    if !matches!(o.kind.as_str(), "Bucket" | "Volume") && o.spec.get(KIND).is_none() {
         say("spec.aws", "is required for the class aws");
     }
     let more = match o.kind.as_str() {
         "Entry" => entry::check(o),
         "Domain" => domain::check(v, o),
         "Bucket" => bucket::check(o),
+        "Volume" => volume::check(old, o),
         _ => vec![],
     };
     more.into_iter().for_each(|(at, text)| say(&at, &text));
@@ -98,6 +100,7 @@ pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<PlanLine> {
     let parts = match new.kind.as_str() {
         "Entry" => entry::parts(new, &[]),
         "Bucket" => bucket::parts(new),
+        "Volume" => volume::parts(new),
         "Domain" => domain::parts(new, "", &domain::Lead::default(), Some("")),
         _ => vec![],
     };

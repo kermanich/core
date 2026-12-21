@@ -17,6 +17,7 @@ mod people;
 mod promotion;
 mod scale;
 mod shop;
+pub mod signin;
 mod tokens;
 mod zones;
 
@@ -208,6 +209,7 @@ pub struct Machine {
     pub courier: Arc<FakeCourier>,
     pub published: Arc<Published>,
     pub outward: Arc<alerts::Outside>,
+    pub provider: Arc<signin::Outside>,
     pub sources: Arc<FakeSources>,
     pub installation: String,
     /// State repository and the repositories with pins.
@@ -244,6 +246,7 @@ impl Machine {
             courier: Arc::default(),
             published: Arc::default(),
             outward: Arc::default(),
+            provider: Arc::default(),
             sources: Arc::default(),
             installation: "e2e".into(),
             others: None,
@@ -291,6 +294,7 @@ impl Machine {
         let promoter = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
         tasks.spawn(crate::clock::run_workflows(c.clone(), Some(promoter.clone())));
         tasks.spawn(crate::clock::promote(promoter.clone()));
+        let signin = crate::signin::SignIn::new(c.clone(), self.provider.clone());
         let alerts = crate::alerts::Alerts::new(c.clone(), self.outward.clone());
         let a = alerts.clone();
         tasks.spawn(async move { a.run().await });
@@ -310,6 +314,7 @@ impl Machine {
                 archive: None,
                 reader: self.published.clone(),
                 alerts,
+                signin,
             }),
             db,
             planner,

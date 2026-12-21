@@ -6,7 +6,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 
 | Part | State |
 |---|---|
-| OpenID Connect | not built. People are logins of the machines, or have a key (`kermanich key`) that the log notes once an hour when it is used. Roles exist (`kermanich role`) |
+| OpenID Connect | built for the console and the command line (`kermanich person provider`, spec4.md section 12, "Sign-in"). Left out: hearing from the provider that somebody was blocked there (back-channel logout), more than one provider, accepting people at the console, and people without the role `viewer` in `/`, who cannot use the console |
 | Administrator key inside the recovery kit | it is a folder of its own (`kermanich key administrator <folder>`) that a person puts beside the kit. Its use stands in `status` and in the console for a week. No alert is sent for it |
 | Signatures for `store skip` and `store recover` | not built. Both say what may be lost and want `--yes`; whoever may write the files may run them |
 | Recovery kit typed back as three shares | not built. The kit for a new member is one file that a person carries. Whoever has it and a disk reads every secret |

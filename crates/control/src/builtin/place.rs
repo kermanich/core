@@ -175,6 +175,9 @@ pub async fn start_as(
             let Some(d) = v.row::<VolumeRow>(id.as_str()) else {
                 return Err(refused("VolumeMissing", "a volume it needs does not exist yet"));
             };
+            if d.cloud.as_ref().is_some_and(|c| c.released) {
+                return Err(refused("DiskMoves", "a disk it needs is on its way to another machine"));
+            }
             if node.as_ref().is_some_and(|n| *n != d.node) {
                 return Err(refused("DisksApart", "the disks that it needs lie on different nodes"));
             }

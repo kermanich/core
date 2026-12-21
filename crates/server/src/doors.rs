@@ -12,6 +12,7 @@ use kermanich_control::{
     courier::{Courier, Socket},
     link::FIRST,
     nodes, people,
+    signin::COMPUTER,
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
@@ -20,7 +21,7 @@ use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
     join::JoinToken,
     node::{CoreAt, FromNode, ToNode},
-    secrets,
+    secrets, signin,
     tls::{Accepted, Answerer, Dialer, PublicKey, Purpose},
     wire::{self, Link},
 };
@@ -175,7 +176,7 @@ impl Doors {
         match what {
             Purpose::Node | Purpose::Courier => node(),
             Purpose::Person | Purpose::Member => {
-                members::known(&self.store, key) || people::by_key(&v, key).is_some()
+                members::known(&self.store, key) || people::by_key(&v, key, now()).is_some()
             }
         }
     }
@@ -194,11 +195,11 @@ impl Doors {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 };
                 // A key that somebody removes ends what was opened with it.
-                let person = people::by_key(&self.view(), &key);
+                let person = people::by_key(&self.view(), &key, now());
                 let removed = async {
                     loop {
                         tokio::time::sleep(Duration::from_secs(5)).await;
-                        if person.is_some() && people::by_key(&self.view(), &key) != person {
+                        if person.is_some() && people::by_key(&self.view(), &key, now()) != person {
                             return;
                         }
                     }
@@ -291,7 +292,7 @@ impl Doors {
             Caller::Local(name) => people::sends_files(&self.view(), name),
             Caller::Stranger(key) => {
                 let v = self.view();
-                !stranger && people::by_key(&v, key).is_some_and(|name| people::sends_files(&v, &name))
+                !stranger && people::by_key(&v, key, now()).is_some_and(|name| people::sends_files(&v, &name))
             }
         };
         let limit = if known { wire::MAX_FRAME } else { wire::FIRST_FRAME };
@@ -310,10 +311,14 @@ impl Doors {
                 Request::Cluster(ClusterRequest::JoinMember(ref j)) if j.key == key => {
                     Ok(("a new member".into(), q))
                 }
-                Request::As { .. } => {
+                // A computer that somebody allows at the console. TLS has proven its key.
+                Request::SignIn(
+                    signin::Request::Computer { key: k, .. } | signin::Request::Leave { key: k },
+                ) if k == key => Ok((COMPUTER.into(), q)),
+                Request::As { .. } | Request::AsSignedIn { .. } | Request::SignIn(_) => {
                     Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
                 }
-                q => match people::by_key(&self.view(), &key) {
+                q => match people::by_key(&self.view(), &key, now()) {
                     Some(name) => Ok((name, q)),
                     None => Err(Fault::new("NotAllowed", format!("nobody here knows the key {key}"))
                         .fix("kermanich key add <login> <key>, on one of the machines of the core")),
@@ -415,6 +420,10 @@ impl Doors {
         }
     }
     async fn answer(&self, s: UnixStream, c: &Crown, name: String, q: Request) {
+        let (name, q) = match kermanich_control::signin::unwrap(&c.links.db.view(), now(), &name, q) {
+            Ok(x) => x,
+            Err(f) => return wire::refuse(s, f).await,
+        };
         let mut crown = self.crown.clone();
         wire::answer(s, |early, more| async move {
             // Passing the lead on ends with another leader, and its answer comes a moment later.
@@ -620,6 +629,9 @@ async fn change(
             Err(e) => return Err(e.into()),
         }
     }
+}
+fn now() -> u64 {
+    kermanich_control::world::World::real().now()
 }
 async fn ask(
     api: &Api,

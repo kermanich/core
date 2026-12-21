@@ -453,6 +453,9 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
             Some("tell people of alerts")
         }
         ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => Some("keep limits"),
+        ClusterRequest::People | ClusterRequest::SetProvider(_) | ClusterRequest::ChangePerson { .. } => {
+            Some("use a sign-in provider")
+        }
         ClusterRequest::Issuer
         | ClusterRequest::SetIssuer { .. }
         | ClusterRequest::NewIssuerKey

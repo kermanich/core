@@ -1,5 +1,8 @@
 //! Who may do what. A grant gives a person a role in a namespace and everything below it. Grants add up.
-use crate::db::{Db, OpRow, Row, View};
+use crate::{
+    db::{Db, OpRow, Row, View},
+    signin::BY_PROVIDER,
+};
 use kermanich_model::Value;
 use kermanich_proto::{
     Fault,
@@ -54,8 +57,10 @@ impl Row for KeyRow {
 }
 const BY_KEY: &str = " (key)";
 /// The name of a person who has proven this key over the network.
-pub fn by_key(v: &View, key: &PublicKey) -> Option<String> {
-    v.row::<KeyRow>(&key.fingerprint()).map(|k| k.person + BY_KEY)
+pub fn by_key(v: &View, key: &PublicKey, now: u64) -> Option<String> {
+    v.row::<KeyRow>(&key.fingerprint())
+        .map(|k| k.person + BY_KEY)
+        .or_else(|| crate::signin::by_key(v, key, now))
 }
 /// For emergencies: may do everything, without any role. Whoever uses it is seen by all.
 const ADMINISTRATOR: &str = "administrator";
@@ -105,7 +110,7 @@ fn covers(above: &str, path: &str) -> bool {
 }
 /// The console writes `alice (ui)`.
 fn login(who: &str) -> &str {
-    who.strip_suffix(" (ui)").or(who.strip_suffix(BY_KEY)).unwrap_or(who)
+    [" (ui)", BY_KEY, BY_PROVIDER].iter().find_map(|s| who.strip_suffix(s)).unwrap_or(who)
 }
 
 /// What one person may do.
@@ -116,6 +121,15 @@ impl Rights {
         let mut all = v.rows::<GrantRow>("");
         if is_administrator(who) {
             return Rights(None);
+        }
+        // Only what an owner or a group gives. That there are no roles yet opens nothing.
+        if let Some(name) = who.strip_suffix(BY_PROVIDER) {
+            let groups = crate::signin::groups(v, name);
+            all.retain(|g| {
+                g.person == name
+                    || g.person.strip_prefix("group:").is_some_and(|n| groups.iter().any(|x| x == n))
+            });
+            return Rights(Some(all));
         }
         // Whoever is root on a member can write its files anyway. Without any grant nothing has changed
         // since there were no roles: the group of the socket decides.
@@ -221,7 +235,10 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         Request::AcceptHistory { .. }
         | Request::AddApprover(_)
         | Request::RemoveApprover { .. }
-        | Request::As { .. } => (Owner, root()),
+        | Request::As { .. }
+        | Request::AsSignedIn { .. } => (Owner, root()),
+        // Only the console and the computer itself, and whoever answers looks at that.
+        Request::SignIn(_) => return None,
         Request::Cluster(ClusterRequest::Limits { namespace }) => (Viewer, namespace.clone()),
         // Whoever lives under a limit does not move it.
         Request::Cluster(ClusterRequest::SetLimit { namespace, .. }) => {
@@ -267,11 +284,21 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::UseIssuerKey { .. }
             | ClusterRequest::DropIssuerKeys { .. }
             | ClusterRequest::BackedUp(_)
+            | ClusterRequest::People
+            | ClusterRequest::SetProvider(_)
+            | ClusterRequest::ChangePerson { .. }
             | ClusterRequest::Release { .. } => (Owner, root()),
         },
     })
 }
 pub fn check(v: &View, who: &str, q: &Request) -> Result<(), Fault> {
+    if who.ends_with(BY_PROVIDER) && crate::signin::refused(q) {
+        return Err(Fault::new(
+            "NotAllowed",
+            "a sign-in with the provider never opens this, whatever the role",
+        )
+        .fix("do it on a machine of the core, or with a key: kermanich key add"));
+    }
     let rights = Rights::of(v, who);
     // It only reads sooner what is in Git already.
     if matches!(q, Request::Sync { .. }) {
@@ -314,7 +341,7 @@ pub async fn answer(
 fn first(who: &str) -> bool {
     who == "root" || is_administrator(who)
 }
-fn plain(person: &str) -> Result<(), Fault> {
+pub fn plain(person: &str) -> Result<(), Fault> {
     let odd = |c: char| c.is_control() || c.is_whitespace() || "/()".contains(c);
     match person.is_empty() || person.contains(odd) {
         true => Err(Fault::new("BadName", "write the login of a person")),

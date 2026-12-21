@@ -451,6 +451,17 @@ pub struct VolumeRow {
     /// When the snapshots on its node were made, in seconds, the oldest first. As the node said last.
     #[serde(default)]
     pub snapshots: Vec<u64>,
+    /// Only for a disk of the cloud. It can be on another machine later.
+    #[serde(default)]
+    pub cloud: Option<CloudDisk>,
+}
+/// Where a disk of the cloud can go, and whether its machine may use it now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CloudDisk {
+    /// It never leaves this zone.
+    pub zone: String,
+    /// The machine is told to let go of it. No copy starts with it until it is in use again.
+    pub released: bool,
 }
 row!(VolumeRow, "volumes", self => self.volume.to_string());
 

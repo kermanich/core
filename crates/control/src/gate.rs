@@ -24,6 +24,9 @@ pub struct Declared<'a> {
     pub plan: &'a str,
     /// `--expect` was given, and the plan somebody saw did not contain this.
     pub surprise: bool,
+    /// A part that is made again at once elsewhere, such as a disk that follows its program. It does not count
+    /// as one of many deletes, because nothing of the target goes.
+    pub moves: bool,
 }
 /// What a signature becomes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +84,7 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
         });
     }
     // Whoever permitted one step of this delete has seen it, so the number of deletes is no surprise.
-    if deletes && !permits.iter().any(|p| mine(&p)) {
+    if deletes && !call.moves && !permits.iter().any(|p| mine(&p)) {
         if call.surprise {
             return Verdict::NeedsPerson("the plan that was expected did not contain this delete".into());
         }
@@ -145,6 +148,7 @@ mod tests {
                                         loss: &loss,
                                         plan,
                                         surprise,
+                                        moves: false,
                                     };
                                     let got = gate(&d, p, DeleteCounts { deletes, objects }, now);
                                     let del = effect == Effect::Delete;
@@ -184,8 +188,16 @@ mod tests {
             loss: &Loss::default(),
             plan: "p",
             surprise: false,
+            moves: false,
         };
         assert!(matches!(gate(&d, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
+        // A move is no surprise and no mass delete, but whatever it loses is still signed.
+        let many = DeleteCounts { deletes: 50, objects: 50 };
+        let moves = Declared { effect: Effect::Delete, loss: &Loss::Nothing, moves: true, ..d };
+        assert!(matches!(gate(&moves, &[], many, 0), Verdict::Go(_)));
+        let named = Loss::Named("x".into());
+        assert!(matches!(gate(&Declared { loss: &named, ..moves }, &[], many, 0), Verdict::NeedsPerson(_)));
+        assert!(matches!(gate(&Declared { plan: "", ..moves }, &[], many, 0), Verdict::Never(_)));
     }
 
     /// Nothing outside the driver may perform a call, and only the store layer may remove objects.

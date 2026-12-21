@@ -33,6 +33,7 @@ pub mod remote;
 pub mod rollout;
 pub mod runs;
 pub mod scale;
+pub mod signin;
 pub mod sources;
 pub mod sync;
 

@@ -210,6 +210,7 @@ pub fn subject(
         operation: work.operation.clone(),
         now,
         cloud: cloud::of(v, o),
+        machine: crate::builtin::aws::volume::machine(v, o),
         object: o.clone(),
     }
 }
@@ -233,7 +234,8 @@ pub fn ask_gate(
     now: u64,
 ) -> Verdict {
     let (plan, surprise) = (work.plan.as_str(), work.surprise);
-    let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise };
+    let moves = crate::builtin::aws::volume::moves(v, o);
+    let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves };
     // Counting reads every key of the target, and only a delete needs it.
     let counts =
         if effect == Effect::Delete { v.delete_counts(&target_key(o), now) } else { Default::default() };

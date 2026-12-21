@@ -100,7 +100,7 @@ fn taken(v: &View, path: &str, now: u64) -> Taken {
                 }
             } else if kind == "Volume" {
                 let bytes = match v.row::<VolumeRow>(id.as_str()).map(|r| r.want) {
-                    Some(VolumeWant::Exists { bytes, .. }) => bytes,
+                    Some(VolumeWant::Exists { bytes, .. } | VolumeWant::Attached { bytes, .. }) => bytes,
                     // It lies there until the time to undo the delete is over.
                     Some(VolumeWant::Trashed) => v.object(&id).map_or(0, |o| volume::bytes(&o)),
                     _ => 0,

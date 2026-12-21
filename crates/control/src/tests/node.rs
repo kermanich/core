@@ -168,6 +168,7 @@ impl State {
                 let is = match (&o.want, old.map(|x| x.1)) {
                     (VolumeWant::Exists { .. }, Some(VolumeIs::Ready | VolumeIs::Trashed)) => VolumeIs::Ready,
                     (VolumeWant::Exists { first: true, .. }, _) => VolumeIs::Ready,
+                    (VolumeWant::Attached { .. } | VolumeWant::Released, _) => VolumeIs::Failed,
                     (VolumeWant::Exists { .. }, _) => VolumeIs::Missing,
                     (_, None | Some(VolumeIs::Missing)) => VolumeIs::Missing,
                     (VolumeWant::Trashed, _) => VolumeIs::Trashed,

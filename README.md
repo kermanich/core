@@ -15,9 +15,10 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 | Encrypted volumes: growing, a missing key, a start without the core | the same test |
 | Snapshots of volumes by rule and by hand, a new volume from one, a disk that fills up | the same test. They are [no backup](https://github.com/kermanich/node/blob/main/spec7.md#3-snapshots) |
 | Files on an NFS server that you run, for many copies, also while that server is away | [`nfs-run.sh`](e2e/disks/nfs-run.sh) on two machines. How the server has to export them: [spec](https://github.com/kermanich/node/blob/main/spec7.md#4-files-on-an-nfs-server) |
+| Alerts by webhook and mail, the address outside that hears whether anybody is there, sign-in with an OpenID Connect provider for console and CLI | [test on one machine](e2e/people), with a small provider, receiver and mail server of the test. No real provider yet |
 | Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
 | AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
-| `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3 ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
+| `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3, `Volume` on EBS ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
 
 What is missing is written down for each step: [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md), [`CUT4.md`](CUT4.md). What we learned: [`LESSONS1.md`](LESSONS1.md), [`LESSONS2.md`](LESSONS2.md).
 
@@ -61,6 +62,41 @@ spec:
 - A policy with `mode: report` opens its namespace and everything below it, unless another policy closes it.
 - Installations from before this change stay open until a policy covers a namespace. An empty one in `/` closes everything: `spec: {}`. Write down first what the programs need.
 - This is about programs. The ports of the machine itself are not closed by it.
+
+## Let people sign in
+
+With Google, Keycloak, Dex or another OpenID Connect provider. Without it people have a login on the machines or a key, and that way stays open for when the provider is down.
+
+**At Google** (Google Cloud console, "Google Auth Platform"):
+
+1. Audience: "Internal" if all people are in one Google Workspace. Otherwise "External", and publish the app; as "Testing" only listed people can sign in.
+2. Data access: the scopes `openid`, `email` and `profile`. They need no review.
+3. Clients: a new client of the type "Web application".
+4. Authorized redirect URI, exactly: `https://<name of the console>/signin`. Without a proxy, for a console behind `ssh -L`: `http://localhost:7600/signin`. No JavaScript origin is needed.
+5. Keep the client ID and the client secret.
+
+**Here**, as root on a machine of the core:
+
+```sh
+# In files: kind: Secret, name: signin, spec: {source: {import: {keys: [client-secret]}}}
+kermanich secret set Secret/signin --key client-secret
+kermanich person provider --issuer https://accounts.google.com --client <client ID> \
+  --secret Secret/signin --console https://console.example.com --require hd=example.com
+```
+
+`--require hd=…` lets in only accounts of this Google Workspace. Leave it out for private accounts: they are still nobody before an owner accepts them.
+
+```sh
+kermanich person list                              # who waits, with a code
+kermanich person accept BCDF-GHJK --as ann
+kermanich role grant ann operator                  # without a role nobody sees anything
+kermanich person block ann                         # out at once, everywhere
+```
+
+- Google has no groups, so roles are given to people. With a provider that has them: `--groups groups`, then `kermanich role grant group:ops operator`, and they come in without `accept`. A group name with spaces cannot have a role.
+- On another computer: `kermanich signin`, with the code from there at the console ("Keys and session", "Another computer").
+- The first role ends the rule that every member of the group `kermanich` may do everything.
+- Blocking somebody at the provider ends nothing here before the sign-in ends (12 hours, `--for`).
 
 ## A new release
 

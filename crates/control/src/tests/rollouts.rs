@@ -290,6 +290,7 @@ impl Sim {
                 blocked: None,
                 copies: self.copies.iter().map(|c| c.0.clone()).collect(),
                 writes: false,
+                follows: false,
                 templates: self.kinds.keys().cloned().collect(),
                 names: vec!["x".into()],
             };
@@ -308,6 +309,7 @@ impl Sim {
                 answers: BTreeMap::new(),
                 operation: None,
                 cloud: None,
+                machine: None,
                 now: self.now,
             };
             let step = decide(&s, &seen);

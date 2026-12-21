@@ -72,7 +72,10 @@ fn on_behalf(caller: String, q: Request) -> Result<(String, Request), Fault> {
     let plain = !person.is_empty()
         && person.len() <= 64
         && person.chars().all(|c| c.is_alphanumeric() || "._-@ ".contains(c));
-    if caller != "kermanich-ui" || !plain || matches!(*request, Request::As { .. }) {
+    if caller != "kermanich-ui"
+        || !plain
+        || matches!(*request, Request::As { .. } | Request::AsSignedIn { .. } | Request::SignIn(_))
+    {
         return Err(Fault::new("NotAllowed", "only the web console asks for somebody else"));
     }
     Ok((format!("{person} (ui)"), *request))

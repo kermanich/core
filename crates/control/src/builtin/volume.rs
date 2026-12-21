@@ -27,8 +27,11 @@ const CROWDED: u8 = 70;
 /// How long a node keeps one without a rule, in seconds.
 const KEPT_BY_HAND: u64 = 7 * 86_400;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Seen {
+    /// Everything about a disk of EBS. The rest is about local ones.
+    #[serde(default)]
+    aws: Option<super::aws::volume::Seen>,
     /// Bytes that were ordered last.
     bytes: u64,
     want: String,
@@ -199,28 +202,16 @@ pub fn keep_for(o: &Object) -> u64 {
 
 impl Controller for Volumes {
     const KIND: &'static str = "Volume";
+    const CHILDREN: &'static [&'static str] = &[super::aws::volume::DISK, super::aws::volume::ATTACHMENT];
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
+            if super::aws::is_class(&s.object) {
+                return Ok(Seen { aws: Some(super::aws::volume::look(c, s)), ..Seen::default() });
+            }
             let v = c.db.view();
             let Some(r) = v.row::<VolumeRow>(s.object.id.as_str()) else {
-                return Ok(Seen {
-                    bytes: 0,
-                    want: String::new(),
-                    state: None,
-                    text: String::new(),
-                    node: String::new(),
-                    trashed_at: 0,
-                    dead: false,
-                    numbered: false,
-                    known: false,
-                    has_key: false,
-                    key_missing: false,
-                    encrypted: None,
-                    snapshots: vec![],
-                    rule: None,
-                    no_snapshots: false,
-                });
+                return Ok(Seen::default());
             };
             // Only an answer to the last order counts.
             let state = r.state.filter(|(order, _)| *order == r.order).map(|(_, s)| format!("{s:?}"));
@@ -228,6 +219,7 @@ impl Controller for Volumes {
                 VolumeWant::Exists { bytes, .. } => (*bytes, "exists"),
                 VolumeWant::Trashed => (0, "trashed"),
                 VolumeWant::Destroyed => (0, "destroyed"),
+                VolumeWant::Attached { .. } | VolumeWant::Released => (0, "exists"),
             };
             let node = r.node.to_string();
             // Only a clear no counts. A secret store that does not answer has lost nothing.
@@ -242,6 +234,7 @@ impl Controller for Volumes {
                 _ => false,
             };
             Ok(Seen {
+                aws: None,
                 bytes,
                 want: want.into(),
                 state,
@@ -268,6 +261,9 @@ impl Controller for Volumes {
         })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
+        if let Some(seen) = &seen.aws {
+            return super::aws::volume::decide(s, seen);
+        }
         let o = &s.object;
         let want = seen.want.as_str();
         let said = seen.state.as_deref();
@@ -416,6 +412,9 @@ impl Controller for Volumes {
     }
     fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
+            if super::aws::is_class(&p.subject.object) {
+                return super::aws::volume::act(c, p).await;
+            }
             let o = &p.subject.object;
             let exists = |first, key: &Option<VersionRef>| VolumeWant::Exists {
                 bytes: bytes(o),
@@ -482,6 +481,7 @@ impl Controller for Volumes {
                         key: key.clone(),
                         encrypted: None,
                         snapshots: vec![],
+                        cloud: None,
                     });
                     Ok(())
                 })
@@ -713,6 +713,11 @@ pub fn reported(r: &mut VolumeRow, order: u64, state: VolumeIs, text: &str) {
         && let VolumeWant::Exists { first, from, .. } = &mut r.want
     {
         (*first, *from) = (false, None);
+    }
+    if state == VolumeIs::Ready
+        && let VolumeWant::Attached { first, .. } = &mut r.want
+    {
+        *first = false;
     }
     (r.state, r.text) = (Some((order, state)), text.into());
 }

@@ -504,6 +504,7 @@ impl Planner {
                 loss: &loss,
                 plan: &hash,
                 surprise: false,
+                moves: false,
             };
             if let Verdict::NeedsPerson(why) = gate(&d, &[], recent, now) {
                 let l = loses(&loss, &old);
@@ -736,6 +737,11 @@ impl Planner {
                 "Volume" => {
                     for (path, what) in disk(v, o) {
                         bad.at(d, path, what);
+                    }
+                    let old = v.named(&o.namespace, &o.label());
+                    let account = t.account.as_ref().map(|a| a.cloud.as_str());
+                    for (path, text) in aws::check(v, old.as_ref(), o, account) {
+                        bad.at(d, &path, text);
                     }
                 }
                 "Bucket" => {

@@ -8,6 +8,7 @@ mod local;
 mod operate;
 mod remote;
 mod show;
+mod signin;
 mod status;
 mod store;
 mod terminal;
@@ -258,6 +259,12 @@ enum What {
     /// Use kermanich from another machine, with a key instead of a login there.
     #[command(subcommand)]
     Key(remote::KeyCommand),
+    /// Sign in from this computer, with the sign-in provider of the installation. A person allows it at the
+    /// console with a code.
+    Signin(signin::SignIn),
+    /// People who come from the sign-in provider, and which provider that is.
+    #[command(subcommand)]
+    Person(signin::PersonCommand),
     /// Repairs of the store on this machine, while its core does not run.
     #[command(subcommand)]
     Store(store::StoreCommand),
@@ -688,6 +695,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Alert { what } => cluster::alerts(what, json).await,
         What::Identity { what } => cluster::identity(what, json).await,
         What::Key(c) => remote::keys(c, json).await,
+        What::Signin(c) => signin::sign_in(c, json).await,
+        What::Person(c) => signin::people(c, json).await,
         What::Store(c) => store::run(c),
         What::Source(SourceCommand::Accept { commit, target }) => {
             done(ask(Request::AcceptHistory { target, commit }, 180.0).await?)
@@ -849,6 +858,10 @@ mod tests {
             "kermanich exec -it Service/shop -n /shop -- sh",
             "kermanich ui --end",
             "kermanich secret set Secret/x -n /shop --key k",
+            "kermanich signin kj1.x",
+            "kermanich signin --out",
+            "kermanich person accept BCDF-GHJK --as ann",
+            "kermanich person provider --issuer https://x --client c --secret Secret/s --console https://y --require hd=z",
             "kermanich approve op-1 op-2 --yes --key /x",
             "kermanich sign abc",
             "kermanich approver add ann /x.pub --software -n /shop",

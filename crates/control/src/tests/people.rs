@@ -201,10 +201,10 @@ fn a_key_is_a_person_from_elsewhere() {
         for bad in ["", "ann (key)", "a b", "../x"] {
             assert_eq!(ask("root", add(bad)).await.unwrap_err(), "BadName");
         }
-        assert_eq!(by_key(&c.db.view(), &key), None);
+        assert_eq!(by_key(&c.db.view(), &key, c.db.world.now()), None);
         ask("root", add("ann")).await.unwrap();
         assert_eq!(ask("root", add("eve")).await.unwrap_err(), "KeyTaken");
-        let ann = by_key(&c.db.view(), &key).unwrap();
+        let ann = by_key(&c.db.view(), &key, c.db.world.now()).unwrap();
         // No roles yet: that opens everything to people here, and nothing to anybody else.
         ask("eve", ClusterRequest::Nodes).await.unwrap();
         assert_eq!(ask(&ann, ClusterRequest::Nodes).await.unwrap_err(), "NotAllowed");
@@ -243,12 +243,12 @@ fn a_key_is_a_person_from_elsewhere() {
         assert_eq!(ask("administrator", ClusterRequest::Nodes).await.unwrap_err(), "NotAllowed", "a login");
         let alerts = || crate::people::alerts(&c.db.view(), c.db.world.now());
         assert_eq!(alerts(), [""; 0]);
-        let admin = by_key(&c.db.view(), &last).unwrap();
+        let admin = by_key(&c.db.view(), &last, c.db.world.now()).unwrap();
         ask(&admin, ClusterRequest::Nodes).await.unwrap();
         assert!(alerts()[0].contains("administrator key was used"), "{:?}", alerts());
 
         ask("root", ClusterRequest::RemoveKey { fingerprint: key.fingerprint() }).await.unwrap();
-        assert_eq!(by_key(&c.db.view(), &key), None);
+        assert_eq!(by_key(&c.db.view(), &key, c.db.world.now()), None);
     });
 }
 

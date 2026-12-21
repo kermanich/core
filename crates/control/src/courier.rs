@@ -100,6 +100,7 @@ pub fn placements(v: &View) -> Placements {
             uses.extend(who.iter().map(|w| (w.clone(), what.clone())));
         }
     }
+    uses.extend(crate::signin::uses(v));
     uses.sort();
     uses.dedup();
     Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v) }

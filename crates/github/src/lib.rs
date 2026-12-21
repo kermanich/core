@@ -7,6 +7,9 @@ pub mod auth;
 mod client;
 mod http;
 pub mod mail;
+pub mod oidc;
+#[cfg(any(test, feature = "sim"))]
+pub mod provider;
 pub mod render;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;

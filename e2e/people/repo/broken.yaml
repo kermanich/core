@@ -1,0 +1,3 @@
+kind: Service
+name: broken
+spec: {pod: {containers: {main: {image: "127.0.0.1:5555/none@sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}}

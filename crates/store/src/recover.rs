@@ -1,8 +1,9 @@
 //! Two repairs of a store that does not run: leaving out a record that stops every member, and going on
 //! with one member after the majority is lost for good.
-use crate::disk::{Dirs, Opened, claim, new_id, open_files, replay, take_lock};
+use crate::disk::{Dirs, Opened, claim, filled, new_id, open_files, replay, take_lock};
 use crate::state::{Redb, State};
 use crate::*;
+use crate::{member, saved};
 use std::io;
 use std::path::Path;
 
@@ -58,6 +59,66 @@ pub fn recover(dir: &Path, o: &Options) -> Result<Recovered, OpenError> {
         (id, Some((at.0.max(m.vote.map_or(0, |v| v.0)), id, false)), Some(at), vec![]);
     hands.member.save(m).map_err(io)?;
     Ok(Recovered { last: at.1, sure, time, gone })
+}
+
+/// Fills an empty folder with a snapshot of another store, which may have had any number of members. The
+/// result has one member and a history of its own, so nobody from before is let in.
+pub fn refill(dir: &Path, o: &Options, snapshot: &Path) -> Result<u64, OpenError> {
+    let files = &*o.files;
+    let _lock = take_lock(files, dir)?;
+    let d = Dirs::new(files, dir)?;
+    let io = |error| OpenError::Io { path: dir.into(), error };
+    let used = files.exists(&d.state) || files.exists(&dir.join(member::FILE));
+    if used
+        || !files.list(&d.log).map_err(io)?.is_empty()
+        || !files.list(&d.snapshots).map_err(io)?.is_empty()
+    {
+        return Err(io(other("there is a store here already")));
+    }
+    let wrong = |e: String| OpenError::Io { path: snapshot.into(), error: other(e) };
+    let (revision, known) = saved::check(files, snapshot).map_err(wrong)?;
+    let mut state = filled(files, &d, o, Some(snapshot)).map_err(wrong)?;
+    let at = (known.term.unwrap_or(0), revision);
+    let id = new_id();
+    claim(&mut state, at, id, o.place.clone(), new_id()).map_err(|e| io(other(e)))?;
+    // The format of the snapshot, which this program must be able to read.
+    let format = state.view().map(|v| crate::disk::format_of(&*v)).map_err(|e| wrong(e.to_string()))?;
+    if format > kermanich_proto::version::FORMAT {
+        return Err(wrong(format!("the snapshot has format {format}, newer than this program reads")));
+    }
+    // Last, because a folder with this file counts as a store.
+    let m = member::Member {
+        id,
+        vote: Some((at.0, id, false)),
+        purged: Some(at),
+        installed: revision,
+        skip: vec![],
+        friends: vec![],
+        format,
+    };
+    member::MemberFile::create(&o.files, dir, m).map_err(io)?;
+    Ok(revision)
+}
+/// Whether a snapshot can be restored: does it, in an empty folder, opens the result and reads every row.
+/// Gives the revision and the number of rows.
+pub fn prove(snapshot: &Path, empty: &Path) -> Result<(u64, u64), OpenError> {
+    let o = Options::default();
+    let revision = refill(empty, &o, snapshot)?;
+    let wrong = |e: String| OpenError::Io { path: snapshot.into(), error: other(e) };
+    let _lock = take_lock(&*o.files, empty)?;
+    let Opened { state, .. } = open_files(&Dirs::new(&*o.files, empty)?, &o)?;
+    let view = state.view().map_err(|e| wrong(e.to_string()))?;
+    crate::state::check(&*view).map_err(wrong)?;
+    let mut rows = 0;
+    view.each(&mut |_, _| {
+        rows += 1;
+        Ok(())
+    })
+    .map_err(wrong)?;
+    if view.revision() != revision {
+        return Err(wrong(format!("it holds revision {}, not {revision}", view.revision())));
+    }
+    Ok((revision, rows))
 }
 
 /// Orders this member to leave out what a record writes. The same has to be done on every member, or

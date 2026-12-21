@@ -239,6 +239,7 @@ InaccessiblePaths=-/var/lib/kermanich -/etc/kermanich/git -/etc/kermanich/recove
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 MemoryMax=512M
+LimitNOFILE=65536
 {THEN}{CLOSED}"
             ),
         ),
@@ -272,8 +273,8 @@ WantedBy=multi-user.target
     ("kermanich-copies.service", text)
 }
 
-/// Looks at the size of OpenBao's audit files every five minutes.
-pub fn timer() -> [(&'static str, String); 2] {
+/// Looks at the size of OpenBao's audit files every five minutes, and makes a backup every 15.
+pub fn timer() -> [(&'static str, String); 4] {
     let service = "# Written by `kermanich setup`.
 [Unit]
 Description=Start new audit files for OpenBao when they are large
@@ -293,7 +294,42 @@ OnUnitActiveSec=5min
 [Install]
 WantedBy=timers.target
 ";
-    [("kermanich-audit.service", service.into()), ("kermanich-audit.timer", timer.into())]
+    let backup = "# Written by `kermanich setup`.
+[Unit]
+Description=Backup of kermanich, if this member leads and something changed
+ConditionPathExists=/etc/kermanich/backup.yaml
+After=network-online.target kermanich-core.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kermanich/kermanich backup now --if-changed
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=2G
+ProtectHome=read-only
+PrivateTmp=yes
+LimitCORE=0
+";
+    let often = "# Written by `kermanich setup`.
+[Unit]
+Description=Backup of kermanich, if this member leads and something changed
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
+";
+    [
+        ("kermanich-audit.service", service.into()),
+        ("kermanich-audit.timer", timer.into()),
+        ("kermanich-backup.service", backup.into()),
+        ("kermanich-backup.timer", often.into()),
+    ]
 }
 
 /// Sockets: each group may make its own, and nobody may remove those of others.

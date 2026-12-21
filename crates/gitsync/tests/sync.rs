@@ -345,3 +345,48 @@ async fn files_and_commits_for_a_person() {
         assert!(w.git.source(&ask("targets/dev", Some(bad), false)).await.is_err(), "{bad}");
     }
 }
+
+/// A few hundred bytes that unfold to 10^9 paths, and one file that is larger than anybody reads.
+#[tokio::test]
+async fn a_hostile_commit_does_not_fill_the_memory() {
+    let w = World::new("bomb");
+    w.write("targets/dev/target.yaml", TARGET);
+    w.write("packages/shop/a.yaml", SHOP);
+    let good = w.commit();
+    assert!(matches!(w.see(None).await, Found::Loaded(_)));
+    let blob = w.run(&["hash-object", "-w", "targets/dev/target.yaml"]);
+    let tree = |lines: &str| {
+        let list = w.root.join("list");
+        std::fs::write(&list, lines).unwrap();
+        let o = Command::new("git")
+            .current_dir(w.root.join("work"))
+            .arg("mktree")
+            .stdin(std::fs::File::open(&list).unwrap())
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    };
+    let ten =
+        |what: &str| -> String { (0..10).map(|i| format!("{what}\tlong-name-of-a-file-{i}\n")).collect() };
+    let mut t = tree(&ten(&format!("100644 blob {blob}")));
+    for _ in 0..8 {
+        t = tree(&ten(&format!("040000 tree {t}")));
+    }
+    // Put together by hand: the index of a checkout would unfold it.
+    let top = tree(&format!("100644 blob {blob}\ttarget.yaml\n040000 tree {t}\tbomb\n"));
+    let targets = tree(&format!("040000 tree {top}\tdev\n"));
+    let packages = w.run(&["rev-parse", "HEAD:packages"]);
+    let root = tree(&format!("040000 tree {packages}\tpackages\n040000 tree {targets}\ttargets\n"));
+    let bomb = w.run(&["commit-tree", "-m", "bomb", "-p", &good, &root]);
+    w.run(&["update-ref", "refs/heads/main", &bomb]);
+    let begin = std::time::Instant::now();
+    match w.see(None).await {
+        Found::Unreachable(why) => assert!(why.contains("more than 16 MiB"), "{why}"),
+        f => panic!("{f:?}"),
+    }
+    assert!(begin.elapsed().as_secs() < 30);
+    w.run(&["reset", "-q", "--hard", &good]);
+    w.write("targets/dev/target.yaml", &(TARGET.to_owned() + "# " + &"x".repeat(70 << 20)));
+    w.commit();
+    assert!(!matches!(w.see(None).await, Found::Loaded(_)));
+}

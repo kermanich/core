@@ -85,7 +85,6 @@ pub struct Pulls {
     pub wake: tokio::sync::Notify,
     /// What was posted last, so that a look without news asks GitHub nothing more.
     posted: Mutex<BTreeMap<String, String>>,
-    public: Mutex<BTreeMap<String, bool>>,
     pub trouble: Mutex<BTreeMap<String, String>>,
 }
 
@@ -180,7 +179,6 @@ impl Pulls {
             expected,
             wake: Default::default(),
             posted: Mutex::default(),
-            public: Mutex::default(),
             trouble: Mutex::default(),
         }
     }
@@ -383,12 +381,8 @@ impl Pulls {
         if self.now() < begun + waits {
             return Ok(());
         }
-        let known = self.public.lock().unwrap().get(&row.repository).copied();
-        let public = match known {
-            Some(p) => p,
-            None => self.client.is_public(&r.name).await?,
-        };
-        self.public.lock().unwrap().insert(row.repository.clone(), public);
+        // Asked every time, because a repository can become public. Nothing new costs nothing there.
+        let public = self.client.is_public(&r.name).await?;
         let view = render::View {
             commit: &commit,
             expected: &self.expected,

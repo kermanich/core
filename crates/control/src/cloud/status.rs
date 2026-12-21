@@ -1,6 +1,12 @@
 //! `kermanich status aws` and `kermanich doctor aws`.
-use super::{AccountRow, drift::DriftRow, in_cloud, sweep::OutsideRow};
+use super::{
+    AccountRow,
+    drift::DriftRow,
+    in_cloud,
+    sweep::{OutsideRow, SweptRow},
+};
 use crate::{api::Api, db::SourceRow};
+use kermanich_proto::client::Reply;
 use kermanich_proto::{
     Fault,
     cloud::{
@@ -8,12 +14,20 @@ use kermanich_proto::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::mpsc;
 
 impl Api {
-    pub async fn cloud(&self, r: CloudRequest) -> Result<CloudReply, Fault> {
+    /// `early` takes the parts of an answer that does not fit into one message.
+    pub async fn cloud(&self, r: CloudRequest, early: &mpsc::Sender<Reply>) -> Result<CloudReply, Fault> {
         match r {
             CloudRequest::Import { place, folder, kinds } => {
-                Ok(CloudReply::Import(Box::new(self.import(place, &folder, kinds).await?)))
+                let mut all = self.import(place, &folder, kinds).await?.pieces(16 << 20);
+                let last = all.pop().unwrap_or_default();
+                for p in all {
+                    let p = Reply::Cloud(CloudReply::Import(Box::new(p)));
+                    early.send(p).await.map_err(|_| Fault::new("Interrupted", "the caller has left"))?;
+                }
+                Ok(CloudReply::Import(Box::new(last)))
             }
             CloudRequest::Status => Ok(CloudReply::Status(self.cloud_status())),
             CloudRequest::Doctor { place } => Ok(CloudReply::Doctor(self.cloud_doctor(place).await?)),
@@ -44,6 +58,7 @@ impl Api {
                 .filter_map(|r| Some((v.object(&r.object)?.label(), r.found, r.corrected.len() as u32)))
                 .collect(),
             strays: v.rows::<OutsideRow>("").into_iter().map(|r| r.stray).collect(),
+            swept: v.rows::<SweptRow>("").into_iter().map(|r| r.swept).collect(),
         }
     }
     async fn cloud_doctor(&self, only: Option<Place>) -> Result<Vec<RoleCheck>, Fault> {

@@ -1,6 +1,6 @@
 //! Against a real OpenBao 2.7.4. Set `KERMANICH_TEST_BAO` to its program; without it the tests
 //! say so and pass.
-use kermanich_courier::bao::{Bao, Health};
+use kermanich_courier::bao::{Bao, Health, body_of, values_of};
 use kermanich_courier::bootstrap::*;
 use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
 use kermanich_model::Id;
@@ -387,4 +387,65 @@ async fn certificates_name_the_workload_of_the_table() {
     assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&node)).await), "NotAllowed");
     // The only member cannot be removed, and an address that nobody has is no mistake.
     assert!(matches!(w.core(Request::RetireMember { address: "10.0.0.9".into() }).await, Ok(Reply::Ok)));
+}
+
+/// The way of a restore: an empty OpenBao with the same seal key takes over everything, and knows the old
+/// courier again.
+#[tokio::test]
+async fn another_openbao_takes_over_a_snapshot() {
+    let Some(a) = World::new("save").await else { return };
+    let token = a.c.session.token(&a.c.bao).await.unwrap();
+    let body = body_of(&[("k".into(), Hidden::new(b"a value".to_vec()))]);
+    assert!(a.c.bao.call("POST", "secrets/data/x", Some(&token), body).await.unwrap().ok());
+    let path = a.dir.join("bao.snap");
+    let mut f = std::fs::File::create(&path).unwrap();
+    save(&a.c.bao, &a.c.session.key, &mut f).await.unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    assert!(!snapshot.windows(7).any(|w| w == b"a value") && snapshot.len() > 1000);
+    assert!(a.c.bao.download("sys/storage/raft/snapshot", &token, &mut f).await.is_err(), "not the courier");
+
+    let birth = async |name: &str| {
+        let dir = std::env::temp_dir().join(format!("kc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let seal = std::fs::read(a.dir.join("seal.key")).unwrap();
+        std::fs::write(dir.join("seal.key"), seal).unwrap();
+        let old = std::fs::read_to_string(a.dir.join("bao.hcl")).unwrap();
+        // The audit files keep their names: OpenBao stays locked when they differ from the snapshot.
+        let (from, to) = (a.dir.display().to_string(), dir.display().to_string());
+        let moved = |l: &str| if l.contains("file_path") { l.into() } else { l.replace(&from, &to) };
+        let text = old.lines().map(moved).collect::<Vec<String>>().join("\n");
+        // Ports that nobody uses right now.
+        let first: u16 = old.split("127.0.0.1:").nth(1).unwrap()[..5].parse().unwrap();
+        let (a, b) = [0, 0].map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).unwrap()).into();
+        let port = |l: &std::net::TcpListener| format!(":{}", l.local_addr().unwrap().port());
+        // The first address in the file is the one between members, one above the other.
+        let (low, high) = (first - 1, first);
+        let text = text.replace(&format!(":{high}"), &port(&a)).replace(&format!(":{low}"), &port(&b));
+        drop((a, b));
+        std::fs::write(dir.join("bao.hcl"), text).unwrap();
+        let child = start(&dir);
+        let bao = Bao::new(dir.join("bao.sock"));
+        wait_for(&bao, &[Health::NotInitialized], 20).await.unwrap();
+        let birth = initialize(&bao).await.unwrap();
+        wait_for(&bao, &[Health::Active], 20).await.unwrap();
+        (dir, child, bao, birth)
+    };
+    let (dir, mut child, bao, b) = birth("take").await;
+    restore(&bao, &b, snapshot.clone()).await.unwrap();
+    wait_for(&bao, &[Health::Active], 60).await.unwrap();
+    let key = LoginKey::load(&a.dir.join("login.key")).unwrap();
+    let mut got = Err(Fault::new("", ""));
+    for _ in 0..100 {
+        got = key.log_in(&bao, "courier").await;
+        if got.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let token = got.unwrap();
+    let x = bao.call("GET", "secrets/data/x", Some(&token), Hidden::new(vec![])).await.unwrap();
+    assert_eq!(values_of(&x).unwrap().unwrap()[0].1.reveal(), b"a value");
+    assert!(revoke_root(&bao, &b).await.is_ok(), "the token of the empty one ended");
+    let _ = (child.kill(), child.wait(), std::fs::remove_dir_all(&dir));
 }

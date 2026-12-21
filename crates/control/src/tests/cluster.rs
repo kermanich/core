@@ -1260,6 +1260,82 @@ fn a_node_cannot_take_the_tunnel_of_another() {
     });
 }
 
+/// Its disk went with the machine. Nobody makes an empty one by himself, and nobody calls it ready.
+#[test]
+fn a_disk_on_a_dead_machine_is_asked_about() {
+    paused(async {
+        let mut w = World4::new(5, 3).await;
+        let disk = "---\nkind: Volume\nname: files\nspec: {size: 1Gi}\n";
+        let all = program(
+            "Service",
+            "web",
+            "web",
+            "  copies: 1\n  oneVersionOnly: true\n  uses: [{ref: Volume/files, at: /data}]\n",
+        ) + disk;
+        w.apply(&all).await;
+        w.ready(120, "Service/web").await;
+        let i = w.on("Service/web")[0];
+        w.power_off(i);
+        w.until(90, "lost", || w.state(i) == NodeState::Lost).await;
+        let name = format!("n{}", i + 1);
+        w.ask(ClusterRequest::ConfirmDead { name, boot: "b".into(), reason: "burnt".into() }).await.unwrap();
+        let asked = || {
+            let ops = w.core().db.view().rows::<crate::db::OpRow>("");
+            ops.into_iter().find(|o| matches!(&o.kind, crate::db::OpKind::Question { code, answer: None, .. } if code == "DataMissing"))
+        };
+        w.until(7200, "a question", || asked().is_some()).await;
+        assert!(!w.object("Volume/files").is_ready());
+        assert!(w.on("Service/web").iter().all(|n| *n == i), "nothing starts with an empty disk by itself");
+        let q = asked().unwrap().id;
+        w.core().ask(Request::Answer { question: q, choice: "create-empty".into() }).await.unwrap();
+        w.ready(300, "Service/web").await;
+        assert!(w.on("Service/web").iter().all(|n| *n != i));
+        w.fine();
+    });
+}
+
+/// After a restore nobody gets an order, and only named machines count as dead.
+#[test]
+fn a_restored_core_waits_for_a_person() {
+    use kermanich_proto::cluster::BackupView;
+    paused(async {
+        let mut w = World4::new(5, 3).await;
+        let web = program("Service", "web", "web", "  copies: 3\n");
+        w.apply(&web).await;
+        w.ready(120, "Service/web").await;
+        let from = BackupView { name: "b".into(), member: "n1".into(), ..BackupView::default() };
+        w.power_off(2);
+        crate::backup::hold(&w.core().db, &from).await.unwrap();
+        w.start();
+        w.apply(&program("Service", "web", "web2", "  copies: 3\n")).await;
+        sleep_ms(600_000).await;
+        // The driver runs in this test. In the real program the leader does not even start it.
+        let new = |w: &World4| -> usize {
+            let is = |c: &super::node::OnNode| format!("{:?}", c.a.containers[0].args).contains("web2");
+            w.nodes.iter().map(|n| n.0.see(|s| s.copies.values().filter(|c| is(c)).count())).sum()
+        };
+        assert_eq!(new(&w), 0, "nothing is started");
+        assert_eq!(w.on("Service/web").len(), 2, "nothing is stopped");
+
+        let release = |dead: &[&str]| ClusterRequest::Release {
+            reason: "the old ones are off".into(),
+            dead: dead.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        for wrong in [&[][..], &["n2"], &["n2", "n3"]] {
+            let f = w.core().ask(Request::Cluster(release(wrong))).await.unwrap_err();
+            assert!(f.code == "Confirm" && f.text.contains("n3") && !f.text.contains("n2"), "{f:?}");
+        }
+        w.core().ask(Request::Cluster(release(&["n3"]))).await.unwrap();
+        w.ready(600, "Service/web").await;
+        assert_eq!(new(&w), 3);
+        // The machine was only switched off after all. What it runs is over.
+        w.power_on(2);
+        sleep_ms(120_000).await;
+        assert!(w.nodes[0].0.see(|s| s.changes) > 0, "lists go out as changes");
+        w.fine();
+    });
+}
+
 async fn shut(w: &World4, name: &str) {
     let reason = "only for the control plane".to_owned();
     w.ask(ClusterRequest::CloseNode { name: name.into(), reason }).await.unwrap();

@@ -143,7 +143,7 @@ impl Doors {
                 let (me, answerer, known) = (self.clone(), answerer.clone(), known.clone());
                 tokio::spawn(async move {
                     if let Ok((s, key, what)) = answerer.accept(tcp).await {
-                        if !me.knows(&key) {
+                        if !me.knows(&key, what) {
                             me.guest(s, key, what, true).await;
                             drop(place);
                             return;
@@ -168,11 +168,16 @@ impl Doors {
         let world = kermanich_control::world::World::real();
         kermanich_control::db::Db::new(Arc::new(self.store.clone()), world).view()
     }
-    fn knows(&self, key: &PublicKey) -> bool {
+    /// Whether this key has something to ask here. A node is nobody where people ask.
+    fn knows(&self, key: &PublicKey, what: Purpose) -> bool {
         let v = self.view();
-        members::known(&self.store, key)
-            || nodes::by_key(&v, key).is_some()
-            || people::by_key(&v, key).is_some()
+        let node = || nodes::by_key(&v, key).is_some_and(|m| m.blocked.is_none());
+        match what {
+            Purpose::Node | Purpose::Courier => node(),
+            Purpose::Person | Purpose::Member => {
+                members::known(&self.store, key) || people::by_key(&v, key).is_some()
+            }
+        }
     }
     async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose, stranger: bool) {
         let limit = if stranger { wire::FIRST_FRAME } else { NODE_FRAME };
@@ -188,7 +193,17 @@ impl Doors {
                     // The end of the answer is still on its way. A caller that never closes is cut off.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 };
-                tokio::select! { () = splice(s, a) => {}, () = work => {} }
+                // A key that somebody removes ends what was opened with it.
+                let person = people::by_key(&self.view(), &key);
+                let removed = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if person.is_some() && people::by_key(&self.view(), &key) != person {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! { () = splice(s, a) => {}, () = work => {}, () = removed => {} }
             }
             Purpose::Courier => {
                 let Some(m) = nodes::by_key(&self.view(), &key).filter(|m| m.blocked.is_none()) else {
@@ -252,6 +267,23 @@ impl Doors {
         }
     }
 
+    /// For the backup. Only the leader does it, so that there is one for each moment.
+    async fn save(&self, who: &str, local: bool) -> Result<ClusterReply, Fault> {
+        if !local || who != "root" {
+            return Err(Fault::new("NotAllowed", "only root on this machine saves the store"));
+        }
+        if self.crown.borrow().is_none() {
+            return Err(Fault::new("NotLeader", "another member leads, and it makes the backups"));
+        }
+        // Looked at first: what is written meanwhile is in the file, or counts as changed the next time.
+        let (last, changed) = kermanich_control::backup::last(&self.view());
+        let (path, revision) = match self.store.save().await {
+            Ok(x) => x,
+            Err(e) => return Err(Fault::new("Store", format!("the store cannot be saved: {e}"))),
+        };
+        Ok(ClusterReply::Saved { path: path.display().to_string(), revision, changed, last })
+    }
+
     async fn person(&self, s: UnixStream, who: Caller, stranger: bool) {
         // Only who may change what runs may say much.
         let known = match &who {
@@ -265,6 +297,7 @@ impl Doors {
         let limit = if known { wire::MAX_FRAME } else { wire::FIRST_FRAME };
         let q = wire::question_up_to::<Request>(s, limit).await;
         let Some((s, q)) = q else { return };
+        let local = matches!(who, Caller::Local(_));
         let checked = match who {
             Caller::Local(name) => on_behalf(name, q),
             Caller::Member => match q {
@@ -304,6 +337,10 @@ impl Doors {
                 Ok(Reply::Cluster(ClusterReply::Content { member, revision, hash }))
             })
             .await;
+        }
+        if matches!(q, Request::Cluster(ClusterRequest::SaveStore)) {
+            let r = self.save(&name, local).await;
+            return wire::answer(s, |_, _: mpsc::Receiver<Input>| async { r.map(Reply::Cluster) }).await;
         }
         // Whoever asks for the status wants to know now that nobody leads.
         let patience = if matches!(q, Request::Status) { LEADER } else { PATIENCE };

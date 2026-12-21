@@ -8,13 +8,18 @@ use crate::{
 };
 use kermanich_model::{Object, Value};
 use kermanich_proto::{
-    cloud::{InCloud, Look, Place, Role, Stray, Urgency},
+    Fault,
+    cloud::{InCloud, Look, Place, Role, Stray, Swept, Urgency},
     engine::Found,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
 const EVERY_MS: u64 = 86_400_000;
+/// A failed one is tried again after this time.
+const AGAIN_MS: u64 = 900_000;
+/// How often the times are looked at.
+const LOOK_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutsideRow {
@@ -32,65 +37,109 @@ impl Row for OutsideRow {
     }
 }
 
+/// When an account was last read completely, and why the last try failed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SweptRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub swept: Swept,
+}
+impl Row for SweptRow {
+    const TABLE: kermanich_store::Table = "swept";
+    fn key(&self) -> String {
+        self.swept.place.to_string()
+    }
+    fn rev(&mut self) -> &mut u64 {
+        &mut self.rev
+    }
+}
+
+/// The times are in the store, because a leader may stay for less than a day.
 pub async fn run(db: Db, engines: Arc<Engines>, installation: String) {
     loop {
-        sleep_ms(db.world.spread(EVERY_MS, 10)).await;
-        once(&db, &engines, &installation).await;
+        sleep_ms(db.world.spread(LOOK_MS, 20)).await;
+        let v = db.view();
+        let now = db.world.now();
+        for place in places(&v) {
+            let last = v.row::<SweptRow>(&place.to_string()).map(|r| r.swept);
+            if last.is_none_or(|l| now >= l.at + EVERY_MS && now >= l.tried + AGAIN_MS) {
+                look(&db, &engines, &installation, &place).await;
+            }
+        }
     }
 }
 /// Looks at every account one time. Says how many places could not be read.
 pub async fn once(db: &Db, engines: &Engines, installation: &str) -> usize {
-    let rows: Vec<AccountRow> = db.view().rows("");
-    let places: BTreeSet<Place> = rows.into_iter().map(|r| r.place).collect();
     let mut failed = 0;
-    for place in places {
-        let Some(b) = engines.of_cloud(&place.cloud) else { continue };
-        let mut cloud = InCloud {
-            place: place.clone(),
-            target: String::new(),
-            manage: false,
-            correct: false,
-            credential: None,
-            urgency: Urgency::Sweep,
-        };
-        if engines.lend.fill(&mut cloud, Role::Reader, "sweep").await.is_err() {
-            failed += 1;
-            continue;
-        }
-        let look = Look { installation: installation.into(), cloud, kinds: vec![] };
-        // An error is no empty list: then everything that was known stays known.
-        let Ok(found) = b.engine.marked(&look).await else {
-            failed += 1;
-            continue;
-        };
-        let (v, now) = (db.view(), db.world.now());
-        let old: Vec<OutsideRow> = v.rows(&format!("{place}/"));
-        let mut tx = db.tx("core");
-        let mut seen = vec![];
-        for f in found.iter().filter(|f| !known(&v, f)) {
-            let stray = Stray {
-                place: place.clone(),
-                what: f.summary.clone(),
-                object: f.object.as_ref().map(ToString::to_string).unwrap_or_default(),
-                since: now,
-            };
-            let row = OutsideRow { rev: 0, stray };
-            seen.push(row.key());
-            if !old.iter().any(|o| o.key() == row.key()) {
-                tx.audit(
-                    None,
-                    "found a stray",
-                    Value::map([("what", f.summary.as_str().into()), ("place", place.to_string().into())]),
-                );
-                tx.put(row);
-            }
-        }
-        old.into_iter().filter(|o| !seen.contains(&o.key())).for_each(|o| tx.drop_row(o));
-        if !tx.is_empty() {
-            let _ = db.commit(tx).await; // The next sweep finds it again.
-        }
+    for place in places(&db.view()) {
+        failed += usize::from(!look(db, engines, installation, &place).await);
     }
     failed
+}
+fn places(v: &View) -> BTreeSet<Place> {
+    v.rows::<AccountRow>("").into_iter().map(|r| r.place).collect()
+}
+/// One account, and a note of how it went.
+async fn look(db: &Db, engines: &Engines, installation: &str, place: &Place) -> bool {
+    let r = sweep(db, engines, installation, place).await;
+    let (v, now) = (db.view(), db.world.now());
+    let mut row = v.row::<SweptRow>(&place.to_string()).unwrap_or(SweptRow {
+        rev: 0,
+        swept: Swept { place: place.clone(), at: 0, tried: 0, error: String::new() },
+    });
+    row.swept.tried = now;
+    row.swept.error = r.as_ref().err().map(|f| f.text.clone()).unwrap_or_default();
+    if r.is_ok() {
+        row.swept.at = now;
+    }
+    let mut tx = db.tx("core");
+    tx.put(row);
+    let _ = db.commit(tx).await; // Without the note it only looks again sooner.
+    r.is_ok()
+}
+async fn sweep(db: &Db, engines: &Engines, installation: &str, place: &Place) -> Result<(), Fault> {
+    let b = engines
+        .of_cloud(&place.cloud)
+        .ok_or_else(|| Fault::new("NoEngine", format!("no engine for {} is installed", place.cloud)))?;
+    let mut cloud = InCloud {
+        place: place.clone(),
+        target: String::new(),
+        manage: false,
+        correct: false,
+        credential: None,
+        urgency: Urgency::Sweep,
+    };
+    engines.lend.fill(&mut cloud, Role::Reader, "sweep").await?;
+    let look = Look { installation: installation.into(), cloud, kinds: vec![] };
+    // An error is no empty list: then everything that was known stays known.
+    let found = b.engine.marked(&look).await?;
+    let (v, now) = (db.view(), db.world.now());
+    let old: Vec<OutsideRow> = v.rows(&format!("{place}/"));
+    let mut tx = db.tx("core");
+    let mut seen = vec![];
+    for f in found.iter().filter(|f| !known(&v, f)) {
+        let stray = Stray {
+            place: place.clone(),
+            what: f.summary.clone(),
+            object: f.object.as_ref().map(ToString::to_string).unwrap_or_default(),
+            since: now,
+        };
+        let row = OutsideRow { rev: 0, stray };
+        seen.push(row.key());
+        if !old.iter().any(|o| o.key() == row.key()) {
+            tx.audit(
+                None,
+                "found a stray",
+                Value::map([("what", f.summary.as_str().into()), ("place", place.to_string().into())]),
+            );
+            tx.put(row);
+        }
+    }
+    old.into_iter().filter(|o| !seen.contains(&o.key())).for_each(|o| tx.drop_row(o));
+    if !tx.is_empty() {
+        db.commit(tx).await.map_err(|e| Fault::new("NotWritten", e.to_string()))?;
+    }
+    Ok(())
 }
 /// The object in the mark exists and means this very thing, or is busy making it.
 fn known(v: &View, f: &Found) -> bool {

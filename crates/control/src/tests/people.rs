@@ -251,3 +251,94 @@ fn a_key_is_a_person_from_elsewhere() {
         assert_eq!(by_key(&c.db.view(), &key), None);
     });
 }
+
+/// Two teams, each with its own namespace. Neither decides about the other.
+#[test]
+fn one_team_does_not_reach_into_another() {
+    use crate::network::allows;
+    use kermanich_proto::{
+        cluster::{Share, ShareOf},
+        network::{Allow, End},
+    };
+    paused(async {
+        let c = Machine::new(1).run();
+        let ask = async |who: &str, q: Request| {
+            let (tx, _rx) = mpsc::channel(16);
+            c.api.answer(who, q, &tx).await
+        };
+        let (a, b) = ("01k9x3m7q2v8r4t6w0y1z5abcd", "01k9x3m7q2v8r4t6w0y1z5abce");
+        let send = async |namespace: &str, id: &str, more: &str| {
+            let head = format!("target: {id}\ninstallation: e2e\nnamespace: {namespace}\n");
+            let image = "a".repeat(64);
+            let service = format!(
+                "---\nkind: Service\nname: web\nspec:\n  pod:\n    containers:\n      main: {{image: \"r.example/w@sha256:{image}\", resources: {{cpu: 100m, memory: 100Mi}}}}\n"
+            );
+            let objects = service + more;
+            let files = vec![("t/target.yaml".to_owned(), head), ("t/all.yaml".to_owned(), objects)];
+            ask(
+                "root",
+                Request::Apply {
+                    files: files.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                    target: "t".into(),
+                    expect: None,
+                },
+            )
+            .await
+        };
+        let policy = |to: &str| {
+            format!(
+                "---\nkind: NetworkPolicy\nname: p\nspec:\n  allow:\n    - {{from: any, to: {to}, why: x}}\n"
+            )
+        };
+        send("/b", b, "").await.unwrap();
+        // Closing one's own namespace leaves the other as it was.
+        send("/a", a, &policy("Service/web")).await.unwrap();
+        let v = c.db.view();
+        let web = |n: &str| v.of_kind("Service").into_iter().find(|o| v.path(&o.namespace) == n).unwrap().id;
+        let (wa, wb) = (End::Workload(web("/a")), End::Workload(web("/b")));
+        let to = |l: &[Allow], from: &End, to: &End| l.iter().any(|x| x.from == *from && x.to == *to);
+        let l = allows(&v, 1);
+        assert!(to(&l, &End::Outside, &wb) && to(&l, &End::AnyWorkload, &wb) && to(&l, &wb, &End::Outside));
+        assert!(!to(&l, &End::Outside, &wa) && !to(&l, &wa, &End::Outside) && to(&l, &End::AnyWorkload, &wa));
+        // Now /b closes as well, and /a tries to open it.
+        send("/b", b, &policy("Service/none")).await.unwrap();
+        let e = send("/a", a, &policy("{namespace: /b}")).await.unwrap_err();
+        assert!(e.text.contains("is not below /a"), "{}", e.text);
+        send("/a", a, &policy("any")).await.unwrap();
+        let l = allows(&c.db.view(), 1);
+        assert!(to(&l, &End::AnyWorkload, &wa) && !l.iter().any(|x| x.to == wb && x.from != wb));
+
+        let domain =
+            |n: &str| format!("---\nkind: Domain\nname: d\nspec: {{dnsName: {n}, to: Service/web}}\n");
+        let no = send("/a", a, &domain("web.b.e2e.internal")).await.unwrap_err();
+        assert!(no.text.contains("belongs to the services"), "{}", no.text);
+        // Nobody has a role or a share yet, so there are no teams.
+        send("/a", a, &domain("pay.corp.example")).await.unwrap();
+        let share = |namespace: &str, name: &str| Share {
+            of: ShareOf::Zone,
+            name: name.into(),
+            namespace: namespace.into(),
+            manage: false,
+        };
+        let give = |s: Share| Request::Cluster(ClusterRequest::Share(s));
+        ask("root", give(share("/b", "corp.example"))).await.unwrap();
+        for n in ["pay.corp.example", "corp.example", "x.corp.example."] {
+            assert!(send("/a", a, &domain(n)).await.unwrap_err().text.contains("is in no zone of /a"), "{n}");
+        }
+        assert!(send("/b", b, &domain("evilcorp.example")).await.is_err(), "a zone ends at a dot");
+        send("/b", b, &domain("pay.corp.example")).await.unwrap();
+        let shares = crate::outside::Shares::of(&c.db.view());
+        assert!(!shares.account("/b", "123", false) && shares.account("/", "123", true));
+        ask("root", Request::Cluster(ClusterRequest::Unshare(share("/b", "corp.example")))).await.unwrap();
+        // Only an owner of / gives anything.
+        let dev = ClusterRequest::Grant { person: "dev".into(), namespace: "/a".into(), role: Role::Owner };
+        ask("root", Request::Cluster(dev)).await.unwrap();
+        assert_eq!(ask("dev", give(share("/a", "corp.example"))).await.unwrap_err().code, "NotAllowed");
+        let mut s = share("/a", "123");
+        s.of = ShareOf::Account;
+        ask("root", give(s)).await.unwrap();
+        let shares = crate::outside::Shares::of(&c.db.view());
+        assert!(shares.account("/a/x", "123", false) && !shares.account("/a", "123", true));
+        assert!(!shares.account("/ab", "123", false));
+    });
+}

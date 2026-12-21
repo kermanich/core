@@ -49,10 +49,12 @@ impl Engine for Postgres {
     }
     fn next(&self, s: &Subject) -> Next {
         let o = &s.object;
+        // As the real engine, it says how often the data was made anew; a test sets that in its memory.
+        let made = o.engine_state.get("made").and_then(Value::as_int);
         let next = |step, connection| Next {
             step,
-            engine_state: Value::Null,
-            status: Value::Null,
+            engine_state: o.engine_state.clone(),
+            status: made.map_or(Value::Null, |m| Value::map([("dataGeneration", Value::Int(m))])),
             connection,
             drift: vec![],
         };

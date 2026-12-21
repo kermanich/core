@@ -10,8 +10,9 @@ use kermanich_file::FileError;
 use kermanich_model::{PlanLine, Value};
 use kermanich_proto::{BoxFuture, Fault};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
+    task::Poll,
 };
 
 const EVERY_MS: u64 = 30_000;
@@ -30,6 +31,8 @@ pub struct SourceNow {
     pub lost_since: Option<u64>,
 }
 type Folder = (String, String);
+/// A fix must get through while GitHub is away.
+const UNKNOWN_MS: u64 = 600_000;
 
 /// Knows which plan people saw for a commit.
 pub trait Expect: Send + Sync {
@@ -52,6 +55,8 @@ pub struct Syncer {
     one: tokio::sync::Mutex<()>,
     expect: OnceLock<Arc<dyn Expect>>,
     applied: Mutex<BTreeMap<Folder, Vec<PlanLine>>>,
+    /// Commits about which nobody can say whether they were reviewed, and since when.
+    unknown: Mutex<BTreeMap<Folder, (String, u64)>>,
     held: Mutex<Option<Fault>>,
 }
 impl Syncer {
@@ -64,6 +69,7 @@ impl Syncer {
             one: Default::default(),
             expect: OnceLock::new(),
             applied: Mutex::default(),
+            unknown: Mutex::default(),
             held: Mutex::default(),
         }
     }
@@ -120,14 +126,30 @@ impl Syncer {
                 accept: s.accept.clone(),
             })
             .collect();
-        let mut seen = vec![];
-        for l in self.sources.look(&applied).await {
-            let key = (l.repository.clone(), l.folder.clone());
-            let old = self.now.lock().unwrap().get(&key).cloned().unwrap_or_default();
-            let new = self.act(&l, &old).await;
-            self.now.lock().unwrap().insert(key.clone(), new);
-            seen.push(key);
-        }
+        let looks = self.sources.look(&applied).await;
+        // All at once: one target that waits for a slow cloud holds up no other.
+        let mut work: Vec<_> = looks
+            .iter()
+            .map(|l| {
+                Some(Box::pin(async move {
+                    let key = (l.repository.clone(), l.folder.clone());
+                    let old = self.now.lock().unwrap().get(&key).cloned().unwrap_or_default();
+                    let new = self.act(l, &old).await;
+                    self.now.lock().unwrap().insert(key, new);
+                }))
+            })
+            .collect();
+        std::future::poll_fn(|cx| {
+            for w in &mut work {
+                if w.as_mut().is_some_and(|f| f.as_mut().poll(cx).is_ready()) {
+                    *w = None;
+                }
+            }
+            if work.iter().all(Option::is_none) { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+        drop(work);
+        let seen: BTreeSet<Folder> = looks.iter().map(|l| (l.repository.clone(), l.folder.clone())).collect();
         // Every look tells about everything. What it leaves out is over, such as "cannot be read" of
         // a repository that had no commit yet.
         self.now.lock().unwrap().retain(|k, _| seen.contains(k));
@@ -163,11 +185,30 @@ impl Syncer {
                     None => Ok(None),
                 };
                 let seen = match seen {
-                    Ok(x) => x,
+                    Ok(x) => {
+                        self.unknown.lock().unwrap().remove(&(l.repository.clone(), l.folder.clone()));
+                        x
+                    }
                     Err(f) => {
-                        let text = format!("nobody can say whether this commit was reviewed: {}", f.text);
-                        say("Waits", text, "it is tried again. `kermanich apply` works without GitHub");
-                        return s;
+                        let now = self.db.world.now();
+                        let since = {
+                            let mut all = self.unknown.lock().unwrap();
+                            let e = all
+                                .entry((l.repository.clone(), l.folder.clone()))
+                                .or_insert_with(|| (l.seen.clone(), now));
+                            if e.0 != l.seen {
+                                *e = (l.seen.clone(), now);
+                            }
+                            e.1
+                        };
+                        if now < since + UNKNOWN_MS {
+                            let text = format!("nobody can say whether this commit was reviewed: {}", f.text);
+                            let fix = "it is tried again. After 10 minutes it is applied as a commit whose plan nobody saw: deletes and replacements then wait for a person";
+                            say("Waits", text, fix);
+                            return s;
+                        }
+                        // No plan has this name, so everything that loses something waits for a person.
+                        Some(String::new())
                     }
                 };
                 match self.planner.apply(files, &from, seen.as_deref()).await {

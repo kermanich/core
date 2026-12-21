@@ -556,6 +556,39 @@ async fn one_goes_on_alone_under_another_history() {
     assert!(recover(&empty, &small()).is_err());
 }
 
+#[tokio::test]
+async fn a_snapshot_becomes_another_store() {
+    let dir = Dir::new("refill-from");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    for i in 0..400 {
+        s.commit(batch(vec![put("a", &i.to_string(), b"v")])).await.unwrap();
+    }
+    let (path, revision) = s.save().await.unwrap();
+    assert_eq!(revision, s.snapshot().revision());
+    let (new, test) = (Dir::new("refill-to"), Dir::new("refill-prove"));
+    assert!(prove(&path, &test).unwrap().1 >= 400);
+    assert_eq!(refill(&new, &small(), &path).unwrap(), revision);
+    assert!(refill(&new, &small(), &path).is_err(), "never over a store");
+    let n = DiskStore::open(&new, small()).await.unwrap();
+    assert!(n.id() != s.id() && n.history() != s.history());
+    assert_eq!(n.snapshot().scan("a", "", None, usize::MAX).len(), 400);
+    assert!(n.snapshot().revision() >= revision);
+    for i in 0..400 {
+        n.commit(batch(vec![put("a", &format!("n{i}"), b"v")])).await.unwrap();
+    }
+    n.content().unwrap();
+    n.close().await;
+    let n = DiskStore::open(&new, small()).await.unwrap();
+    assert_eq!(n.snapshot().scan("a", "", None, usize::MAX).len(), 800);
+    // Any damage is found before it is needed.
+    let mut b = std::fs::read(&path).unwrap();
+    let at = b.len() / 2;
+    b[at] ^= 1;
+    let bad = test.join("bad.snap");
+    std::fs::write(&bad, b).unwrap();
+    assert!(prove(&bad, &Dir::new("refill-bad")).is_err());
+}
+
 /// Backups save by themselves, so the store never has many records that are in no snapshot.
 #[tokio::test]
 async fn saving_for_a_backup_shortens_the_log() {

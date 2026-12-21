@@ -16,7 +16,7 @@ use crate::{
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
-    network::NetworkState,
+    network::{List, NetworkState},
     node::{
         CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, PROTOCOL, PROTOCOL_MAX,
         Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
@@ -52,7 +52,21 @@ pub struct Nodes {
     /// Questions to neighbours that nobody has answered yet.
     questions: Mutex<BTreeMap<u64, Question>>,
     cores: Mutex<Vec<CoreAt>>,
+    picture: tokio::sync::Mutex<Option<Arc<Picture>>>,
 }
+/// What all nodes are told about, made once for a revision and not once for each node.
+struct Picture {
+    v: View,
+    at: Instant,
+    copies: BTreeMap<Id, Vec<CopyRow>>,
+    network: NetworkState,
+    services: Services,
+    edge: Edge,
+}
+/// A permission can end without any change of the store.
+const PICTURE: Duration = Duration::from_secs(5);
+/// Below this many entries a list is sent in full. A change costs two checksums over all of it.
+const SMALL: usize = if cfg!(test) { 2 } else { 100 };
 /// Who was asked and has not answered yet, and where the answers go.
 type Question = (BTreeSet<Id>, mpsc::Sender<bool>);
 pub struct Live {
@@ -87,6 +101,7 @@ impl Nodes {
             heard: Mutex::default(),
             questions: Mutex::default(),
             cores: Mutex::default(),
+            picture: Default::default(),
         };
         (Arc::new(n), wakes)
     }
@@ -546,21 +561,49 @@ impl Conversation {
     async fn send(&self, m: ToNode) -> Result<(), Over> {
         self.out.send(m).await.map_err(gone)
     }
+    async fn picture(&self) -> Arc<Picture> {
+        // Whoever waits here finds what the one before has made.
+        let mut last = self.links.nodes.picture.lock().await;
+        let v = self.links.db.view();
+        if let Some(p) = last.as_ref().filter(|p| p.v.revision() == v.revision() && p.at.elapsed() < PICTURE)
+        {
+            return p.clone();
+        }
+        let mut copies: BTreeMap<Id, Vec<CopyRow>> = BTreeMap::new();
+        for c in v.rows::<CopyRow>("").into_iter().filter(|c| !c.is_over()) {
+            copies.entry(c.node.clone()).or_default().push(c);
+        }
+        let installation = &self.links.installation;
+        let new = Arc::new(Picture {
+            at: Instant::now(),
+            copies,
+            network: network::picture(&v, installation, self.links.db.world.now()),
+            services: traffic::services(&v, installation),
+            edge: traffic::edge(&v),
+            v,
+        });
+        *last = Some(new.clone());
+        new
+    }
     /// Sends everything that the node does not have yet.
     async fn refresh(&mut self) -> Result<(), Over> {
-        let v = self.links.db.view();
-        self.still_ours(&v)?;
-        let placements = self.links.placements.update(&v);
+        let p = self.picture().await;
+        let v = &p.v;
+        self.still_ours(v)?;
+        // After a restore a node may say hello, so that nobody takes it for dead. It gets no orders.
+        if crate::backup::held(v).is_some() {
+            return Ok(());
+        }
+        let placements = self.links.placements.update(v);
         placements.map_err(|e| format!("cannot write the placement table: {e}"))?;
-        for r in traffic::volume_orders(&v, &self.node) {
+        for r in traffic::volume_orders(v, &self.node) {
             if self.volumes.get(&r.volume).is_none_or(|sent| *sent < r.order) {
                 self.volumes.insert(r.volume.clone(), r.order);
                 let o = VolumeOrder { volume: r.volume, revision: r.order, want: r.want };
                 self.send(ToNode::Volume(o)).await?;
             }
         }
-        let mine: Vec<CopyRow> =
-            v.rows::<CopyRow>("").into_iter().filter(|c| c.node == self.node && !c.is_over()).collect();
+        let mine: &[CopyRow] = p.copies.get(&self.node).map_or(&[], Vec::as_slice);
         for c in mine.iter().filter(|c| c.stop.is_none()) {
             if self.there.contains(&c.id) {
                 continue;
@@ -572,9 +615,9 @@ impl Conversation {
             self.there.insert(c.id.clone());
         }
         // The way to a copy is open before anybody is told to call it.
-        self.network(&v).await?;
-        self.services(&v).await?;
-        self.edge(&v).await?;
+        self.network(&p.network).await?;
+        self.services(&p.services, v.revision()).await?;
+        self.edge(&p.edge).await?;
 
         // Out of the traffic first, then the order to stop.
         let mut never: Vec<Id> = vec![];
@@ -619,8 +662,8 @@ impl Conversation {
             _ => Ok(()),
         }
     }
-    async fn services(&mut self, v: &View) -> Result<(), Over> {
-        let mut new = traffic::services(v, &self.links.installation);
+    async fn services(&mut self, all: &Services, revision: u64) -> Result<(), Over> {
+        let mut new = all.clone();
         let targets = new.services.iter_mut().flat_map(|s| &mut s.ports).flat_map(|p| &mut p.targets);
         targets.filter(|t| t.node.as_ref() == Some(&self.node)).for_each(|t| t.node = None);
         let same = self
@@ -628,10 +671,14 @@ impl Conversation {
             .as_ref()
             .is_some_and(|s| s.services == new.services && s.on_purpose_empty == new.on_purpose_empty);
         if !same {
-            self.services = Some(new.clone());
-            self.send(ToNode::Services(new)).await?;
+            let old = self.services.replace(new.clone()).filter(|_| new.services.len() >= SMALL);
+            self.send(match old.filter(|_| self.protocol >= 2) {
+                Some(o) => ToNode::ServicesChange(Box::new(o.change_to(&new))),
+                None => ToNode::Services(new),
+            })
+            .await?;
         }
-        self.same_until = v.revision();
+        self.same_until = revision;
         self.confirm();
         Ok(())
     }
@@ -640,12 +687,11 @@ impl Conversation {
             self.links.nodes.with(&self.node, self.connection, |l| l.confirmed = self.same_until);
         }
     }
-    async fn network(&mut self, v: &View) -> Result<(), Over> {
+    async fn network(&mut self, all: &NetworkState) -> Result<(), Over> {
         if self.protocol < 2 {
             return Ok(());
         }
-        let all = network::picture(v, &self.links.installation, self.links.db.world.now());
-        let mut new = network::for_node(all, &self.node);
+        let mut new = network::for_node(all.clone(), &self.node);
         if let Some((at, n)) = self.network_again.filter(|a| a.0 <= Instant::now()) {
             // It refused the last one. Nothing has to change here for its reason to pass.
             self.network = None;
@@ -658,20 +704,24 @@ impl Conversation {
             }
             new.revision = revision;
         }
-        self.network = Some(new.clone());
-        self.send(ToNode::Network(Box::new(new))).await
+        let many = new.copies.len() + new.allows.len() + new.names.len() >= SMALL;
+        let old = self.network.replace(new.clone()).filter(|_| many);
+        self.send(match old {
+            Some(o) => ToNode::NetworkChange(Box::new(o.change_to(&new))),
+            None => ToNode::Network(Box::new(new)),
+        })
+        .await
     }
-    async fn edge(&mut self, v: &View) -> Result<(), Over> {
-        let new = traffic::edge(v);
+    async fn edge(&mut self, new: &Edge) -> Result<(), Over> {
         let same = self.edge.as_ref().is_some_and(|e| {
             // All but the revision.
             *e == Edge { revision: e.revision, ..new.clone() }
         });
         if !same {
-            let d = (new.revision, traffic::digests(&new));
+            let d = (new.revision, traffic::digests(new));
             self.links.nodes.with(&self.node, self.connection, |l| l.sent_edges.push(d));
             self.edge = Some(new.clone());
-            self.send(ToNode::Edge(new)).await?;
+            self.send(ToNode::Edge(new.clone())).await?;
         }
         Ok(())
     }
@@ -756,13 +806,20 @@ impl Conversation {
                 nodes.health.lock().unwrap().add(&self.node, *n, self.links.db.world.now());
                 Ok(false)
             }
+            FromNode::SendWhole(l) => {
+                // A change did not fit. It gets everything, as at the beginning.
+                match l {
+                    List::Services => self.services = None,
+                    List::Network => self.network = None,
+                }
+                Ok(true)
+            }
             FromNode::NetworkRefused { revision, why } => {
                 nodes.with(&self.node, self.connection, |l| l.network_refused = Some((revision, why)));
                 self.network_again.get_or_insert_with(|| (Instant::now() + again_after(0), 0));
                 self.wake_policies();
                 Ok(false)
             }
-            FromNode::SendWhole(_) => Ok(false),
             FromNode::Seen { question, seen, .. } => {
                 nodes.answered(question, &self.node, seen);
                 Ok(false)

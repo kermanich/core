@@ -222,13 +222,13 @@ fn keep(p: Part, old: &Manifest) -> Done {
 /// Puts one part of the bundle in `from` into place, and waits until it runs.
 pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let o = Options { from: Some(from.to_owned()), ..Options::default() };
-    let mut s = Setup { o, say, restart: vec![], here: member::Here::read()? };
+    let mut s = Setup { o, say, restart: vec![], here: member::Here::read()?, restored: None };
     s.machine()?;
     let _lock = alone()?;
     if p == Part::Secrets {
         s.openbao_program()?;
         if stale("openbao") {
-            s.restarts("openbao");
+            s.restarts("openbao")?;
         }
         s.enable("openbao")?;
         wait_for(&Bao::new(SOCKET), &[Health::Standby, Health::Active], 180).await?;
@@ -267,7 +267,8 @@ pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send))
 
 /// Puts the programs from before into place again.
 pub async fn back(p: Part, say: &mut (dyn FnMut(String) + Send)) -> Done {
-    let mut s = Setup { o: Options::default(), say, restart: vec![], here: member::Here::read()? };
+    let mut s =
+        Setup { o: Options::default(), say, restart: vec![], here: member::Here::read()?, restored: None };
     s.machine()?;
     let _lock = alone()?;
     let from = p.before();
@@ -313,7 +314,7 @@ impl Setup<'_> {
         for u in p.units() {
             // Also when an earlier try ended between the files and here.
             if changed || stale(u) {
-                self.restarts(u);
+                self.restarts(u)?;
             }
         }
         if member {

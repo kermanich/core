@@ -20,6 +20,7 @@ use kermanich_github::{
     webhook::{Door, Knock, MAX_BODY},
 };
 use kermanich_gitsync::state::{PullRequests, read_config};
+use kermanich_gitsync::trust::{Source, read_sources};
 use kermanich_model::Value;
 use kermanich_proto::{BoxFuture, Fault};
 use std::{
@@ -68,7 +69,17 @@ fn settings(name: &str, text: &[u8]) -> Result<Option<Settings>, String> {
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_text).map(str::to_owned);
     let need = |v: &Value, k: &str| text(v, k).ok_or_else(|| bad(&format!("`{k}` is missing or not text")));
     let mut repositories = vec![];
-    for r in g.get("repositories").and_then(Value::as_list).unwrap_or_default() {
+    // A word that is written wrong here would switch the review off without telling anybody.
+    let all = g.get("repositories").and_then(Value::as_list).filter(|l| !l.is_empty());
+    for r in all.ok_or_else(|| bad("`repositories` is a list with at least one repository"))? {
+        let known = ["name", "repository", "branch", "showNames"];
+        let keys = r.as_map().ok_or_else(|| bad("a repository is written as {name: …, repository: …}"))?;
+        if let Some(k) = keys.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(bad(&format!("`{k}` is not known in a repository")));
+        }
+        if r.get("showNames").is_some_and(|v| v.as_bool().is_none()) {
+            return Err(bad("`showNames` is true or false"));
+        }
         repositories.push(Repository {
             name: need(r, "name")?.parse().map_err(|f: Fault| bad(&f.text))?,
             address: need(r, "repository")?,
@@ -117,6 +128,18 @@ pub struct GitHub {
     installations: Vec<String>,
     door: Option<Hook>,
 }
+/// Commits are asked about by the exact address. One that differs by a letter would never be reviewed.
+fn matches(all: &[Repository], sources: &[Source]) -> Result<(), String> {
+    for r in all {
+        if !sources.iter().any(|s| s.repository == r.address && s.branch == r.branch) {
+            return Err(format!(
+                "github: sources.yaml does not have {} with the branch {}. Both files must write it the same way, or nothing is reviewed",
+                r.address, r.branch
+            ));
+        }
+    }
+    Ok(())
+}
 /// `None`: `state.yaml` does not mention GitHub, or is not there.
 pub fn read(etc: &Path, db: &Db, me: &str) -> Result<Option<GitHub>, String> {
     let file = etc.join("state.yaml");
@@ -127,6 +150,13 @@ pub fn read(etc: &Path, db: &Db, me: &str) -> Result<Option<GitHub>, String> {
         Err(e) => return Err(format!("cannot read {name}: {e}")),
     };
     let Some(s) = settings(&name, &text)? else { return Ok(None) };
+    let file = etc.join("sources.yaml");
+    let list = file.display().to_string();
+    match fs::read(&file) {
+        Ok(t) => matches(&s.repositories, &read_sources(&list, &t)?).map_err(|e| format!("{name}: {e}"))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot read {list}: {e}")),
+    }
     let mut installations: Vec<String> = read_config(&name, &text)?.installations.into_keys().collect();
     if installations.is_empty() {
         installations.push(me.into());
@@ -250,6 +280,33 @@ mod tests {
     use ring::hmac;
 
     const SECRET: &[u8] = b"sixteen letters!";
+
+    #[test]
+    fn what_is_written_wrong_does_not_switch_the_review_off() {
+        let read =
+            |r: &str| settings("state.yaml", format!("github: {{app: \"1\", key: /k, {r}}}\n").as_bytes());
+        let good = "repositories: [{name: acme/shop, repository: \"https://github.com/acme/shop\"}]";
+        let s = read(good).unwrap().unwrap();
+        for bad in [
+            "repositories: []",
+            "repositories: {name: acme/shop}",
+            "repository: x",
+            "repositories: [{name: acme/shop, repository: \"https://github.com/acme/shop\", shownames: true}]",
+            "repositories: [{name: acme/shop, repository: \"https://github.com/acme/shop\", showNames: \"no\"}]",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        let sources = |t: &str| {
+            read_sources("sources.yaml", format!("sources: [{{{t}, folders: [t]}}]\n").as_bytes()).unwrap()
+        };
+        assert!(matches(&s.repositories, &sources("repository: \"https://github.com/acme/shop\"")).is_ok());
+        for other in [
+            "repository: \"https://github.com/acme/shop.git\"",
+            "repository: \"https://github.com/acme/shop\", branch: prod",
+        ] {
+            assert!(matches(&s.repositories, &sources(other)).unwrap_err().contains("same way"));
+        }
+    }
     /// What is answered, and whether we look.
     async fn send(door: &mut Door, raw: Vec<u8>) -> (String, Option<bool>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

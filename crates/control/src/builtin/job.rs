@@ -54,6 +54,8 @@ pub struct Seen {
     runs: Vec<Run>,
     /// The key in `runOnce` has been used.
     once: bool,
+    #[serde(default)]
+    once_cause: Option<String>,
     /// It writes to disks, and an ended copy would keep the next one from them.
     #[serde(default)]
     disks: bool,
@@ -79,6 +81,22 @@ fn int(o: &Object, path: &str, default: u64) -> u64 {
 pub fn schedule(o: &Object) -> Option<Result<Cron, String>> {
     let c = text(o, "schedule.cron")?;
     Some(Cron::parse(c, text(o, "schedule.timeZone").unwrap_or("Etc/UTC")))
+}
+/// The cause of the one run of `runOnce`. Data that it owns through `uses` and that was made anew, empty,
+/// since says so with a higher `status.dataGeneration`: the job is then due once more, for the new data.
+/// Generation 1 adds nothing, so runs recorded before keep counting.
+fn once(v: &View, o: &Object) -> Option<String> {
+    let k = text(o, "runOnce")?;
+    let mut cause = format!("once:{k}");
+    for u in o.spec.get("uses").and_then(Value::as_list).unwrap_or_default() {
+        let owns = u.get("access").and_then(Value::as_text) == Some("owner");
+        let Some(r) = u.get("ref").and_then(Value::as_text).filter(|_| owns) else { continue };
+        let g = v.named(&o.namespace, r).and_then(|d| d.status.get("dataGeneration")?.as_int()).unwrap_or(1);
+        if g > 1 {
+            cause.push_str(&format!(" {r}#{g}"));
+        }
+    }
+    Some(cause)
 }
 fn at_most_once(o: &Object) -> bool {
     text(o, "guarantee") == Some("atMostOnce")
@@ -107,7 +125,8 @@ impl Controller for Jobs {
                 copies: Copy::all(&v, &o.id, s.now),
                 disks: o.spec.get("volumes").and_then(Value::as_map).is_some_and(|m| !m.is_empty()),
                 runs: v.runs(&o.id).into_iter().map(Run::from).collect(),
-                once: text(o, "runOnce").is_some_and(|k| v.run_of(&o.id, &format!("once:{k}")).is_some()),
+                once_cause: once(&v, o),
+                once: once(&v, o).is_some_and(|cause| v.run_of(&o.id, &cause).is_some()),
             })
         })
     }
@@ -205,8 +224,8 @@ fn decide(s: &Subject, seen: &Seen, plan: &mut Plan) -> Step {
     let begin =
         |cause: String| call("run", Effect::Run, Loss::Nothing, Value::map([("cause", cause.into())]));
     let free = active.is_empty() || text(o, "overlap").is_some_and(|w| w != "skip");
-    if let Some(k) = text(o, "runOnce").filter(|_| !seen.once && free) {
-        return begin(format!("once:{k}"));
+    if let Some(cause) = seen.once_cause.clone().filter(|_| !seen.once && free) {
+        return begin(cause);
     }
     let mut due = None;
     if let Some(Ok(c)) = schedule(o) {

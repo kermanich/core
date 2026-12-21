@@ -26,6 +26,9 @@ pub struct Seen {
     /// A person confirmed that the machine with the disk is off. It answers no order any more.
     #[serde(default)]
     dead: bool,
+    /// It belongs to a numbered copy, and `replace` of the StatefulService decides about it.
+    #[serde(default)]
+    numbered: bool,
     /// `false` until the disk has been ordered.
     known: bool,
 }
@@ -59,6 +62,7 @@ impl Controller for Volumes {
                     node: String::new(),
                     trashed_at: 0,
                     dead: false,
+                    numbered: false,
                     known: false,
                 });
             };
@@ -77,7 +81,12 @@ impl Controller for Volumes {
                 text: r.text,
                 node,
                 trashed_at: r.trashed_at,
-                dead: v.row::<MachineRow>(r.node.as_str()).is_some_and(|m| m.dead.is_some()),
+                dead: is_dead(&v, &r.node),
+                numbered: v
+                    .owners(&s.object)
+                    .iter()
+                    .filter_map(|i| v.object(i))
+                    .any(|o| o.kind == "StatefulService"),
                 known: true,
             })
         })
@@ -136,6 +145,14 @@ impl Controller for Volumes {
             match (want, said) {
                 ("", _) => call("create", Effect::Create, Loss::Nothing, Value::Null),
                 ("trashed" | "destroyed", _) => change("undelete", Value::Null),
+                _ if seen.dead && !seen.numbered => Step::Ask {
+                    code: "DataMissing".into(),
+                    question: format!(
+                        "the disk of {} was on a machine that is confirmed dead. Create a new, empty one elsewhere?",
+                        o.label()
+                    ),
+                    answers: vec!["look-again".into(), "create-empty".into()],
+                },
                 (_, Some("Missing")) => Step::Ask {
                     code: "DataMissing".into(),
                     question: format!(
@@ -179,17 +196,7 @@ impl Controller for Volumes {
                     if v.row::<VolumeRow>(o.id.as_str()).is_some() {
                         return Ok(());
                     }
-                    let near = Near::of(v, o)?;
-                    let need = Need {
-                        cpu_milli: near.cpu_milli,
-                        memory: near.memory,
-                        node: near.node.as_ref(),
-                        workload: &near.workload,
-                        avoid: &near.avoid,
-                        full: &c.nodes.without_room(bytes(o), |n| coming(v, n)),
-                    };
-                    let node = c.db.loads().choose(&need, &[], 0, tx.now);
-                    let node = node.map_err(|why| refused("NoNode", why))?;
+                    let node = place(c, v, o, tx.now)?;
                     tx.put(VolumeRow {
                         rev: 0,
                         volume: o.id.clone(),
@@ -216,7 +223,9 @@ impl Controller for Volumes {
                 // `first` stays true until the node has once had the disk.
                 let order = want.clone().unwrap_or_else(|| exists(first(v, &o.id)));
                 let row = v.row::<VolumeRow>(o.id.as_str());
-                let Some(mut r) = row.filter(|r| r.want != order || step == "look-again") else {
+                let Some(mut r) =
+                    row.filter(|r| r.want != order || step == "look-again" || is_dead(v, &r.node))
+                else {
                     return Ok(());
                 };
                 if matches!(order, VolumeWant::Trashed | VolumeWant::Destroyed)
@@ -235,6 +244,10 @@ impl Controller for Volumes {
                     let text = "the disk of its node has no room for a larger volume";
                     return Err(refused("NoRoom", text));
                 }
+                // Its machine is gone for good, and a person said that an empty one may take its place.
+                if step == "create-empty" && is_dead(v, &r.node) {
+                    (r.node, r.state, r.holder) = (place(c, v, o, tx.now)?, None, None);
+                }
                 r.order += 1;
                 if order == VolumeWant::Trashed {
                     r.trashed_at = tx.now;
@@ -246,6 +259,21 @@ impl Controller for Volumes {
             .await
         })
     }
+}
+fn is_dead(v: &View, node: &Id) -> bool {
+    v.row::<MachineRow>(node.as_str()).is_some_and(|m| m.dead.is_some())
+}
+fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<Id, Outcome> {
+    let near = Near::of(v, o)?;
+    let need = Need {
+        cpu_milli: near.cpu_milli,
+        memory: near.memory,
+        node: near.node.as_ref(),
+        workload: &near.workload,
+        avoid: &near.avoid,
+        full: &c.nodes.without_room(bytes(o), |n| coming(v, n)),
+    };
+    c.db.loads().choose(&need, &[], 0, now).map_err(|why| refused("NoNode", why))
 }
 /// Bytes of volumes that this node was told to make and has not answered for yet.
 fn coming(v: &View, node: &Id) -> u64 {
@@ -283,6 +311,8 @@ impl Near {
         let mut node = None;
         for x in together.iter().filter(|x| x.id != o.id && x.state == o.state) {
             match row(x) {
+                // A disk on a dead machine holds nothing in place.
+                Some(r) if is_dead(v, &r.node) => {}
                 Some(r) => node = Some(r.node),
                 // Two that are placed at the same moment must not go apart.
                 None if x.id < o.id => {

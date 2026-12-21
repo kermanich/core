@@ -157,8 +157,25 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
             };
             eprintln!("core: this member leads, in term {term}");
             p.crown.links.nodes.set_cores(members::cores(&store.members()));
-            crown.send_replace(Some(p.crown.clone()));
             let db = p.crown.links.db.clone();
+            // Before anybody can ask for work. Whoever lost the lead meanwhile tries again as a follower.
+            tokio::select! {
+                r = after_restore(&db, &at.data) => if let Err(why) = r { return why },
+                _ = leading.wait_for(|l| l.me != Some(term)) => continue,
+            }
+            crown.send_replace(Some(p.crown.clone()));
+            if kermanich_control::backup::held(&db.view()).is_some() {
+                eprintln!(
+                    "core: restored from a backup. Nothing is touched until `kermanich backup release`"
+                );
+                tokio::select! {
+                    () = released(&db) => eprintln!("core: released"),
+                    () = tell_cores(store, &p.crown) => {}
+                    _ = leading.wait_for(|l| l.me != Some(term)) => {}
+                }
+                crown.send_replace(None);
+                continue;
+            }
             let strays = sweep::run(db.clone(), p.engines.clone(), at.installation.clone());
             let nodes = p.crown.links.nodes.clone();
             tokio::select! {
@@ -192,6 +209,24 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
     }
 }
 
+/// `kermanich setup --restore` leaves this file next to the store. The row goes to all members that come
+/// later, and the file goes once the row is safe.
+async fn after_restore(db: &Db, data: &std::path::Path) -> Result<(), String> {
+    let p = data.join("restored.json");
+    let text = match std::fs::read(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
+    };
+    let from = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+    kermanich_control::backup::hold(db, &from).await.map_err(|f| f.text)?;
+    std::fs::remove_file(&p).map_err(|e| format!("cannot remove {}: {e}", p.display()))
+}
+async fn released(db: &Db) {
+    while kermanich_control::backup::held(&db.view()).is_some() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
 /// Old audit entries leave the table after every member that can be reached has applied them.
 async fn trim_audit(store: &DiskStore, db: &Db, archive: &Archive) {
     loop {

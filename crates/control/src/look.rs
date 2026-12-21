@@ -269,7 +269,10 @@ fn ways(v: &View, o: &Object, now: u64) -> NetworkView {
     }
     let policies = v.of_kind("NetworkPolicy").into_iter().filter(|p| p.state != State::Retiring);
     NetworkView {
-        enforced: network::enforced(v),
+        enforced: {
+            let path = v.path(&o.namespace);
+            network::closed(v).iter().any(|c| network::below(c, &path))
+        },
         policies: policies.map(|p| (v.path(&p.namespace), p.label())).collect(),
         callers: callers.into_iter().collect(),
         callees: callees.into_iter().collect(),

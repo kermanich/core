@@ -97,7 +97,15 @@ pub fn read_config(name: &str, text: &[u8]) -> Result<Config, String> {
         }
         c.installations.insert(k.clone(), key);
     }
+    if m.get("commits").is_some_and(|c| c.as_list().is_none()) {
+        return Err(format!("{name}: `commits` is a list"));
+    }
     for s in m.get("commits").and_then(Value::as_list).unwrap_or_default() {
+        let known = ["repository", "branch", "credentials", "key", "pullRequest"];
+        let keys = s.as_map().ok_or_else(|| format!("{name}: `commits` is a list of {{repository: …}}"))?;
+        if let Some(k) = keys.keys().find(|k| !known.contains(&k.as_str())) {
+            return Err(format!("{name}: `{k}` is not known under `commits`"));
+        }
         let one = source(s)?;
         match s.get("pullRequest").map(Value::as_bool) {
             None | Some(Some(false)) => {}

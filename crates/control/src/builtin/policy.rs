@@ -1,7 +1,7 @@
 //! `NetworkPolicy`: nodes get its meaning with their network state (`network.rs`). Here it only says
 //! whether its ends exist.
 use super::{Context, Controller, done, next, retiring, wait};
-use crate::network::day;
+use crate::network::{below, day};
 use kermanich_model::Value;
 use kermanich_proto::{
     BoxFuture,
@@ -54,8 +54,9 @@ impl Controller for Policies {
 
 /// Mistakes in the rules, with their path. The node refuses a list that it cannot read, so such a
 /// thing must not get that far.
-pub fn check(spec: &Value) -> Vec<(String, String)> {
+pub fn check(spec: &Value, home: &str) -> Vec<(String, String)> {
     let mut out = vec![];
+    let space = |r: &Value, k: &str| Some(r.get(k)?.get("namespace")?.as_text()?.to_owned());
     for (i, r) in spec.get("allow").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
         for k in ["from", "to"] {
             let at = format!("spec.allow.{i}.{k}");
@@ -73,6 +74,11 @@ pub fn check(spec: &Value) -> Vec<(String, String)> {
                     out.push((format!("{at}.addresses.{n}"), "is no block such as 10.20.0.0/16".into()));
                 }
             }
+        }
+        // Whoever receives a connection allows it. `network::allows` holds to the same.
+        if let Some(to) = space(r, "to").filter(|to| !below(home, to)) {
+            let text = format!("{to} is not below {home}. A policy there, or in /, opens it");
+            out.push((format!("spec.allow.{i}.to"), text));
         }
         if r.get("until").and_then(Value::as_text).is_some_and(|t| day(t).is_none()) {
             out.push((format!("spec.allow.{i}.until"), "is no day such as 2027-03-31".into()));

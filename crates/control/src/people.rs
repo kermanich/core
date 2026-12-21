@@ -109,6 +109,7 @@ fn login(who: &str) -> &str {
 }
 
 /// What one person may do.
+#[derive(PartialEq)]
 pub struct Rights(Option<Vec<GrantRow>>);
 impl Rights {
     pub fn of(v: &View, who: &str) -> Rights {
@@ -229,6 +230,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Content
             | ClusterRequest::Format
             | ClusterRequest::Grants
+            | ClusterRequest::Shares
             | ClusterRequest::Keys => (Viewer, root()),
             ClusterRequest::Drain { .. }
             | ClusterRequest::Undrain { .. }
@@ -246,7 +248,12 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Grant { .. }
             | ClusterRequest::Ungrant { .. }
             | ClusterRequest::AddKey { .. }
-            | ClusterRequest::RemoveKey { .. } => (Owner, root()),
+            | ClusterRequest::RemoveKey { .. }
+            | ClusterRequest::Share(_)
+            | ClusterRequest::Unshare(_)
+            | ClusterRequest::SaveStore
+            | ClusterRequest::BackedUp(_)
+            | ClusterRequest::Release { .. } => (Owner, root()),
         },
     })
 }

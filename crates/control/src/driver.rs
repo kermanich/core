@@ -43,6 +43,8 @@ const ROOM_MS: u64 = 30_000;
 const FRESH_MS: u64 = 30_000;
 /// After this time a token may have been forgotten on the other side.
 const TOKEN_MS: u64 = 12 * 3_600_000;
+/// A call that was accepted once and is turned away since gets this many tries.
+const TRIES: u32 = 20;
 /// Pause between two looks at everything that exists outside.
 const SWEEP_MS: u64 = 600_000;
 const MAX_CALLS: usize = 64;
@@ -632,6 +634,8 @@ impl Driver {
             handle: r.work.handle.clone(),
             why: String::new(),
             after: 0,
+            corrects: r.drift.as_ref().map(|d| d.1.corrects.clone()).unwrap_or_default(),
+            refused: false,
             call,
         }
     }
@@ -904,7 +908,7 @@ impl Driver {
 
     /// Gate, intent, call, outcome: the only way to act outside.
     async fn call(&self, mut r: Round, mut i: Intent, b: &Backend) -> Result<Pause, WriteError> {
-        let now = self.now();
+        let mut now = self.now();
         let (step, loss) = (i.call.step.clone(), i.call.loss.clone());
         let mut place = None;
         let pass = loop {
@@ -927,11 +931,19 @@ impl Driver {
             if b.local || place.is_some() {
                 break pass;
             }
-            // Thousands can wait here, and each would keep its own old picture of the store.
+            // Thousands can wait here, and each would keep its own old picture of the store. The place at
+            // the engine comes first: who waits for a busy engine must not take a place from the others.
             r.v = View::nothing();
-            place = Some((self.calls.acquire().await.ok(), b.slots.acquire().await.ok()));
-            // The gate looks again. Whether the object is the same is a condition of the write below.
+            let at_engine = b.slots.acquire().await.ok();
+            place = Some((at_engine, self.calls.acquire().await.ok()));
+            // The gate looks again, with the time of now: a permit can have run out in the queue, and
+            // somebody can have said `hold`. Whether the object is the same is a condition of the write.
             r.v = self.db.view();
+            now = self.now();
+            if let Some((until, why)) = held(&r, now) {
+                r.ready(now, Answer::No, "Held", &why, "wait, or end it with `kermanich cancel`");
+                return self.keep(r, Pause::After((until - now).min(60_000))).await;
+            }
         };
         i.attempt += 1;
         i.at = self.now();
@@ -1009,13 +1021,20 @@ impl Driver {
                     if i.call.effect == Effect::Delete && i.call.target == r.work.handle {
                         r.work.removed = r.work.handle.clone();
                     }
-                    if handle.is_some() {
+                    // A delete says nothing about where the object is, unless it deletes the object itself.
+                    let other = i.call.effect == Effect::Delete && i.call.target != r.work.handle;
+                    if other {
+                        // The old one of a replacement.
+                    } else if handle.is_some() {
                         r.work.handle = handle.clone();
-                    } else if i.call.effect == Effect::Delete && i.call.target == r.work.handle {
+                    } else if i.call.effect == Effect::Delete {
                         r.work.handle = None;
                     }
                     if stamp(&r.o) == stamp(was) {
                         r.work.finish(step, now);
+                    }
+                    if let Some((_, d)) = r.drift.as_mut() {
+                        d.corrected.extend(i.corrects.iter().map(|p| (p.clone(), now)));
                     }
                     self.with(&was.id, |m| {
                         (m.failures, m.missing_since) = (0, None);
@@ -1081,6 +1100,7 @@ impl Driver {
                 Some(mut x) => {
                     x.why = fault.as_ref().map_or_else(String::new, |f| f.text.clone());
                     x.after = due;
+                    x.refused = matches!(outcome, Outcome::Refused { .. });
                     tx.put(x);
                 }
                 None => {}
@@ -1139,9 +1159,12 @@ impl Driver {
         let allowed = matches!(verdict, Verdict::Go(_)) || self.off(Protection::Gate);
         // The token carries the time of the first try.
         let first = Id::parse(&i.token).map_or(i.at, |t| millis(&t));
+        // It only says no again and again. If the files say something else by now, or after many tries, we
+        // look for what the first try may have left, and then begin anew with a new token.
+        let over = i.refused && (i.spec != r.o.spec || i.attempt > TRIES);
         match i.call.again {
             Again::Harmless if allowed => return self.call(r, i, &b).await,
-            Again::Token if allowed && now < first + TOKEN_MS => return self.call(r, i, &b).await,
+            Again::Token if allowed && !over && now < first + TOKEN_MS => return self.call(r, i, &b).await,
             Again::Never if allowed && self.off(Protection::AskUnknown) => return self.call(r, i, &b).await,
             _ => {}
         }
@@ -1374,7 +1397,17 @@ impl Driver {
                 waiting.get_or_insert(format!("waits for {label}: {why}"));
             }
         }
-        for c in r.v.children(&r.o.id).iter().filter(|c| !wanted.contains(&c.label())) {
+        let children = r.v.children(&r.o.id);
+        // Nothing at all is no order to delete everything, as with files. Whatever goes itself is another
+        // matter: its last step is to have no parts.
+        if wanted.is_empty() && !children.is_empty() && r.o.state != State::Retiring {
+            let f = Fault::new(
+                "EngineMistake",
+                format!("the engine names no parts any more, and {} exist. They stay", children.len()),
+            );
+            return self.trouble(r, &f.fix("look at the log of the engine"), Answer::Unknown).await;
+        }
+        for c in children.iter().filter(|c| !wanted.contains(&c.label())) {
             self.let_go(&mut tx, &r, c);
         }
         if !tx.is_empty() {
@@ -1396,7 +1429,14 @@ impl Driver {
                 o.owner = Some(next);
                 tx.save(Some(c), &o);
             }
-            None => order_delete(tx, &r.v, c, &r.work.plan, r.work.surprise),
+            None => {
+                order_delete(tx, &r.v, c, &r.work.plan, r.work.surprise);
+                // When its parent stays, this is a delete of its own, and the limit for many counts it.
+                // Otherwise the delete of the parent was counted, and a person has seen that.
+                if r.o.state != State::Retiring {
+                    tx.count_delete(&r.v, c);
+                }
+            }
         }
     }
 

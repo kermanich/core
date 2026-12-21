@@ -235,7 +235,13 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
         }
         (None, Some(_)) => Err("this node is not known. Join it with a token of `kermanich node add`".into()),
         (None, None) => {
-            if let Some(m) = machines(v).into_iter().find(|m| range(m.address) == range(h.address)) {
+            let same = machines(v).into_iter().find(|m| range(m.address) == range(h.address));
+            // After a restore on an empty machine: the range belonged to one that is confirmed dead. That
+            // one is refused if it comes back after all, because it still names the old range.
+            if let Some(m) = same.as_ref().filter(|m| m.dead.is_some() && copies_over(v, &m.node)) {
+                let address = free_address(v).ok_or("there is no free range of addresses")?;
+                tx.put(MachineRow { address, ..m.clone() });
+            } else if let Some(m) = same {
                 return Err(format!(
                     "the addresses from {} belong to the node {}. Join this one with a token of `kermanich node add`",
                     h.address, m.name
@@ -262,6 +268,9 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
     }
 }
 
+fn copies_over(v: &View, node: &Id) -> bool {
+    v.rows::<crate::db::CopyRow>("").iter().all(|c| c.node != *node || c.lost || c.is_over())
+}
 fn by_its_settings(at: u64) -> Closed {
     Closed { reason: "set up without programs".into(), by: "setup".into(), at }
 }

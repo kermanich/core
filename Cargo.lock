@@ -874,12 +874,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
+name = "kermanich-backup"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "getrandom 0.3.4",
+ "hpke",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "kermanich-file",
+ "kermanich-model",
+ "kermanich-proto",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "kermanich-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
+ "kermanich-backup",
  "kermanich-control",
  "kermanich-courier",
  "kermanich-file",
@@ -902,6 +927,7 @@ dependencies = [
 name = "kermanich-control"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ed25519-dalek",
  "fastrand",
  "jiff",
@@ -1041,12 +1067,15 @@ dependencies = [
 name = "kermanich-setup"
 version = "0.1.0"
 dependencies = [
+ "kermanich-backup",
  "kermanich-courier",
  "kermanich-file",
  "kermanich-gitsync",
  "kermanich-model",
  "kermanich-proto",
+ "kermanich-store",
  "rcgen",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

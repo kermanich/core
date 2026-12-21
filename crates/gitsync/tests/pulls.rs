@@ -398,3 +398,33 @@ async fn files_that_cannot_be_used_fail_the_check() {
     assert_eq!((checks.len(), &checks[0]["conclusion"]), (1, &"failure".into()));
     assert!(p.sim.comments(REPO, n)[0].contains("Nonsense"));
 }
+
+/// A fix must not wait for the end of somebody else's trouble. What loses something waits for a person.
+#[tokio::test]
+async fn when_github_stays_away_commits_are_applied_with_care() {
+    let p = Place::new("long").await;
+    let a = all(&p).await;
+    let o = &a[0];
+    let n = p.propose("change", &[("targets/dev/a.yaml", &config("first", "2"))], false);
+    o.tick().await;
+    o.fine();
+    p.merge("change", n, || {});
+    p.sim.faults(Faults { broken: 1.0, ..Faults::default() });
+    let state = || o.syncer.state().into_values().next().unwrap();
+    o.syncer.look().await;
+    assert_eq!(state().state, "Waits", "{:?}", state());
+    skip(601_000).await;
+    o.syncer.look().await;
+    assert_eq!(state().state, "Applied", "{:?}", state());
+    // The next commit has ten minutes of its own, and its delete asks.
+    std::fs::remove_file(p.root.join("work/targets/dev/b.yaml")).unwrap();
+    p.commit("away");
+    p.git("work", &["push", "-q", "origin", "main"]);
+    o.syncer.look().await;
+    assert_eq!(state().state, "Waits", "{:?}", state());
+    skip(601_000).await;
+    o.syncer.look().await;
+    assert_eq!(state().state, "Applied", "{:?}", state());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(o.waits() > 0 && o.has("Config/second"), "{:#?}", o.db.view().rows::<OpRow>(""));
+}

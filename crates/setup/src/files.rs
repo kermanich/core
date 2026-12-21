@@ -1,11 +1,16 @@
 //! Files with an owner, replaced in one step and only when they differ.
 use crate::fault;
 use kermanich_proto::Fault;
+use rustix::{
+    fs::{AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
-use std::path::Path;
+use std::os::{fd::OwnedFd, unix::fs::fchown};
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 
 pub fn sha256(b: &[u8]) -> String {
@@ -24,25 +29,71 @@ fn ids(user: &str, group: &str) -> Result<(u32, u32), Fault> {
     let u = id_of("/etc/passwd", user).ok_or_else(|| no(user))?;
     Ok((u, id_of("/etc/group", group).ok_or_else(|| no(group))?))
 }
-pub fn own_mode(p: &Path, mode: u32) -> Result<(), Fault> {
-    fs::set_permissions(p, fs::Permissions::from_mode(mode))
-        .map_err(|e| fault(format!("{}: {e}", p.display())))
+/// Opens a folder step by step. Services own some of the folders above, and one that was taken over
+/// could put a link there, so that root gives it any folder of the machine. Only links of root count.
+fn folder(p: &Path, make: bool) -> Result<OwnedFd, Fault> {
+    let at = |e: Errno| fault(format!("{}: {e}", p.display()));
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let start = if p.is_absolute() { "/" } else { "." };
+    let mut now = rustix::fs::open(start, flags, Mode::empty()).map_err(at)?;
+    for c in p.components() {
+        let Component::Normal(c) = c else { continue };
+        let mut next = rustix::fs::openat(&now, c, flags | OFlags::NOFOLLOW, Mode::empty());
+        if next.as_ref().is_err_and(|e| make && *e == Errno::NOENT) {
+            match rustix::fs::mkdirat(&now, c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(at(e)),
+            }
+            next = rustix::fs::openat(&now, c, flags | OFlags::NOFOLLOW, Mode::empty());
+        }
+        now = match next {
+            Ok(n) => n,
+            Err(e) => {
+                let s = rustix::fs::statat(&now, c, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| at(e))?;
+                if !FileType::from_raw_mode(s.st_mode).is_symlink() {
+                    return Err(at(e));
+                }
+                if s.st_uid != 0 {
+                    return Err(link(p, s.st_uid));
+                }
+                rustix::fs::openat(&now, c, flags, Mode::empty()).map_err(at)?
+            }
+        };
+    }
+    Ok(now)
 }
-/// Returns whether something was different.
-pub fn own(p: &Path, user: &str, group: &str, mode: u32) -> Result<bool, Fault> {
+fn link(p: &Path, by: u32) -> Fault {
+    fault(format!("{} goes through a link that the user {by} has made", p.display()))
+        .fix("no program of kermanich makes links there. Look who did that before you remove it")
+}
+fn own_open(f: &OwnedFd, p: &Path, user: &str, group: &str, mode: u32) -> Result<bool, Fault> {
     let at = |e: std::io::Error| fault(format!("{}: {e}", p.display()));
     let (u, g) = ids(user, group)?;
-    let m = fs::metadata(p).map_err(at)?;
-    let same = m.uid() == u && m.gid() == g && m.mode() & 0o7777 == mode;
+    let s = rustix::fs::fstat(f).map_err(|e| at(e.into()))?;
+    if FileType::from_raw_mode(s.st_mode).is_file() && s.st_nlink > 1 {
+        return Err(fault(format!("{} is also a file somewhere else", p.display())));
+    }
+    let same =
+        s.st_uid == u && s.st_gid == g && Mode::from_raw_mode(s.st_mode) == Mode::from_raw_mode(mode as _);
     if !same {
-        chown(p, Some(u), Some(g)).map_err(at)?;
-        own_mode(p, mode)?;
+        fchown(f, Some(u), Some(g)).map_err(at)?;
+        rustix::fs::fchmod(f, Mode::from_raw_mode(mode as _)).map_err(|e| at(e.into()))?;
     }
     Ok(!same)
 }
+fn place(p: &Path) -> Result<(OwnedFd, &OsStr), Fault> {
+    let name = p.file_name().ok_or_else(|| fault(format!("{} is no file", p.display())))?;
+    Ok((folder(p.parent().unwrap_or(Path::new("/")), false)?, name))
+}
+/// Returns whether something was different.
+pub fn own(p: &Path, user: &str, group: &str, mode: u32) -> Result<bool, Fault> {
+    let (parent, name) = place(p)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let f = rustix::fs::openat(&parent, name, flags, Mode::empty());
+    own_open(&f.map_err(|e| fault(format!("{}: {e}", p.display())))?, p, user, group, mode)
+}
 pub fn make_folder(p: &Path, user: &str, group: &str, mode: u32) -> Result<bool, Fault> {
-    fs::create_dir_all(p).map_err(|e| fault(format!("{}: {e}", p.display())))?;
-    own(p, user, group, mode)
+    own_open(&folder(p, true)?, p, user, group, mode)
 }
 /// `None` only when the file really does not exist.
 pub fn read_if_there(p: &Path) -> Result<Option<Vec<u8>>, Fault> {
@@ -59,18 +110,18 @@ pub fn write(p: &Path, content: &[u8], user: &str, group: &str, mode: u32) -> Re
         return Ok(false);
     }
     let at = |e: std::io::Error| fault(format!("{}: {e}", p.display()));
-    let folder = p.parent().unwrap_or(Path::new("/"));
-    let name = p.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = folder.join(format!(".{name}.new"));
-    let _ = fs::remove_file(&tmp);
-    let (u, g) = ids(user, group)?;
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(at)?;
+    let (parent, name) = place(p)?;
+    let tmp = format!(".{}.new", name.to_string_lossy());
+    let _ = rustix::fs::unlinkat(&parent, &tmp, AtFlags::empty());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let f = rustix::fs::openat(&parent, &tmp, flags, Mode::from_raw_mode(0o600)).map_err(|e| at(e.into()))?;
+    let mut f = fs::File::from(f);
     f.write_all(content).map_err(at)?;
-    chown(&tmp, Some(u), Some(g)).map_err(at)?;
-    own_mode(&tmp, mode)?;
-    f.sync_all().map_err(at)?;
-    fs::rename(&tmp, p).map_err(at)?;
-    fs::File::open(folder).and_then(|f| f.sync_all()).map_err(at)?;
+    let f = OwnedFd::from(f);
+    own_open(&f, p, user, group, mode)?;
+    rustix::fs::fsync(&f).map_err(|e| at(e.into()))?;
+    rustix::fs::renameat(&parent, &tmp, &parent, name).map_err(|e| at(e.into()))?;
+    rustix::fs::fsync(&parent).map_err(|e| at(e.into()))?;
     Ok(true)
 }
 /// Runs a program. Its last lines become the error.
@@ -83,4 +134,30 @@ pub fn command(c: &mut Command) -> Result<(), Fault> {
     let text = String::from_utf8_lossy(&o.stderr);
     let lines: Vec<&str> = text.lines().collect();
     Err(fault(format!("{name} failed: {}", lines[lines.len().saturating_sub(5)..].join(" | "))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The tests do not run as root, so every link counts as one that a service has made.
+    #[test]
+    fn links_of_others_lead_nowhere() {
+        let d = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("kermanich-own-{}", std::process::id()));
+        let (real, trap) = (d.join("real"), d.join("courier/nodes"));
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(d.join("courier")).unwrap();
+        std::os::unix::fs::symlink(&real, &trap).unwrap();
+        if !rustix::process::geteuid().is_root() {
+            for p in [trap.clone(), trap.join("inside")] {
+                assert!(folder(&p, true).unwrap_err().text.contains("link"), "{}", p.display());
+            }
+            assert!(!real.join("inside").exists());
+        }
+        folder(&d.join("a/b"), true).unwrap();
+        assert!(d.join("a/b").is_dir());
+        fs::remove_dir_all(&d).unwrap();
+    }
 }

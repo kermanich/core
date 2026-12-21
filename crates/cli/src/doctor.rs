@@ -116,6 +116,13 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         Ok(s) => add(Good, "sources", format!("{} trusted repositories", s.len()), ""),
         Err(e) => add(Problem, "sources", e, "correct the file"),
     }
+    match kermanich_setup::backup::doctor() {
+        Ok(Some(t)) => add(Good, "backup", t, ""),
+        Ok(None) => {
+            add(Warning, "backup", "no backup is set up".into(), "kermanich backup setup --to <place>")
+        }
+        Err(f) => add(Problem, "backup", f.text, &f.fix),
+    }
     if Path::new(kermanich_setup::RECOVERY).exists() {
         let next = format!("write {} down, keep it elsewhere, and delete it here", kermanich_setup::RECOVERY);
         add(Warning, "recovery", "the recovery data is still on this machine".into(), &next);

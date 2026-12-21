@@ -97,12 +97,49 @@ pub fn allows(v: &View, now: u64) -> Vec<Allow> {
             let port = a.get("port").and_then(Value::as_int).and_then(|p| u16::try_from(p).ok());
             let udp = text(a, "protocol") == Some("udp");
             let end = |k: &str| ends(v, o, a.get(k).unwrap_or(&Value::Null));
-            for from in end("from") {
-                for to in end("to") {
+            let home = v.path(&o.namespace);
+            let own = |e: &End| match e {
+                End::Workload(id) => v.object(id).is_some_and(|w| below(&home, &v.path(&w.namespace))),
+                _ => false,
+            };
+            // `any` means everything that this policy may decide about.
+            let mine = |l: Vec<End>| match l[..] {
+                [End::AnyWorkload] if home != "/" => {
+                    let l = all.iter().filter(|w| workload(w)).map(|w| End::Workload(w.id.clone()));
+                    l.filter(own).collect()
+                }
+                _ => l,
+            };
+            let (from, to) = (end("from"), mine(end("to")));
+            // Who receives decides. A way out of the installation is the business of who calls.
+            let leaves = |e: &End| matches!(e, End::Outside | End::Addresses(_));
+            let from = if to.iter().any(leaves) { mine(from) } else { from };
+            for from in from {
+                for to in to.iter().filter(|t| home == "/" || own(if leaves(t) { &from } else { t })).cloned()
+                {
                     let because = because.clone();
                     out.insert(Allow { from: from.clone(), to, port, udp, because });
                 }
             }
+        }
+    }
+    // Nobody closed these, so everything goes on as before there were policies.
+    let closed = closed(v);
+    for o in all.iter().filter(|o| workload(o)) {
+        let path = v.path(&o.namespace);
+        if closed.iter().any(|c| below(c, &path)) {
+            continue;
+        }
+        let me = End::Workload(o.id.clone());
+        let because = format!("no NetworkPolicy covers {path}");
+        for udp in [false, true] {
+            let mut open = |from: End, to: End| {
+                out.insert(Allow { from, to, port: None, udp, because: because.clone() });
+            };
+            for from in [End::AnyWorkload, End::Outside, End::Nodes, End::Edge] {
+                open(from, me.clone());
+            }
+            open(me.clone(), End::Outside);
         }
     }
     let mut seen = BTreeSet::new();
@@ -130,9 +167,8 @@ fn ends(v: &View, policy: &Object, end: &Value) -> Vec<End> {
         None => {}
     }
     if let Some(path) = text(end, "namespace") {
-        let below = |p: &str| p == path || p.starts_with(&format!("{}/", path.trim_end_matches('/')));
-        let in_it = |o: &Object| workload(o) && below(&v.path(&o.namespace));
-        return v.objects().filter(in_it).map(|o| End::Workload(o.id)).collect();
+        let in_it = |o: &Object| workload(o) && below(path, &v.path(&o.namespace));
+        return v.all_objects().into_iter().filter(in_it).map(|o| End::Workload(o.id)).collect();
     }
     let list = end.get("addresses").and_then(Value::as_list).unwrap_or_default();
     list.iter().filter_map(|a| Some(End::Addresses(a.as_text()?.into()))).collect()
@@ -149,11 +185,14 @@ pub fn day(s: &str) -> Option<u64> {
     let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
     Some((days as u64 + 1) * 86_400_000)
 }
-/// Whether connections without a permission are refused. One policy anywhere switches it on, because
-/// every node checks by one list.
-pub fn enforced(v: &View) -> bool {
+pub(crate) fn below(above: &str, path: &str) -> bool {
+    path == above || path.starts_with(&format!("{}/", above.trim_end_matches('/')))
+}
+/// Namespaces where connections without a permission are refused, with everything below them: those that
+/// have a policy of their own. So nobody closes the programs of others, and nobody opens them.
+pub fn closed(v: &View) -> BTreeSet<String> {
     let on = |o: &Object| text(&o.spec, "mode") != Some("report") && o.state != State::Retiring;
-    v.of_kind("NetworkPolicy").iter().any(on)
+    v.of_kind("NetworkPolicy").iter().filter(|o| on(o)).map(|o| v.path(&o.namespace)).collect()
 }
 
 fn peer(m: &MachineRow, h: &Hello, lasting: Vec<std::net::Ipv4Addr>) -> Option<Peer> {
@@ -195,9 +234,9 @@ pub fn picture(v: &View, installation: &str, now: u64) -> NetworkState {
         let name = format!("{}.{}", s.name, traffic::names(v, &o, installation)[0]);
         names.push(NameEntry { name, addresses: vec![s.address] });
     }
-    names.extend(crate::builtin::domain::names(v));
+    names.extend(crate::builtin::domain::names(v, installation));
     names.sort_by(|a, b| a.name.cmp(&b.name));
-    let enforce = enforced(v);
+    let enforce = !closed(v).is_empty();
     NetworkState {
         revision: v.revision(),
         enforce,
@@ -217,7 +256,7 @@ pub fn for_node(mut s: NetworkState, node: &Id) -> NetworkState {
 }
 /// Why one program may or may not connect to another, for `why`.
 pub fn explain(v: &View, from: &Object, to: &Object, now: u64) -> Result<Vec<String>, String> {
-    if !enforced(v) {
+    if closed(v).is_empty() {
         return Ok(vec!["no NetworkPolicy is there, so every program may reach every other".into()]);
     }
     let goal: BTreeSet<Id> = targets(v, &to.namespace, &to.label()).into_iter().map(|t| t.0).collect();

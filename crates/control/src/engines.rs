@@ -8,7 +8,7 @@ use crate::{
 use kermanich_model::{Id, Object, PlanLine};
 use kermanich_proto::{
     Fault,
-    cloud::Role,
+    cloud::{AdoptResult, Place, Role},
     engine::{Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Subject, TypeInfo},
 };
 use std::{
@@ -18,6 +18,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use tokio::sync::Semaphore;
 
@@ -136,7 +137,10 @@ pub struct Engines {
     budgets: OnceLock<Budgets>,
     /// When each object of a cloud was last read. In memory only.
     pub looks: Mutex<HashMap<Id, u64>>,
+    /// What an import has read so far, so that one that was cut off can go on.
+    pub adopted: Mutex<Adopted>,
 }
+type Adopted = BTreeMap<(Place, String, String), (AdoptResult, Instant)>;
 impl Engines {
     pub fn local(&mut self, kind: &str, e: Arc<dyn Engine>) {
         self.by_kind.insert(kind.into(), Arc::new(Backend::new(e, None, true, self.lend.clone())));

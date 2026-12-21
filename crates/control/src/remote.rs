@@ -34,16 +34,45 @@ pub struct Remote {
     path: PathBuf,
     handle: Handle,
     crashes: Mutex<HashMap<(Id, u64), (u32, Instant)>>,
+    /// How many questions in a row it left without an answer, and when one was tried last.
+    silent: Mutex<(u32, Instant)>,
 }
+/// After so many, a plan for hundreds of objects does not wait for each of them again.
+const SILENT: u32 = 3;
+const TRY_AGAIN: Duration = Duration::from_secs(30);
 impl Remote {
     /// Must be called inside a tokio runtime.
     pub fn new(path: PathBuf) -> Remote {
-        Remote { path, handle: Handle::current(), crashes: Mutex::default() }
+        Remote {
+            path,
+            handle: Handle::current(),
+            crashes: Mutex::default(),
+            silent: Mutex::new((0, Instant::now())),
+        }
     }
     async fn ask(&self, r: Request, limit: Duration) -> Result<Reply, Fault> {
         timeout(limit, wire::call(&self.path, &r)).await.unwrap_or_else(|_| {
             Err(Fault::new("Timeout", format!("the engine did not answer within {} s", limit.as_secs())))
         })
+    }
+    /// For questions that change nothing, so that "not asked" and "not known" are the same.
+    async fn read_only(&self, r: Request, limit: Duration) -> Result<Reply, Fault> {
+        {
+            let mut s = self.silent.lock().unwrap();
+            if s.0 >= SILENT {
+                if s.1.elapsed() < TRY_AGAIN {
+                    return Err(Fault::new("Timeout", "the engine has not answered for a while"));
+                }
+                s.1 = Instant::now();
+            }
+        }
+        let got = self.ask(r, limit).await;
+        let mut s = self.silent.lock().unwrap();
+        *s = match &got {
+            Err(f) if f.code == "Timeout" => (s.0.saturating_add(1), Instant::now()),
+            _ => (0, s.1),
+        };
+        got
     }
     /// Asks about one object and counts how often the engine broke on it.
     async fn about(&self, o: &Object, r: Request, limit: Duration) -> Result<Reply, Fault> {
@@ -60,14 +89,18 @@ impl Remote {
                 Fault::new("EngineCrashes", text).fix("look at the log of the engine, or change the object")
             );
         }
-        let got = self.ask(r, limit).await;
+        let got = match r {
+            Request::Read(_) => self.read_only(r, limit).await,
+            r => self.ask(r, limit).await,
+        };
         let mut all = self.crashes.lock().unwrap();
         match &got {
-            Err(f) if f.code == "Interrupted" || f.code == "Timeout" => {
+            Err(f) if f.code == "Interrupted" => {
                 let n = all.get(&key).map_or(0, |x| x.0) + 1;
                 all.insert(key, (n, Instant::now()));
             }
-            Err(f) if f.code == "Unreachable" => {}
+            // Slow is not broken. The ordinary, growing pause is enough.
+            Err(f) if f.code == "Unreachable" || f.code == "Timeout" => {}
             _ => {
                 all.remove(&key);
             }
@@ -130,7 +163,7 @@ impl Engine for Remote {
     }
     fn plan<'a>(&'a self, i: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
         Box::pin(async move {
-            match self.ask(Request::Plan(Box::new(i.clone())), PLAN).await? {
+            match self.read_only(Request::Plan(Box::new(i.clone())), PLAN).await? {
                 Reply::Plan(p) => Ok(p),
                 _ => Err(strange()),
             }
@@ -198,5 +231,40 @@ impl Engine for Remote {
                 _ => Err(strange()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// It takes connections and says nothing, as a program does that hangs.
+    #[test]
+    fn a_silent_engine_is_not_asked_for_every_object() {
+        let rt =
+            tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            let path = std::env::temp_dir().join(format!("kermanich-silent-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let l = tokio::net::UnixListener::bind(&path).unwrap();
+            let held = tokio::spawn(async move {
+                let mut all = vec![];
+                while let Ok(c) = l.accept().await {
+                    all.push(c);
+                }
+            });
+            let r = Remote::new(path.clone());
+            let start = Instant::now();
+            for _ in 0..200 {
+                assert_eq!(r.read_only(Request::Describe, READ).await.unwrap_err().code, "Timeout");
+            }
+            assert!(start.elapsed() < READ * 4, "{:?}", start.elapsed());
+            // After a while it is tried again.
+            tokio::time::sleep(TRY_AGAIN).await;
+            let start = Instant::now();
+            let _ = r.read_only(Request::Describe, READ).await;
+            assert!(start.elapsed() >= READ);
+            held.abort();
+            let _ = std::fs::remove_file(&path);
+        });
     }
 }

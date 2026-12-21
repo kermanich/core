@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const FETCH: Duration = Duration::from_secs(120);
@@ -15,6 +15,11 @@ pub const HEAD: &str = "refs/kermanich/head";
 pub const SEEN: &str = "refs/kermanich/seen";
 /// The branch of a pull request.
 pub const PROPOSED: &str = "refs/kermanich/proposed";
+
+/// What git may print. A commit of a few KB can hold a tree with billions of paths, or one huge file.
+const PRINTED: usize = 16 << 20;
+/// Contents of files that are read at once.
+const READ: u64 = 64 << 20;
 
 #[derive(Debug)]
 pub struct Failed {
@@ -97,7 +102,7 @@ impl Mirror {
         let mut t = String::from(if self.hooks { "" } else { "[core]\n\thooksPath = /dev/null\n" });
         t.push_str(
             "[core]\n\tfsmonitor = false\n[http]\n\tfollowRedirects = false\n\tlowSpeedLimit = 1000\n\tlowSpeedTime = 30\n\
-             [submodule]\n\trecurse = false\n[fetch]\n\trecurseSubmodules = false\n[gc]\n\tautoDetach = false\n[credential]\n\thelper =\n",
+             [submodule]\n\trecurse = false\n[fetch]\n\trecurseSubmodules = false\n\tunpackLimit = 1\n[gc]\n\tautoDetach = false\n[credential]\n\thelper =\n",
         );
         if let Some(f) = &self.source.credentials {
             t += &format!("\thelper = store --file={f}\n");
@@ -126,6 +131,16 @@ impl Mirror {
         limit: Duration,
         more: &[(&str, &str)],
     ) -> Result<Vec<u8>, Failed> {
+        self.run_most(args, input, limit, more, PRINTED).await
+    }
+    async fn run_most(
+        &self,
+        args: &[&str],
+        input: Option<String>,
+        limit: Duration,
+        more: &[(&str, &str)],
+        most: usize,
+    ) -> Result<Vec<u8>, Failed> {
         let mut c = self.command();
         c.envs(more.iter().copied());
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -138,16 +153,38 @@ impl Mirror {
             if let (Some(mut s), Some(i)) = (stdin, input) {
                 let _ = s.write_all(i.as_bytes()).await;
             }
+            Ok(())
         };
-        let (_, out) = tokio::time::timeout(limit, async { tokio::join!(feed, child.wait_with_output()) })
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        // One more than allowed, so that too much shows. Errors are cut off, and the rest is thrown away.
+        let read = async move {
+            let mut b = vec![];
+            let Some(out) = out else { return Ok(b) };
+            out.take(most as u64 + 1).read_to_end(&mut b).await?;
+            match b.len() > most {
+                true => Err(std::io::Error::other(format!("git printed more than {} MiB", most >> 20))),
+                false => Ok(b),
+            }
+        };
+        let complain = async move {
+            let mut b = vec![];
+            if let Some(mut err) = err {
+                (&mut err).take(64 << 10).read_to_end(&mut b).await?;
+                tokio::io::copy(&mut err, &mut tokio::io::sink()).await?;
+            }
+            Ok(b)
+        };
+        // Without `try` the other end of a full pipe would wait for ever. Dropping the child kills it.
+        let all = async { tokio::try_join!(feed, read, complain, child.wait()) };
+        let (_, out, err, status) = tokio::time::timeout(limit, all)
             .await
-            .map_err(|_| failed(format!("git did not finish within {} s", limit.as_secs())))?;
-        let out = out.map_err(|e| failed(e.to_string()))?;
-        match out.status.success() {
-            true => Ok(out.stdout),
+            .map_err(|_| failed(format!("git did not finish within {} s", limit.as_secs())))?
+            .map_err(|e| failed(e.to_string()))?;
+        match status.success() {
+            true => Ok(out),
             false => {
-                let said = clean(&[out.stderr.as_slice(), b"\n", &out.stdout].concat(), 2000);
-                Err(Failed { code: out.status.code(), text: first_error(&out.stderr), said })
+                let said = clean(&[err.as_slice(), b"\n", &out].concat(), 2000);
+                Err(Failed { code: status.code(), text: first_error(&err), said })
             }
         }
     }
@@ -310,8 +347,13 @@ impl Mirror {
         if objects.is_empty() {
             return Ok(vec![]);
         }
+        let size: u64 = objects.iter().map(|e| e.size).sum();
+        if size > READ {
+            return Err(failed(format!("files of {} MiB are more than is read at once", size >> 20)));
+        }
         let ids: String = objects.iter().map(|e| format!("{}\n", e.object)).collect();
-        let out = self.run(&["cat-file", "--batch"], Some(ids), LOCAL).await?;
+        let most = size as usize + 128 * objects.len();
+        let out = self.run_most(&["cat-file", "--batch"], Some(ids), LOCAL, &[], most).await?;
         let mut rest = &out[..];
         let mut one = |e: &&Entry| {
             let end = rest.iter().position(|b| *b == b'\n')?;

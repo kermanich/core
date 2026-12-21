@@ -24,6 +24,9 @@ pub struct DriftRow {
     pub found: Vec<Drift>,
     /// Paths that were put right, and when.
     pub corrected: Vec<(String, u64)>,
+    /// What the call that begins now puts right. It goes into the intent, and counts when it is done.
+    #[serde(skip)]
+    pub corrects: Vec<String>,
 }
 impl Row for DriftRow {
     const TABLE: kermanich_store::Table = "drift";
@@ -36,7 +39,13 @@ impl Row for DriftRow {
 }
 impl DriftRow {
     pub fn load(v: &View, o: &Id) -> DriftRow {
-        v.row(o.as_str()).unwrap_or(DriftRow { rev: 0, object: o.clone(), found: vec![], corrected: vec![] })
+        v.row(o.as_str()).unwrap_or(DriftRow {
+            rev: 0,
+            object: o.clone(),
+            found: vec![],
+            corrected: vec![],
+            corrects: vec![],
+        })
     }
     pub fn is_empty(&self) -> bool {
         self.found.is_empty() && self.corrected.is_empty()
@@ -78,7 +87,7 @@ pub async fn act(
         // Whatever the engine thinks: a correction changes something and loses nothing.
         match &again.step {
             Step::Call(c) if c.effect == Effect::Change && !c.loss.is_loss() => {
-                row.corrected.extend(found.iter().filter(|d| d.correctable).map(|d| (d.path.clone(), now)));
+                row.corrects = found.iter().filter(|d| d.correctable).map(|d| d.path.clone()).collect();
                 next = again;
             }
             Step::Wait { .. } => next = again,

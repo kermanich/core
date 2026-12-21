@@ -14,6 +14,7 @@ use crate::{
     driver::{BY_ITSELF, drop_stale, loses, order_delete, subject},
     engines::Engines,
     gate::{Declared, Verdict, gate},
+    outside::{self, Shares},
     refs, traffic,
 };
 use kermanich_file::{Desired, FileError, Loaded};
@@ -28,7 +29,10 @@ use kermanich_proto::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// Where files came from.
@@ -91,6 +95,8 @@ pub struct Planner {
     pub installation: String,
     /// One apply at a time, so that checks over all objects stay true.
     lock: tokio::sync::Mutex<()>,
+    /// How many there were.
+    applies: AtomicU64,
     /// Replaces and deletes of plans that somebody has seen, by hash.
     seen: Mutex<HashMap<String, BTreeSet<String>>>,
 }
@@ -117,6 +123,7 @@ impl Planner {
             engines,
             installation: installation.into(),
             lock: Default::default(),
+            applies: AtomicU64::new(0),
             seen: Mutex::default(),
         }
     }
@@ -139,16 +146,31 @@ impl Planner {
     }
 
     pub async fn apply(&self, l: &Loaded, from: &From, expect: Option<&str>) -> Result<Plan, Refusal> {
-        let _one = self.lock.lock().await;
-        for _ in 0..20 {
-            let d = self.draft(l, from).await?;
+        for n in 0..20 {
+            // A cloud can take minutes to answer, and others go on meanwhile. Whoever was overtaken
+            // again and again keeps them waiting.
+            let early = if n < 3 { None } else { Some(self.lock.lock().await) };
+            let before = self.applies.load(Relaxed);
+            let d = self.draft(l, from).await;
+            let _one = match early {
+                Some(g) => g,
+                None => self.lock.lock().await,
+            };
+            // What was true for all objects may not be any more, also when it was a mistake.
+            if self.applies.load(Relaxed) != before {
+                continue;
+            }
+            let d = d?;
             // What nobody has seen waits for a person. An unknown hash means that nothing was seen.
             let expected = expect.map(|h| self.seen.lock().unwrap().get(h).cloned().unwrap_or_default());
             let known = expect == Some(d.plan.hash.as_str());
             let surprise = |label: &str| !known && expected.as_ref().is_some_and(|e| !e.contains(label));
             let tx = self.write(&d, l, from, &surprise);
             match self.db.commit(tx).await {
-                Ok(_) => return Ok(d.plan),
+                Ok(_) => {
+                    self.applies.fetch_add(1, Relaxed);
+                    return Ok(d.plan);
+                }
                 Err(WriteError::Conflict(_)) => crate::world::sleep_ms(5).await,
                 Err(e) => return Err(e.into()),
             }
@@ -177,7 +199,10 @@ impl Planner {
             (row.detached, row.commit, row.at) = (true, commit.into(), tx.now);
             tx.put(row);
             match self.db.commit(tx).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.applies.fetch_add(1, Relaxed);
+                    return Ok(());
+                }
                 Err(WriteError::Conflict(_)) => crate::world::sleep_ms(5).await,
                 Err(e) => return Err(e),
             }
@@ -246,6 +271,17 @@ impl Planner {
         }
 
         let account = cloud::row(v, t);
+        if let Some(a) = &account {
+            let shares = Shares::of(v);
+            if let Some(n) = spaces.iter().find(|n| !shares.account(&n.path, &a.place.account, a.manage)) {
+                let how = if a.manage { " --manage" } else { "" };
+                let text = format!("{} has no share of the account {}", n.path, a.place.account);
+                return Err(Refusal::Other(Fault::new("NotAllowed", text).fix(format!(
+                    "an owner of / gives it: kermanich share account {} {}{how}",
+                    a.place.account, n.path
+                ))));
+            }
+        }
         let mut lines = cloud::plan(v, t).map_err(Refusal::Other)?;
         let mut notes = Vec::new();
         if let Some(a) = account.as_ref().filter(|a| !a.manage) {
@@ -476,6 +512,7 @@ impl Planner {
         bad: &mut Mistakes,
     ) {
         let names = named(wanted);
+        let shares = Shares::of(v);
         let find = |ns: &Id, label: &str| names.get(&(ns, label.to_owned())).copied();
         let mut hosts: BTreeMap<(String, String), String> = BTreeMap::new();
         for r in v.of_kind("Route").iter().filter(|r| r.origin.target.as_ref() != Some(&t.id)) {
@@ -539,7 +576,7 @@ impl Planner {
                     }
                 }
                 "NetworkPolicy" => {
-                    for (path, text) in policy::check(&o.spec) {
+                    for (path, text) in policy::check(&o.spec, &d.namespace) {
                         bad.at(d, &path, text);
                     }
                 }
@@ -547,6 +584,16 @@ impl Planner {
                     let n = o.spec.get("dnsName").and_then(Value::as_text).unwrap_or_default();
                     if !crate::builtin::domain::valid(n.trim_end_matches('.')) {
                         bad.at(d, "spec.dnsName", "is no full name such as orders.internal.example");
+                    }
+                    let n = n.trim_end_matches('.').to_ascii_lowercase();
+                    if outside::of_services(&n, &self.installation) {
+                        bad.at(d, "spec.dnsName", "belongs to the services of this installation");
+                    } else if !shares.zone(&d.namespace, &n) {
+                        let text = format!(
+                            "is in no zone of {}. An owner of / gives it: kermanich share zone <zone> {}",
+                            d.namespace, d.namespace
+                        );
+                        bad.at(d, "spec.dnsName", text);
                     }
                 }
                 "Route" => {

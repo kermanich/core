@@ -17,6 +17,10 @@ const MEMBERS: &str = r#"
 path "sys/storage/raft/configuration" { capabilities = ["read"] }
 path "sys/storage/raft/remove-peer" { capabilities = ["update"] }
 "#;
+/// The answer is encrypted with the key that unlocks OpenBao.
+const BACKUP: &str = r#"
+path "sys/storage/raft/snapshot" { capabilities = ["read"] }
+"#;
 const DESTROY: &str = r#"
 path "secrets/metadata/*" { capabilities = ["delete"] }
 "#;
@@ -100,7 +104,9 @@ pub async fn configure(
         "client_flag": true, "key_usage": ["DigitalSignature"], "basic_constraints_valid_for_non_ca": true,
     });
     call("POST", "identity-ca/roles/workload", role).await?;
-    for (name, policy) in [("courier", COURIER), ("destroy", DESTROY), ("members", MEMBERS)] {
+    for (name, policy) in
+        [("courier", COURIER), ("destroy", DESTROY), ("members", MEMBERS), ("backup", BACKUP)]
+    {
         call("PUT", &format!("sys/policies/acl/{name}"), json!({"policy": policy})).await?;
     }
     let logins: Json = call("GET", "sys/auth", Json::Null).await?.read()?;
@@ -109,7 +115,7 @@ pub async fn configure(
     }
     let keys = json!({"jwt_validation_pubkeys": [courier_public_pem], "jwt_supported_algs": ["EdDSA"]});
     call("POST", "auth/hosts/config", keys).await?;
-    for (name, lives) in [("courier", "24h"), ("destroy", "1m"), ("members", "1m")] {
+    for (name, lives) in [("courier", "24h"), ("destroy", "1m"), ("members", "1m"), ("backup", "15m")] {
         let role = json!({
             "role_type": "jwt", "user_claim": "sub", "bound_audiences": ["openbao"], "bound_subject": name,
             "token_type": "batch", "token_ttl": lives, "token_max_ttl": lives, "token_policies": [name],
@@ -126,6 +132,19 @@ pub fn trust_domain(installation: &str) -> String {
 }
 
 /// The last step. Afterwards only three of the five recovery shares can make a new root token.
+/// Everything that OpenBao has, as it is on its disk.
+pub async fn save(bao: &Bao, key: &crate::login::LoginKey, to: &mut std::fs::File) -> Result<(), Fault> {
+    let token = key.log_in(bao, "backup").await.map_err(|f| {
+        f.fix("an OpenBao from before backups does not know this role. It needs a new installation")
+    })?;
+    bao.download("sys/storage/raft/snapshot", &token, to).await
+}
+/// Replaces everything in a new, empty OpenBao that has the same seal key. Its own tokens end with that.
+pub async fn restore(bao: &Bao, birth: &Birth, snapshot: Vec<u8>) -> Result<(), Fault> {
+    let token = Hidden::new(birth.root_token.as_bytes().to_vec());
+    bao.upload("sys/storage/raft/snapshot-force", &token, Hidden::new(snapshot)).await
+}
+
 pub async fn revoke_root(bao: &Bao, birth: &Birth) -> Result<(), Fault> {
     let token = Hidden::new(birth.root_token.as_bytes().to_vec());
     bao.json("POST", "auth/token/revoke-self", Some(&token), &Json::Null).await?;

@@ -1,7 +1,10 @@
 //! `Domain`: one more name inside the installation. Nodes get it with their network state and answer it
 //! themselves. The oldest object keeps a name that two of them want.
 use super::*;
-use crate::db::View;
+use crate::{
+    db::View,
+    outside::{self, Shares},
+};
 use kermanich_proto::network::NameEntry;
 use serde::Deserialize;
 use std::net::Ipv4Addr;
@@ -12,6 +15,9 @@ pub struct Domains;
 pub struct Seen {
     /// Who has the name, if it is another one.
     taken: Option<String>,
+    /// Nobody gave this zone to the namespace, or took it away again.
+    #[serde(default)]
+    foreign: bool,
     address: Option<Ipv4Addr>,
 }
 fn name(o: &Object) -> Option<String> {
@@ -27,9 +33,11 @@ pub fn valid(n: &str) -> bool {
     };
     n.len() <= 253 && n.contains('.') && n.split('.').all(part)
 }
-fn owner(v: &View, n: &str) -> Option<Object> {
+/// Of those that may have it.
+fn owner(v: &View, n: &str, shares: &Shares, installation: &str) -> Option<Object> {
     let mut all: Vec<Object> = v.of_kind("Domain");
     all.retain(|o| o.state != State::Retiring && name(o).as_deref() == Some(n));
+    all.retain(|o| outside::named(shares, v, o, n, installation));
     all.into_iter().min_by(|a, b| a.id.cmp(&b.id))
 }
 fn address(v: &View, o: &Object) -> Option<Ipv4Addr> {
@@ -37,11 +45,12 @@ fn address(v: &View, o: &Object) -> Option<Ipv4Addr> {
     to.status.get("address")?.as_text()?.parse().ok()
 }
 /// What the nodes answer.
-pub fn names(v: &View) -> Vec<NameEntry> {
+pub fn names(v: &View, installation: &str) -> Vec<NameEntry> {
+    let shares = Shares::of(v);
     let mut out: Vec<NameEntry> = vec![];
     for o in v.of_kind("Domain") {
         let Some(n) = name(&o) else { continue };
-        if owner(v, &n).is_some_and(|x| x.id == o.id)
+        if owner(v, &n, &shares, installation).is_some_and(|x| x.id == o.id)
             && let Some(a) = address(v, &o)
         {
             out.push(NameEntry { name: n, addresses: vec![a] });
@@ -56,9 +65,12 @@ impl Controller for Domains {
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
             let (v, o) = (c.db.view(), &s.object);
-            let by = name(o).and_then(|n| owner(&v, &n)).filter(|x| x.id != o.id);
+            let shares = Shares::of(&v);
+            let n = name(o);
+            let foreign = n.as_ref().is_some_and(|n| !outside::named(&shares, &v, o, n, &s.installation));
+            let by = n.and_then(|n| owner(&v, &n, &shares, &s.installation)).filter(|x| x.id != o.id);
             let taken = by.map(|x| format!("{} in {}", x.label(), v.path(&x.namespace)));
-            Ok(Seen { taken, address: address(&v, o) })
+            Ok(Seen { taken, foreign, address: address(&v, o) })
         })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
@@ -66,6 +78,7 @@ impl Controller for Domains {
             return next(s, Step::Gone);
         }
         let step = match (&seen.taken, seen.address) {
+            _ if seen.foreign => wait(60, "this namespace has no share of the zone: kermanich share zone"),
             (Some(by), _) => wait(30, format!("{by} has this name")),
             (None, None) => wait(5, "what it leads to has no address yet"),
             (None, Some(_)) => Step::Settled { recheck_seconds: 60 },

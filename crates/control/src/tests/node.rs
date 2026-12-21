@@ -2,7 +2,11 @@
 //! the core should never have asked.
 use super::*;
 use crate::world::sleep_ms;
-use kermanich_proto::{network::NetworkState, node::*, wire::Link};
+use kermanich_proto::{
+    network::{List, NetworkState},
+    node::*,
+    wire::Link,
+};
 use std::net::Ipv4Addr;
 
 pub struct OnNode {
@@ -42,6 +46,8 @@ pub struct State {
     pub talks: BTreeMap<Id, Talk>,
     out: Vec<FromNode>,
     pub network: Option<NetworkState>,
+    /// Changes of lists that came instead of the whole list.
+    pub changes: u32,
     /// The kernel takes no rules for the network. How many were refused.
     pub refuses: Option<u32>,
     /// Copies whose notes cannot be read, so it holds them with revision 0.
@@ -242,6 +248,20 @@ impl State {
                 }
                 self.network = Some(*n);
                 self.applied();
+            }
+            ToNode::NetworkChange(c) => {
+                self.changes += 1;
+                match self.network.as_ref().and_then(|n| n.changed(&c)) {
+                    Some(n) => self.hear(ToNode::Network(Box::new(n)), now, links),
+                    None => self.out.push(FromNode::SendWhole(List::Network)),
+                }
+            }
+            ToNode::ServicesChange(c) => {
+                self.changes += 1;
+                match self.services.as_ref().and_then(|s| s.changed(&c)) {
+                    Some(s) => self.hear(ToNode::Services(s), now, links),
+                    None => self.out.push(FromNode::SendWhole(List::Services)),
+                }
             }
             ToNode::Refused { why } => self.wrong.push(why),
             _ => {}

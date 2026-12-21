@@ -9,7 +9,7 @@ use kermanich_model::units;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, MemberView, NodeView, Role},
+    cluster::{ClusterReply, ClusterRequest, MemberView, NodeView, Role, Share, ShareOf},
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -133,6 +133,57 @@ pub async fn roles(c: RoleCommand, json: bool) -> Out {
     rows.extend(
         all.iter().map(|g| vec![clean(&g.person), g.role.name().into(), clean(&g.namespace), clean(&g.by)]),
     );
+    Ok((table(&rows), 0))
+}
+
+/// What lies outside of the namespaces, and who may use it. Until there is a role or a share, everybody may.
+#[derive(Subcommand)]
+pub enum ShareCommand {
+    List,
+    /// `Domain` objects of this namespace may have names in this zone, such as corp.example.
+    Zone {
+        name: String,
+        namespace: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Targets of this namespace may use this account of a cloud.
+    Account {
+        id: String,
+        namespace: String,
+        /// Also change it, not only look.
+        #[arg(long)]
+        manage: bool,
+        #[arg(long)]
+        remove: bool,
+    },
+}
+pub async fn shares(c: ShareCommand, json: bool) -> Out {
+    let (remove, share) = match c {
+        ShareCommand::List => (false, None),
+        ShareCommand::Zone { name, namespace, remove } => {
+            let namespace = crate::path(&namespace);
+            (remove, Some(Share { of: ShareOf::Zone, name, namespace, manage: false }))
+        }
+        ShareCommand::Account { id, namespace, manage, remove } => {
+            let namespace = crate::path(&namespace);
+            (remove, Some(Share { of: ShareOf::Account, name: id, namespace, manage }))
+        }
+    };
+    let q = match share {
+        None => ClusterRequest::Shares,
+        Some(s) if remove => ClusterRequest::Unshare(s),
+        Some(s) => ClusterRequest::Share(s),
+    };
+    let ClusterReply::Shares(all) = cluster(q).await? else { return Err(unexpected()) };
+    if json {
+        return Ok((format!("{:#}\n", serde_json::to_value(&all).map_err(|e| usage(e.to_string()))?), 0));
+    }
+    let mut rows = vec![["WHAT", "NAME", "NAMESPACE", "MAY"].map(str::to_owned).to_vec()];
+    rows.extend(all.iter().map(|s| {
+        let may = if s.manage { "change" } else { "use" };
+        vec![s.of.name().into(), clean(&s.name), clean(&s.namespace), may.into()]
+    }));
     Ok((table(&rows), 0))
 }
 

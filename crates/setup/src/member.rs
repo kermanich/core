@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, net::Ipv4Addr, path::Path, process::Command};
 use zeroize::Zeroizing;
 
-const CERTIFICATE: &str = "/etc/openbao/members.pem";
+pub(crate) const CERTIFICATE: &str = "/etc/openbao/members.pem";
 /// Signs what this installation tells others. 32 random bytes, the same on every member, because others
 /// know one key for the whole installation.
-const STATE: &str = "/var/lib/kermanich/state.key";
-const KEY: &str = "/etc/openbao/members.key";
+pub(crate) const STATE: &str = "/var/lib/kermanich/state.key";
+pub(crate) const KEY: &str = "/etc/openbao/members.key";
 const MEMBERS: u16 = 14611;
 
 /// What `member.yaml` says. The core reads `name` and `address` from it.
@@ -76,12 +76,15 @@ struct Kit {
     certificate: String,
     key: Zeroizing<String>,
     state: Zeroizing<Vec<u8>>,
+    /// `backup.yaml`, so that backups go on when this member leads.
+    #[serde(default)]
+    backup: String,
     /// `sources.yaml` and `state.yaml`. The member that leads goes by its own, so all need the same.
     #[serde(default)]
     files: BTreeMap<String, String>,
 }
 const SAME: [&str; 2] = ["sources.yaml", "state.yaml"];
-pub(crate) fn installation() -> Result<(String, String), Fault> {
+pub fn installation() -> Result<(String, String), Fault> {
     let path = format!("{ETC}/installation.yaml");
     let text = fs::read(&path).map_err(|e| crate::fault(format!("{path}: {e}")))?;
     let docs = kermanich_file::parse(&path, &text).map_err(|e| crate::fault(e.to_string()))?;
@@ -116,6 +119,7 @@ pub fn write_kit(to: &Path) -> Done {
         certificate: text(CERTIFICATE)?,
         key: Zeroizing::new(text(KEY)?),
         state: Zeroizing::new(read(STATE)?),
+        backup: crate::backup::config()?.map_or_else(String::new, |c| c.text().to_string()),
     };
     if kit.state.len() != 32 {
         return Err(crate::fault(format!("{STATE} is damaged")));
@@ -172,6 +176,9 @@ impl Setup<'_> {
                     return Err(at(&"its key for other installations is damaged"));
                 }
                 write(Path::new(STATE), &kit.state, "kermanich", "kermanich", 0o600)?;
+                if !kit.backup.is_empty() {
+                    write(Path::new(crate::backup::CONFIG), kit.backup.as_bytes(), "root", "root", 0o600)?;
+                }
                 for (p, content, user) in [
                     (SEAL, &kit.seal[..], "openbao"),
                     (KEY, kit.key.as_bytes(), "openbao"),
@@ -202,9 +209,9 @@ impl Setup<'_> {
             write(&own, text.as_bytes(), "root", "root", 0o644)?;
         }
         let path = Path::new(ETC).join("member.yaml");
+        self.restarts("kermanich-core")?;
+        self.restarts("kermanich-node")?;
         write(&path, here.text().as_bytes(), "root", "root", 0o644)?;
-        self.restarts("kermanich-core");
-        self.restarts("kermanich-node");
         self.changed(path.display());
         self.here = Some(here);
         Ok(())

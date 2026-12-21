@@ -24,6 +24,9 @@ fn passwd<T>(mut f: impl FnMut(&str, u32) -> Option<T>) -> Option<T> {
         f(w.next()?, w.nth(1)?.parse().ok()?)
     })
 }
+/// Users of the engines that work with values. The web console is none, although it has a user as well.
+const ENGINES: [&str; 1] = ["kermanich-postgres"];
+
 fn caller(uid: u32) -> Caller {
     if uid == 0 {
         return Caller::Root;
@@ -31,9 +34,8 @@ fn caller(uid: u32) -> Caller {
     let name = passwd(|n, id| (id == uid).then(|| n.to_owned()));
     match name.as_deref() {
         Some("kermanich") => Caller::Core,
-        Some("kermanich-secrets") | None => Caller::Nobody,
-        Some(n) if n.starts_with("kermanich-") => Caller::Engine,
-        Some(_) => Caller::Nobody,
+        Some(n) if ENGINES.contains(&n) => Caller::Engine,
+        Some(_) | None => Caller::Nobody,
     }
 }
 fn installation(etc: &Path) -> Result<String, String> {

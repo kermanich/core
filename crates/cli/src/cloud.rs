@@ -4,6 +4,7 @@ use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cloud::{CloudReply, CloudRequest, ImportReport, Place, Role, RoleCheck},
+    wire,
 };
 use serde_json::{Value as Json, json};
 use std::{
@@ -45,10 +46,16 @@ pub async fn import(place: Place, to: &Path, kinds: Vec<String>, as_json: bool) 
         return Err(usage(format!("{folder} is not empty")).fix("name a new folder"));
     }
     // An account with thousands of objects takes a while, and reading again costs nothing but calls.
-    let r = match cloud(CloudRequest::Import { place, folder: folder.clone(), kinds }, 6.0 * 3600.0).await? {
-        CloudReply::Import(r) => *r,
-        _ => return Err(unexpected()),
-    };
+    let q = Request::Cloud(CloudRequest::Import { place, folder: folder.clone(), kinds });
+    let socket = crate::sockets().join("client.sock");
+    let mut answers = wire::ask::<_, Reply>(&socket, &q).await.map_err(crate::advice)?;
+    let mut r = ImportReport::default();
+    while let Some(a) = answers.next().await.map_err(crate::advice)? {
+        match a {
+            Reply::Cloud(CloudReply::Import(part)) => r.add(*part),
+            _ => return Err(unexpected()),
+        }
+    }
     let broken = |e: std::io::Error| Fault::new("CannotWrite", format!("{folder}: {e}"));
     let inside = format!("{}/", folder.trim_matches('/'));
     for (name, text) in &r.files {
@@ -72,7 +79,7 @@ fn report_json(r: &ImportReport) -> String {
         "imported": r.imported.iter().map(|i| json!({"kind": i.kind, "name": i.name, "identifier": i.identifier})).collect::<Vec<_>>(),
         "unreadable": pairs(&r.unreadable), "notListed": pairs(&r.not_listed),
         "madeByCloud": pairs(&r.made_by_cloud), "others": pairs(&r.others),
-        "cannotCheck": pairs(&r.cannot_check), "notEmpty": pairs(&r.not_empty),
+        "cannotCheck": pairs(&r.cannot_check), "notEmpty": pairs(&r.not_empty), "secrets": pairs(&r.secrets),
     });
     format!("{j:#}\n")
 }
@@ -85,6 +92,10 @@ fn report(r: &ImportReport, folder: &str) -> String {
         }
     };
     part("Not as read, which is a mistake of this program. Do not apply", &r.not_empty);
+    part(
+        "Looks like a secret and is not in the files. Move the value into a secret store and import again, or write the object by hand",
+        &r.secrets,
+    );
     part("Could not be read", &r.unreadable);
     part("Managed already, by the installation that is named, and left out", &r.others);
     part("Made by AWS itself and left out", &r.made_by_cloud);
@@ -121,6 +132,7 @@ pub async fn status(name: &str, as_json: bool) -> Out {
             "budgets": s.budgets.iter().map(|b| json!({"account": b.place.account, "region": b.place.region, "api": b.api, "perSecond": b.rate_milli as f64 / 1000.0, "calls": b.calls, "throttled": b.throttled, "waiting": b.waiting, "waitedMs": b.waited_ms})).collect::<Vec<_>>(),
             "drift": s.drift.iter().map(|(o, l, n)| json!({"object": o, "corrected": n, "paths": l.iter().map(|d| &d.path).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "strays": s.strays.iter().map(|s| json!({"account": s.place.account, "region": s.place.region, "what": s.what, "object": s.object, "since": s.since})).collect::<Vec<_>>(),
+            "swept": s.swept.iter().map(|s| json!({"account": s.place.account, "region": s.place.region, "at": s.at, "tried": s.tried, "error": s.error})).collect::<Vec<_>>(),
         });
         return Ok((format!("{j:#}\n"), 0));
     }
@@ -175,6 +187,23 @@ pub async fn status(name: &str, as_json: bool) -> Out {
             clean(&x.object),
             ago(x.since)
         );
+    }
+    // An empty list of strays says nothing if nobody could look.
+    if !s.accounts.is_empty() {
+        o += "\nLooked for things that no object knows\n";
+    }
+    let places: std::collections::BTreeSet<_> = s.accounts.iter().map(|a| &a.place).collect();
+    for p in places {
+        let row = s.swept.iter().find(|x| x.place == *p);
+        let when = match row {
+            Some(x) if x.at > 0 => ago(x.at),
+            _ => "never".into(),
+        };
+        o += &format!("  {}  {when}", at(p));
+        if let Some(x) = row.filter(|x| !x.error.is_empty()) {
+            o += &format!(". The last try failed {}: {}", ago(x.tried), clean(&x.error));
+        }
+        o += "\n";
     }
     Ok((o, 0))
 }

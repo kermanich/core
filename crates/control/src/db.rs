@@ -155,6 +155,12 @@ pub struct Intent {
     pub why: String,
     /// Not to be tried again before.
     pub after: u64,
+    /// Paths of drift that this call puts right. They count only when it has worked.
+    #[serde(default)]
+    pub corrects: Vec<String>,
+    /// The last try was turned away in clear words, although an earlier one was accepted.
+    #[serde(default)]
+    pub refused: bool,
 }
 row!(Intent, "intents", self => self.object.to_string());
 

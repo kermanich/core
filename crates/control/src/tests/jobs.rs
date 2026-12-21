@@ -291,3 +291,29 @@ fn services_that_share_a_job_take_turns() {
         s.fine();
     });
 }
+
+/// A database that was lost and made anew, empty, needs its migration again: once, and only once.
+#[test]
+fn a_run_once_job_runs_again_for_new_data() {
+    paused(async {
+        let mut s = Shop::new(7);
+        s.commit().await.unwrap();
+        let db = s.core().db.clone();
+        let migrate = || {
+            let v = db.view();
+            v.named(&target_id(), "Job/migrate").map(|j| v.runs(&j.id)).unwrap_or_default()
+        };
+        s.until(300, "the first run", async || migrate().len() == 1).await;
+        let old = db.view().named(&target_id(), "Postgres/orders").unwrap();
+        let mut new = old.clone();
+        new.engine_state = Value::map([("made", Value::Int(2))]);
+        let mut tx = db.tx("test");
+        tx.save(Some(&old), &new);
+        db.commit(tx).await.unwrap();
+        s.until(300, "a run for the new data", async || migrate().len() == 2).await;
+        sleep_ms(30 * MINUTE).await;
+        let all = migrate();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().any(|r| r.cause.ends_with(" Postgres/orders#2")), "{all:?}");
+    });
+}

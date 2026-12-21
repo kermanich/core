@@ -23,6 +23,7 @@ kermanich-gitsync = { path = "crates/gitsync" }
 kermanich-courier = { path = "crates/courier" }
 kermanich-setup = { path = "crates/setup" }
 kermanich-github = { path = "crates/github" }
+kermanich-backup = { path = "crates/backup" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"

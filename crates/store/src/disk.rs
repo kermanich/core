@@ -942,7 +942,7 @@ pub(crate) fn replay(
 }
 
 /// A new state file, empty or from a snapshot.
-fn filled(files: &dyn Files, d: &Dirs, o: &Options, from: Option<&Path>) -> Result<Redb, String> {
+pub(crate) fn filled(files: &dyn Files, d: &Dirs, o: &Options, from: Option<&Path>) -> Result<Redb, String> {
     let new = d.root.join("state.new");
     files.create(&new).map_err(|e| e.to_string())?;
     let mut state = Redb::open(files, &new, o.cache)?;

@@ -29,7 +29,7 @@ pub use member::Member;
 pub use memory::MemoryStore;
 pub use net::MemberError;
 pub use raft::Place;
-pub use recover::{Recovered, recover, skip};
+pub use recover::{Recovered, prove, recover, refill, skip};
 pub use state::Step;
 pub use state::catches;
 #[cfg(test)]

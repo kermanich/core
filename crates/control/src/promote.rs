@@ -34,6 +34,25 @@ use std::{
 pub const SILENT_MS: u64 = 600_000;
 
 /// What a run does, copied into it at the start: a later change of the files does not reach it.
+/// A run that was over when we last saw it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndedRow {
+    #[serde(skip)]
+    pub rev: u64,
+    pub run: String,
+    /// Until then a request in it could still look open.
+    pub until: u64,
+}
+impl crate::db::Row for EndedRow {
+    const TABLE: kermanich_store::Table = "ended";
+    fn key(&self) -> String {
+        self.run.clone()
+    }
+    fn rev(&mut self) -> &mut u64 {
+        &mut self.rev
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recipe {
@@ -336,6 +355,23 @@ impl Promoter {
         (b.by.as_deref() == Some(self.me()) || !on(Rule::SignOnlyOwn)).then_some(b)
     }
 
+    /// Notes which runs have ended, for longer than any request in them can be open.
+    async fn remember_ends(&self, runs: &BTreeMap<String, RunFile>) {
+        let (v, now) = (self.c.db.view(), self.c.db.world.now());
+        let mut tx = self.c.db.tx("core");
+        for r in runs.values().filter(|r| stopped(r.phase) && v.row::<EndedRow>(&r.id).is_none()) {
+            let until = r.requests.iter().map(|q| q.deadline).max().unwrap_or(0).max(now) + 86_400_000;
+            tx.put(EndedRow { rev: 0, run: r.id.clone(), until });
+        }
+        for old in v.rows::<EndedRow>("").into_iter().filter(|e| e.until < now && !runs.contains_key(&e.run))
+        {
+            tx.drop_row(old);
+        }
+        if !tx.is_empty() {
+            let _ = self.c.db.commit(tx).await; // The next turn writes it.
+        }
+    }
+
     /// Does what homes ask of us, and writes the answers with our state in one commit.
     async fn serve(&self) {
         let branch = installation_branch(self.me());
@@ -344,9 +380,13 @@ impl Promoter {
         let old = self.own(&branch).map(|b| b.files).unwrap_or_default();
         let mut files = old.clone();
         let runs = self.runs();
-        for r in runs.values().filter(|r| !stopped(r.phase) && Self::turn(r, &runs)) {
-            for q in r.requests.iter().filter(|q| q.outcome.is_none() && q.to.iter().any(|t| t == self.me()))
-            {
+        self.remember_ends(&runs).await;
+        let (v, now) = (self.c.db.view(), self.c.db.world.now());
+        // An old commit has a good signature as well. What was over once does not begin again.
+        let over = |r: &RunFile| v.row::<EndedRow>(&r.id).is_some();
+        for r in runs.values().filter(|r| !stopped(r.phase) && !over(r) && Self::turn(r, &runs)) {
+            let open = |q: &&RequestFile| q.outcome.is_none() && q.deadline >= now;
+            for q in r.requests.iter().filter(open).filter(|q| q.to.iter().any(|t| t == self.me())) {
                 let file = result_file(&r.id, q.number);
                 if files.contains_key(&file) {
                     continue;
@@ -450,6 +490,12 @@ impl Promoter {
             sources.iter().filter(|s| s.repository == repository && targets.contains(&s.folder)).collect();
         if mine.is_empty() {
             return Err((false, "none of these targets is applied here".into()));
+        }
+        // One that is ours and was never applied has no row, and is not healthy either.
+        let pins = self.pins.read(repository, package, targets, None).await.map_err(|f| (false, f.text))?;
+        let ours = |p: &crate::exchange::Pin| p.installation == self.me();
+        if let Some((f, _)) = pins.iter().find(|(f, p)| ours(p) && !mine.iter().any(|s| s.folder == **f)) {
+            return Err((false, format!("{f} was never applied here")));
         }
         let state = self.syncer.state();
         for s in mine {

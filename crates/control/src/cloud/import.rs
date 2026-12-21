@@ -12,11 +12,14 @@ use kermanich_proto::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
 
 /// Questions at once. The budget decides how fast they really go.
 const AT_ONCE: usize = 8;
+/// How old a reading may be that an interrupted import has left.
+const KEEP: Duration = Duration::from_secs(12 * 3600);
 /// Larger files are split. The limit for reading one is 1 MiB.
 const PART: usize = 700 << 10;
 
@@ -103,16 +106,28 @@ impl Api {
                 let (b, engines, mut cloud, installation) =
                     (b.clone(), engines.clone(), cloud.clone(), installation.clone());
                 async move {
+                    // An import of a large account takes hours. The one after a lost connection goes on.
+                    let key = (cloud.place.clone(), what.kind.clone(), what.handle.clone());
+                    if let Some((r, at)) = engines.adopted.lock().unwrap().get(&key)
+                        && at.elapsed() < KEEP
+                    {
+                        return (what, Ok(r.clone()));
+                    }
                     let r = engines.lend.fill(&mut cloud, Role::Reader, "import").await;
                     let a = AdoptRequest { installation, cloud, what: what.clone() };
-                    match r {
-                        Ok(()) => (what, b.engine.adopt(&a).await),
-                        Err(f) => (what, Err(f)),
+                    let r = match r {
+                        Ok(()) => b.engine.adopt(&a).await,
+                        Err(f) => Err(f),
+                    };
+                    if let Ok(r) = &r {
+                        engines.adopted.lock().unwrap().insert(key, (r.clone(), Instant::now()));
                     }
+                    (what, r)
                 }
             }
         })
         .await;
+        engines.adopted.lock().unwrap().clear();
         read.sort_by(|a, b| (&a.0.kind, &a.0.identifier).cmp(&(&b.0.kind, &b.0.identifier)));
         for (what, got) in read {
             let id = format!("{} {}", what.kind, what.identifier);
@@ -129,6 +144,12 @@ impl Api {
             }
             if let Some(owner) = got.owner {
                 report.others.push((id, owner));
+                continue;
+            }
+            let seen = secrets(&what.kind, &got.spec);
+            if !seen.is_empty() {
+                let list: Vec<String> = seen.iter().map(|(p, w)| format!("`{p}` looks like {w}")).collect();
+                report.secrets.push((id, list.join(", ")));
                 continue;
             }
             let wish = got.name.clone().unwrap_or_else(|| what.identifier.clone());
@@ -259,6 +280,55 @@ async fn at_once<T: Send + 'static, R: Send + 'static, F: Future<Output = R> + S
     set.join_all().await
 }
 
+/// Fields that look like a secret, with what they look like. Their values are never repeated.
+fn secrets(kind: &str, spec: &Value) -> Vec<(String, &'static str)> {
+    use kermanich_file::secret::{suspect, suspect_in_script};
+    use kermanich_model::{Field, Type};
+    fn walk(
+        v: &Value,
+        f: Option<&Field>,
+        at: &str,
+        name: Option<&str>,
+        out: &mut Vec<(String, &'static str)>,
+    ) {
+        let join = |k: &str| if at.is_empty() { k.to_owned() } else { format!("{at}.{k}") };
+        match v {
+            Value::Text(t) => {
+                let script = at.ends_with("UserData").then(|| {
+                    use base64::{Engine, prelude::BASE64_STANDARD};
+                    let b = BASE64_STANDARD.decode(t).ok().and_then(|b| String::from_utf8(b).ok());
+                    suspect_in_script(b.as_deref().unwrap_or(t))
+                });
+                out.extend(script.flatten().or_else(|| suspect(name, t)).map(|w| (at.to_owned(), w)));
+            }
+            Value::List(l) => {
+                let of = f.and_then(|f| match f.shape() {
+                    Type::List(of) => Some(&**of),
+                    _ => None,
+                });
+                l.iter().enumerate().for_each(|(i, x)| walk(x, of, &join(&i.to_string()), name, out));
+            }
+            Value::Map(m) => {
+                // `{Name: DB_PASSWORD, Value: …}`: people chose the name that stands beside the value.
+                let called = ["Name", "Key", "ParameterKey"].iter().find_map(|k| m.get(*k)?.as_text());
+                for (k, x) in m {
+                    let beside = called.filter(|_| k.ends_with("Value"));
+                    let (of, name) = match f.map(Field::shape) {
+                        Some(Type::Object(fields)) => (fields.get(k), beside),
+                        Some(Type::Map(of)) => (Some(&**of), Some(k.as_str())),
+                        _ => (None, beside.or(Some(k.as_str()))),
+                    };
+                    walk(x, of, &join(k), name, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let d = kermanich_types::get(kind);
+    let mut out = vec![];
+    walk(spec, d.as_ref().map(|d| &d.spec), "", None, &mut out);
+    out
+}
 /// A name that files allow, and that no other object of this kind has.
 fn unique(taken: &mut BTreeSet<(String, String)>, kind: &str, wish: &str) -> String {
     let wish = wish.rsplit(['/', ':']).find(|p| !p.is_empty()).unwrap_or(wish);
@@ -446,6 +516,28 @@ mod tests {
         assert_eq!(unique(&mut t, "A", "my queue fifo"), "my-queue-fifo-2");
         assert_eq!(unique(&mut t, "B", "///"), "unnamed");
         assert!(kermanich_file::valid_name(&unique(&mut t, "B", &"x-".repeat(80))));
+    }
+    #[test]
+    fn secrets_stay_out_of_files() {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        let script = BASE64_STANDARD.encode(format!("#!/bin/sh\nexport DB_PASSWORD={}\n", "x"));
+        let t = |s: &str| Value::text(s);
+        let pair = |n: &str, v: &str| Value::map([("Name", t(n)), ("Value", t(v))]);
+        let env = Value::List(vec![pair("API_TOKEN", "x"), pair("A", "b")]);
+        let v = Value::map([
+            (
+                "Environment",
+                Value::map([("Variables", Value::map([("DB_PASSWORD", t("x")), ("MODE", t("x"))]))]),
+            ),
+            ("Containers", Value::List(vec![Value::map([("Environment", env)])])),
+            ("UserData", t(&script)),
+        ]);
+        let all = secrets("AWS::Unknown::Thing", &v);
+        let paths: Vec<&str> = all.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["Containers.0.Environment.0.Value", "Environment.Variables.DB_PASSWORD", "UserData"]
+        );
     }
     #[test]
     fn only_telling_text_becomes_a_link_anywhere() {

@@ -50,10 +50,13 @@ pub fn of(v: &View, o: &Object) -> Option<InCloud> {
     }
     let a: AccountRow = v.row(o.origin.target.as_ref()?.as_str())?;
     let urgency = urgency(o);
+    // Taken away since the plan: kermanich goes on looking, and changes nothing more.
+    let shares = crate::outside::Shares::of(v);
+    let manage = a.manage && shares.account(&v.path(&o.namespace), &a.place.account, true);
     Some(InCloud {
         place: a.place,
         target: a.target.to_string(),
-        manage: a.manage,
+        manage,
         correct: false,
         credential: None,
         urgency,

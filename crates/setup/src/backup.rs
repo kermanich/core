@@ -1,0 +1,414 @@
+//! `kermanich backup`, as root on a member: everything that an installation needs to rise again on empty
+//! machines, in one encrypted file. A timer runs it on every member, and only the one whose core leads
+//! does something.
+//!
+//! What is inside: the store first and OpenBao after it, so that every secret that the store names exists;
+//! the keys that the members share; and the settings in `/etc/kermanich`. Data in volumes and databases is
+//! not: they have backups of their own.
+//!
+//! Prior art: etcd (`etcdctl snapshot save`, with a hash that is checked at the restore), Velero, and the
+//! backup chapter of OpenBao's raft storage. None of them proves a backup when it is made. Here the store is
+//! restored once into an empty folder, and the finished file is read back from where it lies.
+use crate::{Done, ETC, LOGIN, SEAL, SOCKET, fault, files::*, member};
+use kermanich_backup::{
+    Config, Found, clock,
+    file::{Head, Writer},
+    name_of, newest, old,
+};
+use kermanich_courier::{bao::Bao, bootstrap, login::LoginKey};
+use kermanich_proto::{
+    Fault,
+    client::{Reply, Request},
+    cluster::{BackupView, ClusterReply, ClusterRequest},
+    wire,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read},
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub const CONFIG: &str = "/etc/kermanich/backup.yaml";
+const WORK: &str = "/var/lib/kermanich-backup";
+/// How the last try on this machine ended, for `doctor`.
+const LAST: &str = "/var/lib/kermanich-backup.last";
+/// Owner, group and mode of each file in `etc/`.
+pub(crate) const MODES: &str = "etc.modes";
+const CORE: &str = "/run/kermanich/client.sock";
+/// Also without any change, so that somebody who looks at the age sees that it works.
+const DAILY_MS: u64 = 24 * 3_600_000;
+/// Names inside the file. The restore puts them back.
+pub(crate) const STORE: &str = "store.snap";
+pub(crate) const SECRETS: &str = "openbao.snap";
+pub(crate) const KEYS: [(&str, &str); 5] = [
+    ("keys/seal.key", SEAL),
+    ("keys/login.key", LOGIN),
+    ("keys/members.pem", member::CERTIFICATE),
+    ("keys/members.key", member::KEY),
+    ("keys/state.key", member::STATE),
+];
+/// They belong to one machine, or must not leave it.
+const NOT: [&str; 6] = ["installation.yaml", "member.yaml", "node.yaml", "join", "recovery", "backup.yaml"];
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+pub fn config() -> Result<Option<Config>, Fault> {
+    read_if_there(Path::new(CONFIG))?.map(|t| Config::read(CONFIG, &t)).transpose()
+}
+fn root() -> Done {
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    Err(fault("backups need root, because they hold the keys of the installation")
+        .fix("sudo kermanich backup …"))
+}
+/// Looks at the place first, so that a wrong address is not written down.
+pub async fn configure(c: &Config, same_disk: bool) -> Done {
+    root()?;
+    let disk = |p: &str| fs::metadata(p).map(|m| m.dev()).map_err(|e| fault(format!("{p}: {e}")));
+    if !c.to.starts_with("s3://") && !same_disk && disk(&c.to)? == disk("/var/lib")? {
+        return Err(fault(format!(
+            "{} is on the same disk as the installation, and would be lost with it",
+            c.to
+        ))
+        .fix("mount a disk of another machine there. For a test: --same-disk"));
+    }
+    c.place(&member::installation()?.0)?.list().await?;
+    write(Path::new(CONFIG), c.text().as_bytes(), "root", "root", 0o600).map(|_| ())
+}
+
+async fn core(q: ClusterRequest) -> Result<ClusterReply, Fault> {
+    let q = Request::Cluster(q);
+    let ask = wire::call::<_, Reply>(Path::new(CORE), &q);
+    match tokio::time::timeout(Duration::from_secs(600), ask).await {
+        Ok(Ok(Reply::Cluster(r))) => Ok(r),
+        Ok(Ok(_)) => Err(fault("the core gave an answer of another kind")),
+        Ok(Err(f)) => Err(f),
+        Err(_) => Err(fault("the core did not answer within ten minutes")),
+    }
+}
+/// Every file below, as a path from there. Links are not followed.
+pub(crate) fn below(dir: &Path, from: &str, out: &mut Vec<String>) -> Done {
+    let at = |e: io::Error| fault(format!("{}: {e}", dir.display()));
+    for e in fs::read_dir(dir.join(from)).map_err(at)? {
+        let e = e.map_err(at)?;
+        let Ok(name) = e.file_name().into_string() else { continue };
+        let path = if from.is_empty() { name } else { format!("{from}/{name}") };
+        if NOT.contains(&path.as_str()) {
+            continue;
+        }
+        let t = e.file_type().map_err(at)?;
+        if t.is_dir() {
+            below(dir, &path, out)?;
+        } else if t.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+/// Passes everything on and keeps the sum.
+struct Summed<W>(W, ring::digest::Context);
+impl<W: io::Write> io::Write for Summed<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+fn summed<W>(w: W) -> Summed<W> {
+    Summed(w, ring::digest::Context::new(&ring::digest::SHA256))
+}
+
+/// `None`, with the reason in words: there was nothing to do.
+pub async fn now(force: bool, say: &mut (dyn FnMut(String) + Send)) -> Result<Option<BackupView>, Fault> {
+    let mut why = String::new();
+    let r = attempt(force, &mut |l| {
+        why.clone_from(&l);
+        say(l);
+    })
+    .await;
+    let text = match &r {
+        Ok(Some(b)) => format!("ok {} {}", now_ms(), b.name),
+        Ok(None) => format!("ok {} {why}", now_ms()),
+        Err(f) => format!("failed {} {}", now_ms(), f.text.replace('\n', " ")),
+    };
+    // Without it `doctor` knows less, and the backup is as good as before.
+    let _ = write(Path::new(LAST), text.as_bytes(), "root", "root", 0o644);
+    r
+}
+async fn attempt(force: bool, say: &mut (dyn FnMut(String) + Send)) -> Result<Option<BackupView>, Fault> {
+    root()?;
+    let c =
+        config()?.ok_or_else(|| fault("no backup is set up here").fix("kermanich backup setup --to …"))?;
+    let lock = fs::File::create("/run/kermanich-backup.lock").map_err(|e| fault(e.to_string()))?;
+    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        return Err(fault("another backup is running").fix("wait until it ends"));
+    }
+    let saved = match core(ClusterRequest::SaveStore).await {
+        Err(f) if f.code == "NotLeader" => {
+            say(f.text);
+            return Ok(None);
+        }
+        r => r?,
+    };
+    let ClusterReply::Saved { path, revision, changed, last } = saved else {
+        return Err(fault("the core gave an answer of another kind"));
+    };
+    let time = now_ms();
+    if !force && !changed && last.is_some_and(|l| l.to == c.to && time.saturating_sub(l.time) < DAILY_MS) {
+        say("nothing has changed since the last backup".into());
+        return Ok(None);
+    }
+    let work = Work::new()?;
+    let r = make(&c, &work.0, Path::new(&path), revision, time, say).await?;
+    core(ClusterRequest::BackedUp(r.clone())).await?;
+    Ok(Some(r))
+}
+/// Is empty again afterwards, whatever happens.
+struct Work(PathBuf);
+impl Work {
+    fn new() -> Result<Work, Fault> {
+        let _ = fs::remove_dir_all(WORK);
+        make_folder(Path::new(WORK), "root", "root", 0o700)?;
+        Ok(Work(WORK.into()))
+    }
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn make(
+    c: &Config,
+    work: &Path,
+    store: &Path,
+    revision: u64,
+    time: u64,
+    say: &mut (dyn FnMut(String) + Send),
+) -> Result<BackupView, Fault> {
+    let at = |p: &Path| {
+        let p = p.display().to_string();
+        move |e: io::Error| fault(format!("{p}: {e}"))
+    };
+    // The same disk as the store in most cases, and a full one would stop the core.
+    let f = rustix::fs::statvfs(work).map_err(|e| fault(format!("{}: {e}", work.display())))?;
+    let secrets = fs::metadata("/var/lib/openbao/raft/vault.db").map_or(0, |m| m.len());
+    let size = fs::metadata(store).map_err(at(store))?.len();
+    let (free, need) = (f.f_bavail * f.f_frsize, size * 4 + secrets * 2 + f.f_blocks * f.f_frsize / 20);
+    if free < need {
+        let (a, b) = (free >> 20, need >> 20);
+        return Err(fault(format!("a backup needs {b} MiB of free space for a moment, and there are {a}")));
+    }
+    let (snapshot, trial) = (work.join(STORE), work.join("trial"));
+    fs::copy(store, &snapshot).map_err(at(store))?;
+    let (s2, t2) = (snapshot.clone(), trial.clone());
+    let proven = tokio::task::spawn_blocking(move || kermanich_store::prove(&s2, &t2)).await;
+    let proven = proven.map_err(|e| fault(e.to_string()))?;
+    let (is, rows) = proven.map_err(|e| fault(format!("a trial restore of the store failed: {e}")))?;
+    if is != revision {
+        return Err(fault(format!("the snapshot of the store holds revision {is}, not {revision}")));
+    }
+    let _ = fs::remove_dir_all(&trial);
+    say(format!("the store: {rows} rows at revision {revision}, restored once for trial"));
+
+    let secrets = work.join(SECRETS);
+    let mut f = fs::File::create(&secrets).map_err(at(&secrets))?;
+    let key = LoginKey::load(Path::new(LOGIN)).map_err(at(Path::new(LOGIN)))?;
+    bootstrap::save(&Bao::new(SOCKET), &key, &mut f).await?;
+    command(Command::new("gzip").arg("-t").arg("-S").arg(".snap").arg(&secrets))?;
+
+    let (installation, name) = member::installation()?;
+    let head = Head {
+        installation: installation.clone(),
+        member: name.clone(),
+        revision,
+        time,
+        version: env!("CARGO_PKG_VERSION").into(),
+        key: c.key.to.text(),
+    };
+    let file = work.join("new");
+    let mut out =
+        fs::File::options().read(true).write(true).create_new(true).open(&file).map_err(at(&file))?;
+    let mut w = Writer::new(summed(&mut out), &head, &c.key)?;
+    let mut add = |name: &str, path: &Path| {
+        let f = fs::File::open(path).map_err(at(path))?;
+        w.add(name, f.metadata().map_err(at(path))?.len(), f)
+    };
+    add(STORE, &snapshot)?;
+    add(SECRETS, &secrets)?;
+    for (name, path) in KEYS {
+        // A machine that stands alone has no certificate for members. The other two are always there.
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && ![SEAL, LOGIN].contains(&path) => {}
+            Err(e) => return Err(at(Path::new(path))(e)),
+            Ok(_) => add(name, Path::new(path))?,
+        }
+    }
+    let mut settings = vec![];
+    below(Path::new(ETC), "", &mut settings)?;
+    let mut modes = BTreeMap::new();
+    for p in settings {
+        let path = Path::new(ETC).join(&p);
+        modes.insert(p.clone(), modes_of(&path)?);
+        add(&format!("etc/{p}"), &path)?;
+    }
+    let list = work.join(MODES);
+    fs::write(&list, serde_json::to_vec(&modes).map_err(|e| fault(e.to_string()))?).map_err(at(&list))?;
+    add(MODES, &list)?;
+    let sum = w.end()?.1.finish();
+    out.sync_all().map_err(at(&file))?;
+
+    let place = c.place(&installation)?;
+    let called = name_of(time, revision);
+    // Before the new one, because otherwise a full disk would stay full.
+    prune(&place, time, say).await?;
+    place.put(&called, &out).await?;
+    let all = place.list().await?;
+    let there = all.iter().find(|f| f.name == called);
+    let there = there.ok_or_else(|| fault(format!("{called} was written, but is not in {}", c.to)))?;
+    let mut back = summed(io::sink());
+    place.get(there, &mut back).await?;
+    if back.1.finish().as_ref() != sum.as_ref() {
+        return Err(fault(format!("{called} in {} is not what was written", c.to)));
+    }
+    say(format!("{called}, {} KiB in {}, read back and equal", there.size >> 10, c.to));
+    Ok(BackupView { name: called, to: c.to.clone(), member: name, time, revision, size: there.size })
+}
+
+/// A clock that jumped ahead makes every backup look old. So nothing goes unless the machine's clock is
+/// known to be right and fits to the newest backup, and never more than a few go at once.
+async fn prune(place: &kermanich_backup::Place, time: u64, say: &mut (dyn FnMut(String) + Send)) -> Done {
+    const AT_ONCE: usize = 8;
+    let all = place.list().await?;
+    let go = old(&all, time);
+    if go.is_empty() {
+        return Ok(());
+    }
+    let synced = Command::new("timedatectl").args(["show", "-p", "NTPSynchronized", "--value"]).output();
+    let synced = synced.is_ok_and(|o| o.stdout.trim_ascii() == b"yes");
+    let fits = all.last().is_some_and(|f| f.time.abs_diff(time) < 2 * DAILY_MS);
+    if !synced || !fits {
+        say(format!("{} old backups stay, because the clock of this machine may be wrong", go.len()));
+        return Ok(());
+    }
+    for f in go.into_iter().take(AT_ONCE) {
+        // Credentials that cannot delete are a good idea, so this is no failure.
+        if let Err(e) = place.remove(f).await {
+            say(format!("old backups stay: {}", e.text));
+            break;
+        }
+    }
+    Ok(())
+}
+fn modes_of(p: &Path) -> Result<(String, String, u32), Fault> {
+    let o = Command::new("stat").args(["-c", "%U %G %a"]).arg(p).output();
+    let o = o.map_err(|e| fault(format!("stat: {e}")))?;
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut w = text.split_whitespace();
+    let (u, g, m) = (w.next(), w.next(), w.next().and_then(|m| u32::from_str_radix(m, 8).ok()));
+    match (u, g, m) {
+        (Some(u), Some(g), Some(m)) => Ok((u.into(), g.into(), m)),
+        _ => Err(fault(format!("the owner of {} cannot be read", p.display()))),
+    }
+}
+/// What the file says about itself is proven by its key. The name is not, and anybody can change it.
+pub(crate) fn same(f: &Found, head: &Head, installation: &str) -> Done {
+    if head.installation != installation {
+        return Err(fault(format!("this is a backup of `{}`, not of `{installation}`", head.installation)));
+    }
+    if name_of(head.time, head.revision) != f.name {
+        let is = name_of(head.time, head.revision);
+        return Err(fault(format!("{} is really {is}: somebody renamed it", f.name))
+            .fix("choose another one, and look who can write to this place"));
+    }
+    Ok(())
+}
+
+/// For a person with the recovery key: whether a backup opens, and what is in it. Changes nothing.
+pub async fn check(
+    c: &Config,
+    installation: &str,
+    name: Option<&str>,
+    key: &kermanich_backup::file::RecoveryKey,
+    dir: &Path,
+) -> Result<String, Fault> {
+    let at = |e: io::Error| fault(format!("{}: {e}", dir.display()));
+    let place = c.place(installation)?;
+    let all = place.list().await?;
+    let f = choose(&all, name)?;
+    let s = rustix::fs::statvfs(dir).map_err(|e| at(e.into()))?;
+    if s.f_bavail * s.f_frsize < f.size * 4 {
+        return Err(fault(format!("a check needs {} MiB of free space for a moment", f.size >> 18)));
+    }
+    let path = dir.join("backup");
+    place.get(f, &mut fs::File::create(&path).map_err(at)?).await?;
+    let (mut rows, mut names) = (None, vec![]);
+    let file = io::BufReader::new(fs::File::open(&path).map_err(at)?);
+    let head = kermanich_backup::file::open(file, key, &mut |n: &str, size, r: &mut dyn Read| {
+        names.push(format!("  {n}, {size} bytes"));
+        if n == STORE {
+            let to = dir.join(STORE);
+            io::copy(r, &mut fs::File::create(&to).map_err(at)?).map_err(at)?;
+            let trial = kermanich_store::prove(&to, &dir.join("trial"));
+            rows = Some(trial.map_err(|e| fault(format!("the store in it cannot be restored: {e}")))?);
+        }
+        Ok(())
+    })?;
+    same(f, &head, installation)?;
+    let (revision, rows) = rows.ok_or_else(|| fault("there is no store in it"))?;
+    for need in [SECRETS, KEYS[0].0, KEYS[1].0] {
+        if !names.iter().any(|n| n.starts_with(&format!("  {need},"))) {
+            return Err(fault(format!("{need} is missing in it")));
+        }
+    }
+    Ok(format!(
+        "{} opens. From {} at {}, {rows} rows at revision {revision}\n{}\n",
+        f.name,
+        head.member,
+        clock(head.time),
+        names.join("\n")
+    ))
+}
+pub(crate) fn choose<'a>(all: &'a [Found], name: Option<&str>) -> Result<&'a Found, Fault> {
+    let found = match name {
+        Some(n) => all.iter().find(|f| f.name == n),
+        None => newest(all)?,
+    };
+    found.ok_or_else(|| {
+        let what =
+            name.map_or("there is no backup of this installation".into(), |n| format!("there is no {n}"));
+        fault(what).fix("look at the place and at the name of the installation")
+    })
+}
+/// `Err`: it is set up and does not work.
+pub fn doctor() -> Result<Option<String>, Fault> {
+    if !Path::new(CONFIG).exists() {
+        return Ok(None);
+    }
+    let last = read_if_there(Path::new(LAST))?.map(|t| String::from_utf8_lossy(&t).into_owned());
+    let journal = "journalctl -u kermanich-backup -n 50";
+    let Some(last) = last else {
+        return Err(fault("it is set up, and has never run here").fix(journal));
+    };
+    let mut w = last.splitn(3, ' ');
+    let (how, when) = (w.next(), w.next().and_then(|t| t.parse().ok()).unwrap_or(0));
+    let text = format!("{}: {}", clock(when), w.next().unwrap_or(""));
+    if how != Some("ok") {
+        return Err(fault(format!("the last one failed at {text}")).fix(journal));
+    }
+    if now_ms().saturating_sub(when) > 3_600_000 {
+        return Err(
+            fault(format!("nothing has tried since {text}")).fix("systemctl status kermanich-backup.timer")
+        );
+    }
+    Ok(Some(text))
+}

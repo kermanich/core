@@ -44,6 +44,8 @@ pub struct Api {
     pub archive: Option<Arc<Archive>>,
 }
 type Answered = Result<Reply, Fault>;
+/// How long a terminal or a stream can outlive the role that allowed it.
+const AGAIN_MS: u64 = 5_000;
 
 pub fn not_found(text: String) -> Fault {
     Fault::new("NotFound", text).fix("`kermanich status` and `kermanich get <kind>` show what exists")
@@ -106,6 +108,38 @@ impl Api {
         let v = self.db().view();
         crate::people::check(&v, who, &r)?;
         crate::people::note(self.db(), who).await?;
+        // These go on for as long as the caller likes, so the right to them is looked at again.
+        if !matches!(r, Request::Exec { .. } | Request::Watch | Request::Logs { .. }) {
+            return self.work(v, who, r, early, more).await;
+        }
+        let (q, rights) = (r.clone(), Rights::of(&v, who));
+        let taken = async {
+            loop {
+                sleep_ms(AGAIN_MS).await;
+                let v = self.db().view();
+                crate::people::check(&v, who, &q)?;
+                // What is shown depends on every single role. A caller that asks again sees the right part.
+                if matches!(q, Request::Watch) && Rights::of(&v, who) != rights {
+                    return Err(
+                        Fault::new("RightsChanged", "the roles of this person have changed").fix("ask again")
+                    );
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            r = self.work(v, who, r, early, more) => r,
+            r = taken => r,
+        }
+    }
+    async fn work(
+        &self,
+        v: View,
+        who: &str,
+        r: Request,
+        early: &mpsc::Sender<Reply>,
+        more: mpsc::Receiver<Input>,
+    ) -> Answered {
         match r {
             Request::Status => Ok(Reply::Status(self.status(&v))),
             Request::Plan { files, target } => {
@@ -248,9 +282,15 @@ impl Api {
                 self.start_workflow(who, &namespace, &name, inputs).await
             }
             Request::WorkflowRuns { of } => self.workflow_runs(&v, of),
-            Request::Cloud(r) => self.cloud(r).await.map(Reply::Cloud),
+            Request::Cloud(r) => self.cloud(r, early).await.map(Reply::Cloud),
             Request::Cluster(q) => {
                 if let Some(r) = crate::people::answer(self.db(), self.c.nodes.cores(), who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = crate::backup::answer(self.db(), &self.c.nodes, who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = crate::outside::answer(self.db(), who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
@@ -695,6 +735,7 @@ impl Api {
             .nodes
             .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len(), l.network_refused.clone()));
         let mut notes = crate::people::alerts(v, self.db().world.now());
+        notes.extend(crate::backup::notes(v, self.db().world.now()));
         let nodes: Vec<Value> = v
             .rows::<NodeRow>("")
             .iter()

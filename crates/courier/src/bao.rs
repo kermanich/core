@@ -12,6 +12,8 @@ use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
 const LIMIT: Duration = Duration::from_secs(20);
+/// For everything at once.
+const LARGE: Duration = Duration::from_secs(600);
 const MAX_ANSWER: usize = 4 << 20;
 
 #[derive(Clone)]
@@ -63,6 +65,26 @@ impl Bao {
         token: Option<&Hidden>,
         body: Hidden,
     ) -> Result<Answer, Fault> {
+        self.talk(method, path, token, body, LIMIT, None).await
+    }
+    /// The whole content, written to a file while it comes. For the backup.
+    pub async fn download(&self, path: &str, token: &Hidden, to: &mut std::fs::File) -> Result<(), Fault> {
+        let a = self.talk("GET", path, Some(token), Hidden::new(vec![]), LARGE, Some(to)).await?;
+        if a.ok() { Ok(()) } else { Err(odd(format!("{path}: {}", a.complaint()))) }
+    }
+    pub async fn upload(&self, path: &str, token: &Hidden, body: Hidden) -> Result<(), Fault> {
+        let a = self.talk("POST", path, Some(token), body, LARGE, None).await?;
+        if a.ok() { Ok(()) } else { Err(odd(format!("{path}: {}", a.complaint()))) }
+    }
+    async fn talk(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&Hidden>,
+        body: Hidden,
+        limit: Duration,
+        to: Option<&mut std::fs::File>,
+    ) -> Result<Answer, Fault> {
         let down = |e: &dyn std::fmt::Display| {
             Fault::new("OpenBaoDown", format!("OpenBao does not answer: {e}")).fix("systemctl status openbao")
         };
@@ -85,14 +107,29 @@ impl Bao {
                 .map_err(|_| odd("bad request"))?;
             let a = send.send_request(q).await.map_err(|e| down(&e))?;
             let status = a.status().as_u16();
+            if let Some(to) = to.filter(|_| status == 200) {
+                let mut body = a.into_body();
+                while let Some(f) = body.frame().await {
+                    let f = f.map_err(|_| odd("the answer broke off"))?;
+                    if let Some(b) = f.data_ref() {
+                        std::io::Write::write_all(to, b)
+                            .map_err(|e| odd(format!("cannot be stored: {e}")))?;
+                    }
+                }
+                connection.abort();
+                return Ok(Answer { status, body: Hidden::new(vec![]) });
+            }
             let body = Limited::new(a.into_body(), MAX_ANSWER).collect().await;
             let body = body.map_err(|_| odd("the answer broke off"))?.to_bytes();
             connection.abort();
             Ok(Answer { status, body: Hidden::new(body.to_vec()) })
         };
-        match tokio::time::timeout(LIMIT, work).await {
+        match tokio::time::timeout(limit, work).await {
             Ok(r) => r,
-            Err(_) => Err(down(&"no answer within 20 s. A full disk for its audit files has this effect")),
+            Err(_) => Err(down(&format!(
+                "no answer within {} s. A full disk for its audit files has this effect",
+                limit.as_secs()
+            ))),
         }
     }
     pub async fn json(

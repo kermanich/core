@@ -1,5 +1,6 @@
 //! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
 mod approve;
+mod backup;
 mod cloud;
 mod cluster;
 mod doctor;
@@ -69,6 +70,15 @@ enum What {
         /// File from `kermanich member kit`.
         #[arg(long)]
         kit: Option<PathBuf>,
+        /// Bring the installation back from a backup, on this empty machine: s3://<bucket>/<prefix> or a
+        /// folder. Asks for the recovery key.
+        #[arg(long, requires = "installation", conflicts_with_all = ["member", "kit", "sources"])]
+        restore: Option<String>,
+        /// Which backup, from `kermanich backup list`. Without it the newest.
+        #[arg(long, requires = "restore")]
+        backup: Option<String>,
+        #[command(flatten)]
+        bucket: backup::Bucket,
         /// Empty disk for the store and OpenBao alone, such as /dev/vdb. It is formatted. Also later, for
         /// an installation that is in use: the core is off while its files are copied.
         #[arg(long, value_name = "DEVICE")]
@@ -77,6 +87,9 @@ enum What {
         #[arg(long)]
         no_programs: bool,
     },
+    /// Everything that the installation needs to rise again, encrypted, outside of its machines.
+    #[command(subcommand)]
+    Backup(backup::BackupCommand),
     /// Replace the programs of all machines with those of a new release, one machine after the other.
     Upgrade(upgrade::Upgrade),
     #[command(subcommand, hide = true)]
@@ -226,6 +239,9 @@ enum What {
     /// Who may do what.
     #[command(subcommand)]
     Role(cluster::RoleCommand),
+    /// Which namespaces may use which zones of names and which accounts in clouds.
+    #[command(subcommand)]
+    Share(cluster::ShareCommand),
     /// Use kermanich from another machine, with a key instead of a login there.
     #[command(subcommand)]
     Key(remote::KeyCommand),
@@ -405,7 +421,19 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         _ => Err(unexpected()),
     };
     match what {
-        What::Setup { from, installation, sources, address, member, kit, store_disk, no_programs } => {
+        What::Setup {
+            from,
+            installation,
+            sources,
+            address,
+            member,
+            kit,
+            restore,
+            backup,
+            bucket,
+            store_disk,
+            no_programs,
+        } => {
             let member = match member {
                 Some(t) => Some(
                     kermanich_proto::cluster::MemberToken::read(&t)
@@ -413,6 +441,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                 ),
                 None => None,
             };
+            let restore = restore.map(|to| backup::restore(to, bucket, installation.clone(), backup));
+            let restore = restore.transpose()?.flatten();
             let o = kermanich_setup::Options {
                 from,
                 installation,
@@ -420,12 +450,14 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                 address,
                 member,
                 kit,
+                restore,
                 store_disk,
                 no_programs,
             };
             kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
             text(String::new())
         }
+        What::Backup(c) => backup::run(c, json).await,
         What::Upgrade(u) => upgrade::run(u).await,
         What::Machine(c) => upgrade::machine(c).await,
         What::RotateAudit { force } => {
@@ -638,6 +670,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Node(c) => cluster::nodes(c, json).await,
         What::Member(c) => cluster::members(c, json).await,
         What::Role(c) => cluster::roles(c, json).await,
+        What::Share(c) => cluster::shares(c, json).await,
         What::Key(c) => remote::keys(c, json).await,
         What::Store(c) => store::run(c),
         What::Source(SourceCommand::Accept { commit, target }) => {

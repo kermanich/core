@@ -2,10 +2,12 @@
 //! and changes only what differs, so it can be repeated, and goes on after an interruption.
 //!
 //! A key or a value that exists is never made again: a new one would make the old data unreadable.
+pub mod backup;
 pub mod bundle;
 pub mod disk;
 mod files;
 pub mod member;
+pub mod restore;
 pub mod units;
 pub mod upgrade;
 
@@ -17,7 +19,7 @@ use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
 use kermanich_model::{Id, Value};
 use kermanich_proto::{Fault, cluster::MemberToken, secrets, version::Program, wire};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -72,15 +74,21 @@ const ETC: &str = "/etc/kermanich";
 const SEAL: &str = "/etc/openbao/seal.key";
 const LOGIN: &str = "/var/lib/kermanich-courier/login.key";
 const BIRTH: &str = "/etc/kermanich/recovery/unfinished.json";
+/// OpenBao has been in use here. Stays for ever.
+const INITIALIZED: &str = "/etc/kermanich/recovery/openbao-initialized";
+/// Units that still run what was there before, one on each line.
+const PENDING: &str = "/etc/kermanich/restart-pending";
 /// Exists only between the question to OpenBao for its first keys and their arrival in `BIRTH`.
 const ASKED: &str = "/etc/kermanich/recovery/asked";
 pub const RECOVERY: &str = "/etc/kermanich/recovery/recovery.txt";
+/// Never change these: a backup made before the change could not be restored, because OpenBao stays locked
+/// when the names differ from those in the snapshot.
 pub const AUDIT: [&str; 2] = ["/var/log/openbao/audit-1.log", "/var/log/openbao/audit-2.log"];
 /// Size at which a new audit file begins, and how many old ones stay.
 const AUDIT_BYTES: u64 = 64 << 20;
 const AUDIT_KEEP: u32 = 8;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Options {
     /// Folder with the programs. Not needed when they are installed already.
     pub from: Option<PathBuf>,
@@ -93,6 +101,8 @@ pub struct Options {
     pub member: Option<MemberToken>,
     /// File from `kermanich member kit`, which comes with it.
     pub kit: Option<PathBuf>,
+    /// Instead of a new installation: one that a backup holds.
+    pub restore: Option<restore::Restore>,
     /// An empty disk for the store and OpenBao alone.
     pub store_disk: Option<PathBuf>,
     /// This machine gets no copies until a person opens it.
@@ -123,7 +133,7 @@ fn fault(text: impl Into<String>) -> Fault {
 type Done = Result<(), Fault>;
 
 pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
-    let mut s = Setup { o, say, restart: vec![], here: None };
+    let mut s = Setup { o, say, restart: vec![], here: None, restored: None };
     if let Some(t) = &s.o.member {
         s.o.installation = Some(t.installation.clone());
         if s.o.address.is_none() || s.o.kit.is_none() {
@@ -133,12 +143,19 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     s.machine()?;
     let _lock = alone()?;
     let programs = s.programs_to_copy()?;
+    s.fetch().await?;
     s.installation()?;
     let new = s.no_store_yet(Path::new(ETC), Path::new(DATA))?;
+    // A restore brings the store of before, with its format. It is not a new installation.
+    let new = new && s.restored.is_none();
     s.packages()?;
     s.users()?;
     s.store_disk()?;
     s.folders()?;
+    let left = read_if_there(Path::new(PENDING))?.unwrap_or_default();
+    let left = String::from_utf8_lossy(&left).into_owned();
+    s.restart = units::all().iter().map(|u| u.name).filter(|u| left.lines().any(|l| l == *u)).collect();
+    s.put_back()?;
     if new {
         write(&Path::new(DATA).join(NEW_STORE), b"", "kermanich", "kermanich", 0o640)?;
     }
@@ -153,7 +170,7 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     if new {
         newest_format().await?;
     }
-    Ok(())
+    s.end_of_restore()
 }
 
 /// A new installation has only programs of this release, so it begins with the newest format. Others raise it with
@@ -189,16 +206,40 @@ struct Setup<'a> {
     /// Units whose program, unit file or settings changed.
     restart: Vec<&'static str>,
     here: Option<member::Here>,
+    restored: Option<kermanich_proto::cluster::BackupView>,
 }
 
 impl Setup<'_> {
     fn changed(&mut self, what: impl std::fmt::Display) {
         (self.say)(format!("  {what}"));
     }
-    fn restarts(&mut self, unit: &'static str) {
+    /// Called before a file changes. A setup that is cut off between the file and the restart would
+    /// find everything in place the next time, and leave the old program running.
+    fn restarts(&mut self, unit: &'static str) -> Done {
         if !self.restart.contains(&unit) {
             self.restart.push(unit);
+            self.keep_restarts()?;
         }
+        Ok(())
+    }
+    fn keep_restarts(&self) -> Done {
+        write(Path::new(PENDING), self.restart.join("\n").as_bytes(), "root", "root", 0o600).map(|_| ())
+    }
+    /// Like `write`, for a file that a unit reads when it starts.
+    fn replace(
+        &mut self,
+        unit: Option<&'static str>,
+        p: &Path,
+        new: &[u8],
+        group: &str,
+        mode: u32,
+    ) -> Result<bool, Fault> {
+        if let Some(u) = unit
+            && read_if_there(p)?.is_none_or(|old| old != new)
+        {
+            self.restarts(u)?;
+        }
+        write(p, new, "root", group, mode)
     }
 
     fn machine(&mut self) -> Done {
@@ -421,7 +462,7 @@ impl Setup<'_> {
                 if self.put(Path::new(LIB), vec![(name, b)])?
                     && let Some(u) = unit
                 {
-                    self.restarts(u);
+                    self.restarts(u)?;
                 }
             }
             upgrade::installs(&manifest)?;
@@ -497,9 +538,9 @@ impl Setup<'_> {
         if sha256(&bao) != program {
             return Err(fault("the OpenBao program does not have the checksum that kermanich expects"));
         }
+        self.restarts("openbao")?;
         write(Path::new(BAO), &bao, "root", "root", 0o755)?;
         let _ = fs::remove_dir_all(&work);
-        self.restarts("openbao");
         self.changed(format!("{BAO}, version {BAO_VERSION}, checksum verified"));
         Ok(())
     }
@@ -552,19 +593,16 @@ impl Setup<'_> {
 
     fn units(&mut self, only: &[&str]) -> Done {
         let folder = Path::new(UNITS);
-        let mut reload = false;
         for u in units::all_of(self.here.is_some()).into_iter().filter(|u| only.contains(&u.name)) {
             let file = format!("{}.service", u.name);
-            if write(&folder.join(&file), u.text.as_bytes(), "root", "root", 0o644)? {
-                reload = true;
-                self.restarts(u.name);
+            if self.replace(Some(u.name), &folder.join(&file), u.text.as_bytes(), "root", 0o644)? {
                 self.changed(file);
             }
         }
         for (file, text) in
             units::timer().into_iter().chain([units::copies(), (units::SLICE.0, units::SLICE.1.into())])
         {
-            reload |= write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
+            write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
         }
         write(
             Path::new("/etc/tmpfiles.d/kermanich.conf"),
@@ -574,10 +612,8 @@ impl Setup<'_> {
             0o644,
         )?;
         command(Command::new("systemd-tmpfiles").args(["--create", "/etc/tmpfiles.d/kermanich.conf"]))?;
-        if reload {
-            command(Command::new("systemctl").arg("daemon-reload"))?;
-        }
-        Ok(())
+        // Always: an earlier run may have been cut off after it had written the files.
+        command(Command::new("systemctl").arg("daemon-reload"))
     }
 
     async fn openbao(&mut self) -> Done {
@@ -605,8 +641,8 @@ impl Setup<'_> {
             audit: AUDIT,
             cluster: self.here.as_ref().map(member::Here::cluster),
         };
-        if write(Path::new("/etc/openbao/openbao.hcl"), config.text().as_bytes(), "root", "openbao", 0o640)? {
-            self.restarts("openbao");
+        let file = Path::new("/etc/openbao/openbao.hcl");
+        if self.replace(Some("openbao"), file, config.text().as_bytes(), "openbao", 0o640)? {
             self.changed("/etc/openbao/openbao.hcl");
         }
         self.enable("openbao")?;
@@ -636,22 +672,34 @@ impl Setup<'_> {
             health = wait_for(&bao, &[Health::NotInitialized], 60).await?;
         }
         if health == Health::NotInitialized {
-            if Path::new(RECOVERY).exists() {
-                return Err(fault(format!("OpenBao is empty, but {RECOVERY} shows that it was in use"))
-                    .fix("restore /var/lib/openbao from a backup"));
+            // An empty folder is what a disk looks like that was not mounted. A new OpenBao on top of
+            // it would give every program new secrets. `LOGIN` is there since the first day, and the
+            // recovery file is not: people are told to take it away.
+            let used = [INITIALIZED, RECOVERY, BIRTH, LOGIN].into_iter().find(|p| Path::new(p).exists());
+            if let Some(p) = used.filter(|_| self.restored.is_none()) {
+                return Err(fault(format!("OpenBao is empty, but {p} shows that it was in use"))
+                    .fix("is the disk of /var/lib/openbao mounted? If its data is gone, restore this installation from a backup"));
             }
             write(Path::new(ASKED), b"", "root", "root", 0o400)?;
             let birth = bootstrap::initialize(&bao).await?;
             // Before anything else: these are given out only once.
             let json = Zeroizing::new(serde_json::to_vec(&birth).map_err(|e| fault(e.to_string()))?);
             write(Path::new(BIRTH), &json, "root", "root", 0o400)?;
+            write(Path::new(INITIALIZED), b"", "root", "root", 0o444)?;
             self.changed("OpenBao is initialised");
             wait_for(&bao, &[Health::Active], 60).await?;
+        }
+        if self.restored.is_some() {
+            return self.refill_openbao(&bao).await;
         }
         let key = self.login_key()?;
         let Some(birth) = read_if_there(Path::new(BIRTH))? else {
             gone(ASKED)?;
-            return Session::new(key).token(&bao).await.map(|_| ()).map_err(|e| {
+            let known = Session::new(key).token(&bao).await.map(|_| ());
+            if known.is_ok() {
+                write(Path::new(INITIALIZED), b"", "root", "root", 0o444)?;
+            }
+            return known.map_err(|e| {
                 fault(format!("OpenBao is in use but does not know this courier: {e}"))
                     .fix(format!("three shares from {RECOVERY} make a new root token: openbao.org/docs/api/system/generate-root"))
             });
@@ -728,7 +776,11 @@ impl Setup<'_> {
             }
             None => "start",
         };
-        command(Command::new("systemctl").args([verb, unit]))
+        command(Command::new("systemctl").args([verb, unit]))?;
+        if verb == "restart" {
+            self.keep_restarts()?;
+        }
+        Ok(())
     }
     async fn start(&mut self) -> Done {
         (self.say)("Starting the services".into());
@@ -737,6 +789,7 @@ impl Setup<'_> {
             "--now",
             "--quiet",
             "kermanich-audit.timer",
+            "kermanich-backup.timer",
             units::copies().0,
         ]))?;
         for u in units::all().iter().filter(|u| u.name != "openbao") {
@@ -823,9 +876,9 @@ pub fn rotate_audit(force: bool) -> Result<bool, Fault> {
         }
         fs::rename(p, old(1)).map_err(at)?;
         // OpenBao writes to the old file until the signal, so no line is lost.
-        fs::OpenOptions::new().write(true).create_new(true).open(p).map_err(at)?;
-        std::os::unix::fs::chown(p, Some(m.uid()), Some(m.gid())).map_err(at)?;
-        own_mode(Path::new(p), 0o600)?;
+        // By the open file and not by its name: the folder belongs to the service.
+        let new = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(at)?;
+        std::os::unix::fs::fchown(&new, Some(m.uid()), Some(m.gid())).map_err(at)?;
         moved = true;
     }
     if moved {
@@ -844,7 +897,13 @@ mod tests {
         let (etc, data) = (root.join("etc"), root.join("data"));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&etc).unwrap();
-        let s = Setup { o: Options::default(), say: &mut |_: String| {}, restart: vec![], here: None };
+        let s = Setup {
+            o: Options::default(),
+            say: &mut |_: String| {},
+            restart: vec![],
+            here: None,
+            restored: None,
+        };
         assert!(s.no_store_yet(&etc, &data).unwrap(), "a new machine, or a setup that was cut off");
         fs::create_dir_all(data.join("log")).unwrap();
         fs::write(etc.join(STORE), "").unwrap();

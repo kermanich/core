@@ -79,7 +79,7 @@ pub fn note(o: &Object) -> Option<String> {
     Some(format!(
         "{} is the folder {path} on the NFS server {server}, which is not ours: no encryption, snapshots or backup \
          by us, and deleting the volume leaves every file there. Its export needs `all_squash`, or the copies \
-         cannot use each other's files",
+         cannot use each other's files. Images that run `chown` on the folder at their start fail there",
         o.label()
     ))
 }

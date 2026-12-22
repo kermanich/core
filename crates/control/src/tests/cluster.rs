@@ -72,7 +72,9 @@ impl World4 {
                 let mut names: BTreeMap<String, usize> = BTreeMap::new();
                 for n in &all {
                     n.see(|s| {
-                        for c in s.copies.values().filter(|c| !s.off && c.phase != Phase::Gone) {
+                        for c in
+                            s.copies.values().filter(|c| !s.off && c.asks.is_none() && c.phase != Phase::Gone)
+                        {
                             if let Some(name) = &c.a.name {
                                 *names.entry(name.clone()).or_default() += 1;
                             }
@@ -976,6 +978,74 @@ fn a_token_admits_one_machine_once() {
     });
 }
 
+/// A new mainboard, a cleared TPM or a theft: the node keeps its place, and only the key changes.
+#[test]
+fn a_node_gets_a_new_key_and_stays_what_it_is() {
+    paused(async {
+        let w = World4::new(13, 2).await;
+        w.core().links.nodes.set_cores(vec![kermanich_proto::node::CoreAt {
+            address: "10.0.0.1:14610".parse().unwrap(),
+            key: SecretKey::fresh().public(),
+        }]);
+        w.apply(&program("StatefulService", "db", "db", DB)).await;
+        w.ready(200, "StatefulService/db").await;
+        let db = &w.core().db;
+        let row = |name: &str| nodes::machines(&db.view()).into_iter().find(|m| m.name == name).unwrap();
+        let before = row("n2");
+        let hello = db.view().row::<NodeRow>(before.node.as_str()).unwrap().hello;
+        let (old, new, other) = (SecretKey::fresh(), SecretKey::fresh(), SecretKey::fresh());
+        let mut tx = db.tx("test");
+        tx.put(nodes::MachineRow {
+            key: Some(old.public()),
+            blocked: Some("two of them".into()),
+            ..before.clone()
+        });
+        db.commit(tx).await.unwrap();
+        let replace = |name: &str| Request::Cluster(ClusterRequest::ReplaceKey { name: name.into() });
+        let token = async |name: &str| match w.core().ask(replace(name)).await {
+            Ok(Reply::Cluster(ClusterReply::Token(t))) => Ok(JoinToken::read(&t).unwrap().secret),
+            Ok(x) => panic!("{x:?}"),
+            Err(f) => Err(f.code),
+        };
+        assert_eq!(token("n7").await.unwrap_err(), "NotFound");
+        let ask = async |secret: &str, key: &SecretKey| {
+            // It still has its tunnel key, and that one is its own.
+            let q = JoinRequest {
+                secret: secret.into(),
+                name: "n2".into(),
+                facts: hello.clone(),
+                routes: vec![],
+            };
+            let mut tx = db.tx("test");
+            let a = nodes::join(&db.view(), &mut tx, &q, &key.public(), "e2e", &[]);
+            db.commit(tx).await.unwrap();
+            a
+        };
+        let admit = |key: &SecretKey, proven: bool| {
+            let k = key.public();
+            let h = Hello { key: Some(k), ..hello.clone() };
+            nodes::admit(&db.view(), &mut db.tx("test"), &h, proven.then_some(&k))
+        };
+        let s = token("n2").await.unwrap();
+        assert!(matches!(ask(&s, &new).await, JoinAnswer::Pending { .. }));
+        assert!(
+            admit(&old, true).is_ok() && admit(&new, true).is_err(),
+            "nothing changes before a person says so"
+        );
+        let accept = |f: String| ClusterRequest::AcceptNode { name: "n2".into(), fingerprint: f };
+        assert_eq!(w.ask(accept(other.public().fingerprint())).await.unwrap_err().code, "WrongKey");
+        w.ask(accept(new.public().fingerprint())).await.unwrap();
+        let JoinAnswer::Accepted(a) = ask(&s, &new).await else { panic!() };
+        assert_eq!((&a.node, a.address), (&before.node, before.address));
+        let after = row("n2");
+        assert_eq!((after.key, &after.labels, after.blocked), (Some(new.public()), &before.labels, None));
+        assert_eq!(nodes::machines(&db.view()).len(), 2);
+        assert!(admit(&old, true).is_err() && admit(&new, true).is_ok(), "the old key opens nothing");
+        // On the machine itself, over the socket that only root opens, a new key needs no token.
+        assert!(admit(&other, false).is_ok());
+    });
+}
+
 /// Growing from one machine to three is worth nothing if everything stays on the first.
 #[test]
 fn copies_move_to_new_machines_one_at_a_time() {
@@ -1018,7 +1088,7 @@ fn a_member_token_admits_one_key() {
         let w = World4::new(9, 1).await;
         let db = &w.core().db;
         let mut tx = db.tx("test");
-        let secret = nodes::token(&db.view(), &mut tx, "m2", BTreeMap::new(), true).unwrap();
+        let secret = nodes::token(&db.view(), &mut tx, "m2", BTreeMap::new(), true, None).unwrap();
         db.commit(tx).await.unwrap();
         let (one, two) = (SecretKey::fresh().public(), SecretKey::fresh().public());
         let show = async |name: &str, key| {
@@ -1128,7 +1198,7 @@ fn ten_thousand_copies_on_five_hundred_nodes() {
             let address = std::net::Ipv4Addr::from(0x6440_0101 + (n << 8));
             let h = kermanich_proto::node::Hello { node, address, name: format!("n{n}"), ..hello.clone() };
             nodes::admit(&db.view(), &mut tx, &h, None).unwrap();
-            tx.put(NodeRow { rev: 0, hello: h });
+            tx.put(NodeRow { rev: 0, hello: h, booted: 0 });
         }
         db.commit(tx).await.unwrap();
         let objects: String =
@@ -1532,7 +1602,7 @@ fn a_tunnel_key_belongs_to_one_machine() {
             [(theirs.tunnel_key.clone(), false), ("not a key".into(), false), ("".into(), true)]
         {
             let mut tx = db.tx("test");
-            let secret = nodes::token(&db.view(), &mut tx, "n8", BTreeMap::new(), false).unwrap();
+            let secret = nodes::token(&db.view(), &mut tx, "n8", BTreeMap::new(), false, None).unwrap();
             db.commit(tx).await.unwrap();
             let facts = Hello { tunnel_key: tunnel_key.clone(), ..theirs.clone() };
             let q = JoinRequest { secret, name: "n8".into(), facts, routes: vec![] };

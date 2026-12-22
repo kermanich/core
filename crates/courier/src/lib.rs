@@ -13,7 +13,7 @@ use hpke::{
     Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256,
 };
 use kermanich_model::Id;
-use kermanich_proto::{Fault, secrets::*, wire};
+use kermanich_proto::{Fault, secrets::*, tls::PublicKey, wire};
 use login::Session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -101,7 +101,7 @@ impl Courier {
             Request::NewTokenKey => self.new_token_key(uid).await,
             Request::DropTokenKeys { before } => self.drop_token_keys(uid, before).await,
             Request::RetireMember { address } => self.retire_member(uid, &address).await,
-            Request::NodeKey { node, public } => self.node_key(uid, &node, &public),
+            Request::NodeKey { node, public, identity } => self.node_key(uid, &node, &public, identity),
             Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,
             Request::Exists { what } => {
                 Ok(Reply::Exists(matches!(self.read(&what).await?, Found::Values(_))))
@@ -356,17 +356,45 @@ impl Courier {
             }
         }
     }
-    fn node_key(&self, uid: u32, node: &Id, public: &[u8]) -> Result<Reply, Fault> {
+    fn node_key(
+        &self,
+        uid: u32,
+        node: &Id,
+        public: &[u8],
+        identity: Option<PublicKey>,
+    ) -> Result<Reply, Fault> {
         if <Kem as hpke::Kem>::PublicKey::from_bytes(public).is_err() {
             return Err(Fault::new("BadRequest", "a node key is an X25519 public key of 32 bytes"));
         }
-        match self.known_key(node)? {
-            Some(k) if k == public => return Ok(Reply::Ok),
+        let path = self.nodes.join(node.as_str());
+        // Who it was when the key came. In a file of its own, because older couriers read the first one.
+        let whose = path.with_extension("identity");
+        let wrong = |e: std::io::Error| Fault::new("Internal", format!("the node key cannot be stored: {e}"));
+        let before = match std::fs::read(&whose) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(wrong(e)),
+        };
+        let now = identity.map(|k| k.0.to_vec());
+        let known = self.known_key(node)?;
+        // A person has let this node in again with a new identity, so its key for envelopes is new as well.
+        let replaced = matches!((&before, &now), (Some(b), Some(n)) if b != n);
+        let named = || match &now {
+            Some(n) if before.as_ref() != Some(n) => put(&whose, n).map_err(wrong),
+            _ => Ok(()),
+        };
+        match &known {
+            Some(k) if k == public => return named().map(|()| Reply::Ok),
+            Some(_) if replaced => {
+                self.log("NodeKeyReplaced", uid, &[("node", node.to_string())])?;
+                // The identity comes last: if this breaks off between the two, asking again finishes it.
+                put(&path, public).map_err(wrong)?;
+                return named().map(|()| Reply::Ok);
+            }
             Some(_) => return Err(refused("this node is known with another key")),
             None => {}
         }
         self.log("NodeKey", uid, &[("node", node.to_string())])?;
-        let path = self.nodes.join(node.as_str());
         let tmp = path.with_extension("new");
         let save = || {
             let _ = std::fs::remove_file(&tmp);
@@ -378,8 +406,8 @@ impl Courier {
             std::fs::remove_file(&tmp)?;
             std::fs::File::open(&self.nodes)?.sync_all()
         };
-        save().map_err(|e| Fault::new("Internal", format!("the node key cannot be stored: {e}")))?;
-        Ok(Reply::Ok)
+        save().map_err(wrong)?;
+        named().map(|()| Reply::Ok)
     }
 
     async fn health(&self) -> Result<String, Fault> {
@@ -391,6 +419,18 @@ impl Courier {
         self.session.token(&self.bao).await?;
         Ok("OpenBao is unlocked and accepts the courier".into())
     }
+}
+
+/// Replaces a file as a whole.
+fn put(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(content)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(std::path::Path::new("/")))?.sync_all()
 }
 
 fn pem(what: &str, der: &[u8]) -> String {

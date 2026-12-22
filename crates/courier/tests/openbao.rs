@@ -4,7 +4,7 @@ use kermanich_courier::bao::{Bao, Health, body_of, values_of};
 use kermanich_courier::bootstrap::*;
 use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
 use kermanich_model::Id;
-use kermanich_proto::{Fault, secrets::*, wire};
+use kermanich_proto::{Fault, secrets::*, tls::PublicKey, wire};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -225,11 +225,25 @@ async fn versions_never_change_and_go_only_where_they_may() {
     let table = Placements { copies: vec![placed], uses: vec![(id(9), version(1))], ..Placements::default() };
     w.place(&table);
     assert_eq!(code(c.answer(root, 0, envelope()).await), "NoNodeKey");
-    let key = |public: Vec<u8>| Request::NodeKey { node: node.clone(), public };
+    let key = |public: Vec<u8>| Request::NodeKey { node: node.clone(), public, identity: None };
     assert!(c.answer(root, 0, key(vec![1; 31])).await.is_err());
     c.answer(root, 0, key(public.clone())).await.unwrap();
     c.answer(root, 0, key(public.clone())).await.unwrap();
     assert_eq!(code(c.answer(root, 0, key(vec![9; 32])).await), "NotAllowed");
+    // Only a node that a person let in again under another identity has another key. One that was known
+    // before anybody wrote down its identity names it first.
+    let named = |public: Vec<u8>, who: u8| Request::NodeKey {
+        node: node.clone(),
+        public,
+        identity: Some(PublicKey([who; 32])),
+    };
+    assert_eq!(code(c.answer(root, 0, named(vec![9; 32], 1)).await), "NotAllowed");
+    c.answer(root, 0, named(public.clone(), 1)).await.unwrap();
+    assert_eq!(code(c.answer(root, 0, named(vec![9; 32], 1)).await), "NotAllowed");
+    c.answer(root, 0, named(vec![9; 32], 2)).await.unwrap();
+    assert_eq!(code(c.answer(root, 0, named(public.clone(), 2)).await), "NotAllowed");
+    assert_eq!(code(c.answer(root, 0, key(public.clone())).await), "NotAllowed");
+    c.answer(root, 0, named(public.clone(), 3)).await.unwrap();
     let Reply::Envelope(sealed) = c.answer(root, 0, envelope()).await.unwrap() else { panic!() };
     let bound: (String, Id, Id) = wire::decode(&sealed.bound_to).unwrap();
     assert_eq!(bound, ("laptop".to_owned(), copy.clone(), node.clone()));
@@ -503,7 +517,13 @@ async fn keys_of_certificates_stay_in_openbao() {
     let secret = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&[7; 32]).unwrap();
     let key = hpke::Serializable::to_bytes(&<hpke::kem::X25519HkdfSha256 as hpke::Kem>::sk_to_pk(&secret));
     let (domain, node) = (id(2), id(20));
-    w.c.answer(Caller::Root, 0, Request::NodeKey { node: node.clone(), public: key.to_vec() }).await.unwrap();
+    w.c.answer(
+        Caller::Root,
+        0,
+        Request::NodeKey { node: node.clone(), public: key.to_vec(), identity: None },
+    )
+    .await
+    .unwrap();
     let placed = PlacedCopy {
         copy: domain.clone(),
         node: node.clone(),

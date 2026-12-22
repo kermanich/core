@@ -250,6 +250,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => unreachable!("above"),
             ClusterRequest::Nodes
             | ClusterRequest::Alerts
+            | ClusterRequest::Health
+            | ClusterRequest::Power
             | ClusterRequest::Issuer
             | ClusterRequest::Members
             | ClusterRequest::Content
@@ -263,12 +265,16 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::OpenNode { .. }
             | ClusterRequest::QuietAlerts { .. }
             | ClusterRequest::TestAlerts
+            | ClusterRequest::CheckPower { .. }
+            | ClusterRequest::SwitchOn { .. }
             | ClusterRequest::HandOver => (Operator, root()),
             ClusterRequest::AddNode { .. }
+            | ClusterRequest::ReplaceKey { .. }
             | ClusterRequest::AcceptNode { .. }
             | ClusterRequest::Label { .. }
             | ClusterRequest::ConfirmDead { .. }
             | ClusterRequest::RemoveNode { .. }
+            | ClusterRequest::SetPower { .. }
             | ClusterRequest::AddMember { .. }
             | ClusterRequest::RetireMember { .. }
             | ClusterRequest::RaiseFormat { .. }

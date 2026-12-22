@@ -139,9 +139,15 @@ pub struct Engines {
     pub looks: Mutex<HashMap<Id, u64>>,
     /// What an import has read so far, so that one that was cut off can go on.
     pub adopted: Mutex<Adopted>,
+    /// Who the members of the core are now. The gate asks before a machine goes.
+    pub nodes: OnceLock<Arc<crate::link::Nodes>>,
 }
 type Adopted = BTreeMap<(Place, String, String), (AdoptResult, Instant)>;
 impl Engines {
+    /// Empty: nobody can tell.
+    pub fn cores(&self) -> Vec<kermanich_proto::node::CoreAt> {
+        self.nodes.get().map(|n| n.cores()).unwrap_or_default()
+    }
     pub fn local(&mut self, kind: &str, e: Arc<dyn Engine>) {
         self.by_kind.insert(kind.into(), Arc::new(Backend::new(e, None, true, self.lend.clone())));
     }

@@ -5,6 +5,7 @@ pub mod bucket;
 pub mod certificate;
 pub mod domain;
 pub mod entry;
+pub mod group;
 pub mod volume;
 
 use crate::{cloud, db::View};
@@ -94,6 +95,9 @@ pub fn check(v: &View, old: Option<&Object>, o: &Object, account: Option<&str>) 
 pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<PlanLine> {
     if !is_class(new) {
         return vec![];
+    }
+    if new.kind == group::KIND {
+        return group::lines(v, old, new);
     }
     let have: Vec<String> =
         old.map(|o| v.children(&o.id)).unwrap_or_default().iter().map(Object::label).collect();

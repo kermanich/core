@@ -479,11 +479,25 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
         if sure {
             sleep(Duration::from_secs(16)).await;
         }
+        // What it waited for, each reason once, with the time at which it was first seen.
+        let (mut why, began) = (Vec::<String>::new(), Instant::now());
         let whole = until(240, async || {
-            healthy(others[0], 3).await?;
-            if sure { healthy(i, 3).await } else { Ok(String::new()) }
+            let r = match healthy(others[0], 3).await {
+                Ok(_) if sure => healthy(i, 3).await.map_err(|e| format!("m{i} says {e}")),
+                r => r,
+            };
+            if let Err(e) = &r
+                && !why.last().is_some_and(|w| w.ends_with(e.as_str()))
+            {
+                why.push(format!("{:.0} s: {e}", began.elapsed().as_secs_f32()));
+            }
+            r
         });
         let whole = whole.await;
+        if began.elapsed() > Duration::from_secs(10) {
+            why.truncate(12);
+            t.say(format!("    it waited for\n      {}", why.join("\n      ")));
+        }
         let h = heard(&others, &from).await;
         let sure = if sure { "whole" } else { "perhaps whole" };
         let line = match &h {

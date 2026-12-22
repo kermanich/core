@@ -536,7 +536,9 @@ impl Links {
         self.change(|v, tx| {
             let old = v.row::<NodeRow>(h.node.as_str());
             if old.as_ref().is_none_or(|o| o.hello != *h) {
-                tx.put(NodeRow { rev: old.map_or(0, |o| o.rev), hello: h.clone() });
+                let again = old.as_ref().is_some_and(|o| !o.hello.boot.is_empty() && o.hello.boot != h.boot);
+                let booted = if again { tx.now } else { old.as_ref().map_or(0, |o| o.booted) };
+                tx.put(NodeRow { rev: old.map_or(0, |o| o.rev), hello: h.clone(), booted });
             }
         })
         .await

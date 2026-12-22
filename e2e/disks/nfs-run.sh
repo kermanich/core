@@ -15,7 +15,9 @@ on "$SRV" bash -c 'export DEBIAN_FRONTEND=noninteractive; { apt-get -qq update; 
     echo "a file of the owner" > /srv/photos/before
     echo "/srv/photos *(rw,sync,no_subtree_check,all_squash,anonuid=2000,anongid=2000)" > /etc/exports
     echo "/srv/apart *(rw,sync,no_subtree_check)" >> /etc/exports; systemctl restart nfs-server; exportfs -v; sync'
-address=$(on "$SRV" bash -c "ip -4 -o addr show | grep -oE '192\.168\.104\.[0-9]+' | head -1")
+# Lima's network between VMs, or else the first address that is not of the machine alone.
+address=$(on "$SRV" bash -c "ip -4 -o addr show scope global | awk '{split(\$4, a, \"/\"); print a[1]}' | sort -t. -k1,1 | { mapfile -t all; printf '%s\n' \"\${all[@]}\" | grep -m1 '^192[.]168[.]104[.]' || echo \"\${all[0]}\"; }")
+[ -n "$address" ] || { echo "the server has no address"; exit 1; }
 on "$APP" bash -c "mkdir -p /opt/e2e/bin; cp $HERE/* /opt/e2e; echo $address > /opt/e2e/server; cp $OUT/* /opt/e2e/bin"
 failed=0
 part() { on "$APP" bash /opt/e2e/inside.sh "$1" || failed=$((failed + $?)); }

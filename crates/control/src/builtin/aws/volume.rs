@@ -112,7 +112,7 @@ pub fn machine(v: &View, o: &Object) -> Option<Machine> {
     let released = r.cloud.as_ref()?.released && said(&r) == Some(VolumeIs::Released);
     let m = v.row::<MachineRow>(r.node.as_str());
     let instance = m.as_ref().and_then(instance).unwrap_or_default().to_owned();
-    Some(Machine { name: m.map(|m| m.name).unwrap_or_default(), instance, released })
+    Some(Machine { name: m.map(|m| m.name).unwrap_or_default(), instance, released, free: false })
 }
 /// The attachment of a disk that follows its program, which is still wanted: it is made again at once.
 pub fn moves(v: &View, o: &Object) -> bool {

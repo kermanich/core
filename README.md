@@ -14,11 +14,14 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 | Images from private registries, with a login that a person gives once | [test on one machine](e2e/disks), with a cut of the power |
 | Encrypted volumes: growing, a missing key, a start without the core | the same test |
 | Snapshots of volumes by rule and by hand, a new volume from one, a disk that fills up | the same test. They are [no backup](https://github.com/kermanich/node/blob/main/spec7.md#3-snapshots) |
+| Keys of a node sealed by its TPM; a lost TPM, new keys, and the encrypted disks open again | [`tpm-run.sh`](e2e/disks/tpm-run.sh) on two machines, with TPMs in software. What it protects and what not: [spec](https://github.com/kermanich/node/blob/main/spec7.md#6-keys-in-the-tpm) |
+| Hardware that fails: a lost page of memory and a failing disk are told, and close or empty a machine only as declared | [`care/run.sh`](e2e/care/run.sh) on five machines; the disk answers from a file. [Spec](https://github.com/kermanich/node/blob/main/spec9-care.md) |
 | Files on an NFS server that you run, for many copies, also while that server is away | [`nfs-run.sh`](e2e/disks/nfs-run.sh) on two machines. How the server has to export them: [spec](https://github.com/kermanich/node/blob/main/spec7.md#4-files-on-an-nfs-server) |
 | Alerts by webhook and mail, the address outside that hears whether anybody is there, sign-in with an OpenID Connect provider for console and CLI | [test on one machine](e2e/people), with a small provider, receiver and mail server of the test. No real provider yet |
 | Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
 | AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
-| `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3, `Volume` on EBS ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
+| `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3, `Volume` on EBS, `NodeGroup` on EC2, whose machines still join with a token ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
+| Taking the power of a lost machine through its management controller (Redfish), so that a numbered copy may go on elsewhere ([`spec8-metal.md`](spec8-metal.md)) | simulated controllers only. The [test on virtual machines](e2e/metal) is written and has not run yet |
 
 What is missing is written down for each step: [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md), [`CUT4.md`](CUT4.md). What we learned: [`LESSONS1.md`](LESSONS1.md), [`LESSONS2.md`](LESSONS2.md).
 
@@ -200,7 +203,7 @@ To let data go: `kermanich approver add <name> <key.pub>`, then `kermanich appro
 
 ## Specs
 
-[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) safe change · [`spec3.md`](spec3.md) AWS · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec6-protection.md`](spec6-protection.md) protecting the control plane
+[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) safe change · [`spec3.md`](spec3.md) AWS · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec6-protection.md`](spec6-protection.md) protecting the control plane · [`spec8-metal.md`](spec8-metal.md) own machines
 
 ## Licence
 

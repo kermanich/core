@@ -82,6 +82,14 @@ pub struct Doors {
     pub at: Places,
     pub here: Here,
 }
+/// Whether another one leads now than the one that a conversation began with. The term does not say it: after
+/// `kermanich backup release` this member leads on in the same term, with a new picture of all nodes. A node
+/// that kept its connection to the old one would be heard by nobody, and count as silent for ever. Nor may we
+/// wait for the moment without a leader, because a watch shows only the last value.
+fn replaced<T>(now: &Option<Arc<T>>, mine: &T) -> bool {
+    now.as_ref().is_none_or(|x| !std::ptr::eq(&**x, mine))
+}
+
 /// Who asks.
 #[derive(Clone, Debug)]
 enum Caller {
@@ -212,7 +220,7 @@ impl Doors {
                 };
                 let Ok((a, b)) = UnixStream::pair() else { return };
                 let work = async {
-                    self.courier(b, &m.node).await;
+                    self.courier(b, &m.node, key).await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 };
                 tokio::select! { () = splice(s, a) => {}, () = work => {} }
@@ -223,9 +231,12 @@ impl Doors {
 
     /// The courier takes our word for who asks, so a node gets only what belongs to it. Everything else
     /// that the courier does for the core stays closed.
-    async fn courier(&self, s: UnixStream, node: &Id) {
+    async fn courier(&self, s: UnixStream, node: &Id, key: PublicKey) {
         let q = wire::question_up_to::<secrets::Request>(s, wire::FIRST_FRAME);
-        let Some((mut s, q)) = q.await else { return };
+        let Some((mut s, mut q)) = q.await else { return };
+        if let secrets::Request::NodeKey { identity, .. } = &mut q {
+            *identity = Some(key);
+        }
         if !own_question(&q, node) {
             return wire::refuse(s, Fault::new("NotAllowed", "a node may not ask this")).await;
         }
@@ -257,7 +268,7 @@ impl Doors {
         };
         eprintln!("core: a node connected");
         let out = link.out.clone();
-        let lost = async { crown.wait_for(|x| x.as_ref().is_none_or(|x| x.term != c.term)).await.is_ok() };
+        let lost = async { crown.wait_for(|x| replaced(x, &c)).await.is_ok() };
         tokio::select! {
             why = c.links.clone().serve(link, key) => eprintln!("core: the connection to a node ended: {why}"),
             _ = lost => {
@@ -428,7 +439,7 @@ impl Doors {
         wire::answer(s, |early, more| async move {
             // Passing the lead on ends with another leader, and its answer comes a moment later.
             let lost = async {
-                let _ = crown.wait_for(|x| x.as_ref().is_none_or(|x| x.term != c.term)).await;
+                let _ = crown.wait_for(|x| replaced(x, c)).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             };
             let work = async {
@@ -471,8 +482,8 @@ impl Doors {
                 }
                 let (mut secret, mut node) = (Ok(String::new()), Err(Fault::new("Bug", "")));
                 change(db, who, |v, tx| {
-                    secret = nodes::token(v, tx, &name, BTreeMap::new(), true);
-                    node = nodes::token(v, tx, &name, BTreeMap::new(), false);
+                    secret = nodes::token(v, tx, &name, BTreeMap::new(), true, None);
+                    node = nodes::token(v, tx, &name, BTreeMap::new(), false, None);
                 })
                 .await?;
                 // Without it the name belongs to a node already, which stays one.
@@ -582,7 +593,7 @@ fn without_leader(r: Reply) -> Reply {
             Reply::Status(Value::Map(m))
         }
         Reply::Cluster(ClusterReply::Nodes(mut l)) => {
-            for n in l.iter_mut().filter(|n| !matches!(n.state.as_str(), "joining" | "dead")) {
+            for n in l.iter_mut().filter(|n| !matches!(n.state.as_str(), "joining" | "dead" | "off")) {
                 n.why = format!("no core leads, so nobody knows. It was {} before", n.state);
                 n.state = "unknown".into();
             }
@@ -659,4 +670,23 @@ async fn ask(
 async fn splice(a: impl AsyncRead + AsyncWrite, b: impl AsyncRead + AsyncWrite) {
     tokio::pin!(a, b);
     let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_picture_in_the_same_term_ends_old_conversations() {
+        let (first, second) = (Arc::new(7), Arc::new(7));
+        let (to, mut seen) = watch::channel(Some(first.clone()));
+        assert!(!replaced(&seen.borrow_and_update(), &first));
+        // So fast that nobody sees the moment in between.
+        to.send_replace(None);
+        to.send_replace(Some(second));
+        let ends = tokio::time::timeout(Duration::from_secs(5), seen.wait_for(|x| replaced(x, &first)));
+        assert!(ends.await.is_ok());
+        to.send_replace(None);
+        assert!(replaced(&seen.borrow(), &first));
+    }
 }

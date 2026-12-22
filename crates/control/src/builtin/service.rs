@@ -11,10 +11,10 @@ use super::{
 };
 use crate::{
     compile::{Compiled, compile},
-    db::{CopyRow, RunState, View},
+    db::{CopyRow, NodeRow, RunState, View},
     loads::{Full, Need},
     rollout::{self, Amount, Copies, Facts, Known, Report, RolloutRow, Rules, STARTS, Say, Stage},
-    traffic,
+    refs, traffic,
 };
 use kermanich_model::{Id, Loss, Object, State, Value, units};
 use kermanich_proto::{
@@ -312,10 +312,12 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
             }
         }
     }
+    let back = row.run.as_ref().map_or(0, |r| back_since(v, o, r.started, now));
     let reports = match &row.run {
         Some(r) => {
             let both = [Some(&r.to), r.from.as_ref()].into_iter().flatten();
-            both.map(|k| (k.version.clone(), reports(c, v, o, &k.version, (r.started, r.since), now)))
+            let times = (r.started.max(back), r.since);
+            both.map(|k| (k.version.clone(), reports(c, v, o, &k.version, times, now)))
                 .collect()
         }
         None => BTreeMap::new(),
@@ -347,7 +349,7 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let no_room = row.run.as_ref().and_then(|r| full.get(&r.to.version)).filter(|f| !f.soon);
     let facts = Facts {
         now,
-        up_since: c.up_since,
+        up_since: c.up_since.max(back.min(now)),
         spread_ms: spread(v, o, c.up_since, now),
         wanted: wanted_version,
         fresh: fresh.map(|t| Known { version: t.version.clone(), base: base(&t) }),
@@ -383,6 +385,38 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         templates,
         names: traffic::names(v, o, &c.installation),
     }
+}
+/// So long after a machine has started again, what ran on it is no excuse any more.
+const EXCUSED_MS: u64 = 600_000;
+/// Callers and proxies notice a little later that something is there again, and numbers come every 5 s.
+const SETTLE_MS: u64 = 15_000;
+/// From when on failed requests speak against a version. A machine that has a copy of this service, or of
+/// something that it uses, may start again in the middle of a rollout. What fails until all of that is back
+/// is nobody's fault, and the time to prove itself begins anew. 0: nothing of the kind has happened.
+///
+/// A database that falls over on a machine that stays up excuses nothing: the version may have caused it.
+/// Compared with Flagger 69b129fb, pkg/controller/scheduler.go: it judges only while the old version is
+/// ready, and wants several bad looks. Argo Rollouts 0c1c2cd9, analysis/analysis.go, has `initialDelay`
+/// and `failureLimit`. Both would let a really bad version serve longer.
+fn back_since(v: &View, o: &Object, started: u64, now: u64) -> u64 {
+    let (mut open, mut seen, mut back) = (vec![o.clone()], BTreeSet::new(), 0);
+    while let Some(x) = open.pop() {
+        if !seen.insert(x.id.clone()) {
+            continue;
+        }
+        for c in v.copies(&x.id).iter().filter(|c| c.stop.is_none() && c.run.is_none() && !c.lost) {
+            let booted = v.row::<NodeRow>(c.node.as_str()).map_or(0, |n| n.booted);
+            // One that was made afterwards was not there to be missed.
+            if booted > started && c.created < booted {
+                let ready = if c.ready { c.ready_since.max(booted) } else { now };
+                back = back.max(ready.min(booted + EXCUSED_MS) + SETTLE_MS);
+            }
+        }
+        open.extend(refs::uses(&x.kind, &x.spec).iter().filter_map(|(_, r)| v.named(&x.namespace, r)));
+        // The server of a database is an object of its own.
+        open.extend(v.children(&x.id));
+    }
+    back
 }
 /// For each version that a rollout splits the copies between: whether no other copy of it fits.
 fn full(

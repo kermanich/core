@@ -97,6 +97,8 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
     let limit = Duration::from_secs(3);
     match tokio::time::timeout(limit, Bao::new(kermanich_setup::SOCKET).health()).await {
         Ok(Ok(Health::Active)) => add(Good, "OpenBao", "unlocked".into(), ""),
+        // With several members only one of them answers, and the others pass requests on to it.
+        Ok(Ok(Health::Standby)) => add(Good, "OpenBao", "unlocked, and another member leads".into(), ""),
         Ok(Ok(h)) => add(Problem, "OpenBao", format!("{h:?}"), "journalctl -u openbao -n 50"),
         Ok(Err(e)) => add(Problem, "OpenBao", e.text, "systemctl status openbao, and look as root"),
         Err(_) => add(Problem, "OpenBao", "does not answer".into(), "look at the space for its audit files"),

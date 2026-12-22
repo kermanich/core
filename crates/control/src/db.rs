@@ -347,6 +347,9 @@ pub struct NodeRow {
     #[serde(skip)]
     pub rev: u64,
     pub hello: Hello,
+    /// When we first heard of the boot that it is in now. 0: it has not started again since we know it.
+    #[serde(default)]
+    pub booted: u64,
 }
 row!(NodeRow, "nodes", self => self.hello.node.to_string());
 
@@ -1287,7 +1290,7 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             let here = first().into_iter().flat_map(|n| crate::nodes::on(view, &n)).map(|c| c.workload);
             let mut out: Vec<Id> = here.collect();
             // These count nodes themselves.
-            let count = ["NodeService", "StatefulService", "Entry"];
+            let count = ["NodeService", "StatefulService", "Entry", "NodeGroup"];
             let all = |o: &Object| !o.is_ready() || count.contains(&o.kind.as_str());
             out.extend(view.objects().filter(all).map(|o| o.id));
             out

@@ -154,25 +154,40 @@ With a proof, taking off the attachment needs no signature. The data types say t
 
 **Limits.** A disk does not move because its machine is full. A disk cannot change its zone. Between the last reading `stopped` and the detach somebody could start the instance by hand.
 
-## 6. Not built: machine groups
+## 6. `NodeGroup`: machines of EC2
 
-Machines join one by one with a token.
+Built in `core/crates/control/src/builtin/aws/group.rs`, with `NodeGroup` in `sdk/crates/types/definitions/node-group.yaml`. Only the class `aws`.
 
-**`Volume` on EBS** needs, in this order:
-1. An order for the node beside `VolumeOrder`: find the attached device, make a file system only the first time, and say `Missing` when it is empty later. LVM is the only kind of disk that the node knows.
-2. The place of a disk that can move. Today a `VolumeRow` names one node for good.
-3. A call that stops an instance, and the reading `stopped` as proof, before the disk is taken from it (`design/base-resources/volume.md`, Fencing). The engine for AWS has no such operation. "Not found" is no proof.
+**Parts.** A launch template `kermanich-<group>` and one `AWS::EC2::Instance` for each machine, `<group>-1` to `<group>-n`, so that we choose which one goes. No Auto Scaling group: it would choose by itself. The template asks for IMDSv2 only, an encrypted gp3 disk for the system, and by default spot as `persistent` with `stop` on interruption, so that disks stay. The subnet decides the zone. A changed template applies to new machines only: an instance that exists keeps its spec, as replacing it would be a delete.
 
-They need:
-1. Proof that a new machine is the one that we ordered. The design asks for the signed identity document of the instance, accepted once, and no token in its metadata. Joining knows only tokens and a person who compares keys.
-2. The rule for removing machines, not built yet. `AWS::EC2::Instance` counts as holding data, so each delete waits for a signature today.
-   **Decided by the owner on 2026-12-21:** a cloud machine may be deleted without a signature only if all four hold: a machine group created it, it has been drained, it holds no volume, and it is off the list of machines. Every other deletion of a machine still needs a signature.
-   - The exception is in the gate, in one place, and is checked again right before the call to AWS, from state that was read again. Missing, empty or unreadable input for one of the four means that a signature is needed.
-   - "Created by a machine group" comes from our own record of the creation and the owner tag together, never from the tag or the name alone.
-   - "Holds no volume" covers local volumes, volumes in the trash, snapshots, and attached EBS disks, also those that kermanich does not know.
-   - A smaller number in a file shrinks the group one machine at a time, with the brakes for lost and drained machines. The plan names the machines that would go. Deleting the group, or an empty or missing file, does not use the exception.
-   - A machine that hosts a member of the core is never removed this way.
-3. Parts: a launch template (it can ask for spot, `AWS::EC2::Instance` cannot) and one instance for each machine, so that we choose which one goes. An Auto Scaling group chooses by itself.
+**Shrinking**, when the number in the file gets smaller. Highest number first, and one at a time: the next waits until the last is gone.
+1. If the instance is still being made and AWS has not said which it is, it waits.
+2. A machine that hosts a member of the core stays, with that text. A member and the node beside it have different keys, so the addresses decide: what the agent says, and the private and public address that AWS gives, against the addresses of the members. A machine without a key came over the socket of a core and counts as one. If it cannot be told, the machine stays as well: no member is known, no address of the machine is known, or a member names only a loopback address.
+3. If another machine of the group is lost or barred, or is being emptied by somebody else, it waits.
+4. It is drained, by `NodeGroup/<name>`, and waits until no copy and no volume is left on it.
+5. It is taken off the list of machines, and in the same write the core keeps a row in `gone_machines`: instance, node, group, drained, key, addresses, time. Everything above is read again in that write.
+6. Only then the instance part retires, and goes past the gate like every other part.
+
+The plan names the instances that would go, and the machine that is emptied first.
+
+**Deleting without a signature.** **Decided by the owner on 2026-12-21:** a cloud machine may be deleted without a signature only if all four hold: a machine group created it, it has been drained, it holds no volume, and it is off the list of machines. Every other deletion of a machine still needs a signature. `AWS::EC2::Instance` counts as holding data, so without the exception each delete waits for a signature.
+- The exception is in `gate.rs`, in one place: `MachineFacts::all_hold`. It waives the signature for the loss and the brake for many deletes, nothing else: no plan, a detached target or a delete that the plan did not expect still stop it. The driver collects the facts from the view at each ask of the gate, that is right before the call too (`group::facts`).
+- Each fact is `Option<bool>`. Missing, empty or unreadable means `None`, and `None` means a signature.
+- **Created by a group**: the instance is a part of a `NodeGroup` of the class `aws` (parts are never adopted), the handle of the call is the one the engine's own create gave (or removed, for the last step), and AWS shows our owner tag (`marked` in the status, which the engine sets). Never the tag or the name alone.
+- **Drained** and **off the list**: from the `gone_machines` row and the list of machines, read again. A machine that never joined has no such row.
+- **Holds no volume**: no `VolumeRow` on that node that is not destroyed or that has snapshots (local volumes, the trash and snapshots all live there), and no disk attached besides its own, as `DescribeInstances` shows when the engine reads the retiring instance. That count includes disks that kermanich does not know. If it cannot be read, it is unknown.
+- **Not a member of the core**: the key and addresses in the same row against the members as they are now, so a member that came later counts too. And **the group shrinks**: it is wanted, the instance retires, and its number is above the number in the file. Deleting the group, `retire: true`, or a file without the group do not use the exception.
+- The engine looks once more right before `DeleteResource`, when the core said that the exception applies (`Machine.free`): `DescribeInstances` again, and it refuses with `NeedsSignature` if a disk is attached or the instance is not shown. A disk that comes between the gate and the call is caught there.
+- A signature that was asked for stays asked for, also when its reason is gone.
+
+Tests: `gate::tests::a_group_deletes_its_machine_only_when_all_hold` (each condition false or unknown on its own, and what is not waived), `aws/crates/trial/tests/group.rs` (shrinking without signatures, a restart in the middle, an unknown disk, a machine that never joined, a machine of the core and one where it cannot be told, another machine that is lost or that a person empties, deleting the group, and `each_condition_alone_is_enough_for_a_signature`, which takes away each condition on its own in the store; all with 30 seeds), `aws/crates/engine/tests/machine.rs` (a disk that comes after the gate).
+
+**Not built:**
+1. Joining by proof of the instance. The design asks for the signed identity document of the instance (RSA SHA-256 over the document, checked with the regional AWS certificate), accepted once, only for an instance that this group made, and no token in its metadata. Today a machine of a group joins with a token like any other, and a person accepts it. It needs the labels `group` and `ec2-instance`, or the group does not know it as its own and every removal needs a signature. The template carries no user data yet: nothing starts the agent by itself.
+2. Growing beyond what the account allows, and a machine that AWS takes back for good: the group makes no new one in its place.
+3. A member of the core that is reached by an address which neither the agent nor AWS names for its machine, such as one behind a proxy, is not recognised.
+4. Rows in `gone_machines` are never removed.
+5. More than one subnet or instance type, and choosing the zone by the disks that wait there.
 
 ## 8. Prior art read
 
@@ -184,6 +199,9 @@ They need:
 | cert-manager `815909b0`: `pkg/controller/acmechallenges/sync.go` (present, check, accept), `pkg/controller/certificates/trigger/trigger_controller.go` (`shouldBackoffReissuingOnFailure`) | the authority is told only after the record is in force, and tries get rarer | it asks the name servers itself. We rely on Route 53, whose change is `INSYNC` before the part counts as ready, and wait 30 s more. It deletes the record after each order. Ours stays |
 | aws-ebs-csi-driver `88a60b2c`: `pkg/cloud/cloud.go` (`DetachDisk`), `pkg/cloud/devicemanager/allocator.go` | the detach is read back. Names for devices are not used again at once | it detaches on the word of Kubernetes, which after six minutes stops waiting for a node that does not answer. We need a proof, however long it takes |
 | EC2 API reference `2016-11-15`: `StopInstances`, `AttachVolume`, `DetachVolume`, `ModifyVolume`, `CreateVolume`, `DescribeInstances` | states, limits, and that a mounted disk hangs in `busy` | |
+| spiffe/spire `245f1ace`: `pkg/server/plugin/nodeattestor/awsiid/iid.go` | a machine proves itself with the signed identity document; it is accepted once; the instance is looked up with `DescribeInstances` | not built yet (section 6). SPIRE trusts any instance of the account. We would accept only one that a group made |
+| kubernetes/autoscaler `e4a5f370`: `cluster-autoscaler/FAQ.md`, "How does scale-down work?" | one node that is not empty is drained and ended at a time; a node can be marked so that it is never removed; it is tainted so that nothing new comes | it ends empty nodes in bulk, up to 10, and decides on its own which nodes are unneeded. We remove only what a smaller number in a file asks for, one at a time, and keep a record of the drain that the gate reads |
+| EC2 API reference: `CreateLaunchTemplate`, `LaunchTemplate`, `RunInstances`, `Instance` (`blockDeviceMapping`, `rootDeviceName`) | what a template holds, and how attached disks are listed | |
 | our own S3 types of build 3 (`aws/crates/engine/src/depth.rs`) and the [S3 user guide on blocking public access](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html) | what counts as a loss is decided there once, for files with `AWS::S3::Bucket` as well | |
 
 ## 9. In a real account

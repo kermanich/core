@@ -38,9 +38,10 @@ impl Core {
         fs::write(dir.join("data/new-store"), "").unwrap();
         fs::write(dir.join("etc/installation.yaml"), "installation: test\n").unwrap();
         // Chosen by the process, so that two runs do not meet. One port below is for nodes and people.
+        // All below 32768: from there on Linux gives ports to outgoing connections, of other tests too.
         static NEXT: AtomicU16 = AtomicU16::new(0);
         let n = NEXT.fetch_add(2, Ordering::Relaxed);
-        let port = 20_001 + (std::process::id() % 1_000) as u16 * 40 + n;
+        let port = 20_001 + (std::process::id() % 300) as u16 * 40 + n;
         let name = format!("m{i}");
         let text = format!("name: {name}\naddress: 127.0.0.1:{port}\n");
         fs::write(dir.join("etc/member.yaml"), text).unwrap();
@@ -145,6 +146,7 @@ pub fn hello(name: &str, number: u8, key: Option<PublicKey>) -> Hello {
         whole: None,
         closed: false,
         program: Default::default(),
+        hardware: String::new(),
     }
 }
 pub async fn welcome(link: &mut Link<FromNode, ToNode>) -> u64 {

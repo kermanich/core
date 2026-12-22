@@ -10,7 +10,8 @@ use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cluster::{
-        AlertsView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView, Role, Share, ShareOf,
+        AlertsView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView, PowerControl, PowerView,
+        Role, Share, ShareOf,
     },
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -20,6 +21,11 @@ use std::{collections::BTreeMap, time::Duration};
 pub enum NodeCommand {
     /// All of them, with their state.
     List,
+    /// What the machines say about their memory, disks, heat and network ports.
+    Health {
+        /// Only this one, with everything that it says.
+        name: Option<String>,
+    },
     /// Print a token for one machine. It is good once, for 15 minutes.
     Add {
         name: String,
@@ -42,6 +48,9 @@ pub enum NodeCommand {
     },
     /// End `close`.
     Open { name: String },
+    /// Print a token for a node that has lost its keys, such as after a new mainboard, or whose keys somebody
+    /// may have. It stays the same node, with its disks and copies.
+    ReplaceKey { name: String },
     /// Take in a machine that asks, after comparing its key with its screen.
     Accept { name: String, fingerprint: String },
     /// Change labels, such as zone=a. KEY- removes one.
@@ -69,8 +78,48 @@ pub enum NodeCommand {
         #[arg(long)]
         why: String,
     },
+    /// Switch machines off and on through their management controllers (BMC, Redfish).
+    #[command(subcommand)]
+    Power(PowerCommand),
     /// Forget an empty node.
     Remove { name: String },
+}
+#[derive(Subcommand)]
+pub enum PowerCommand {
+    /// Which machines the core can switch off, whether that would work, and what it does now.
+    List,
+    /// Say how a machine is switched. The controller is read at once, and nothing is switched.
+    Set {
+        name: String,
+        /// Such as https://10.0.0.21
+        #[arg(long)]
+        address: String,
+        /// Such as /redfish/v1/Systems/1, if the controller has several.
+        #[arg(long, default_value = "")]
+        system: String,
+        /// A Secret with the keys `username` and `password`, such as Secret/bmc-m2.
+        #[arg(long)]
+        secret: String,
+        /// Where the Secret is.
+        #[arg(short, long, default_value = "/")]
+        namespace: String,
+        /// SHA-256 of the certificate of the controller, if no authority has signed it.
+        #[arg(long)]
+        certificate: Option<String>,
+        /// With `automatic`, a lost machine is switched off without a question when a program waits for that.
+        #[arg(long, default_value = "ask", value_parser = ["ask", "automatic"])]
+        fence: String,
+    },
+    /// Read the state of a machine from its controller now.
+    Check { name: String },
+    /// Only people switch this machine from now on.
+    Forget { name: String },
+    /// Switch a machine on that is off.
+    On {
+        name: String,
+        #[arg(long)]
+        why: String,
+    },
 }
 /// Machines that keep the store.
 #[derive(Subcommand)]
@@ -449,6 +498,10 @@ fn labels(all: &[String]) -> Result<BTreeMap<String, String>, Fault> {
 pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
     let new = match q {
         ClusterRequest::CloseNode { .. } | ClusterRequest::OpenNode { .. } => Some("close or open machines"),
+        ClusterRequest::Power
+        | ClusterRequest::SetPower { .. }
+        | ClusterRequest::CheckPower { .. }
+        | ClusterRequest::SwitchOn { .. } => Some("switch machines"),
         ClusterRequest::Alerts | ClusterRequest::QuietAlerts { .. } | ClusterRequest::TestAlerts => {
             Some("tell people of alerts")
         }
@@ -483,6 +536,7 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
     let mut wait_for = None;
     let q = match c {
         NodeCommand::List => ClusterRequest::Nodes,
+        NodeCommand::Health { name } => return crate::health::show(name, json).await,
         NodeCommand::Add { name, zone, labels: mut l, no_programs } => {
             l.extend(zone.map(|z| format!("zone={z}")));
             let ClusterReply::Token(t) =
@@ -498,6 +552,20 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
                 false => (
                     format!(
                         "Run this on the machine within 15 minutes:\n\n  kermanich-node join {t}\n\nThen compare its key and accept it: kermanich node list\n"
+                    ),
+                    0,
+                ),
+            });
+        }
+        NodeCommand::ReplaceKey { name } => {
+            let ClusterReply::Token(t) = cluster(ClusterRequest::ReplaceKey { name }).await? else {
+                return Err(unexpected());
+            };
+            return Ok(match json {
+                true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
+                false => (
+                    format!(
+                        "Run this on that machine within 15 minutes:\n\n  kermanich-node new-keys {t}\n\nThen compare its key and accept it: kermanich node list\n"
                     ),
                     0,
                 ),
@@ -522,6 +590,7 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
         NodeCommand::ConfirmDead { name, boot, why } => {
             ClusterRequest::ConfirmDead { name, boot, reason: why }
         }
+        NodeCommand::Power(c) => return power(c, json).await,
         NodeCommand::Remove { name } => ClusterRequest::RemoveNode { name },
     };
     let mut r = cluster(q).await?;
@@ -549,6 +618,74 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
         ClusterReply::Nodes(all) => Ok((show_nodes(&all), 0)),
         _ => Err(unexpected()),
     }
+}
+async fn power(c: PowerCommand, json: bool) -> Out {
+    let (mut only, mut done) = (None, "");
+    let q = match c {
+        PowerCommand::List => ClusterRequest::Power,
+        PowerCommand::Set { name, address, system, secret, namespace, certificate, fence } => {
+            only = Some(name.clone());
+            let secret = (crate::path(&namespace), secret);
+            let automatic = fence == "automatic";
+            let to = Some(Box::new(PowerControl { address, system, secret, certificate, automatic }));
+            ClusterRequest::SetPower { name, to }
+        }
+        PowerCommand::Check { name } => {
+            only = Some(name.clone());
+            ClusterRequest::CheckPower { name }
+        }
+        PowerCommand::Forget { name } => ClusterRequest::SetPower { name, to: None },
+        PowerCommand::On { name, why } => {
+            done = "The controller took the order. The machine is there again once it says hello.\n";
+            only = Some(name.clone());
+            ClusterRequest::SwitchOn { name, reason: why }
+        }
+    };
+    let ClusterReply::Power(mut all) = cluster(q).await? else { return Err(unexpected()) };
+    all.retain(|p| only.as_ref().is_none_or(|o| p.name == *o));
+    if json {
+        return Ok((format!("{:#}\n", serde_json::json!(all)), 0));
+    }
+    // Whoever sets something wants to see at once that it does not work.
+    let bad = only.is_some() && all.iter().any(|p| !p.wrong.is_empty());
+    Ok((done.to_owned() + &show_power(&all), u8::from(bad)))
+}
+fn show_power(all: &[PowerView]) -> String {
+    let mut rows =
+        vec![["NAME", "CONTROLLER", "WHEN LOST", "BELONGS TO IT", "READ"].map(str::to_owned).to_vec()];
+    let mut notes = String::new();
+    for p in all {
+        let name = clean(&p.name);
+        let Some(is) = &p.is else {
+            rows.push(vec![name, "none".into(), "a person: confirm-dead".into(), "-".into(), "-".into()]);
+            continue;
+        };
+        let lost = match (is.automatic, p.same) {
+            (true, true) => "automatic",
+            (true, false) if p.checked > 0 => "asks, as nobody can compare the two",
+            _ => "asks",
+        };
+        let same = match (p.checked, p.same) {
+            (0, _) => "?",
+            (_, true) => "yes",
+            _ => "not known",
+        };
+        let read = if p.checked == 0 { "never".into() } else { format!("{} ago", age(p.checked)) };
+        rows.push(vec![name.clone(), clean(&is.address), lost.into(), same.into(), read]);
+        if !p.power.is_empty() {
+            notes += &format!("{name}: the controller says {}\n", clean(&p.power));
+        }
+        if !p.wrong.is_empty() {
+            notes += &format!("{name}: does not work: {}\n", clean(&p.wrong));
+        }
+        if !p.now.is_empty() {
+            notes += &format!("{name}: {}\n", clean(&p.now));
+        }
+        if let Some(id) = &p.asks {
+            notes += &format!("{name}: to switch it off: kermanich approve {}\n", clean(id));
+        }
+    }
+    table(&rows) + &notes
 }
 pub async fn members(c: MemberCommand, json: bool) -> Out {
     let q = match c {
@@ -640,4 +777,38 @@ fn show_members(all: &[MemberView]) -> String {
     }
     rows.insert(0, ["NAME", "ROLE", "STATE", "ADDRESS", "RELEASE"].map(str::to_owned).to_vec());
     table(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_a_person_reads_about_the_power() {
+        let is = |automatic| PowerControl {
+            address: "https://10.0.0.21".into(),
+            system: String::new(),
+            secret: ("/".into(), "Secret/bmc".into()),
+            certificate: None,
+            automatic,
+        };
+        let one = |name: &str, automatic, checked, same| PowerView {
+            name: name.into(),
+            is: Some(is(automatic)),
+            checked,
+            same,
+            ..Default::default()
+        };
+        let t = show_power(&[
+            PowerView { name: "m1".into(), ..Default::default() },
+            one("m2", true, 1, true),
+            PowerView { asks: Some("op-7".into()), ..one("m3", true, 1, false) },
+            PowerView { wrong: "it refuses\u{1b}[2J the login".into(), ..one("m4", false, 0, false) },
+        ]);
+        let line = |n: &str| t.lines().find(|l| l.starts_with(n)).unwrap().to_owned();
+        assert!(line("m1").contains("confirm-dead"), "{t}");
+        assert!(line("m2").contains("automatic") && line("m2").contains("yes"), "{t}");
+        assert!(line("m3").contains("nobody can compare"), "{t}");
+        assert!(line("m4").contains("never") && !t.contains('\u{1b}'), "{t}");
+        assert!(t.contains("kermanich approve op-7") && t.contains("m4: does not work: it refuses"), "{t}");
+    }
 }

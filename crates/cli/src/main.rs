@@ -4,6 +4,7 @@ mod backup;
 mod cloud;
 mod cluster;
 mod doctor;
+mod health;
 mod local;
 mod operate;
 mod remote;
@@ -871,13 +872,22 @@ mod tests {
             "kermanich operations --all",
             "kermanich cancel op-1",
             "kermanich source accept abc --target targets/dev",
+            "kermanich node power list",
+            "kermanich node power set m2 --address https://10.0.0.21 --secret Secret/bmc --fence automatic",
+            "kermanich node power check m2",
+            "kermanich node power forget m2",
+            "kermanich node power on m2 --why repaired",
         ] {
             assert!(Cli::try_parse_from(ok.split(' ')).is_ok(), "{ok}");
         }
         // There is no way to give a value as an argument.
-        for bad in
-            ["kermanich secret set Secret/x --key k --value v", "kermanich secret set Secret/x --key k v"]
-        {
+        for bad in [
+            "kermanich secret set Secret/x --key k --value v",
+            "kermanich secret set Secret/x --key k v",
+            // Who switches something on says why, and a word that nobody knows is not taken for `ask`.
+            "kermanich node power on m2",
+            "kermanich node power set m2 --address https://10.0.0.21 --secret Secret/bmc --fence always",
+        ] {
             assert!(Cli::try_parse_from(bad.split(' ')).is_err(), "{bad}");
         }
     }

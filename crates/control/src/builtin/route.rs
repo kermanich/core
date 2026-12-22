@@ -105,6 +105,22 @@ impl Controller for Telemetries {
     }
 }
 
+/// `upkeep` looks at it all the time.
+pub struct Upkeeps;
+impl Controller for Upkeeps {
+    const KIND: &'static str = "Upkeep";
+    type Seen = ();
+    fn look<'a>(&'a self, _: &'a Context, _: &'a Subject) -> BoxFuture<'a, Result<(), Reading>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn next(&self, s: &Subject, (): ()) -> Next {
+        next(s, if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } })
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "an Upkeep has no steps") })
+    }
+}
+
 /// `alerts` looks at it all the time.
 pub struct Alerts;
 impl Controller for Alerts {

@@ -505,6 +505,7 @@ impl Planner {
                 plan: &hash,
                 surprise: false,
                 moves: false,
+                machine: None,
             };
             if let Verdict::NeedsPerson(why) = gate(&d, &[], recent, now) {
                 let l = loses(&loss, &old);
@@ -603,6 +604,7 @@ impl Planner {
         let mut entries = usize::from(foreign_entry);
         let foreign = v.of_kind("Telemetry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
         let mut telemetry = usize::from(foreign);
+        let mut upkeep = v.of_kind("Upkeep").iter().filter(|e| e.origin.target.as_ref() != Some(&t.id)).count();
         for (d, o) in wanted {
             for (path, label) in refs::uses(&o.kind, &o.spec) {
                 // Parts of an add-on can be used by name, although no file describes them.
@@ -744,6 +746,13 @@ impl Planner {
                         bad.at(d, &path, text);
                     }
                 }
+                "NodeGroup" => {
+                    let old = v.named(&o.namespace, &o.label());
+                    let account = t.account.as_ref().map(|a| a.cloud.as_str());
+                    for (path, text) in aws::check(v, old.as_ref(), o, account) {
+                        bad.at(d, &path, text);
+                    }
+                }
                 "Bucket" => {
                     let old = v.named(&o.namespace, &o.label());
                     let account = t.account.as_ref().map(|a| a.cloud.as_str());
@@ -768,6 +777,18 @@ impl Planner {
                         bad.at(d, path, text);
                     }
                     alerts(d, o, bad);
+                }
+                "Upkeep" => {
+                    upkeep += 1;
+                    if v.format() < 2 {
+                        bad.at(d, "kind", "finish the upgrade first: `kermanich upgrade finish`");
+                    }
+                    if upkeep > 1 {
+                        bad.at(d, "spec", "is the second Upkeep. One is for the whole installation");
+                    }
+                    if let Err((path, text)) = crate::upkeep::settings(&o.spec) {
+                        bad.at(d, &path, text);
+                    }
                 }
                 "Alert" => {
                     if v.format() < 2 {

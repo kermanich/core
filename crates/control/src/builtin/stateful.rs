@@ -125,7 +125,7 @@ impl Controller for Sets {
                         blocked: before.or(taken).or_else(room),
                         node: m.name.clone(),
                         state: m.word().into(),
-                        dead: m.dead.is_some(),
+                        dead: m.gone(),
                     };
                     places.insert(n, w);
                 }
@@ -379,8 +379,16 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     let mut waits: Option<String> = None;
     for n in &st.now {
         if of(*n).next().is_none() {
-            let lost = seen.places.get(n).filter(|p| p.state == "lost" || p.state == "dead");
+            let lost = seen.places.get(n).filter(|p| ["lost", "dead", "off"].contains(&p.state.as_str()));
             if let Some(p) = lost {
+                if p.state == "off" {
+                    waits.get_or_insert(format!(
+                        "the disks of number {n} are on {0}, which was switched off. They cannot move: \
+                         `kermanich node power on {0}`, or `kermanich node confirm-dead` if it never comes back",
+                        p.node
+                    ));
+                    continue;
+                }
                 waits.get_or_insert(format!(
                     "the disks of number {n} are on {}, which is {}. They cannot move. If it never comes back: \
                      `kermanich operate StatefulService/{} replace`",

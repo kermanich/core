@@ -14,11 +14,13 @@ mod live;
 mod look;
 mod node;
 mod people;
+pub mod power;
 mod promotion;
 mod scale;
 mod shop;
 pub mod signin;
 mod tokens;
+mod upkeep;
 mod zones;
 
 use crate::{
@@ -209,7 +211,9 @@ pub struct Machine {
     pub courier: Arc<FakeCourier>,
     pub published: Arc<Published>,
     pub outward: Arc<alerts::Outside>,
+    pub crew: Arc<upkeep::Crew3>,
     pub provider: Arc<signin::Outside>,
+    pub controllers: Arc<power::Controllers>,
     pub sources: Arc<FakeSources>,
     pub installation: String,
     /// State repository and the repositories with pins.
@@ -246,7 +250,9 @@ impl Machine {
             courier: Arc::default(),
             published: Arc::default(),
             outward: Arc::default(),
+            crew: Arc::default(),
             provider: Arc::default(),
+            controllers: Arc::default(),
             sources: Arc::default(),
             installation: "e2e".into(),
             others: None,
@@ -296,8 +302,14 @@ impl Machine {
         tasks.spawn(crate::clock::promote(promoter.clone()));
         let signin = crate::signin::SignIn::new(c.clone(), self.provider.clone());
         let alerts = crate::alerts::Alerts::new(c.clone(), self.outward.clone());
+        let upkeep = crate::upkeep::Upkeep::new(c.clone(), self.crew.clone());
+        let u = upkeep.clone();
+        tasks.spawn(async move { u.run().await });
         let a = alerts.clone();
         tasks.spawn(async move { a.run().await });
+        let power = crate::power::Power::new(c.clone(), self.controllers.clone());
+        let p = power.clone();
+        tasks.spawn(async move { p.run().await });
         let links = Links {
             db: db.clone(),
             nodes,
@@ -314,7 +326,9 @@ impl Machine {
                 archive: None,
                 reader: self.published.clone(),
                 alerts,
+                upkeep,
                 signin,
+                power,
             }),
             db,
             planner,

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     db::{ApproverRow, DoneRow, OpKind, OpRow, RolloutRow},
+    rollout::Stage,
     world::sleep_ms,
 };
 use kermanich_model::State;
@@ -96,6 +97,55 @@ fn a_good_version_by_steps_and_back_by_hand() {
         s.until(60, "only old copies", async || s.node.ready(SHOP_SERVICE).len() == 3).await;
         s.fine();
     });
+}
+
+/// The power goes while a good version is watched. The shop is there again before its database is, so requests
+/// fail. That says nothing about the version.
+#[test]
+fn a_power_cut_is_not_the_fault_of_a_version() {
+    paused(async {
+        let mut s = running().await;
+        let database = copy_label(&s, "pg");
+        let first = row(&s).stable.unwrap().version;
+        edit(&mut s.files, SHOP, "payByInvoice: false", "payByInvoice: true");
+        s.commit().await.unwrap();
+        let watched = async || row(&s).run.is_some_and(|r| r.stage == Stage::Watch);
+        s.until(1200, "the watch", watched).await;
+        let (began, failed) = (s.m.world.now(), s.node.see(|n| n.requests.1));
+        s.node.state.lock().unwrap().behind = Some((database, 20_000));
+        s.node.boot(s.m.world.now());
+        s.start(i64::MAX, false);
+        s.until(1200, "stable", async || row(&s).run.is_none()).await;
+        let r = row(&s);
+        assert!(s.node.see(|n| n.requests.1) > failed + 50, "the test is worth nothing");
+        assert!(r.rejected.is_empty() && r.stable.is_some_and(|k| k.version != first), "{:?}", r.rejected);
+        assert!(s.m.world.now() - began > 120_000, "the watch began anew");
+        // Nobody serves without power, so outages are no news here.
+        s.node.see(|n| assert_eq!(n.wrong, Vec::<String>::new()));
+    });
+}
+/// The machine stays up, and the database falls over under the new version: that may be its fault.
+#[test]
+fn a_database_that_falls_over_excuses_nothing() {
+    paused(async {
+        let mut s = running().await;
+        let database = copy_label(&s, "pg");
+        edit(&mut s.files, SHOP, "payByInvoice: false", "payByInvoice: true");
+        s.commit().await.unwrap();
+        s.until(1200, "the watch", async || row(&s).run.is_some_and(|r| r.stage == Stage::Watch)).await;
+        {
+            let mut n = s.node.state.lock().unwrap();
+            let now = s.m.world.now();
+            n.falls_over(&database, now);
+            n.behind = Some((database, 20_000));
+        }
+        s.until(60, "the way back", async || !row(&s).rejected.is_empty()).await;
+    });
+}
+/// The workload that runs the database.
+fn copy_label(s: &Shop, part: &str) -> String {
+    let all = s.node.see(|n| n.copies.values().map(|c| c.a.workload.clone()).collect::<Vec<_>>());
+    all.iter().find(|l| l.contains(part)).unwrap_or_else(|| panic!("{all:?}")).clone()
 }
 
 /// The hint for a version that never ran must not say "go back".

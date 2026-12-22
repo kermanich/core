@@ -77,8 +77,11 @@ U
     vgcreate -q disks "$(losetup --associated /var/lib/disk.img --noheadings --output NAME | tr -d ' ')" >/dev/null
     mkdir -p /etc/kermanich
     printf 'plainHttpRegistries: ["127.0.0.1:5555", "127.0.0.1:5556"]\nvolumeGroup: disks\n' > /etc/kermanich/node.yaml
+    setup_repo
+}
+setup_repo() {
     git init -q --bare -b main $REPO
-    "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" | tail -3
+    "$BIN/kermanich" setup --from "$BIN" --installation e2e --source "file://$REPO" ${ADDRESS:+--address "$ADDRESS"} | tail -3
     check "setup" until_ok 60 k status
     git clone -q $REPO $WORK 2>/dev/null
     git -C $WORK config user.email e2e@example.invalid; git -C $WORK config user.name e2e
@@ -91,5 +94,7 @@ case $1 in
     # With a second machine that is an NFS server: nfs-run.sh.
     nfs) setup; login; . /opt/e2e/nfs.sh; nfs ;;
     nfs-*) . /opt/e2e/nfs.sh; "${1/-/_}" ;;
+    # With TPMs in software, on two machines: tpm-run.sh. The last command says whether it worked.
+    tpm-*) . /opt/e2e/tpm.sh; "${1//-/_}" "${@:2}" || FAILED=$((FAILED + 1)) ;;
 esac
 exit $FAILED

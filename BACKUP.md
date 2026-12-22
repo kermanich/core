@@ -33,4 +33,5 @@ On one empty Debian 13 machine with the programs of kermanich:
 - **A backup shows where it comes from.** Whoever can write to the bucket, but has no machine of the installation, cannot plant one that opens. Somebody who took over a machine can.
 - **Nothing old is deleted while the clock may be wrong**, and never more than eight at once. Old backups stay as long as the machine has no time server.
 - **A new history.** Old members are refused, as after `kermanich store recover`.
+- **An interruption may come at any moment**, also while Debian packages are being installed. Setup then finishes that work first, as `unattended-upgrades` does (`mvo5/unattended-upgrades` `b7a9c0c6`, `fix_interrupted_dpkg`; GPL, only read). We do it only after apt has refused, so another installer that is still at work is never disturbed.
 - Read before: etcd's snapshot restore (new cluster ID, `--bump-revision`), OpenBao's raft snapshots and forced restore, Velero, and the STREAM construction as used by age for a file in parts.

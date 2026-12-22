@@ -17,8 +17,10 @@ use kermanich_control::{
     link::{Links, Nodes},
     loss,
     plan::Planner,
+    power,
     promote::Promoter,
     sync::Syncer,
+    upkeep,
     world::World,
 };
 use kermanich_gitsync::GitSources;
@@ -107,10 +109,13 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
         files = Some(w);
     }
     let context = c.clone();
+    let crew = Public(Some(store.clone()), std::time::Instant::now());
+    let upkeep = upkeep::Upkeep::new(c.clone(), Arc::new(crew));
     let alerts = Alerts::new(c.clone(), Arc::new(Public(Some(store.clone()), std::time::Instant::now())));
     let web = Arc::new(Public(None, std::time::Instant::now()));
     let api = Arc::new(Api {
         signin: kermanich_control::signin::SignIn::new(c.clone(), web),
+        power: power::Power::new(c.clone(), Arc::new(Public(Some(store.clone()), std::time::Instant::now()))),
         c,
         planner,
         syncer: syncer.clone(),
@@ -118,6 +123,7 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
         archive: Some(at.archive.clone()),
         reader: Arc::new(Public(None, std::time::Instant::now())),
         alerts,
+        upkeep,
     });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
@@ -170,6 +176,52 @@ impl alerts::Outward for Public {
         let ago = |a: Option<(u64, Duration)>| a.map_or(since, |a| a.1.as_millis() as u64);
         let all = store.members().into_iter().filter(|m| m.id != store.id());
         all.map(|m| (m.place.name, ago(m.applied))).filter(|m| m.1 > 30_000).collect()
+    }
+}
+impl upkeep::Crew for Public {
+    fn members(&self) -> Vec<upkeep::Member> {
+        let Some(store) = &self.0 else { return vec![] };
+        let since = self.1.elapsed().as_millis() as u64;
+        let one = |m: kermanich_store::MemberState| upkeep::Member {
+            name: m.place.name,
+            votes: m.voter,
+            leads: m.leads,
+            silent_ms: m.applied.map_or(since, |a| a.1.as_millis() as u64),
+        };
+        store.members().into_iter().map(one).collect()
+    }
+}
+impl power::Outward for Public {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        url: &'a str,
+        pin: Option<&'a str>,
+        headers: Vec<(&'static str, kermanich_proto::secrets::Hidden)>,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(u16, Vec<u8>), String>> {
+        Box::pin(async move {
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|h| (h.0, std::str::from_utf8(h.1.reveal()).unwrap_or_default()))
+                .collect();
+            kermanich_github::controller(method, url, pin, &headers, body).await
+        })
+    }
+    fn certificate<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(kermanich_github::certificate(url))
+    }
+    fn members(&self) -> Vec<power::Member> {
+        let all = self.0.iter().flat_map(|s| s.members());
+        all.map(|m| power::Member {
+            address: m.place.address.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()),
+            name: m.place.name,
+        })
+        .collect()
+    }
+    fn boot(&self) -> String {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
+        id.unwrap_or_default().trim().to_owned()
     }
 }
 impl kermanich_control::issuer::Reader for Public {
@@ -249,6 +301,8 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                 }
                 () = async { match p.github { Some(w) => w.run().await, None => std::future::pending().await } } => {}
                 () = p.crown.api.alerts.run() => {}
+                () = p.crown.api.upkeep.run() => {}
+                () = p.crown.api.power.run() => {}
                 () = clock::run(p.context.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
                 () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}

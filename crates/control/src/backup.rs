@@ -176,7 +176,7 @@ async fn release(db: &Db, nodes: &Nodes, who: &str, reason: &str, named: &[Strin
                 });
             }
             dead.push(Value::text(m.name.as_str()));
-            let d = Dead { boot, by: who.into(), reason: reason.into(), at: tx.now };
+            let d = Dead { boot, by: who.into(), reason: reason.into(), at: tx.now, off: false };
             tx.put(MachineRow { dead: Some(d), state: NodeState::Lost, why: reason.into(), over, ..m });
         }
         let detail = [("reason", reason.into()), ("dead", Value::List(dead))];

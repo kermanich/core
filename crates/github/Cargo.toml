@@ -26,6 +26,7 @@ tokio-rustls.workspace = true
 fastrand.workspace = true
 hyper = { workspace = true, features = ["server"] }
 pulldown-cmark.workspace = true
+rcgen.workspace = true
 [[example]]
 name = "provider"
 required-features = ["sim"]

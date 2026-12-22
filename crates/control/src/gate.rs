@@ -27,6 +27,33 @@ pub struct Declared<'a> {
     /// A part that is made again at once elsewhere, such as a disk that follows its program. It does not count
     /// as one of many deletes, because nothing of the target goes.
     pub moves: bool,
+    /// Only for an instance of a machine group, read again right before the call.
+    pub machine: Option<&'a MachineFacts>,
+}
+/// The owner's decision of 2026-12-21: a cloud machine may be deleted without a signature only if a machine
+/// group created it, it has been drained, it holds no volume, and it is off the list of machines; never one
+/// of a member of the core, and only while its group shrinks. `None` is "cannot tell", and that is no.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineFacts {
+    pub made_by_group: Option<bool>,
+    pub drained: Option<bool>,
+    /// No local volume, none in the trash, no snapshot, and no disk attached in the cloud.
+    pub holds_nothing: Option<bool>,
+    pub off_the_list: Option<bool>,
+    pub core_member: Option<bool>,
+    /// The group is still wanted and has a smaller number: not a deleted group, and not an empty file.
+    pub shrinks: Option<bool>,
+}
+impl MachineFacts {
+    pub fn all_hold(&self) -> bool {
+        let yes = |x: Option<bool>| x == Some(true);
+        yes(self.made_by_group)
+            && yes(self.drained)
+            && yes(self.holds_nothing)
+            && yes(self.off_the_list)
+            && self.core_member == Some(false)
+            && yes(self.shrinks)
+    }
 }
 /// What a signature becomes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,11 +100,13 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
     if (deletes || call.loss.is_loss()) && (call.plan.is_empty() || call.state == State::Gone) {
         return Verdict::Never("no readable plan orders this");
     }
+    // The one exception to signatures for a loss. Nothing else about the call is waived.
+    let free = deletes && call.machine.is_some_and(MachineFacts::all_hold);
     // A permit from the future means that a clock jumped: it does not count.
     let mine = |p: &&Permit| {
         p.object == *call.object && p.plan == call.plan && p.at <= now && now - p.at < PERMIT_MS
     };
-    if call.loss.is_loss() && !permits.iter().filter(mine).any(|p| p.step == call.step && !p.used) {
+    if call.loss.is_loss() && !free && !permits.iter().filter(mine).any(|p| p.step == call.step && !p.used) {
         return Verdict::NeedsPerson(match call.loss {
             Loss::Named(what) => format!("this loses {what}"),
             _ => "this may lose data".into(),
@@ -89,7 +118,8 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
             return Verdict::NeedsPerson("the plan that was expected did not contain this delete".into());
         }
         let DeleteCounts { deletes: n, objects } = recent;
-        if n > MAX_DELETES || n * 100 > objects * MAX_SHARE {
+        // A group shrinks one machine at a time and has its own brakes.
+        if !free && (n > MAX_DELETES || n * 100 > objects * MAX_SHARE) {
             return Verdict::NeedsPerson(format!(
                 "{n} of {objects} objects of this target are to be deleted within one hour"
             ));
@@ -149,6 +179,7 @@ mod tests {
                                         plan,
                                         surprise,
                                         moves: false,
+                                        machine: None,
                                     };
                                     let got = gate(&d, p, DeleteCounts { deletes, objects }, now);
                                     let del = effect == Effect::Delete;
@@ -189,6 +220,7 @@ mod tests {
             plan: "p",
             surprise: false,
             moves: false,
+            machine: None,
         };
         assert!(matches!(gate(&d, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
         // A move is no surprise and no mass delete, but whatever it loses is still signed.
@@ -198,6 +230,69 @@ mod tests {
         let named = Loss::Named("x".into());
         assert!(matches!(gate(&Declared { loss: &named, ..moves }, &[], many, 0), Verdict::NeedsPerson(_)));
         assert!(matches!(gate(&Declared { plan: "", ..moves }, &[], many, 0), Verdict::Never(_)));
+    }
+
+    /// The owner's decision of 2026-12-21: each of the conditions missing on its own, or unknown, means a
+    /// signature. All of them waive the signature for the loss of the machine and the brake, nothing else.
+    #[test]
+    fn a_group_deletes_its_machine_only_when_all_hold() {
+        let id = Id::from_parts(1, 1);
+        let all = MachineFacts {
+            made_by_group: Some(true),
+            drained: Some(true),
+            holds_nothing: Some(true),
+            off_the_list: Some(true),
+            core_member: Some(false),
+            shrinks: Some(true),
+        };
+        let loss = Loss::Named("the machine".into());
+        let d = |f: &MachineFacts| -> Verdict {
+            let d = Declared {
+                object: &id,
+                state: State::Retiring,
+                step: "delete",
+                effect: Effect::Delete,
+                loss: &loss,
+                plan: "p",
+                surprise: false,
+                moves: false,
+                machine: Some(f),
+            };
+            gate(&d, &[], DeleteCounts { deletes: 50, objects: 50 }, 0)
+        };
+        assert!(matches!(d(&all), Verdict::Go(_)));
+        let one_off: [fn(&mut MachineFacts, Option<bool>); 6] = [
+            |f, x| f.made_by_group = x,
+            |f, x| f.drained = x,
+            |f, x| f.holds_nothing = x,
+            |f, x| f.off_the_list = x,
+            |f, x| f.core_member = x.map(|b| !b),
+            |f, x| f.shrinks = x,
+        ];
+        for set in one_off {
+            for x in [Some(false), None] {
+                let mut f = all.clone();
+                set(&mut f, x);
+                assert!(matches!(d(&f), Verdict::NeedsPerson(_)), "{f:?}");
+            }
+        }
+        // Not for anything but a delete, and never without a plan or as a surprise.
+        let base = Declared {
+            object: &id,
+            state: State::Retiring,
+            step: "delete",
+            effect: Effect::Delete,
+            loss: &loss,
+            plan: "",
+            surprise: false,
+            moves: false,
+            machine: Some(&all),
+        };
+        assert!(matches!(gate(&base, &[], DeleteCounts::default(), 0), Verdict::Never(_)));
+        let surprise = Declared { plan: "p", surprise: true, ..base };
+        assert!(matches!(gate(&surprise, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
+        let change = Declared { plan: "p", effect: Effect::Change, ..base };
+        assert!(matches!(gate(&change, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
     }
 
     /// Nothing outside the driver may perform a call, and only the store layer may remove objects.

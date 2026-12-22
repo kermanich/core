@@ -101,6 +101,7 @@ pub fn placements(v: &View) -> Placements {
         }
     }
     uses.extend(crate::signin::uses(v));
+    uses.extend(crate::power::uses(v));
     uses.sort();
     uses.dedup();
     Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v) }

@@ -51,7 +51,7 @@ const PROGRAMS: [&str; 7] = [
     "kermanich-engine-postgres",
     "kermanich-ui",
 ];
-const PACKAGES: [&str; 14] = [
+const PACKAGES: [&str; 15] = [
     "ca-certificates",
     "conntrack",
     "crun",
@@ -63,10 +63,13 @@ const PACKAGES: [&str; 14] = [
     "lvm2",
     "nftables",
     "openssh-client",
+    "smartmontools",
     "thin-provisioning-tools",
     "wireguard-tools",
     "xfsprogs",
 ];
+/// Only where there is a TPM: the libraries with which systemd uses it. The agent seals its keys there.
+const TPM_PACKAGE: &str = "tpm2-tools";
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
 const USERS: [&str; 5] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "kermanich-ui", "openbao"];
 pub const SOCKET: &str = "/run/openbao/bao.sock";
@@ -132,6 +135,12 @@ fn fault(text: impl Into<String>) -> Fault {
     Fault::new("Setup", text)
 }
 type Done = Result<(), Fault>;
+
+/// dpkg notes its unfinished work in files whose names are numbers. apt looks at the same place.
+fn dpkg_was_cut_off(updates: &Path) -> bool {
+    let number = |n: std::ffi::OsString| n.as_encoded_bytes().iter().all(u8::is_ascii_digit);
+    fs::read_dir(updates).is_ok_and(|d| d.flatten().any(|e| number(e.file_name())))
+}
 
 pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let mut s = Setup { o, say, restart: vec![], here: None, restored: None };
@@ -401,7 +410,8 @@ impl Setup<'_> {
             let o = Command::new("dpkg-query").args(["-W", "-f=${Status}", p]).output();
             !o.is_ok_and(|o| o.stdout == b"install ok installed")
         };
-        let missing: Vec<&str> = PACKAGES.into_iter().filter(there).collect();
+        let tpm = Path::new("/dev/tpmrm0").exists().then_some(TPM_PACKAGE);
+        let missing: Vec<&str> = PACKAGES.into_iter().chain(tpm).filter(there).collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -414,7 +424,19 @@ impl Setup<'_> {
             command(&mut c)
         };
         apt(&["update"])?;
-        apt(&[&["install", "--no-install-recommends"][..], &missing].concat())
+        let install = [&["install", "--no-install-recommends"][..], &missing].concat();
+        let first = apt(&install);
+        // A setup that was cut off here, or a machine that lost power, leaves half of the work to dpkg, and apt
+        // refuses everything until it is done. unattended-upgrades does the same. Only after apt has failed: it
+        // has waited for the lock, so no other program is in the middle of its own work.
+        if first.is_err() && dpkg_was_cut_off(Path::new("/var/lib/dpkg/updates")) {
+            (self.say)("An earlier installation of packages was cut off. Finishing it".into());
+            let mut c = Command::new("dpkg");
+            c.env("DEBIAN_FRONTEND", "noninteractive").args(["--force-confold", "--configure", "-a"]);
+            command(&mut c)?;
+            return apt(&install);
+        }
+        first
     }
 
     fn users(&mut self) -> Done {
@@ -897,6 +919,18 @@ pub fn rotate_audit(force: bool) -> Result<bool, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_that_dpkg_left_is_seen() {
+        let d = std::env::temp_dir().join(format!("kerm-dpkg-{}", std::process::id()));
+        assert!(!dpkg_was_cut_off(&d));
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("tmp.i"), "").unwrap();
+        assert!(!dpkg_was_cut_off(&d));
+        fs::write(d.join("0003"), "").unwrap();
+        assert!(dpkg_was_cut_off(&d));
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_lost_store_does_not_begin_anew() {

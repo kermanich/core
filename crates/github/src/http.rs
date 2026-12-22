@@ -10,11 +10,16 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use kermanich_proto::Fault;
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use std::{
     fmt::Display,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -242,6 +247,111 @@ pub async fn call(
         Err(Broken::NotSent(_) | Broken::Unclear(_)) => Err("the connection broke".into()),
     }
 }
+/// SHA-256 of a certificate, in hex.
+fn fingerprint(c: &CertificateDer<'_>) -> String {
+    ring::digest::digest(&ring::digest::SHA256, c).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+/// Takes one certificate and no other, whatever name and time stand in it: management controllers make their
+/// own, and their clocks are often wrong. The other side still has to prove that it has the key.
+#[derive(Debug)]
+struct Only {
+    /// `None`: any. Only to look at the certificate, and nothing is sent to such a one.
+    is: Option<String>,
+    seen: Mutex<Option<String>>,
+    able: WebPkiSupportedAlgorithms,
+}
+impl ServerCertVerifier for Only {
+    fn verify_server_cert(
+        &self,
+        c: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let f = fingerprint(c);
+        let good = self.is.as_ref().is_none_or(|is| *is == f);
+        *self.seen.lock().unwrap() = Some(f);
+        match good {
+            true => Ok(ServerCertVerified::assertion()),
+            false => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)),
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.able)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.able)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.able.supported_schemes()
+    }
+}
+/// A connection to the place, over TLS in any case.
+async fn to_controller(p: &Place<'_>, only: Option<Arc<Only>>) -> Result<TlsStream<TcpStream>, String> {
+    let s = TcpStream::connect((p.name, p.port)).await.map_err(|e| format!("cannot be reached: {e}"))?;
+    let Some(only) = only else { return over_tls(p.name, s).await };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(only)
+        .with_no_client_auth();
+    let to = ServerName::try_from(p.name.to_owned()).map_err(|e| e.to_string())?;
+    let s = TlsConnector::from(Arc::new(tls)).connect(to, s).await;
+    s.map_err(|e| format!("no safe connection: {e}"))
+}
+fn only(is: Option<String>) -> Arc<Only> {
+    #[allow(deprecated)]
+    let able = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    Arc::new(Only { is, seen: Mutex::default(), able })
+}
+/// SHA-256 of the certificate that this address shows, for a person to compare. Nothing is sent to it.
+pub async fn certificate(url: &str) -> Result<String, String> {
+    let p = place(url).and_then(|p| if p.tls { Ok(p) } else { Err("the address is not https://".into()) })?;
+    let any = only(None);
+    let s = timeout(Duration::from_secs(15), to_controller(&p, Some(any.clone()))).await;
+    drop(s.map_err(|_| LATE)??);
+    any.seen.lock().unwrap().take().ok_or_else(|| "it shows no certificate".into())
+}
+/// One request to a management controller. Never plain, because a login goes with it. With `pin` only the
+/// certificate with this SHA-256 will do. What it says about a failure has no address in it.
+pub async fn controller(
+    method: &str,
+    url: &str,
+    pin: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), String> {
+    let patience = Duration::from_secs(15);
+    let p = place(url).and_then(|p| if p.tls { Ok(p) } else { Err("the address is not https://".into()) })?;
+    let mut q = Request::builder().method(method).uri(&p.path).header("host", p.host);
+    q = q.header("user-agent", "kermanich").header("content-length", body.len());
+    for (k, v) in headers {
+        let mut v = HeaderValue::from_str(v).map_err(|_| "the login has odd characters in it")?;
+        v.set_sensitive(true);
+        q = q.header(*k, v);
+    }
+    let q = q.body(Full::new(Bytes::from(body))).map_err(|_| "the address has odd characters in it")?;
+    let only = pin.map(|p| only(Some(p.to_owned())));
+    let s = timeout(patience, to_controller(&p, only)).await.map_err(|_| LATE)??;
+    match exchange(s, q, patience, 1 << 20).await {
+        Ok(a) => Ok((a.status, a.body.to_vec())),
+        Err(Broken::NotSent(_) | Broken::Unclear(_)) => Err("the connection broke".into()),
+    }
+}
 /// Reads something small that everybody may read. Nothing secret goes there.
 pub async fn read_public(url: &str) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
@@ -275,6 +385,64 @@ mod tests {
             ["http://a.example/x", "http://8.8.8.8/", "ftp://x", "https://", "https://a@b/", "https://a:b/"]
         {
             assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+    /// A controller with a certificate of its own for another name. Gives the port, the fingerprint, and how
+    /// many requests arrived.
+    async fn small(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> (u16, String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert =
+            rcgen::CertificateParams::new(vec!["other.invalid".into()]).unwrap().self_signed(&key).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let c = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key.serialize_der().try_into().unwrap())
+            .unwrap();
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (port, tls) = (door.local_addr().unwrap().port(), tokio_rustls::TlsAcceptor::from(Arc::new(c)));
+        let heard = Arc::<Mutex<Vec<String>>>::default();
+        let log = heard.clone();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = door.accept().await.unwrap();
+                let Ok(mut s) = tls.accept(s).await else { continue };
+                let mut b = vec![0; 4096];
+                let n = s.read(&mut b).await.unwrap_or(0);
+                if n > 0 {
+                    log.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).into_owned());
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+                    let _ = s.shutdown().await;
+                }
+            }
+        });
+        (port, fingerprint(cert.der()), heard)
+    }
+    #[tokio::test]
+    async fn a_login_goes_only_to_the_right_certificate() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let (port, print, heard) = small(version).await;
+            let url = format!("https://127.0.0.1:{port}/redfish/v1/Systems");
+            let login = [("authorization", "Basic c2VjcmV0")];
+            let ask = |pin: Option<String>| {
+                let url = url.clone();
+                async move { controller("GET", &url, pin.as_deref(), &login, vec![]).await }
+            };
+            assert_eq!(certificate(&url).await, Ok(print.clone()));
+            for pin in [None, Some("0".repeat(64))] {
+                let e = ask(pin).await.unwrap_err();
+                assert!(e.contains("no safe connection") && !e.contains("127.0.0.1"), "{e}");
+            }
+            assert_eq!(*heard.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(ask(Some(print)).await, Ok((200, b"{}".to_vec())));
+            assert!(heard.lock().unwrap()[0].contains("c2VjcmV0"));
+            let plain = url.replace("https", "http");
+            assert!(controller("GET", &plain, None, &login, vec![]).await.is_err());
         }
     }
 }

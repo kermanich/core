@@ -966,6 +966,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1032,6 +1033,7 @@ dependencies = [
  "jiff",
  "kermanich-proto",
  "pulldown-cmark",
+ "rcgen",
  "ring",
  "rustls",
  "rustls-native-certs",

@@ -17,7 +17,7 @@ use crate::{
     nodes::{MachineRow, NodeState},
     refs,
     rollout::RolloutRow,
-    traffic,
+    traffic, upkeep,
     why::duration,
     world::sleep_ms,
 };
@@ -25,7 +25,7 @@ use kermanich_model::{Answer, Condition, Id, Object, State, Value, units};
 use kermanich_proto::{
     BoxFuture, Fault,
     client::Request,
-    cluster::{AlertView, AlertsView, ClusterReply, ClusterRequest, QuietView, ReceiverView},
+    cluster::{AlertView, AlertsView, ClusterReply, ClusterRequest, Grade, QuietView, ReceiverView},
     health::{self, Judgement, Measure, Question},
     secrets::{self, Hidden},
 };
@@ -350,22 +350,56 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
     // Lost, and nobody meant it: a machine that is drained is being worked on.
     let away: Vec<&MachineRow> = machines
         .iter()
-        .filter(|m| m.state != NodeState::Ready && m.dead.is_none())
+        .filter(|m| m.state != NodeState::Ready && !m.gone())
         .filter(|m| m.drain.as_ref().is_none_or(|d| d.until <= now))
         .collect();
     let named = |m: &MachineRow| v.row::<crate::db::NodeRow>(m.node.as_str()).is_some();
     if on("machine") {
         for m in away.iter().filter(|m| named(m)) {
             let lost = m.state == NodeState::Lost;
-            let how = if lost { "is lost" } else { "does not answer" };
+            let off = m.dead.is_some();
+            let how = match lost {
+                _ if off => "was lost, and the core has switched it off",
+                true => "is lost",
+                false => "does not answer",
+            };
             add(
                 format!("machine:{}", m.name),
                 format!("the machine {} {how}", m.name),
-                "kermanich node list, and look at the machine itself".into(),
+                match off {
+                    true => format!("find out why, then kermanich node power on {}", m.name),
+                    false => "kermanich node list, and look at the machine itself".into(),
+                },
                 true,
                 m.since,
                 if lost { MINUTE } else { 5 * MINUTE },
             );
+        }
+        for m in machines.iter().filter(|m| m.barred()) {
+            add(
+                format!("machine:{}", m.name),
+                format!(
+                    "the machine {} still runs, although it counted as off. Others may do its work",
+                    m.name
+                ),
+                "start the machine again, and find out who said that it was off".into(),
+                true,
+                m.since,
+                0,
+            );
+        }
+        for r in v.rows::<crate::power::PowerRow>("") {
+            let m = machines.iter().find(|m| m.node == r.node);
+            if let (Some((since, _)), Some(m)) = (&r.wrong, m) {
+                add(
+                    format!("machine:{}/power", m.name),
+                    format!("the core could not switch {} off: its controller does not work", m.name),
+                    "kermanich node power list".into(),
+                    false,
+                    *since,
+                    HOUR,
+                );
+            }
         }
         for (name, ms) in silent.iter().filter(|(n, _)| !away.iter().any(|m| m.name == *n)) {
             add(
@@ -387,6 +421,16 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
     let place = |o: &Object| format!("{}/{}", v.path(&o.namespace).trim_end_matches('/'), o.label());
     if on("question") {
         for op in ops.iter().filter(waits) {
+            if op.step == crate::power::STEP {
+                add(
+                    format!("question:{}#{}", op.label, op.id),
+                    format!("{} is lost, and programs wait until somebody lets it be switched off", op.label),
+                    format!("kermanich approve {}", op.id),
+                    true,
+                    op.created,
+                    0,
+                );
+            }
             let Some(o) = v.object(&op.object) else { continue };
             let word = if matches!(op.kind, OpKind::Question { .. }) { "answer" } else { "approve" };
             add(
@@ -482,6 +526,23 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
                     90,
                     "When it is full, no copy starts there",
                 );
+            }
+        }
+        if on("hardware")
+            && let Some(care) = &p.care
+        {
+            let of = |t: &str| format!("hardware:{name}/{t}");
+            let all = upkeep::hardware::troubles(care, p.clock);
+            for t in all.iter().filter(|t| t.grade != Grade::Unknown) {
+                let text = format!("{name}: {}", t.text);
+                from(name, of(&t.name), text, t.next.into(), t.grade == Grade::Serious, t.after);
+            }
+            // What nobody can read any more is not repaired.
+            for t in all.iter().filter(|t| t.grade == Grade::Unknown) {
+                let hidden = |n: &&String| n.strip_prefix(&of("")).is_some_and(|n| t.hides(n));
+                for n in full.iter().filter(hidden) {
+                    from(name, n.clone(), "it cannot be read any more".into(), String::new(), false, 0);
+                }
             }
         }
         if on("renewal") {

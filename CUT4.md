@@ -10,7 +10,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | Administrator key inside the recovery kit | it is a folder of its own (`kermanich key administrator <folder>`) that a person puts beside the kit. Its use stands in `status` and in the console for a week. No alert is sent for it |
 | Signatures for `store skip` and `store recover` | not built. Both say what may be lost and want `--yes`; whoever may write the files may run them |
 | Recovery kit typed back as three shares | not built. The kit for a new member is one file that a person carries. Whoever has it and a disk reads every secret |
-| TPM | not built, neither for the seal key nor for a node's key. Both are files |
+| TPM | a node's keys are sealed by its TPM since ([node/spec7.md](https://github.com/kermanich/node/blob/main/spec7.md), section 6). The seal key of OpenBao is still a file on each core machine |
 | `Domain` with public names and ACME | since item 11: public names with the class `aws`, see [spec7-aws.md](spec7-aws.md). Wildcards, other DNS services and names without a class are not built |
 | `Identity`: `spiffe` socket, `external`, `provider`, sessions for AWS | not built. Certificates and tokens work (`spec4.md` 19) |
 | `StatefulService`: `questions`, "leader last" | not built. Order is by number |

@@ -581,7 +581,7 @@ impl Controller for Volumes {
     }
 }
 fn is_dead(v: &View, node: &Id) -> bool {
-    v.row::<MachineRow>(node.as_str()).is_some_and(|m| m.dead.is_some())
+    v.row::<MachineRow>(node.as_str()).is_some_and(|m| m.gone())
 }
 fn lacks(v: &View, node: &Id, feature: &str) -> bool {
     v.row::<NodeRow>(node.as_str()).is_some_and(|n| !n.hello.features.iter().any(|f| f == feature))

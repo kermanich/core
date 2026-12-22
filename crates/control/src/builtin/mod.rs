@@ -50,6 +50,7 @@ pub struct Context {
     pub up_since: u64,
 }
 pub fn install(engines: &mut Engines, c: &Context) {
+    let _ = engines.nodes.set(c.nodes.clone());
     engines.local("Service", Arc::new(Local { c: c.clone(), k: service::Services }));
     engines.local("StatefulService", Arc::new(Local { c: c.clone(), k: stateful::Sets }));
     engines.local("NodeService", Arc::new(Local { c: c.clone(), k: per_node::PerNode }));
@@ -62,12 +63,14 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
     engines.local("Alert", Arc::new(Local { c: c.clone(), k: route::Alerts }));
     engines.local("Telemetry", Arc::new(Local { c: c.clone(), k: route::Telemetries }));
+    engines.local("Upkeep", Arc::new(Local { c: c.clone(), k: route::Upkeeps }));
     engines.local("Route", Arc::new(Local { c: c.clone(), k: route::Routes }));
     engines.local("Secret", Arc::new(Local { c: c.clone(), k: secret::Secrets }));
     engines.local("Workflow", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<0> }));
     engines.local("TargetSet", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<1> }));
     engines.local("Promotion", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<2> }));
     engines.local("Volume", Arc::new(Local { c: c.clone(), k: volume::Volumes }));
+    engines.local("NodeGroup", Arc::new(Local { c: c.clone(), k: aws::group::Groups }));
 }
 
 /// The part that differs between controllers.

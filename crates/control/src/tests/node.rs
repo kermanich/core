@@ -18,6 +18,8 @@ pub struct OnNode {
     pub restarts: u32,
     exit: Option<i32>,
     pub stop: bool,
+    /// Since when it waits for a word of the core, because the machine was off. It does not run.
+    pub asks: Option<u64>,
 }
 #[derive(Default)]
 pub struct State {
@@ -53,11 +55,17 @@ pub struct State {
     /// Copies whose notes cannot be read, so it holds them with revision 0.
     pub damaged: BTreeSet<Id>,
     pub pool: Option<Pool>,
+    /// About the machine itself. Its hardware was looked at just now.
+    pub care: Option<Care>,
     pub snapshots: BTreeMap<Id, Vec<u64>>,
     /// It cannot get the key of any volume.
     pub no_keys: bool,
     /// No power: nothing runs, and nothing is said.
     pub off: bool,
+    /// How often its machine has started again.
+    pub boots: u32,
+    /// While no copy of this workload is ready, all requests to others fail. It takes so long to start.
+    pub behind: Option<(String, u64)>,
 }
 /// A command that somebody runs.
 pub struct Talk {
@@ -85,6 +93,15 @@ impl State {
     pub fn done(&self, label: &str) -> usize {
         self.ended.iter().filter(|e| e.1 == label).count()
             + self.copies.values().filter(|c| c.a.workload == label && c.phase == Phase::Finished).count()
+    }
+    /// The program ends and starts again, on a machine that stays up.
+    pub fn falls_over(&mut self, label: &str, now: u64) {
+        let mine = self.copies.iter().filter(|c| c.1.a.workload == label);
+        for id in &mine.map(|c| c.0.clone()).collect::<Vec<_>>() {
+            let c = self.copies.get_mut(id).unwrap();
+            (c.ready, c.since, c.restarts) = (false, now, c.restarts + 1);
+            self.tell(id, now);
+        }
     }
     fn tell(&mut self, id: &Id, now: u64) {
         let c = &self.copies[id];
@@ -138,6 +155,7 @@ impl State {
                     restarts: 0,
                     exit: None,
                     stop: false,
+                    asks: None,
                 };
                 self.copies.insert(id.clone(), c);
                 self.started += 1;
@@ -158,6 +176,13 @@ impl State {
                     // It went while the order was on its way.
                     None if self.ended.iter().any(|e| e.0 == copy) => {}
                     None => self.wrong.push(format!("{copy} was stopped, and it was never here")),
+                }
+            }
+            ToNode::Keep { copy } => {
+                if let Some(c) = self.copies.get_mut(&copy)
+                    && c.asks.take().is_some()
+                {
+                    c.since = now;
                 }
             }
             ToNode::Volume(o) => {
@@ -318,6 +343,8 @@ impl State {
         }
         self.counted = now;
         let mut versions = vec![];
+        let works = |b: &(String, u64)| self.copies.values().any(|c| c.a.workload == b.0 && c.ready);
+        let down = !self.behind.as_ref().is_none_or(works);
         for s in self.services.iter().flat_map(|s| &s.services) {
             for p in s.ports.iter().filter(|p| p.protocol == "http") {
                 let mut by: BTreeMap<String, (u64, &str, bool)> = BTreeMap::new();
@@ -338,7 +365,7 @@ impl State {
                 let all: u64 = by.values().map(|x| x.0).sum();
                 for (version, (weight, kind, up)) in by {
                     let n = if all == 0 { 0 } else { (100 * weight).div_ceil(all) };
-                    let bad = if up && kind != "errors" { 0 } else { n.div_ceil(3) };
+                    let bad = if up && !down && kind != "errors" { 0 } else { n.div_ceil(3) };
                     self.requests = (self.requests.0 + n, self.requests.1 + bad);
                     let key = (s.id.clone(), p.port, version.clone());
                     let c =
@@ -386,7 +413,13 @@ impl State {
                 [a, n] if a == "sleep" => n.parse::<u64>().unwrap() * 1000,
                 _ => 2_000,
             };
+            let slow = self.behind.as_ref().filter(|b| b.0 == c.a.workload).map_or(500, |b| b.1);
             let c = self.copies.get_mut(&id).unwrap();
+            match c.asks {
+                Some(t) if !c.stop && now < t + 120_000 => continue,
+                Some(_) if !c.stop => c.asks = None,
+                _ => {}
+            }
             match c.phase {
                 _ if c.stop && age >= 300 => {
                     let label = c.a.workload.clone();
@@ -411,7 +444,7 @@ impl State {
                     }
                     (c.ready, c.restarts, c.since, c.exit) = (false, c.restarts + 1, now, Some(2));
                 }
-                Phase::Running if !bad && !job && !c.ready && age >= 500 => c.ready = true,
+                Phase::Running if !bad && !job && !c.ready && age >= slow => c.ready = true,
                 _ => continue,
             }
             self.tell(&id, now);
@@ -475,6 +508,7 @@ impl FakeNode {
             whole: None,
             closed: false,
             program: Default::default(),
+            hardware: format!("4c4c4544-0051-3510-8052-b4c04f5644{n:02x}"),
         };
         let base = u32::from(hello.address);
         let state = State { base, ..State::default() };
@@ -501,10 +535,12 @@ impl FakeNode {
     pub fn boot(&self, now: u64) {
         let mut s = self.state.lock().unwrap();
         s.off = false;
+        s.boots += 1;
         for c in s.copies.values_mut() {
             (c.ready, c.since, c.restarts) = (false, now, c.restarts + 1);
             if c.phase != Phase::Finished {
                 c.phase = Phase::Waiting;
+                c.asks = c.a.name.is_some().then_some(now);
             }
         }
     }
@@ -514,6 +550,10 @@ impl FakeNode {
         let me = self.clone();
         t.spawn(async move {
             loop {
+                if me.see(|s| s.off) {
+                    sleep_ms(1000).await;
+                    continue;
+                }
                 let (a, b) = tokio::io::duplex(1 << 20);
                 let core = links.clone().serve(Link::new(a), None);
                 tokio::select! {
@@ -526,7 +566,11 @@ impl FakeNode {
         t
     }
     async fn talk(&self, mut l: Link<FromNode, ToNode>, links: &Links) {
-        let hello = self.hello.clone();
+        let mut hello = self.hello.clone();
+        let boots = self.see(|s| s.boots);
+        if boots > 0 {
+            hello.boot = format!("b{boots}");
+        }
         let now = self.world.now();
         let _ = l.out.send(FromNode::Hello(hello)).await;
         let held = {
@@ -540,12 +584,19 @@ impl FakeNode {
         let _ = l.out.send(FromNode::Holding(held)).await;
         let mut pulse = 0;
         loop {
+            // Switched off from outside.
+            if self.see(|s| s.off) {
+                return;
+            }
             if self.world.now() >= pulse {
                 pulse = self.world.now() + 5_000;
-                let _ = l
-                    .out
-                    .send(FromNode::Pulse(Pulse { pool: self.see(|s| s.pool), ..Pulse::default() }))
-                    .await;
+                let (pool, mut care) = self.see(|s| (s.pool, s.care.clone()));
+                let clock = self.world.now();
+                if let Some(h) = care.as_mut().and_then(|c| c.hardware.as_mut()) {
+                    h.at = clock;
+                }
+                let p = Pulse { pool, clock, care: care.map(Box::new), ..Pulse::default() };
+                let _ = l.out.send(FromNode::Pulse(p)).await;
             }
             let out = std::mem::take(&mut self.state.lock().unwrap().out);
             for m in out {

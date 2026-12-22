@@ -194,11 +194,18 @@ pub fn unwrap(v: &View, now: u64, who: &str, q: client::Request) -> Result<(Stri
 /// What a sign-in never opens, whatever the role: things that would let its person in without the provider,
 /// or let them approve a deletion.
 pub fn refused(q: &client::Request) -> bool {
-    use ClusterRequest::{AddKey, AddMember, AddNode, SetProvider};
+    use ClusterRequest::{AddKey, AddMember, AddNode, ReplaceKey, SetPower, SetProvider};
     matches!(
         q,
         client::Request::AddApprover(_)
-            | client::Request::Cluster(AddKey { .. } | AddMember { .. } | AddNode { .. } | SetProvider(_))
+            | client::Request::Cluster(
+                AddKey { .. }
+                    | AddMember { .. }
+                    | AddNode { .. }
+                    | ReplaceKey { .. }
+                    | SetPower { .. }
+                    | SetProvider(_)
+            )
     )
 }
 /// The object that may use the secret of the client, and which secret.

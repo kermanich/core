@@ -26,6 +26,7 @@ pub mod operations;
 pub mod outside;
 pub mod people;
 pub mod plan;
+pub mod power;
 pub mod promote;
 pub mod pulls;
 pub mod refs;
@@ -40,6 +41,7 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 pub mod traffic;
+pub mod upkeep;
 pub mod usage;
 pub mod watch;
 pub mod why;

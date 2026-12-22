@@ -45,7 +45,9 @@ pub struct Api {
     /// Reads what is published for outsiders.
     pub reader: Arc<dyn crate::issuer::Reader>,
     pub alerts: Arc<crate::alerts::Alerts>,
+    pub upkeep: Arc<crate::upkeep::Upkeep>,
     pub signin: Arc<crate::signin::SignIn>,
+    pub power: Arc<crate::power::Power>,
 }
 type Answered = Result<Reply, Fault>;
 /// How long a terminal or a stream can outlive the role that allowed it.
@@ -306,7 +308,13 @@ impl Api {
                 if let Some(r) = self.signin.manage(who, &q).await {
                     return r.map(Reply::Cluster);
                 }
+                if let Some(r) = self.power.answer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
                 if let Some(r) = self.alerts.answer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = self.upkeep.answer(who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = crate::limits::answer(self.db(), who, &q).await {

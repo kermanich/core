@@ -24,6 +24,7 @@ use kermanich_proto::{
     approval::Lost,
     change::{Asked, AskedFrom, ClaimKind, Phase},
     engine::{Again, Call, Child, Effect, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
+    node::CoreAt,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -210,7 +211,7 @@ pub fn subject(
         operation: work.operation.clone(),
         now,
         cloud: cloud::of(v, o),
-        machine: crate::builtin::aws::volume::machine(v, o),
+        machine: crate::builtin::aws::volume::machine(v, o).or_else(|| crate::builtin::aws::group::machine(v, o)),
         object: o.clone(),
     }
 }
@@ -224,8 +225,10 @@ fn answers(v: &View, id: &Id) -> Vec<(OpRow, String, String)> {
     v.operations(id).into_iter().filter(|op| op.asked.from != AskedFrom::Run).filter_map(given).collect()
 }
 /// Asks the gate about one call of this object, as things are now.
+/// `cores`: the members of the core now. Empty: nobody can tell, and no machine goes without a signature.
 pub fn ask_gate(
     v: &View,
+    cores: &[CoreAt],
     o: &Object,
     work: &Work,
     step: &str,
@@ -235,7 +238,9 @@ pub fn ask_gate(
 ) -> Verdict {
     let (plan, surprise) = (work.plan.as_str(), work.surprise);
     let moves = crate::builtin::aws::volume::moves(v, o);
-    let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves };
+    let facts = crate::builtin::aws::group::facts(v, cores, o, work.handle.as_deref().or(work.removed.as_deref()));
+    let machine = facts.as_ref();
+    let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves, machine };
     // Counting reads every key of the target, and only a delete needs it.
     let counts =
         if effect == Effect::Delete { v.delete_counts(&target_key(o), now) } else { Default::default() };
@@ -822,7 +827,7 @@ impl Driver {
                 }
                 _ => continue,
             };
-            let gate = ask_gate(&r.v, &r.o, &work, &call.step, call.effect, &call.loss, self.now());
+            let gate = ask_gate(&r.v, &self.engines.cores(), &r.o, &work, &call.step, call.effect, &call.loss, self.now());
             let id = op_id(&r.o.id, &call.step, &work.plan);
             match gate {
                 Verdict::Go(_) => {
@@ -914,7 +919,7 @@ impl Driver {
         let (step, loss) = (i.call.step.clone(), i.call.loss.clone());
         let mut place = None;
         let pass = loop {
-            let pass = match ask_gate(&r.v, &r.o, &orders(&r, &i), &step, i.call.effect, &loss, now) {
+            let pass = match ask_gate(&r.v, &self.engines.cores(), &r.o, &orders(&r, &i), &step, i.call.effect, &loss, now) {
                 Verdict::Go(p) => p,
                 #[cfg(test)]
                 _ if self.off(Protection::Gate) => crate::gate::no_gate(),
@@ -1157,7 +1162,7 @@ impl Driver {
             Ok(i) => i,
             Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
         };
-        let verdict = ask_gate(&r.v, &r.o, &orders(&r, &i), &i.call.step, i.call.effect, &i.call.loss, now);
+        let verdict = ask_gate(&r.v, &self.engines.cores(), &r.o, &orders(&r, &i), &i.call.step, i.call.effect, &i.call.loss, now);
         let allowed = matches!(verdict, Verdict::Go(_)) || self.off(Protection::Gate);
         // The token carries the time of the first try.
         let first = Id::parse(&i.token).map_or(i.at, |t| millis(&t));
@@ -1445,7 +1450,7 @@ impl Driver {
     /// Nothing is left outside. The gate decides about the object as well.
     async fn remove(&self, r: Round) -> Result<Pause, WriteError> {
         let now = self.now();
-        let pass = match ask_gate(&r.v, &r.o, &r.work, "remove", Effect::Delete, &Loss::Nothing, now) {
+        let pass = match ask_gate(&r.v, &self.engines.cores(), &r.o, &r.work, "remove", Effect::Delete, &Loss::Nothing, now) {
             Verdict::Go(p) => p,
             Verdict::NeedsPerson(why) => return self.needs_permit(r, "remove", &Loss::Nothing, &why).await,
             Verdict::Never(_) => return Ok(Pause::After(300_000)),

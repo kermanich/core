@@ -102,6 +102,7 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
         whole: None,
         closed: false,
         program: Default::default(),
+        hardware: String::new(),
     };
     let assigned = async || {
         let s = tokio::net::UnixStream::connect(root.join("run/node.sock")).await.unwrap();

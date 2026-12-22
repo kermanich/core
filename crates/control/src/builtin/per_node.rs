@@ -266,6 +266,8 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Wave) -> Step {
     }
     let ready: BTreeSet<&Id> = done.iter().filter_map(|c| c.node.as_ref()).collect();
     match seen.nodes.iter().find(|p| !p.empty && !ready.contains(&p.node)) {
+        // On a machine that is being emptied it goes last, and nothing says when the others have gone.
+        None if seen.nodes.iter().any(|p| !p.open && !p.empty) => Step::Settled { recheck_seconds: 15 },
         None => Step::Settled { recheck_seconds: 300 },
         Some(p) => {
             let many = format!("{} of {} nodes are ready", done.len(), seen.nodes.len());

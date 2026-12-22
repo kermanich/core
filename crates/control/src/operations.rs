@@ -400,17 +400,34 @@ pub fn row(tx: &Tx, id: String, o: &Object, step: &str, kind: OpKind, asked: Ask
     }
 }
 fn about_approvers(tx: &mut Tx, step: &str, name: &str, what: &str, input: Value, who: &str) -> String {
-    let id = new_id(tx, &nobody(), step);
     let asked = Asked { by: who.into(), from: AskedFrom::Person, reason: String::new() };
+    let id = about_nobody(tx, step, ("Approver", name), what, input, asked);
     tx.audit(None, step, Value::map([("name", name.into()), ("operation", id.as_str().into())]));
-    let namespace = "/".into();
-    let l =
-        Lost { object: nobody(), namespace, kind: "Approver".into(), name: name.into(), what: what.into() };
+    id
+}
+/// An operation about something that is no object, and that waits for a signature. What is signed names it
+/// and says what happens to it.
+pub(crate) fn about_nobody(
+    tx: &mut Tx,
+    step: &str,
+    (kind, name): (&str, &str),
+    what: &str,
+    input: Value,
+    asked: Asked,
+) -> String {
+    let id = new_id(tx, &nobody(), step);
+    let l = Lost {
+        object: nobody(),
+        namespace: "/".into(),
+        kind: kind.into(),
+        name: name.into(),
+        what: what.into(),
+    };
     tx.put(OpRow {
         rev: 0,
         id: id.clone(),
         object: nobody(),
-        label: format!("Approver/{name}"),
+        label: format!("{kind}/{name}"),
         step: step.into(),
         plan: input.digest(),
         loses: vec![format!("{name} {what}")],
@@ -484,7 +501,7 @@ pub fn ask_with_id(
     let after = open.iter().map(|x| x.created + 1).max().unwrap_or(0);
     let w = v.work(&o.id);
     let effect = if loss.is_loss() { Effect::Delete } else { Effect::Change };
-    let (kind, reason) = match ask_gate(v, o, &w, operation, effect, loss, tx.now) {
+    let (kind, reason) = match ask_gate(v, &[], o, &w, operation, effect, loss, tx.now) {
         Verdict::Never(why) => return Err(Fault::new("Refused", why)),
         Verdict::Go(_) => (OpKind::Plain, asked.reason.clone()),
         Verdict::NeedsPerson(reason) => (OpKind::Permit { at: None }, reason),
@@ -592,6 +609,9 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
         ("plan", op.plan.as_str().into()),
     ];
     tx.audit(o.as_ref(), &format!("approved{how}"), Value::map(what));
+    if op.object == nobody() && op.step == crate::power::STEP {
+        return crate::power::signed(v, tx, op, &by.name);
+    }
     if op.object == nobody() {
         return about_approvers_signed(v, tx, op, &by.name);
     }

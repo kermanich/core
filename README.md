@@ -8,10 +8,15 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 
 The repairs come with the next push. If one of these hits you, delete nothing on the machines and open an issue.
 
+- **Most important: a commit that removes most of the files deletes programs without anybody's permit.** More than 10 objects of a target, or more than a fifth of them, should wait for a signature. They wait for one hour only:
+  - **At once**, although kermanich asks: `Route`s serve nobody, the moving addresses of an `Entry` are taken away, the rules of a `NetworkPolicy` and of `uses` are gone, `Job`s no longer start, and a copy that dies is not replaced.
+  - **After an hour**, at the latest when the core restarts, is upgraded or gets a new leader: services with their running copies, jobs, routes, settings and all other objects without data are deleted. With the AWS add-on also DNS records, the listeners and target groups of a load balancer, and the policy of a bucket.
+  - **What holds data still waits for a signature:** `Volume`s, the database of a `Postgres`, and `Secret`s; on AWS the bucket with its files, the disk, the load balancer itself and the machines of a `NodeGroup`.
+  - **What to do:** put the files back and sync, before anything restarts or upgrades the core. A folder without any object is refused, so that case is safe.
+  - Measured with this version in a simulated installation, and for AWS with a simulated account.
 - **One copy of the store instead of three.** If the first machine was set up without `--address` and got its address later, the store never reaches the other members, although `setup` says "Ready". Losing the first machine then loses the store, unless there is a [backup](#the-disk-with-the-data-is-gone). Look at `kermanich member list`: a member that stays at "catches up" has no copy. Set up the first machine with `kermanich setup --address <its address>` from the start.
 - **`member add` right after a later `setup --address`** can give a token that names no core. The new machine then stops with a wrong message about lost disks. Make a new token after some seconds.
 - **A power cut while a volume is being made** can keep the volumes of that machine from opening after the restart. The data is still there.
-- **An emptied repository takes your `Route`s out of service, although kermanich asks before it deletes.** Too many deletions at once wait for a permit, and nothing is deleted without it. But a `Route` whose deletion waits is no longer served. Put the files back and sync, and the `Route`s are wanted again. Other objects can be hit too: a copy that starts in that time may not get a `Secret` whose deletion waits. Shown for `Route` in a simulated installation; the rest was found by reading the code.
 - **`kermanich upgrade` does not work on a single machine that was set up without `--address`.** It ends with `nobody knows where local is`, before it has changed anything. Wait for the repair.
 - **`allow` of an `Entry` does nothing.** The file format takes the list of namespaces that may attach, but no program reads it: a `Route` from any namespace gets in. Do not rely on it to keep teams apart.
 - **`access` of a `Postgres` with `role: reader` does not limit a program of the same namespace.** Such programs may use the database as `app` in any case. Only `owner` needs an entry.

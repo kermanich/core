@@ -4,6 +4,15 @@ The control plane: a replicated store, plans, the gate that protects data, Git s
 
 Part of [kermanich](https://github.com/kermanich), one control plane for a cluster and the cloud around it. **Early work: not ready for production.**
 
+## Known faults (22 December 2026)
+
+The repairs come with the next push. If one of these hits you, delete nothing on the machines and open an issue.
+
+- **One copy of the store instead of three.** If the first machine was set up without `--address` and got its address later, the store never reaches the other members, although `setup` says "Ready". Losing the first machine then loses the store, unless there is a [backup](#the-disk-with-the-data-is-gone). Look at `kermanich member list`: a member that stays at "catches up" has no copy. Set up the first machine with `kermanich setup --address <its address>` from the start.
+- **`member add` right after a later `setup --address`** can give a token that names no core. The new machine then stops with a wrong message about lost disks. Make a new token after some seconds.
+- **A power cut while a volume is being made** can keep the volumes of that machine from opening after the restart. The data is still there.
+- **Do not use `kermanich updates` together with `--fence automatic`** (see the table below).
+
 ## What works, and where it was proven
 
 | | State |

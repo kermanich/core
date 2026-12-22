@@ -1,6 +1,6 @@
 # Own machines: power as a proof, and an address that moves
 
-What bare metal needs from the core and has no cloud to ask for. Sections 1 to 8 are built. Section 9 is a design, and nothing of it is built.
+What bare metal needs from the core and has no cloud to ask for. Sections 1 to 8 are about the power, section 9 is about the address. Both are built, and wait for their first run on the test host.
 
 ## 1. What it solves
 
@@ -58,7 +58,7 @@ Then the same happens as after `confirm-dead`, and the machine is `off`. Its dis
 - Between the last look and the order there are some milliseconds in which the machine may come back. It loses its power then.
 - Not built: IPMI (its passwords can be read from the wire), sessions of Redfish (each call has the login), `@Redfish.ActionInfo`, controllers that only know TLS with RSA key exchange or SHA-1, switched power sockets, and machines without a controller. For those `confirm-dead` stays.
 - A job that must never run twice at once also waits for the proof, and gets it when a power-off happens. Alone it does not cause one.
-- Outgoing calls now also accept TLS 1.2, because many controllers have nothing newer. That holds for web hooks, certificates and backups too. Between our own programs it stays TLS 1.3 only.
+- Outgoing calls now also accept TLS 1.2, because many controllers have nothing newer. That holds for web hooks, certificates and backups too. Only suites with ECDHE and an AEAD cipher are offered, which a test reads from the first message of the connection. Between our own programs it stays TLS 1.3 only.
 
 ## 7. Prior art read
 
@@ -78,90 +78,103 @@ No code was taken from any of them.
 - **Certificate** (`crates/github/src/http.rs`): over TLS 1.2 and 1.3 the login never reaches a server with another certificate.
 - **On real virtual machines:** `e2e/metal/fence.sh`, with a small Redfish server of our own (`e2e/metal/redfish`) in front of the switch of the host. See `e2e/metal/README.md`.
 
-## 9. An address that moves (design, not built)
+## 9. An address that moves
 
-**Goal:** callers use one address, such as `10.0.0.80`. It is on one edge machine at a time, and when that machine fails, another has it within a few seconds. For a flat network, without a router that speaks BGP.
+**Goal:** callers use one address, such as `10.0.0.80`. It is on one machine at a time, and when that machine fails, another one has it within about 4 s, also while no core is there. For one flat network, without a router that speaks BGP.
 
 ```yaml
 kind: Entry
 name: public
 spec:
   addresses: [10.0.0.80, 10.0.0.81, "2001:db8::80"]
-  nodes: {labels: {edge: "yes"}}     # default: every machine whose proxy serves
-  announce: {l2: {}}
+  nodes: {labels: {edge: "yes"}}     # default: all machines
+  announce: {l2: {}}                 # or {l2: {firstNumber: 200, preempt: false}}
 ```
 
-Several addresses are shared out over the edges, so that more than one of them works. With one address the others stand by.
+This is VRRP version 3 (RFC 9568), as `design/base-resources/route.md` section 6 says, written in Rust in the node agent: `vrrp.rs` decides, as pure functions, and `moving.rs` does it to the kernel and the network.
 
-### Who decides
+**Two machines may have an address for a moment.** Every edge serves the same routes and shares no state with the others, so this costs broken connections and no data. That is why no core has to decide.
 
-The core, as the leader, gives each address to one edge with a **lease**. The edge asks for it again every second over the connection it has.
+### Who has it
 
 | Rule | Why |
 |---|---|
-| The lease lasts 5 s. The edge counts from the moment it **sent** the request | no clock is compared with another one. Only the speed of two clocks matters |
-| The leader answers only after a majority has confirmed, after the request came, that it still leads | an old leader cannot renew what a new one gives away |
-| The core gives the address to another edge when the old one says it has taken it off, or when it is proven off (sections 4 and 5), or 6 s after the last answer | the second in between is for clocks that run up to 20 % apart |
-| A new leader waits 6 s before it gives any address to somebody else | it does not know what the old one answered last |
-| Only the holder is stored, not each renewal | one write for each move, none per second |
-| **The kernel takes the address off by itself:** it is set with a life of 5 s (`valid_lft`), and each renewal sets it again | a dead or hanging agent cannot keep it |
-| The holder gives it back at once when its proxy does not work, on a drain, and before an update of the agent | then the move takes well under a second |
-| It stays where it is when a better edge comes back | each move breaks connections |
+| The core sends one list to all nodes: addresses, machines with their own addresses, who is out. The agent keeps it on disk | a restart without a core works |
+| An empty list counts only if it says that it is meant. An unreadable one: the agent takes nothing until a core sends it again | a gap in what we know removes nothing |
+| Each machine works out the same order from the list. In each place of the order the addresses are shared out evenly, and ties go by hash | with two addresses two machines work, and after a loss its addresses do not all go to one |
+| The holder speaks once a second. The next one takes over after 3 s of silence and a part of a second by its place | the default of the RFC |
+| An edge whose proxy does not serve, that is drained, has no cable, or whose agent ends, takes the address off and says so (priority 0). The next one has it after about a third of a second | nobody waits for silence that is planned |
+| Who is not first in the order waits 4 s longer for an address from which nobody was heard yet | machines that start together would otherwise all leave it to the quickest one. Found by the test with real kernels |
+| It stays where it is when a better one comes back, unless `preempt: true` | each move breaks connections |
+| The kernel gets the address for 3 s, again with each message | an agent that hangs cannot keep it |
+| A holder whose messages the kernel refuses (its own firewall, for example) stays until it hears another one, and then gives way to anybody | the others take the address after 3 s. To give up before that leaves callers without anybody for 2 s, and for ever if there is no other machine. Found on real machines |
+| An agent that could not speak for 3 s takes itself for replaced and listens first | found by the simulator: otherwise it wakes up and takes the address back |
+| If no other machine could take the address, it stays for 60 s when the agent ends | one edge alone loses nothing by an update of its agent |
 
-**After a loss** callers wait about 6 to 7 s *(estimate: the rest of the lease, one answer, one announcement)*. VRRP takes about 4 s. Connections that were open break in every case.
+A machine that only does not answer the core stays in the list. The others hear whether it serves.
 
-### When the core is away
+### On the machine
 
-This is the price of a strict lease, and the only real choice here. Without a core nobody renews, so the address would vanish after 5 s, although every program still runs. This breaks "what a node was told to run, it keeps running without the core".
+- The address goes to the card that has a network it belongs to, alone (`/32`, `/128`) and never as the sender of the machine's own connections.
+- **Before the first use** after a start the agent asks three times whether somebody else has the address (RFC 5227, and neighbour solicitation for IPv6), 5 to 7 s in all. If so, it does not take it, and `status`, `why` and an alert name the hardware address. The core's list has the hardware addresses of all our machines, so none of them is called a stranger, also when two have the address. It asks again every 30 s. A machine of ours that is heard with the address ends the questions. After a move nobody asks, because it would cost seconds. Whoever uses the address later is reported when they speak.
+- **Callers are told** at once, every 1.1 s for 5 s, then once a minute: ARP as question and as answer, for IPv6 a neighbour advertisement with `override`. Also when two holders have just heard each other.
+- `arp_ignore=1` and `arp_announce=2` on that card: the machine answers only for addresses of the card that was asked.
+- One thread does only this. It gives up when the rest of the agent has not looked at the proxy for 3 s.
+- `Entry.status.addresses` says which machine has each address. The built-in alert `address` tells after a minute that an address is nowhere, on two machines, used by a stranger, or on a machine that cannot tell the others.
 
-**Recommended: a named deputy.** Each lease names one other edge.
+### What somebody in the same network can do
 
-1. If the core does not answer, the holder asks the deputy each second, inside the tunnel: "promise not to take it for the next 5 s". With the promise it keeps the address.
-2. A deputy that hears the core itself promises nothing. Then the holder is the one that is cut off, and its lease ends.
-3. A deputy that has promised refuses the address from the core until the promise has run out.
-4. The core moves the address without the holder's word **only to the deputy**. Anybody else gets it when holder or deputy has answered, or one of them is proven off. Another deputy counts from the moment the holder has confirmed it.
+**VRRP has no authentication.** The RFC removed it, because it did not help (section 9 there). Somebody with a machine in the same network segment can:
+- send messages in the name of one of our machines with a high priority. Then every edge steps back, and the address is nowhere;
+- take the address by ARP or neighbour discovery, without any VRRP. That works against every address in such a network.
 
-So there are never two holders. The address goes away only if the core **and** the deputy are both out of the holder's reach. The price: if holder and deputy are cut off together, the address stays with them until a person or a power-off decides.
+They cannot read or change what goes over TLS, because they have no certificate, but they can keep callers out. What we do: messages with a TTL or hop limit other than 255 are dropped, so nobody can send them through a router. So are those whose sender is no machine in the list, with a priority of 255, or damaged. The firewall of a closed machine lets protocol 112 in only from those machines, only to the two groups, only with 255. A forged sender passes all of this. **Put edges into a network of their own**, or let the switch check senders (DHCP snooping with ARP inspection, or filters for VRRP on ports that are no edges).
 
-| | Never two holders | Core away | Core and deputy away |
-|---|---|---|---|
-| lease only | yes | address gone after 5 s | gone |
-| **lease and deputy** | yes | stays, but moves to nobody | gone |
-| VRRP, as `route.md` says now | no | stays, and moves | stays |
+### Different from the RFC
 
-`route.md` section 6 says today that we write VRRP ourselves, that two holders do no harm, and that a takeover needs no core. The order for this work says the opposite: decided by the core, never two holders. **`route.md` has to be changed with it.** What VRRP does better is a loss of an edge while the core is away. What it does worse: with a half-broken switch both edges answer, and callers jump between them for as long as it lasts.
-
-### On the edge
-
-- The address goes to the interface that has a network it belongs to. None: the edge says so and gets no lease.
-- **Before the first use** it asks the network whether somebody else has it (ARP probe, and duplicate detection for IPv6). If so, it is not taken, and `status` names the hardware address. This also finds a printer with the same address.
-- After a move that check is left out, because the old holder is known to be off it, and it would cost seconds.
-- **Announcing:** a gratuitous ARP, as request and as reply, or an unsolicited neighbour advertisement with `override`. At once, then every 1.1 s for 5 s, then once a minute.
-- The kernel answers for the address, on that interface only (`arp_ignore=1`, `arp_announce=2`). Envoy listens on every address already.
-- Agent in Rust, over `AF_PACKET` and netlink. No new program, no new licence.
+| RFC 9568 | Here | Why |
+|---|---|---|
+| a virtual hardware address for each address (7.3) | the machine's own one, told anew after a move | many switches and hypervisors refuse a second one on a port. The price: a caller that ignores these messages stays with the old one until its own entry ends |
+| preemption is on by default | off | it breaks connections |
+| no word about a holder that slept | after 3 s it listens first | see above |
+| anybody's priority 0 counts | only that of the known holder | late words of the one before would start a second election |
+| a router is known by its number | by the address in the message; the number is still sent | a number can be the same twice while the list changes |
 
 ### Limits
 
-- One edge carries everything for an address. More needs more addresses or BGP.
-- Callers in the same network that ignore gratuitous ARP keep the old hardware address until their own entry runs out. We use the machine's own one, not a virtual one as VRRP has, because many switches and hypervisors refuse a second one on a port.
+- One machine carries everything for an address. More needs more addresses, or BGP.
+- After a start of everything the addresses can be shared out unevenly, if the machines or their proxies need different times, and nothing moves back. `preempt: true` evens it out, and so does a drain.
+- **The numbers** (`firstNumber` and following, 200 by default) must not be used by another VRRP router in the network, or both may step back. We do not look for that.
+- If the machines cannot hear each other, for example because their own firewall drops protocol 112, each takes the addresses. The alert says so. A closed machine opens the way by itself.
 - It does not work in clouds, over most Wi-Fi, and behind switches that tie addresses to ports.
-- A virtual machine that is stopped from outside and goes on later may have the address for the rest of its 5 s.
+- A machine that gets another address of its own says so to the core within 30 s. Until then the others do not hear it.
+- Without a `Route` no proxy runs, and then no machine takes the addresses.
+- `nodes` chooses by labels, as in `NodeService`. `route.md` writes `groups`.
+
+### Considered and not taken
+
+| | Why not |
+|---|---|
+| The core gives each address out with a lease, and a named deputy confirms it while the core is away, so that there are never two holders | the address could not move without a core, and it would be gone if the core and the deputy were away together. It prevents something that does no harm here |
 
 ### Prior art read
 
 | Source | What it does | What we do differently, and why |
 |---|---|---|
-| [metallb/metallb](https://github.com/metallb/metallb), Apache-2.0, `internal/layer2/announcer.go` and `speaker/layer2_controller.go` `3db6aab`, `internal/layer2/arp.go` and `ndp.go` `c99a214` | every speaker works out the same winner by hash from the members it sees, without a lease. Answers ARP itself. Announces at once and every 1.1 s for 5 s, as request and reply | speakers that see different members have two winners. We take over the way of announcing, not the way of choosing. The best one wins there again when it comes back; here the holder keeps it |
-| [kube-vip/kube-vip](https://github.com/kube-vip/kube-vip), Apache-2.0, `pkg/arp/arp.go` `be536ea`, `pkg/vip/arp.go` `172d53f`, `pkg/vip/address.go` `fd5d59c` | a Kubernetes lease chooses. The address is on the interface and announced every few seconds. It may stay after the lease is lost (`PreserveVIPOnLeadershipLoss`). It uses a life of 60 s for addresses that come from DNS | the life in the kernel is the safety itself here, not only for DNS |
-| [kubernetes/client-go](https://github.com/kubernetes/client-go), Apache-2.0, `tools/leaderelection/leaderelection.go` `4563439` | says itself that it "does not guarantee that only one client is acting as a leader". Only looks at its own clock | the same view of clocks. In addition the leader proves itself for each answer, and the kernel enforces the end |
-| [acassen/keepalived](https://github.com/acassen/keepalived), GPL: only the manual, `doc/man/man5/keepalived.conf.5.in` `2222f5b` | VRRP. Announces again after 10 s, and every minute if told so. `nopreempt` keeps the address where it is | no code read or taken. We keep the repeat and the staying |
-
-ARP probes (RFC 5227), neighbour discovery (RFC 4861) and VRRP (RFC 9568) are described here from memory. They are read before building.
+| RFC 9568 (VRRPv3), 5227 (address conflicts in IPv4), 4861 (neighbour discovery) | message, states, times, questions before the first use | see the table above. RFC 5227 forbids asking again and again, so we only listen while we have the address |
+| [metallb/metallb](https://github.com/metallb/metallb), Apache-2.0, `internal/layer2/announcer.go` and `speaker/layer2_controller.go` `3db6aab`, `internal/layer2/arp.go` and `ndp.go` `c99a214` | every speaker works out the same winner by hash from the members it sees. Answers ARP itself. Announces at once and every 1.1 s for 5 s, as question and answer | same way and rhythm of announcing. We choose by who speaks, not by a list of members, and the kernel answers ARP. There the best one wins again when it comes back |
+| [kube-vip/kube-vip](https://github.com/kube-vip/kube-vip), Apache-2.0, `pkg/arp/arp.go` `be536ea`, `pkg/vip/arp.go` `172d53f`, `pkg/vip/address.go` `fd5d59c` | a Kubernetes lease chooses. The address is on the interface, with a life of 60 s if it comes from DNS | the life in the kernel is 3 s and is for every address |
+| [acassen/keepalived](https://github.com/acassen/keepalived), GPL-2.0: only the manual, `doc/man/man5/keepalived.conf.5.in` `2222f5b` | VRRP. Announces again every minute if told so. `nopreempt` keeps the address where it is | no source read or taken. We keep the repeat and the staying |
 
 ### How it is tested
 
-The simulator gets a network that loses, delays and splits, clocks that run up to 20 % apart, cores that die, and agents that hang. The rule after each step: at most one kernel has the address. On the test host: three edges, a caller each 100 ms, and the power of the holder cut, its cable pulled, its agent stopped (`SIGSTOP`), and the core stopped as a whole.
+- `vrrp.rs`: machines with clocks up to 15 % too fast or slow, and a network that loses, delays, repeats and cuts. After any mix of failures and then calm, one machine has the address within 12 s and keeps it. A loss costs less than 3.7 s, and giving up less than 0.5 s.
+- `moving.rs`, with real kernels in network namespaces (needs root): three machines, a caller and a stranger, IPv4 and IPv6. The proxy fails, the cable is pulled, somebody forges messages, the agent ends, the last machine's agent is replaced.
+- `closed.rs`: the kernel takes the rules, and the one for VRRP stands before those that let answers in.
+- `e2e/metal/address.sh`, on virtual machines: a caller ten times a second, and the longest silence for a power cut, a hanging agent, a new agent, a dead proxy, a drain, machines that do not hear each other, and all of it without a core.
+
+**Measured** on 2026-12-22 with `address.sh`, on five virtual machines (KVM) on one host, the longest silence for a caller: power cut 3.4 s, power cut without a core 2.9 s, hanging agent 0.1 s, new agent 0.4 s, dead proxy 0.7 s, drain 0.4 s. In the same run a machine whose VRRP was blocked cost 2.0 s; the cause is repaired (first table), and not measured again there yet.
 
 ### After that: BGP
 
-All edges announce the same address to the routers, so all of them work, and a lost one is out in about 1 s with BFD. No lease is needed, because several holders are what one wants. `route.md` names GoBGP (Apache-2.0) as a separate program. That stays the plan. An edge takes its route back when its proxy does not work, and keeps announcing without the core.
+All edges announce the same address to the routers, so all of them work, and a lost one is out in about 1 s with BFD. `route.md` names GoBGP (Apache-2.0) as a separate program. That stays the plan.

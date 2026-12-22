@@ -61,7 +61,7 @@ fn secret(name: &str, keys: &str) -> String {
         "---\nkind: Secret\nname: {name}\nspec: {{source: {{import: {{keys: [{keys}]}}}}, access: [{{to: Telemetry/t}}]}}\n"
     )
 }
-fn telemetry(more: &str) -> String {
+pub(super) fn telemetry(more: &str) -> String {
     let all = [secret("hook", "url"), secret("alive", "url"), secret("mail", "username, password")].concat();
     format!(
         "{all}---
@@ -84,7 +84,7 @@ async fn ask(c: &Core, who: &str, q: ClusterRequest) -> Result<AlertsView, Fault
     }
 }
 /// The files are applied, and a person has set the values.
-async fn begin(w: &World4, objects: &str, more: &str) {
+pub(super) async fn begin(w: &World4, objects: &str, more: &str) {
     w.apply(&(telemetry(more) + objects)).await;
     for (name, keys) in [
         ("hook", vec![("url", HOOK)]),
@@ -99,10 +99,10 @@ async fn begin(w: &World4, objects: &str, more: &str) {
     }
     sleep_ms(5_000).await;
 }
-fn got(w: &World4) -> Vec<serde_json::Value> {
+pub(super) fn got(w: &World4) -> Vec<serde_json::Value> {
     w.m.outward.got.lock().unwrap().iter().map(|g| serde_json::from_str(&g.2).unwrap()).collect()
 }
-fn names(j: &serde_json::Value, k: &str) -> Vec<String> {
+pub(super) fn names(j: &serde_json::Value, k: &str) -> Vec<String> {
     j[k].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_owned()).collect()
 }
 const M: u64 = 60_000;

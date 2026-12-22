@@ -1,8 +1,8 @@
 //! `Route` and `Entry`: what the proxy of a node serves to the outside. And `Telemetry`: where it sends
 //! what it saw.
-use super::{Context, Controller, aws, next, one_role, refused, retiring, set, wait};
+use super::{Context, Controller, aws, moving, next, one_role, refused, retiring, set, wait};
 use crate::traffic;
-use kermanich_model::Value;
+use kermanich_model::{State, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
     engine::{Next, Outcome, Perform, Reading, Step, Subject},
@@ -66,18 +66,38 @@ impl Controller for Routes {
 }
 
 pub struct Entries;
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeenEntry {
+    /// The machines, if a load balancer needs them.
+    places: Vec<aws::entry::Place>,
+    /// Where the addresses that move are.
+    spots: Vec<moving::Spot>,
+    routes: bool,
+}
 impl Controller for Entries {
     const KIND: &'static str = "Entry";
     const CHILDREN: &'static [&'static str] =
         &[aws::entry::GROUP, aws::entry::BALANCER, aws::entry::TARGETS, aws::entry::LISTENER];
-    /// The machines, if a load balancer needs them.
-    type Seen = Vec<aws::entry::Place>;
+    type Seen = SeenEntry;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Self::Seen, Reading>> {
-        Box::pin(async { Ok(if aws::is_class(&s.object) { aws::entry::look(c) } else { vec![] }) })
+        Box::pin(async {
+            Ok(match aws::is_class(&s.object) {
+                true => SeenEntry { places: aws::entry::look(c), ..SeenEntry::default() },
+                false => SeenEntry {
+                    spots: moving::spots(c),
+                    routes: c.db.view().of_kind("Route").iter().any(|r| r.state != State::Retiring),
+                    ..SeenEntry::default()
+                },
+            })
+        })
     }
     fn next(&self, s: &Subject, seen: Self::Seen) -> Next {
         if aws::is_class(&s.object) {
-            return aws::entry::decide(s, &seen);
+            return aws::entry::decide(s, &seen.places);
+        }
+        if let Some(n) = moving::decide(s, &seen.spots, seen.routes) {
+            return n;
         }
         let step = if retiring(s) { Step::Gone } else { Step::Settled { recheck_seconds: 3600 } };
         let mut n = next(s, step);

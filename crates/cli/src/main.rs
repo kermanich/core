@@ -13,6 +13,7 @@ mod signin;
 mod status;
 mod store;
 mod terminal;
+mod updates;
 mod upgrade;
 
 use clap::{Args, Parser, Subcommand};
@@ -236,6 +237,9 @@ enum What {
     Source(SourceCommand),
     #[command(subcommand)]
     Node(cluster::NodeCommand),
+    /// Storage for volumes that somebody else runs, such as Ceph.
+    #[command(subcommand)]
+    Storage(cluster::StorageCommand),
     #[command(subcommand)]
     Member(cluster::MemberCommand),
     /// Who may do what.
@@ -247,6 +251,11 @@ enum What {
     /// How much a namespace may take, with everything below it.
     #[command(subcommand)]
     Limit(cluster::LimitCommand),
+    /// Security updates of the system on all machines, one after the other: what is due, and what is in the way.
+    Updates {
+        #[command(subcommand)]
+        what: Option<updates::UpdatesCommand>,
+    },
     /// What needs a person now, who is told, and whether that works.
     Alert {
         #[command(subcommand)]
@@ -689,11 +698,13 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             done(ask(Request::Operate { namespace, label, operation }, SHORT).await?)
         }
         What::Node(c) => cluster::nodes(c, json).await,
+        What::Storage(c) => cluster::storage(c, json).await,
         What::Member(c) => cluster::members(c, json).await,
         What::Role(c) => cluster::roles(c, json).await,
         What::Share(c) => cluster::shares(c, json).await,
         What::Limit(c) => cluster::limits(c, json).await,
         What::Alert { what } => cluster::alerts(what, json).await,
+        What::Updates { what } => updates::run(what, json).await,
         What::Identity { what } => cluster::identity(what, json).await,
         What::Key(c) => remote::keys(c, json).await,
         What::Signin(c) => signin::sign_in(c, json).await,

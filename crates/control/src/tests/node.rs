@@ -21,12 +21,58 @@ pub struct OnNode {
     /// Since when it waits for a word of the core, because the machine was off. It does not run.
     pub asks: Option<u64>,
 }
+/// One cluster for all machines of a test, with one image for each volume. What the agents do with the real one
+/// is tested with them.
+#[derive(Default)]
+pub struct FakeCeph {
+    /// Who may write, and by which order.
+    pub images: BTreeMap<Id, (Option<Id>, u64)>,
+    /// Machines that were shut out of an image, and how.
+    pub cut: Vec<(Id, Id, TakeOver)>,
+}
+impl FakeCeph {
+    fn hear(&mut self, me: &Id, volume: &Id, turn: u64, want: &VolumeWant) -> (VolumeIs, String) {
+        let known = self.images.get(volume).cloned();
+        match (want, known) {
+            (VolumeWant::Image { first: false, .. }, None) => {
+                (VolumeIs::Missing, "the image is not there".into())
+            }
+            (VolumeWant::Image { .. }, Some((_, last))) if last > turn => (VolumeIs::Released, String::new()),
+            (VolumeWant::Image { over, .. }, known) => {
+                if let Some((Some(other), _)) = known.filter(|k| k.0.as_ref() != Some(me)) {
+                    if *over == TakeOver::No {
+                        return (VolumeIs::Failed, "another client still has it open".into());
+                    }
+                    self.cut.push((volume.clone(), other, *over));
+                }
+                self.images.insert(volume.clone(), (Some(me.clone()), turn));
+                (VolumeIs::Ready, String::new())
+            }
+            (VolumeWant::ImageGone { .. }, _) => {
+                self.images.remove(volume);
+                (VolumeIs::Destroyed, String::new())
+            }
+            (_, Some((Some(who), last))) if who == *me => {
+                self.images.insert(volume.clone(), (None, last));
+                (VolumeIs::Released, String::new())
+            }
+            _ => (VolumeIs::Released, String::new()),
+        }
+    }
+}
 #[derive(Default)]
 pub struct State {
+    pub ceph: Arc<Mutex<FakeCeph>>,
+    me: Option<Id>,
     pub copies: BTreeMap<Id, OnNode>,
     pub volumes: BTreeMap<Id, (u64, VolumeIs)>,
     pub services: Option<Services>,
     pub edge: Option<Edge>,
+    pub moving: Option<Moving>,
+    /// Its keys do not open, and why.
+    pub locked: String,
+    /// What it says about addresses that move.
+    pub has: Vec<MovingHere>,
     /// Everything that must never happen.
     pub wrong: Vec<String>,
     /// Copies that ended, with what they were.
@@ -57,6 +103,11 @@ pub struct State {
     pub pool: Option<Pool>,
     /// About the machine itself. Its hardware was looked at just now.
     pub care: Option<Care>,
+    /// What the core has ordered about updates, each one once.
+    pub orders: Vec<CareOrder>,
+    /// `fetch` and `install`: what goes wrong.
+    pub cannot: Vec<&'static str>,
+    pub told_to_reboot: bool,
     pub snapshots: BTreeMap<Id, Vec<u64>>,
     /// It cannot get the key of any volume.
     pub no_keys: bool,
@@ -81,7 +132,7 @@ pub struct FakeNode {
     world: World,
     /// Programs with this first argument never get ready.
     broken: &'static str,
-    hello: Hello,
+    pub hello: Hello,
     /// Nodes that answer on the network between machines. `None`: there is only this one.
     pub net: Option<Arc<Mutex<BTreeSet<Id>>>>,
 }
@@ -190,11 +241,47 @@ impl State {
                 if old.is_some_and(|x| x.0 > o.revision) {
                     return;
                 }
+                if let VolumeWant::Image { .. } | VolumeWant::ImageGone { .. } | VolumeWant::Released =
+                    &o.want
+                {
+                    let placed = links.placements.now();
+                    let mine = placed
+                        .copies
+                        .iter()
+                        .find(|c| c.copy == o.volume && Some(&c.node) == self.me.as_ref());
+                    let needs = match &o.want {
+                        VolumeWant::Image { is, key, .. } => vec![&is.login, key],
+                        VolumeWant::ImageGone { is, .. } => vec![&is.login],
+                        _ => vec![],
+                    };
+                    if !needs.iter().all(|n| mine.is_some_and(|c| c.secrets.contains(n))) {
+                        self.wrong.push("a machine cannot get what it needs for an image".into());
+                    }
+                    let me = self.me.clone().unwrap();
+                    let used = self.writers(&o.volume) > 0;
+                    let (state, text) = match &o.want {
+                        VolumeWant::Image { .. } => {
+                            self.ceph.lock().unwrap().hear(&me, &o.volume, o.revision, &o.want)
+                        }
+                        _ if used => {
+                            self.wrong.push("a volume was taken from a running program".into());
+                            (VolumeIs::Failed, "a copy still uses it".into())
+                        }
+                        _ => self.ceph.lock().unwrap().hear(&me, &o.volume, o.revision, &o.want),
+                    };
+                    self.volumes.insert(o.volume.clone(), (o.revision, state));
+                    let (volume, revision, encrypted) = (o.volume, o.revision, Some(true));
+                    let s = VolumeState { volume, revision, state, text, encrypted, snapshots: None };
+                    return self.out.push(FromNode::Volume(s));
+                }
                 let is = match (&o.want, old.map(|x| x.1)) {
                     (VolumeWant::Exists { .. }, Some(VolumeIs::Ready | VolumeIs::Trashed)) => VolumeIs::Ready,
                     (VolumeWant::Exists { first: true, .. }, _) => VolumeIs::Ready,
-                    (VolumeWant::Attached { .. } | VolumeWant::Released, _) => VolumeIs::Failed,
+                    (VolumeWant::Attached { .. }, _) => VolumeIs::Failed,
                     (VolumeWant::Exists { .. }, _) => VolumeIs::Missing,
+                    (VolumeWant::Released | VolumeWant::Image { .. } | VolumeWant::ImageGone { .. }, _) => {
+                        unreachable!("above")
+                    }
                     (_, None | Some(VolumeIs::Missing)) => VolumeIs::Missing,
                     (VolumeWant::Trashed, _) => VolumeIs::Trashed,
                     (VolumeWant::Destroyed, _) => VolumeIs::Destroyed,
@@ -252,6 +339,7 @@ impl State {
                 self.edge = Some(e);
                 self.applied();
             }
+            ToNode::Moving(m) => self.moving = Some(m),
             ToNode::Session { session, order } => {
                 let event = |event| FromNode::Session { session: session.clone(), event };
                 let out = |text: &str| SessionEvent::Output { error: false, bytes: text.into(), at: 7 };
@@ -324,8 +412,42 @@ impl State {
                 }
             }
             ToNode::Refused { why } => self.wrong.push(why),
+            ToNode::Care(o) => self.look_after(o),
             _ => {}
         }
+    }
+    /// The part of `updates.rs` of the agent that the core can see.
+    fn look_after(&mut self, o: CareOrder) {
+        let fails = |what: &str| match self.cannot.iter().any(|c| *c == what) {
+            true => WorkState::Failed("404".into()),
+            false => WorkState::Done,
+        };
+        let (id, state) = match &o {
+            CareOrder::Look { id } => (id, WorkState::Done),
+            CareOrder::Fetch { id, .. } => (id, fails("fetch")),
+            CareOrder::Install { id, .. } => (id, fails("install")),
+            CareOrder::Reboot { id, .. } => (id, WorkState::Done),
+        };
+        let Some(care) = self.care.as_mut().filter(|c| c.work.as_ref().is_none_or(|w| w.id != *id)) else {
+            return;
+        };
+        care.work = Some(Work { id: id.clone(), state: state.clone() });
+        let updates = care.updates.as_mut().expect("the test has said what is due");
+        match &o {
+            CareOrder::Install { id, packages } if state == WorkState::Done => {
+                updates.after = id.clone();
+                updates.due = Measured::Known(vec![]);
+                if packages.iter().any(|p| p.name.starts_with("linux")) {
+                    updates.reboot = vec!["a new kernel".into()];
+                }
+            }
+            CareOrder::Reboot { boot, .. } => {
+                self.told_to_reboot =
+                    *boot == if self.boots > 0 { format!("b{}", self.boots) } else { "b".into() };
+            }
+            _ => {}
+        }
+        self.orders.push(o);
     }
     fn applied(&mut self) {
         let services = self.services.as_ref().map_or(0, |s| s.revision);
@@ -501,6 +623,9 @@ impl FakeNode {
                 ENCRYPTS.into(),
                 SNAPSHOTS.into(),
                 "shared-files".into(),
+                CEPH.into(),
+                MOVES.into(),
+                LOOKED_AFTER.into(),
             ],
             tunnel_key: if n == 0 { String::new() } else { format!("{n:0>43}=") },
             endpoint: None,
@@ -508,10 +633,13 @@ impl FakeNode {
             whole: None,
             closed: false,
             program: Default::default(),
+            networks: vec![(Ipv4Addr::new(10, 0, 0, n + 1).into(), 24)],
+            macs: vec![[2, 0, 0, 0, 0, n]],
+            locked: String::new(),
             hardware: format!("4c4c4544-0051-3510-8052-b4c04f5644{n:02x}"),
         };
         let base = u32::from(hello.address);
-        let state = State { base, ..State::default() };
+        let state = State { base, me: Some(id.clone()), ..State::default() };
         let state = Arc::new(Mutex::new(state));
         let n = FakeNode { id, state, world: m.world.clone(), broken: "broken", hello, net };
         let mut t = JoinSet::new();
@@ -567,6 +695,10 @@ impl FakeNode {
     }
     async fn talk(&self, mut l: Link<FromNode, ToNode>, links: &Links) {
         let mut hello = self.hello.clone();
+        hello.locked = self.see(|s| s.locked.clone());
+        if !hello.locked.is_empty() {
+            (hello.tunnel_key, hello.key) = (String::new(), None);
+        }
         let boots = self.see(|s| s.boots);
         if boots > 0 {
             hello.boot = format!("b{boots}");
@@ -590,12 +722,12 @@ impl FakeNode {
             }
             if self.world.now() >= pulse {
                 pulse = self.world.now() + 5_000;
-                let (pool, mut care) = self.see(|s| (s.pool, s.care.clone()));
+                let (pool, mut care, moving) = self.see(|s| (s.pool, s.care.clone(), s.has.clone()));
                 let clock = self.world.now();
                 if let Some(h) = care.as_mut().and_then(|c| c.hardware.as_mut()) {
                     h.at = clock;
                 }
-                let p = Pulse { pool, clock, care: care.map(Box::new), ..Pulse::default() };
+                let p = Pulse { pool, clock, care: care.map(Box::new), moving, ..Pulse::default() };
                 let _ = l.out.send(FromNode::Pulse(p)).await;
             }
             let out = std::mem::take(&mut self.state.lock().unwrap().out);

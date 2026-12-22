@@ -93,6 +93,19 @@ async fn files_of_release_1() {
     let expected = fs::read_to_string(fixtures().join("expected")).unwrap();
     let [last, hash] = expected.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{expected}") };
     all.iter_mut().for_each(Core::start);
+    // Their ports are part of the store too, and Linux may have given one to an outgoing connection of another
+    // test. A core ends then, and systemd starts it again.
+    let mut calm = 0;
+    while calm < 10 {
+        sleep(Duration::from_millis(200)).await;
+        calm += 1;
+        for c in &mut all {
+            if c.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+                c.start();
+                calm = 0;
+            }
+        }
+    }
     until("a leader", 40, async || all[0].read().await.is_ok_and(|n| n.to_string() == last)).await;
     whole(&all).await;
     same(&all).await;

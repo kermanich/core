@@ -2,7 +2,7 @@
 # The machines looked after (node/spec9-care.md), with three members and two machines that only run programs. On the Mac:
 #   run.sh <folder with the Linux programs and kerm-e2e>
 # PARTS="hardware updates power" chooses, KEEP=1 leaves the VMs, REUSE=1 takes those that are there.
-# VMs are clones of `kerm-base`, with 2 GiB each. `NAME` is the beginning of their names.
+# VMs are clones of `kerm-base`, with 2 GiB each, or `MEMORY`. `NAME` is the beginning of their names.
 set -uo pipefail
 OUT=$1 HERE=$(cd "$(dirname "$0")" && pwd) NAME=${NAME:-kerm-care} FAILED=0
 REPO=$HERE/../build4/repo ALL="1 2 3 4 5"
@@ -33,15 +33,33 @@ accept() {
         sleep 2
     done; return 1
 }
-# The same commit in the repository of every member, because each one reads its own.
+# Two numbered copies with a disk of their own, which no drain moves.
+DISKS='---
+kind: StatefulService
+name: disks
+spec:
+  copies: 2
+  ports: [{port: 80, to: http, protocol: http}]
+  pod:
+    containers:
+      main:
+        image: IMAGE
+        args: [serve]
+        env: {COPY: {self: name}, NODE: {self: node}}
+        ports: {http: 8080}
+        resources: {cpu: 20m, memory: 32Mi}
+        checks: {ready: {http: /ready, every: 1s}}
+  volumes:
+    data: {size: 100Mi, mount: /data}'
+# The same commit in the repository of every member, because each one reads its own. Standard input is the `Upkeep`.
 upkeep() {
-    local t i; t=$(base64 | tr -d '\n')
+    local t i; t=$( (cat; echo "$DISKS") | base64 | tr -d '\n')
     COMMIT=$((${COMMIT:-0} + 1))
     for i in 1 2 3; do
         on $i "export GIT_AUTHOR_DATE='2026-12-21T00:00:0${COMMIT}Z' GIT_COMMITTER_DATE='2026-12-21T00:00:0${COMMIT}Z' GIT_AUTHOR_NAME=e2e GIT_COMMITTER_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid GIT_COMMITTER_EMAIL=e2e@example.invalid
-cd /root/shop && echo $t | base64 -d > targets/dev/upkeep.yaml && git add -A && git commit --allow-empty -qm care-$COMMIT && git push -q origin main" || return 1
+cd /root/shop && echo $t | base64 -d | sed \"s|IMAGE|\$(kerm-e2e image)|\" > targets/dev/upkeep.yaml && git add -A && git commit --allow-empty -qm care-$COMMIT && git push -q origin main" || return 1
     done
-    k sync >/dev/null; until_ok 120 settled
+    k sync >/dev/null; until_ok 300 settled
 }
 shop() { on "$1" "curl -sS --fail --max-time 5 -o /dev/null -H 'Host: shop.test' http://10.77.0.$2/ready"; }
 programs() { on "$1" "pgrep -fc ' serve\$'" || true; }
@@ -50,7 +68,7 @@ begin() {
     local i token kit a F
     for i in $ALL; do
         limactl delete -f "$(vm $i)" 2>/dev/null
-        limactl --tty=false clone kerm-base "$(vm $i)" --memory 2 --cpus 2 --network lima:user-v2 >/dev/null || exit 1
+        limactl --tty=false clone kerm-base "$(vm $i)" --memory ${MEMORY:-2} --cpus 2 --network lima:user-v2 >/dev/null || exit 1
     done
     ${KERM_VM_START:-limactl --tty=false start} $(for i in $ALL; do vm $i; done) >/dev/null || exit 1
     for i in $ALL; do

@@ -201,11 +201,11 @@ async fn begin(seed: u64, count: u8, automatic: bool) -> World4 {
 }
 impl World4 {
     /// Its network is gone, and its programs run on.
-    fn unplug(&mut self, i: usize) {
+    pub fn unplug(&mut self, i: usize) {
         self.cut(i);
         self.net.lock().unwrap().remove(&self.nodes[i].0.id);
     }
-    fn plug(&mut self, i: usize) {
+    pub fn plug(&mut self, i: usize) {
         self.net.lock().unwrap().insert(self.nodes[i].0.id.clone());
         self.connect(i);
     }
@@ -225,14 +225,14 @@ impl World4 {
         let all = self.core().db.view().rows::<OpRow>("");
         all.into_iter().find(|o| o.step == "power-off" && o.kind == OpKind::Permit { at: None })
     }
-    async fn sign(&self, id: &str) -> Result<Reply, Fault> {
+    pub async fn sign(&self, id: &str) -> Result<Reply, Fault> {
         let Reply::Approval(b) = self.core().ask(Request::Approval { id: id.into() }).await? else {
             panic!()
         };
         let signature = kermanich_sign::sign(&b, NAMESPACE, &approver_key());
         self.core().ask(Request::Approve { content: b, signature }).await
     }
-    async fn approver(&self) {
+    pub async fn approver(&self) {
         let a = kermanich_proto::approval::Approver {
             name: "ann".into(),
             key: kermanich_sign::Public::from_key(&approver_key()).line(),

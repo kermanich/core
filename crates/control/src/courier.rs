@@ -65,11 +65,14 @@ pub fn placements(v: &View) -> Placements {
     copies.extend(
         v.rows::<VolumeRow>("").into_iter().filter(|r| r.want != VolumeWant::Destroyed).filter_map(|r| {
             // Until a volume is made from a snapshot, its node needs the key of that one too.
-            let of_source = match r.want {
-                VolumeWant::Exists { from: Some(f), .. } => f.key,
+            let of_source = match &r.want {
+                VolumeWant::Exists { from: Some(f), .. } => f.key.clone(),
                 _ => None,
             };
-            let secrets: Vec<VersionRef> = r.key.into_iter().chain(of_source).collect();
+            // Its machine also needs the login to the Ceph cluster, and to delete an image nothing but that.
+            let login = crate::builtin::ceph::login(&r);
+            let key = r.key.filter(|_| !matches!(r.want, VolumeWant::ImageGone { .. }));
+            let secrets: Vec<VersionRef> = key.into_iter().chain(of_source).chain(login).collect();
             (!secrets.is_empty()).then_some(PlacedCopy {
                 copy: r.volume,
                 node: r.node,
@@ -102,6 +105,7 @@ pub fn placements(v: &View) -> Placements {
     }
     uses.extend(crate::signin::uses(v));
     uses.extend(crate::power::uses(v));
+    uses.extend(crate::storage::uses(v));
     uses.sort();
     uses.dedup();
     Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v) }

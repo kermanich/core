@@ -5,6 +5,7 @@ smart() {
 {\"model_name\":\"E2E 1TB\",\"serial_number\":\"E2E-1\",\"smart_status\":{\"passed\":$1},\"nvme_smart_health_information_log\":{\"critical_warning\":$2,\"available_spare\":100,\"available_spare_threshold\":10,\"percentage_used\":3,\"media_errors\":0}}
 J"
 }
+moved() { k node list --json | json "any(l.startswith('Service/') for n in d if n['name']=='$1' for l in n['left'])" | grep -q False; }
 part_hardware() {
     check "a disk of a VM is unknown, and not well" until_ok 60 has 'vda .*unknown' health m5
     check "so is memory without ECC" has 'corrected errors unknown' health m5
@@ -24,8 +25,7 @@ Y
     smart false 4
     on 4 systemctl restart kermanich-node
     check "it fails: its programs move away" until_ok 120 has 'drained\|draining' state m4
-    # The copies of a NodeService go last, when the core looks at it the next time.
-    check "it is empty" until_ok 330 is drained state m4
+    check "only what belongs there stays: its disk, and what runs on every machine" until_ok 180 moved m4
     check "why" has 'fails: it is no longer reliable' why m4
     check "an alert says it" until_ok 60 has 'hardware:m4/disk-vda/failing' alerts
     check "the shop answers from the other one" until_ok 60 shop 5 5
@@ -50,7 +50,7 @@ os._exit(0)'"
     smart true 0; on 4 systemctl restart kermanich-node
     check "a repaired disk is well" until_ok 60 has 'says that it is well' health m4
     sleep 15
-    check "and a person decides when the machine takes part again" is drained state m4
+    check "and a person decides when the machine takes part again" is draining state m4
     k node undrain m4 >/dev/null; k node open m4 >/dev/null
     k node open m5 >/dev/null
     sleep 30

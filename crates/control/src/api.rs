@@ -299,6 +299,9 @@ impl Api {
                 if let Some(r) = crate::backup::answer(self.db(), &self.c.nodes, who, &q).await {
                     return r.map(Reply::Cluster);
                 }
+                if let Some(r) = crate::storage::answer(self.db(), who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
                 if let Some(r) = crate::outside::answer(self.db(), who, &q).await {
                     return r.map(Reply::Cluster);
                 }

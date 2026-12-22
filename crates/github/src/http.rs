@@ -445,4 +445,47 @@ mod tests {
             assert!(controller("GET", &plain, None, &login, vec![]).await.is_err());
         }
     }
+    /// Suites with a fresh key for each connection and a cipher that also proves that nothing was changed.
+    /// TLS 1.3 has no others. The last three are the ones of TLS 1.3, and those before are ECDHE with AES-GCM
+    /// or ChaCha20-Poly1305 for TLS 1.2.
+    const SOUND: [u16; 9] = [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0x1301, 0x1302, 0x1303];
+    /// The suites in the first message of a connection (RFC 8446, section 4.1.2).
+    async fn offered(mut s: impl AsyncRead + Unpin) -> Vec<u16> {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0; 5];
+        s.read_exact(&mut head).await.unwrap();
+        let mut b = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!((head[0], b[0]), (22, 1), "a hello of a client");
+        // Type and length, version, 32 random bytes, then the ID of the session with its length.
+        let at = 4 + 2 + 32 + 1 + usize::from(b[38]);
+        let size = usize::from(u16::from_be_bytes([b[at], b[at + 1]]));
+        b[at + 2..at + 2 + size].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+    }
+    #[tokio::test]
+    async fn only_sound_ciphers_are_offered() {
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://127.0.0.1:{}/redfish/v1", door.local_addr().unwrap().port());
+        let pin = "0".repeat(64);
+        let (_, controllers) = tokio::join!(controller("GET", &url, Some(&pin), &[], vec![]), async {
+            offered(door.accept().await.unwrap().0).await
+        });
+        let mut all = vec![controllers];
+        // A machine without a list of authorities makes no such connection.
+        if let Ok(tls) = tls() {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let to = ServerName::try_from(HOST).unwrap();
+            all.push(tokio::join!(tls.connect(to, near), offered(far)).1);
+        }
+        for l in all {
+            // 0x00ff is no cipher. It says that a connection is never negotiated again without proof.
+            let l: Vec<u16> = l.into_iter().filter(|c| *c != 0x00ff).collect();
+            assert!(l.iter().any(|c| *c > 0xc000) && l.contains(&0x1301), "both versions: {l:04x?}");
+            assert!(l.iter().all(|c| SOUND.contains(c)), "{l:04x?}");
+        }
+        // Everything else that calls somebody (certificates, backups) takes its suites from here.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        assert!(provider.cipher_suites.iter().all(|s| SOUND.contains(&u16::from(s.suite()))));
+    }
 }

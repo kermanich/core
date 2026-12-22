@@ -147,6 +147,9 @@ pub fn hello(name: &str, number: u8, key: Option<PublicKey>) -> Hello {
         closed: false,
         program: Default::default(),
         hardware: String::new(),
+        networks: vec![],
+        macs: vec![],
+        locked: String::new(),
     }
 }
 pub async fn welcome(link: &mut Link<FromNode, ToNode>) -> u64 {

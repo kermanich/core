@@ -44,8 +44,6 @@ const EVERY: u64 = 15 * SECOND;
 /// A finding that was away for less than this goes on, so that something that falls and stands up again is
 /// told once.
 const GONE: u64 = 5 * MINUTE;
-/// The same while nobody has been told yet.
-const BRIEF: u64 = 2 * MINUTE;
 /// Before a message, for more that belongs to it.
 const GROUP: u64 = 30 * SECOND;
 /// Between two messages to one receiver.
@@ -388,6 +386,21 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
                 0,
             );
         }
+        for m in machines.iter().filter(|m| m.state == NodeState::Ready && !m.barred()) {
+            let Some(l) = &m.locked else { continue };
+            add(
+                format!("machine:{}/keys", m.name),
+                format!(
+                    "the keys of the machine {} do not open. It gets nothing new, and what runs there has no new \
+                     secrets or certificates and may not reach other machines",
+                    m.name
+                ),
+                "kermanich node list says why. It ends by itself when they open".into(),
+                true,
+                l.since,
+                MINUTE,
+            );
+        }
         for r in v.rows::<crate::power::PowerRow>("") {
             let m = machines.iter().find(|m| m.node == r.node);
             if let (Some((since, _)), Some(m)) = (&r.wrong, m) {
@@ -481,6 +494,14 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
             );
         }
     }
+    if on("address") {
+        let all = crate::builtin::moving::spots(c);
+        // Before the first route no proxy runs, and nobody calls.
+        let routes = v.of_kind("Route").iter().any(|r| r.state != State::Retiring);
+        for (name, text, next) in crate::builtin::moving::trouble(if routes { &all } else { &[] }) {
+            add(name, text, next, true, now, MINUTE);
+        }
+    }
     if on("backup") {
         let (last, changed) = crate::backup::last(v);
         let first = || v.of_kind("Telemetry").iter().map(|t| t.created).min().unwrap_or(now);
@@ -499,6 +520,12 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
         }
     }
     let live = c.nodes.each(|id, l| (id.clone(), l.name.clone(), l.pulse.clone()));
+    if on("updates") {
+        let said = live.iter().map(|(_, name, p)| (name.clone(), (p.care.clone(), p.clock))).collect();
+        for (name, text, next, urgent) in upkeep::updates::findings(v, &said) {
+            add(name, text, next, urgent, now, 0);
+        }
+    }
     let mut from = |machine: &str, name: String, text: String, next: String, urgent, after| {
         let machine = machine.to_owned();
         out.push(Finding { name, text, next, urgent, since: now, after, machine });
@@ -649,13 +676,22 @@ fn own_finding(c: &Context, v: &View, a: &Object, now: u64, place: &str) -> Opti
 
 // ---- when somebody is told ----
 
+/// What was found and may be told.
+struct Pending {
+    first: u64,
+    /// Grows while it is there and shrinks while it is away. So several short ones in a row are not one long one,
+    /// and what is there most of the time is told all the same.
+    there: u64,
+}
+
 /// What only the one that leads now remembers.
 #[derive(Default)]
 struct Memory {
-    /// By name: first seen, last seen.
-    pending: BTreeMap<String, (u64, u64)>,
+    pending: BTreeMap<String, Pending>,
     /// Alerts that are not found any more, and since when.
     absent: BTreeMap<String, u64>,
+    /// When it looked last.
+    stepped: u64,
     /// When everything was looked at last. Only then the outside is told that all is well.
     looked: u64,
     /// By receiver: attempts that failed, and when to try again.
@@ -862,15 +898,26 @@ impl Alerts {
         let there: BTreeSet<String> = v.rows::<MachineRow>("").into_iter().map(|m| m.name).collect();
         let (fire, end) = {
             let mut m = self.m.lock().unwrap();
+            let step = now.saturating_sub(m.stepped).min(2 * EVERY);
+            m.stepped = now;
+            m.pending.retain(|n, p| {
+                if found.iter().any(|f| f.name == *n) {
+                    p.there += step;
+                    return true;
+                }
+                p.there = p.there.saturating_sub(step);
+                p.there > 0
+            });
             for f in &found {
-                let p = m.pending.entry(f.name.clone()).or_insert((f.since.min(now), now));
-                p.1 = now;
+                let new = Pending { first: f.since.min(now), there: 0 };
+                m.pending.entry(f.name.clone()).or_insert(new);
                 m.absent.remove(&f.name);
             }
-            m.pending.retain(|_, p| p.1 + BRIEF > now);
-            let ripe = |f: &&Finding| m.pending.get(&f.name).is_some_and(|p| p.0 + f.after <= now);
+            let ripe = |f: &&Finding| {
+                f.since + f.after <= now || m.pending.get(&f.name).is_some_and(|p| p.there >= f.after)
+            };
             let mut fire: Vec<(Finding, u64)> =
-                found.iter().filter(ripe).map(|f| (f.clone(), m.pending[&f.name].0)).collect();
+                found.iter().filter(ripe).map(|f| (f.clone(), m.pending[&f.name].first)).collect();
             fire.sort_by_key(|f| !f.0.urgent);
             let mut end = vec![];
             for r in rows.iter().filter(|r| r.ended == 0 && !found.iter().any(|f| f.name == r.name)) {
@@ -1163,8 +1210,15 @@ impl Alerts {
             receivers.push(ReceiverView { last: a.last, wrong: a.wrong.map(|w| w.1), ..one(r) });
         }
         let quiet = v.rows::<QuietRow>("").into_iter().filter(|q| q.until > now);
+        let mut alerts = list(&v);
+        {
+            let m = self.m.lock().unwrap();
+            for a in alerts.iter_mut().filter(|a| a.ended == 0) {
+                a.away = m.absent.get(&a.name).copied().unwrap_or(0);
+            }
+        }
         AlertsView {
-            alerts: list(&v),
+            alerts,
             receivers,
             quiet: quiet
                 .map(|q| QuietView {
@@ -1290,6 +1344,7 @@ pub fn list(v: &View) -> Vec<AlertView> {
         urgent: a.urgent,
         since: a.since,
         ended: a.ended,
+        away: 0,
     };
     let mut all: Vec<AlertView> = v.rows::<AlertRow>("").into_iter().map(one).collect();
     all.sort_by_key(|a| (a.ended > 0, !a.urgent, a.since));

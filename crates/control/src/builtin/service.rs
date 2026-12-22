@@ -13,8 +13,9 @@ use crate::{
     compile::{Compiled, compile},
     db::{CopyRow, NodeRow, RunState, View},
     loads::{Full, Need},
+    refs,
     rollout::{self, Amount, Copies, Facts, Known, Report, RolloutRow, Rules, STARTS, Say, Stage},
-    refs, traffic,
+    traffic,
 };
 use kermanich_model::{Id, Loss, Object, State, Value, units};
 use kermanich_proto::{
@@ -317,8 +318,7 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         Some(r) => {
             let both = [Some(&r.to), r.from.as_ref()].into_iter().flatten();
             let times = (r.started.max(back), r.since);
-            both.map(|k| (k.version.clone(), reports(c, v, o, &k.version, times, now)))
-                .collect()
+            both.map(|k| (k.version.clone(), reports(c, v, o, &k.version, times, now))).collect()
         }
         None => BTreeMap::new(),
     };
@@ -371,7 +371,7 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let calm = row.run.is_none() && !facts.frozen && !facts.rules.one_only;
     let follows = writes
         && copies.iter().any(|c| c.away)
-        && compiled.as_ref().is_ok_and(|x| x.writes.iter().all(|id| super::aws::volume::can_move(c, v, id, now)));
+        && compiled.as_ref().is_ok_and(|x| x.writes.iter().all(|id| super::volume::can_move(c, v, id, now)));
     Seen {
         crowded: compiled.ok().filter(|_| calm).and_then(|t| crowded(c, o, &copies, &t)),
         full,

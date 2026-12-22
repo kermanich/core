@@ -190,6 +190,14 @@ impl upkeep::Crew for Public {
         };
         store.members().into_iter().map(one).collect()
     }
+    fn hand_over(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(store) = &self.0 else { return };
+            if let Err(e) = store.hand_over().await {
+                eprintln!("no other member takes the lead: {e:?}");
+            }
+        })
+    }
 }
 impl power::Outward for Public {
     fn call<'a>(

@@ -3,6 +3,7 @@
 mod alerts;
 mod archive;
 mod before;
+mod ceph;
 mod changes;
 mod cloud;
 mod cluster;
@@ -12,6 +13,8 @@ mod jobs;
 mod limits;
 mod live;
 mod look;
+mod locked;
+mod moving;
 mod node;
 mod people;
 pub mod power;
@@ -20,6 +23,7 @@ mod scale;
 mod shop;
 pub mod signin;
 mod tokens;
+mod updates;
 mod upkeep;
 mod zones;
 

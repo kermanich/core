@@ -56,6 +56,7 @@ impl Load {
         self.all.is_some()
             && m.is_none_or(|m| {
                 let off = m.state == NodeState::Lost || m.blocked.is_some() || m.closed.is_some();
+                let off = off || m.locked.is_some();
                 !off && !m.draining(now)
             })
     }

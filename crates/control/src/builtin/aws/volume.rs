@@ -10,7 +10,7 @@ use crate::{
     builtin::{Context, call, change, done, next, one_role, refused, retiring, set, wait, write},
     builtin::{is_workload, volume as local},
     compile::size,
-    db::{CloudDisk, NodeRow, Tx, View, VolumeRow},
+    db::{CloudDisk, Tx, View, VolumeRow},
     limits::{self, Amounts},
     loads::{Need, Spread},
     nodes::{self, MachineRow},
@@ -126,13 +126,13 @@ fn said(r: &VolumeRow) -> Option<VolumeIs> {
 /// What goes to the machine. `None`: nothing, because its agent does not know such disks.
 pub fn order(v: &View, r: &VolumeRow) -> Option<VolumeWant> {
     let Some(cloud) = &r.cloud else { return Some(r.want.clone()) };
-    if !has(v, &r.node, EBS) {
+    if !nodes::knows(v, &r.node, EBS) {
         return None;
     }
     Some(if cloud.released { VolumeWant::Released } else { r.want.clone() })
 }
-fn has(v: &View, node: &Id, feature: &str) -> bool {
-    v.row::<NodeRow>(node.as_str()).is_some_and(|n| n.hello.features.iter().any(|f| f == feature))
+fn is_ebs(r: &VolumeRow) -> bool {
+    r.cloud.as_ref().is_some_and(|c| c.ceph.is_none())
 }
 
 /// Machines that can have the disk, and why the others cannot.
@@ -144,15 +144,15 @@ fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String>
     let twice: BTreeSet<&str> = all.iter().filter_map(instance).filter(|i| !seen.insert(*i)).collect();
     let (mut out, mut why) = (vec![], BTreeSet::new());
     for m in &all {
-        let used = rows.iter().filter(|r| r.node == m.node && r.cloud.is_some() && r.volume != *volume).count();
+        let used = rows.iter().filter(|r| r.node == m.node && is_ebs(r) && r.volume != *volume).count();
         let most = m.labels.get(DISKS).and_then(|n| n.parse().ok()).unwrap_or(USUAL_DISKS);
         let no = match instance(m) {
             None => format!("has no label {INSTANCE}"),
             Some(i) if twice.contains(i) => format!("has the label {INSTANCE}={i}, and so has another one"),
             _ if zone(m).is_empty() => "has no label zone, such as eu-central-1a".into(),
             _ if !zone_.is_empty() && zone(m) != zone_ => format!("is not in the zone {zone_} of the disk"),
-            _ if !has(v, &m.node, EBS) => "has an agent that is too old for disks of EBS".into(),
-            _ if !has(v, &m.node, ENCRYPTS) => {
+            _ if !nodes::knows(v, &m.node, EBS) => "has an agent that is too old for disks of EBS".into(),
+            _ if !nodes::knows(v, &m.node, ENCRYPTS) => {
                 "cannot encrypt volumes: `apt install cryptsetup-bin`, then `systemctl restart kermanich-node`"
                     .into()
             }
@@ -169,18 +169,22 @@ fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String>
     }
     match out.is_empty() {
         true if why.is_empty() => Err("no node has joined yet".into()),
-        true => Err(format!("no machine can have this disk: {}", why.into_iter().collect::<Vec<_>>().join("; "))),
+        true => {
+            Err(format!("no machine can have this disk: {}", why.into_iter().collect::<Vec<_>>().join("; ")))
+        }
         false => Ok(out),
     }
 }
 /// Where another disk of the same program is that this one goes to, and whether that one is a local disk.
 /// Local disks come first, and then the oldest: so two that were placed at the same moment find together.
-fn beside(v: &View, o: &Object) -> Option<(Id, bool)> {
+pub fn beside(v: &View, o: &Object) -> Option<(Id, bool)> {
     let user = v.users(o).into_iter().find(|u| is_workload(&u.kind))?;
     let disks = crate::refs::uses(&user.kind, &user.spec).into_iter().filter(|u| u.1.starts_with("Volume/"));
     let others = disks.filter_map(|u| v.named(&o.namespace, &u.1)).filter(|x| x.id != o.id);
     let rows = others.filter_map(|x| v.row::<VolumeRow>(x.id.as_str()));
-    let first = rows.filter(|r| r.cloud.is_none() || r.volume < o.id).min_by_key(|r| (r.cloud.is_some(), r.volume.clone()));
+    let first = rows
+        .filter(|r| r.cloud.is_none() || r.volume < o.id)
+        .min_by_key(|r| (r.cloud.is_some(), r.volume.clone()));
     first.map(|r| (r.node, r.cloud.is_none()))
 }
 /// A machine for the disk, where its program has room and its other disks are.
@@ -197,7 +201,8 @@ fn place(c: &Context, v: &View, o: &Object, zone_: &str, now: u64) -> Result<Mac
         // It moves as well, and then the two meet.
         _ => None,
     };
-    let full: Vec<Id> = nodes::machines(v).into_iter().map(|m| m.node).filter(|n| !able.contains(n)).collect();
+    let full: Vec<Id> =
+        nodes::machines(v).into_iter().map(|m| m.node).filter(|n| !able.contains(n)).collect();
     let (cpu_milli, memory) = user.as_ref().map_or((0, 0), |u| size(&u.spec));
     let need = Need {
         node: beside.as_ref(),
@@ -211,7 +216,8 @@ fn place(c: &Context, v: &View, o: &Object, zone_: &str, now: u64) -> Result<Mac
 /// Is it a disk of this class, and is there another machine for it and its program?
 pub fn can_move(c: &Context, v: &View, id: &Id, now: u64) -> bool {
     let (Some(r), Some(o)) = (v.row::<VolumeRow>(id.as_str()), v.object(id)) else { return false };
-    r.cloud.is_some_and(|x| !x.zone.is_empty() && place(c, v, &o, &x.zone, now).is_ok_and(|m| m.node != r.node))
+    r.cloud
+        .is_some_and(|x| !x.zone.is_empty() && place(c, v, &o, &x.zone, now).is_ok_and(|m| m.node != r.node))
 }
 /// `/dev/xvdba` to `/dev/xvdcz`, as the EBS user guide names them ("Device names for volumes"). The machine
 /// finds the disk by its serial number, so this only has to differ from the others there. Each disk begins
@@ -222,7 +228,7 @@ fn device(v: &View, o: &Object, instance: &str) -> String {
         .iter()
         .filter(|m| self::instance(m) == Some(instance))
         .flat_map(|m| v.rows::<VolumeRow>("").into_iter().filter(move |r| r.node == m.node))
-        .filter(|r| r.cloud.is_some() && r.volume != o.id)
+        .filter(|r| is_ebs(r) && r.volume != o.id)
         .flat_map(|r| v.children(&r.volume))
         .filter(|c| c.kind == ATTACHMENT)
         .collect();
@@ -285,7 +291,7 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
         holder: holder.map(|h| h.id.short().to_owned()),
         unfit,
         silent: m.is_none_or(|m| m.state == nodes::NodeState::Lost || m.blocked.is_some())
-            || !has(&v, &r.node, EBS),
+            || !nodes::knows(&v, &r.node, EBS),
     }
 }
 
@@ -364,7 +370,8 @@ fn live(s: &Subject, seen: &Seen) -> Step {
     if let Some(step) = not_ready(s) {
         return step;
     }
-    let real = child(s, DISK, &o.name).map_or("", |c| c.status.get("identifier").and_then(Value::as_text).unwrap_or(""));
+    let real = child(s, DISK, &o.name)
+        .map_or("", |c| c.status.get("identifier").and_then(Value::as_text).unwrap_or(""));
     match seen.state.as_deref() {
         _ if real.is_empty() => wait(15, "AWS has not said the name of the disk yet"),
         _ if seen.released || seen.disk != real || seen.bytes < local::bytes(o) => {
@@ -409,8 +416,10 @@ fn end(s: &Subject, seen: &Seen, hurry: bool) -> Step {
     let there = s.children.iter().any(|c| c.state == State::Wanted);
     if there && s.now < until && !hurry {
         let days = (until - s.now).div_ceil(86_400_000);
-        let why =
-            format!("the disk is kept, and paid for, for {days} more days: `kermanich undelete {}`", o.label());
+        let why = format!(
+            "the disk is kept, and paid for, for {days} more days: `kermanich undelete {}`",
+            o.label()
+        );
         return wait(((until - s.now) / 1000).clamp(1, 3600), why);
     }
     // The disk itself is an object that holds data, so its delete needs a signature of its own.
@@ -525,7 +534,7 @@ fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, want: VolumeWant) -> R
         key: Some(key_of(o)),
         encrypted: None,
         snapshots: vec![],
-        cloud: Some(CloudDisk { zone: zone(&m).into(), released: true }),
+        cloud: Some(CloudDisk { zone: zone(&m).into(), released: true, ceph: None }),
     });
     Ok(())
 }
@@ -549,7 +558,10 @@ pub fn check(old: Option<&Object>, o: &Object) -> Vec<(String, String)> {
         say("spec.from", "names snapshots of local disks, and the class aws cannot begin with one".into());
     }
     if text(o, "mode") == "shared" {
-        say("spec.mode", "a disk of EBS is for one machine at a time. Use the class aws without `mode: shared`".into());
+        say(
+            "spec.mode",
+            "a disk of EBS is for one machine at a time. Use the class aws without `mode: shared`".into(),
+        );
     }
     let kind = o.spec.get("aws.type").and_then(Value::as_text).unwrap_or("gp3");
     // CreateVolume, EC2 API reference: sizes in GiB, and operations a second.
@@ -562,7 +574,9 @@ pub fn check(old: Option<&Object>, o: &Object) -> Vec<(String, String)> {
     };
     let size = gib(o);
     if local::bytes(o) > 0 && !(least..=most).contains(&size) {
-        let text = format!("needs a disk of {size} GiB with the 16 MiB for encryption, and {kind} has {least} to {most}");
+        let text = format!(
+            "needs a disk of {size} GiB with the 16 MiB for encryption, and {kind} has {least} to {most}"
+        );
         say("spec.size", text);
     }
     let int = |k: &str| o.spec.get(&format!("aws.{k}")).and_then(Value::as_int);
@@ -587,7 +601,10 @@ pub fn check(old: Option<&Object>, o: &Object) -> Vec<(String, String)> {
     }
     let keep = o.spec.get("keepAfterDelete").and_then(Value::as_text).and_then(units::duration);
     if keep.is_some_and(|ms| ms > 90 * 86_400_000) {
-        say("spec.keepAfterDelete", "is more than 90 days, and AWS takes money for the disk all that time".into());
+        say(
+            "spec.keepAfterDelete",
+            "is more than 90 days, and AWS takes money for the disk all that time".into(),
+        );
     }
     out
 }

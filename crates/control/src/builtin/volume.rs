@@ -32,6 +32,9 @@ pub struct Seen {
     /// Everything about a disk of EBS. The rest is about local ones.
     #[serde(default)]
     aws: Option<super::aws::volume::Seen>,
+    /// The same for an image of Ceph.
+    #[serde(default)]
+    ceph: Option<super::ceph::Seen>,
     /// Bytes that were ordered last.
     bytes: u64,
     want: String,
@@ -209,6 +212,9 @@ impl Controller for Volumes {
             if super::aws::is_class(&s.object) {
                 return Ok(Seen { aws: Some(super::aws::volume::look(c, s)), ..Seen::default() });
             }
+            if super::ceph::is_class(&s.object) {
+                return Ok(Seen { ceph: Some(super::ceph::look(c, s)), ..Seen::default() });
+            }
             let v = c.db.view();
             let Some(r) = v.row::<VolumeRow>(s.object.id.as_str()) else {
                 return Ok(Seen::default());
@@ -219,7 +225,10 @@ impl Controller for Volumes {
                 VolumeWant::Exists { bytes, .. } => (*bytes, "exists"),
                 VolumeWant::Trashed => (0, "trashed"),
                 VolumeWant::Destroyed => (0, "destroyed"),
-                VolumeWant::Attached { .. } | VolumeWant::Released => (0, "exists"),
+                VolumeWant::Attached { .. }
+                | VolumeWant::Released
+                | VolumeWant::Image { .. }
+                | VolumeWant::ImageGone { .. } => (0, "exists"),
             };
             let node = r.node.to_string();
             // Only a clear no counts. A secret store that does not answer has lost nothing.
@@ -235,6 +244,7 @@ impl Controller for Volumes {
             };
             Ok(Seen {
                 aws: None,
+                ceph: None,
                 bytes,
                 want: want.into(),
                 state,
@@ -263,6 +273,9 @@ impl Controller for Volumes {
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         if let Some(seen) = &seen.aws {
             return super::aws::volume::decide(s, seen);
+        }
+        if let Some(seen) = &seen.ceph {
+            return super::ceph::decide(s, seen);
         }
         let o = &s.object;
         let want = seen.want.as_str();
@@ -414,6 +427,9 @@ impl Controller for Volumes {
         Box::pin(async move {
             if super::aws::is_class(&p.subject.object) {
                 return super::aws::volume::act(c, p).await;
+            }
+            if super::ceph::is_class(&p.subject.object) {
+                return super::ceph::act(c, p).await;
             }
             let o = &p.subject.object;
             let exists = |first, key: &Option<VersionRef>| VolumeWant::Exists {
@@ -580,6 +596,14 @@ impl Controller for Volumes {
         })
     }
 }
+/// What goes to the machine of a volume. `None`: nothing, because its agent is too old for it.
+pub fn order(v: &View, r: &VolumeRow) -> Option<VolumeWant> {
+    if super::ceph::has(r) { super::ceph::order(v, r) } else { super::aws::volume::order(v, r) }
+}
+/// Can this volume be used from another machine, and is there one for it and its program?
+pub fn can_move(c: &Context, v: &View, id: &Id, now: u64) -> bool {
+    super::aws::volume::can_move(c, v, id, now) || super::ceph::can_move(c, v, id, now)
+}
 fn is_dead(v: &View, node: &Id) -> bool {
     v.row::<MachineRow>(node.as_str()).is_some_and(|m| m.gone())
 }
@@ -715,7 +739,7 @@ pub fn reported(r: &mut VolumeRow, order: u64, state: VolumeIs, text: &str) {
         (*first, *from) = (false, None);
     }
     if state == VolumeIs::Ready
-        && let VolumeWant::Attached { first, .. } = &mut r.want
+        && let VolumeWant::Attached { first, .. } | VolumeWant::Image { first, .. } = &mut r.want
     {
         *first = false;
     }

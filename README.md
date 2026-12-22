@@ -16,12 +16,16 @@ Part of [kermanich](https://github.com/kermanich), one control plane for a clust
 | Snapshots of volumes by rule and by hand, a new volume from one, a disk that fills up | the same test. They are [no backup](https://github.com/kermanich/node/blob/main/spec7.md#3-snapshots) |
 | Keys of a node sealed by its TPM; a lost TPM, new keys, and the encrypted disks open again | [`tpm-run.sh`](e2e/disks/tpm-run.sh) on two machines, with TPMs in software. What it protects and what not: [spec](https://github.com/kermanich/node/blob/main/spec7.md#6-keys-in-the-tpm) |
 | Hardware that fails: a lost page of memory and a failing disk are told, and close or empty a machine only as declared | [`care/run.sh`](e2e/care/run.sh) on five machines; the disk answers from a file. [Spec](https://github.com/kermanich/node/blob/main/spec9-care.md) |
+| Updates of the operating system, one machine at a time, which stop when a machine does not come back (`kermanich updates`) | [`care/updates.sh`](e2e/care/updates.sh) on five machines, with a service that answered all the time. Do not use it together with `--fence automatic` yet: a machine that starts slowly after an update could be switched off as lost. [Spec](https://github.com/kermanich/node/blob/main/spec9-care.md) |
+| Security updates of Debian and reboots, one machine after the other, members too; a machine that does not come back stops all | the same test: 23 packages and a new kernel on each of five machines, while a service with a route answered all the time |
 | Files on an NFS server that you run, for many copies, also while that server is away | [`nfs-run.sh`](e2e/disks/nfs-run.sh) on two machines. How the server has to export them: [spec](https://github.com/kermanich/node/blob/main/spec7.md#4-files-on-an-nfs-server) |
 | Alerts by webhook and mail, the address outside that hears whether anybody is there, sign-in with an OpenID Connect provider for console and CLI | [test on one machine](e2e/people), with a small provider, receiver and mail server of the test. No real provider yet |
 | Backup, and restore onto an empty machine | [disaster test](e2e/backup). Contents of databases and volumes are [not included](BACKUP.md) |
 | AWS, through the [`aws`](https://github.com/kermanich/aws) engine | a simulated AWS only |
 | `class: aws`: `Entry` on a network load balancer, public `Domain` with certificates, `Bucket` on S3, `Volume` on EBS, `NodeGroup` on EC2, whose machines still join with a token ([`spec7-aws.md`](spec7-aws.md)) | a simulated AWS and a simulated certificate authority only |
-| Taking the power of a lost machine through its management controller (Redfish), so that a numbered copy may go on elsewhere ([`spec8-metal.md`](spec8-metal.md)) | simulated controllers only. The [test on virtual machines](e2e/metal) is written and has not run yet |
+| Taking the power of a lost machine through its management controller (Redfish), so that a numbered copy may go on elsewhere ([`spec8-metal.md`](spec8-metal.md)) | [test on virtual machines](e2e/metal), whose power a simulated controller takes. No real controller yet |
+| `class: ceph`: a `Volume` in a Ceph cluster that you run, which goes on elsewhere when its machine is lost ([`spec10-ceph.md`](spec10-ceph.md)) | [test on five virtual machines](e2e/ceph) with a small Ceph cluster: cut off while writing, back again, reset, larger. Deleting there was only simulated |
+| Addresses that move to another machine when theirs fails, also without a core (`Entry.addresses`, VRRP) ([`spec8-metal.md`](spec8-metal.md)) | a simulated network, and a [test on virtual machines](e2e/metal): cut off, power cut, frozen, emptied. The longest silence was 3.1 s. No real switch or router yet |
 
 What is missing is written down for each step: [`CUT1.md`](CUT1.md), [`CUT2.md`](CUT2.md), [`CUT4.md`](CUT4.md). What we learned: [`LESSONS1.md`](LESSONS1.md), [`LESSONS2.md`](LESSONS2.md).
 
@@ -132,7 +136,7 @@ The built-in proxy then sends a span for each request to a port of type `http` o
 
 ## Alerts
 
-`kermanich alert` lists what needs a person: a lost machine, something that does not get ready, a disk that fills up, a certificate that is not renewed, an old backup, a question that waits. It is always on. To be told, name who hears of it:
+`kermanich alert` lists what needs a person: a lost machine, something that does not get ready, a disk that fills up, a certificate that is not renewed, an old backup, an address without a machine, a question that waits. It is always on. To be told, name who hears of it:
 
 ```yaml
 kind: Secret
@@ -203,7 +207,7 @@ To let data go: `kermanich approver add <name> <key.pub>`, then `kermanich appro
 
 ## Specs
 
-[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) safe change · [`spec3.md`](spec3.md) AWS · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec6-protection.md`](spec6-protection.md) protecting the control plane · [`spec8-metal.md`](spec8-metal.md) own machines
+[`spec1.md`](spec1.md) the thin whole · [`spec2.md`](spec2.md) safe change · [`spec3.md`](spec3.md) AWS · [`spec4.md`](spec4.md) many machines · [`spec5.md`](spec5.md) services without a cloud · [`spec6-protection.md`](spec6-protection.md) protecting the control plane · [`spec8-metal.md`](spec8-metal.md) own machines · [`spec10-ceph.md`](spec10-ceph.md) volumes on Ceph
 
 ## Licence
 

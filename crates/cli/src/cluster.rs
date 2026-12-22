@@ -10,8 +10,8 @@ use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cluster::{
-        AlertsView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView, PowerControl, PowerView,
-        Role, Share, ShareOf,
+        AlertsView, CephCluster, CephView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView,
+        PowerControl, PowerView, Role, Share, ShareOf,
     },
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -83,6 +83,45 @@ pub enum NodeCommand {
     Power(PowerCommand),
     /// Forget an empty node.
     Remove { name: String },
+}
+/// Storage that somebody else runs, for volumes.
+#[derive(Subcommand)]
+pub enum StorageCommand {
+    /// Ceph clusters, for volumes with `class: ceph`.
+    #[command(subcommand)]
+    Ceph(CephCommand),
+}
+#[derive(Subcommand)]
+pub enum CephCommand {
+    /// Which clusters there are, how many volumes use them, and which machines can.
+    List,
+    /// Add a cluster, or change its monitors, user or secret.
+    Set {
+        /// `main` is the one that a volume uses if it names none.
+        name: String,
+        /// Such as 10.0.0.1,10.0.0.2,10.0.0.3
+        #[arg(long, value_delimiter = ',', required = true)]
+        monitors: Vec<String>,
+        /// What `ceph fsid` prints.
+        #[arg(long)]
+        fsid: String,
+        #[arg(long)]
+        pool: String,
+        /// A namespace in the pool, if other installations use the pool too.
+        #[arg(long, default_value = "")]
+        rados_namespace: String,
+        /// Without `client.`
+        #[arg(long, default_value = "kermanich")]
+        user: String,
+        /// A Secret with the key `key`, such as Secret/ceph.
+        #[arg(long)]
+        secret: String,
+        /// Where the Secret is.
+        #[arg(short, long, default_value = "/")]
+        namespace: String,
+    },
+    /// Forget a cluster that no volume uses. Nothing in it changes.
+    Forget { name: String },
 }
 #[derive(Subcommand)]
 pub enum PowerCommand {
@@ -365,6 +404,12 @@ fn show_alerts(a: &AlertsView) -> String {
             clean(&x.name),
             age(x.since)
         );
+        if x.ended == 0 && x.away > 0 {
+            o += &format!(
+                "        not seen any more for {}. It is over when that lasts 5 minutes\n",
+                age(x.away)
+            );
+        }
     }
     if a.alerts.is_empty() {
         o += "nothing needs a person\n";
@@ -502,6 +547,7 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
         | ClusterRequest::SetPower { .. }
         | ClusterRequest::CheckPower { .. }
         | ClusterRequest::SwitchOn { .. } => Some("switch machines"),
+        ClusterRequest::Ceph | ClusterRequest::SetCeph { .. } => Some("use Ceph"),
         ClusterRequest::Alerts | ClusterRequest::QuietAlerts { .. } | ClusterRequest::TestAlerts => {
             Some("tell people of alerts")
         }
@@ -618,6 +664,51 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
         ClusterReply::Nodes(all) => Ok((show_nodes(&all), 0)),
         _ => Err(unexpected()),
     }
+}
+pub async fn storage(c: StorageCommand, json: bool) -> Out {
+    let StorageCommand::Ceph(c) = c;
+    let mut only = None;
+    let q = match c {
+        CephCommand::List => ClusterRequest::Ceph,
+        CephCommand::Set { name, monitors, fsid, pool, rados_namespace, user, secret, namespace } => {
+            only = Some(name.clone());
+            let secret = (crate::path(&namespace), secret);
+            let is = CephCluster { monitors, cluster: fsid, pool, space: rados_namespace, user, secret };
+            ClusterRequest::SetCeph { name, to: Some(Box::new(is)) }
+        }
+        CephCommand::Forget { name } => ClusterRequest::SetCeph { name, to: None },
+    };
+    let ClusterReply::Ceph(mut all) = cluster(q).await? else { return Err(unexpected()) };
+    all.retain(|c| only.as_ref().is_none_or(|o| c.name == *o));
+    if json {
+        return Ok((format!("{:#}\n", serde_json::json!(all)), 0));
+    }
+    // Whoever sets something wants to see at once that it does not work.
+    let bad = only.is_some() && all.iter().any(|c| !c.wrong.is_empty());
+    Ok((show_ceph(&all), u8::from(bad)))
+}
+fn show_ceph(all: &[CephView]) -> String {
+    let mut rows =
+        vec![["NAME", "MONITORS", "POOL", "USER", "VOLUMES", "MACHINES"].map(str::to_owned).to_vec()];
+    let mut notes = String::new();
+    for c in all {
+        let pool = match c.is.space.is_empty() {
+            true => c.is.pool.clone(),
+            false => format!("{}/{}", c.is.pool, c.is.space),
+        };
+        rows.push(vec![
+            clean(&c.name),
+            clean(&c.is.monitors.join(",")),
+            clean(&pool),
+            clean(&c.is.user),
+            c.volumes.to_string(),
+            if c.machines.is_empty() { "none".into() } else { clean(&c.machines.join(",")) },
+        ]);
+        if !c.wrong.is_empty() {
+            notes += &format!("{}: does not work: {}\n", clean(&c.name), clean(&c.wrong));
+        }
+    }
+    table(&rows) + &notes
 }
 async fn power(c: PowerCommand, json: bool) -> Out {
     let (mut only, mut done) = (None, "");

@@ -18,8 +18,8 @@ use kermanich_model::{Id, Value};
 use kermanich_proto::{
     network::{List, NetworkState},
     node::{
-        CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, PROTOCOL, PROTOCOL_MAX,
-        Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
+        CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, MOVES, Moving, PROTOCOL,
+        PROTOCOL_MAX, Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
     },
     numbers::ProxyState,
     tls::PublicKey,
@@ -36,6 +36,8 @@ use tokio::{sync::mpsc, time::Instant};
 
 /// A node that does not confirm within this time must not keep old copies alive for ever.
 const CONFIRM: Duration = Duration::from_secs(10);
+/// Between two looks at everything, if nothing happens.
+const ROUND: Duration = Duration::from_secs(60);
 const OUTPUT: usize = 4_000;
 /// A node says who it is at once. So long may it take, also when the line is bad.
 pub const FIRST: Duration = Duration::from_secs(10);
@@ -62,6 +64,7 @@ struct Picture {
     network: NetworkState,
     services: Services,
     edge: Edge,
+    moving: Moving,
 }
 /// A permission can end without any change of the store.
 const PICTURE: Duration = Duration::from_secs(5);
@@ -202,6 +205,20 @@ impl Nodes {
     pub fn each<T>(&self, mut f: impl FnMut(&Id, &Live) -> T) -> Vec<T> {
         self.live.lock().unwrap().iter().map(|(i, l)| f(i, l)).collect()
     }
+    /// The boot of a machine that is connected now.
+    pub fn boot(&self, node: &Id) -> Option<String> {
+        self.live.lock().unwrap().get(node).map(|l| l.boot.clone())
+    }
+    /// Its own clock, as it said last.
+    pub fn clock(&self, node: &Id) -> Option<u64> {
+        self.live.lock().unwrap().get(node).map(|l| l.pulse.clock)
+    }
+    /// An order that may get lost: whoever gives it does so again until it is done.
+    pub fn care(&self, node: &Id, order: kermanich_proto::care::CareOrder) {
+        if let Some(l) = self.live.lock().unwrap().get(node) {
+            let _ = l.out.try_send(ToNode::Care(order));
+        }
+    }
     fn with<T>(&self, node: &Id, connection: u64, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
         self.live.lock().unwrap().get_mut(node).filter(|l| l.connection == connection).map(f)
     }
@@ -300,6 +317,9 @@ struct Conversation {
     volumes: BTreeMap<Id, u64>,
     services: Option<Services>,
     edge: Option<Edge>,
+    /// Its agent can take over addresses.
+    moves: bool,
+    moving: Option<Moving>,
     network: Option<NetworkState>,
     /// When it is sent again after a refusal, and how often that was done.
     network_again: Option<(Instant, u32)>,
@@ -466,6 +486,7 @@ impl Links {
                 |h: &&Held| v.copy(&h.copy).is_none_or(|r| r.stop.is_some() || r.revision <= h.revision);
             held.iter().filter(fine).map(|h| h.copy.clone()).collect()
         };
+        let moves = hello.features.iter().any(|f| f == MOVES);
         let proven = self.db.view().row::<MachineRow>(node.as_str()).map(|m| m.key);
         let mut c = Conversation {
             links: self.clone(),
@@ -478,6 +499,8 @@ impl Links {
             volumes: BTreeMap::new(),
             services: None,
             edge: None,
+            moves,
+            moving: None,
             network: None,
             network_again: None,
             key: proven,
@@ -496,14 +519,17 @@ impl Links {
             // After the new list of services, which no longer names them.
             let over = v.row::<MachineRow>(node.as_str()).map(|m| m.over).unwrap_or_default();
             for copy in over {
-                let reason = "a person has declared it over, and others may have its place".into();
-                c.send(ToNode::Stop { copy, reason }).await?;
+                c.send(ToNode::Stop { copy: copy.clone(), reason: OVER.into() }).await?;
+                c.stopped.insert(copy);
             }
             c.send(ToNode::AllSent { revision: v.revision() }).await?;
+            // Drains and permissions end without any change of the store. What a node says in between must not
+            // put this off.
+            let mut round = Instant::now() + ROUND;
             loop {
                 let waiting = c.drained.iter().filter(|(i, _)| !c.stopped.contains(*i)).map(|(_, d)| d.1 + CONFIRM);
                 let waiting = waiting.chain(c.network_again.map(|a| a.0));
-                let next = waiting.min().unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+                let next = waiting.min().map_or(round, |w| w.min(round));
                 tokio::select! {
                     m = link.inn.recv() => match m {
                         None => return Err("the node closed the connection".into()),
@@ -520,7 +546,10 @@ impl Links {
                         while watch.try_recv().is_ok() {}
                         c.refresh().await?;
                     }
-                    _ = tokio::time::sleep_until(next) => c.refresh().await?,
+                    _ = tokio::time::sleep_until(next) => {
+                        round = Instant::now() + ROUND;
+                        c.refresh().await?;
+                    }
                 }
             }
         }
@@ -535,10 +564,16 @@ impl Links {
     async fn remember(&self, h: &Hello) -> Result<(), Over> {
         self.change(|v, tx| {
             let old = v.row::<NodeRow>(h.node.as_str());
-            if old.as_ref().is_none_or(|o| o.hello != *h) {
+            let mut h = h.clone();
+            if let Some(o) = old.as_ref().filter(|_| h.tunnel_key.is_empty()) {
+                // It cannot read its key, and the kernel may still have it. The others go on asking for the node in
+                // the tunnel, and see for themselves whether anything comes through (`node`, `neighbours.rs`).
+                h.tunnel_key.clone_from(&o.hello.tunnel_key);
+            }
+            if old.as_ref().is_none_or(|o| o.hello != h) {
                 let again = old.as_ref().is_some_and(|o| !o.hello.boot.is_empty() && o.hello.boot != h.boot);
                 let booted = if again { tx.now } else { old.as_ref().map_or(0, |o| o.booted) };
-                tx.put(NodeRow { rev: old.map_or(0, |o| o.rev), hello: h.clone(), booted });
+                tx.put(NodeRow { rev: old.map_or(0, |o| o.rev), hello: h, booted });
             }
         })
         .await
@@ -584,6 +619,7 @@ impl Links {
     }
 }
 
+const OVER: &str = "it counts as over, and others may have its place";
 /// 30 s, then longer up to 8 minutes. The node itself tries sooner.
 fn again_after(n: u32) -> Duration {
     Duration::from_secs(30 << n.min(4))
@@ -611,6 +647,7 @@ impl Conversation {
             network: network::picture(&v, installation, self.links.db.world.now()),
             services: traffic::services(&v, installation),
             edge: traffic::edge(&v),
+            moving: crate::builtin::moving::row(&v, self.links.db.world.now()),
             v,
         });
         *last = Some(new.clone());
@@ -629,7 +666,7 @@ impl Conversation {
         placements.map_err(|e| format!("cannot write the placement table: {e}"))?;
         for r in traffic::volume_orders(v, &self.node) {
             if self.volumes.get(&r.volume).is_none_or(|sent| *sent < r.order) {
-                let Some(want) = crate::builtin::aws::volume::order(v, &r) else { continue };
+                let Some(want) = crate::builtin::volume::order(v, &r) else { continue };
                 self.volumes.insert(r.volume.clone(), r.order);
                 let o = VolumeOrder { volume: r.volume, revision: r.order, want };
                 self.send(ToNode::Volume(o)).await?;
@@ -650,6 +687,7 @@ impl Conversation {
         self.network(&p.network).await?;
         self.services(&p.services, v.revision()).await?;
         self.edge(&p.edge).await?;
+        self.moving(&p.moving).await?;
 
         // Out of the traffic first, then the order to stop.
         let mut never: Vec<Id> = vec![];
@@ -667,6 +705,13 @@ impl Conversation {
                 let reason = c.stop.clone().unwrap_or_default();
                 self.send(ToNode::Stop { copy: c.id.clone(), reason }).await?;
                 self.stopped.insert(c.id.clone());
+            }
+        }
+        // Those that count as over since the machine came back.
+        let over = v.row::<MachineRow>(self.node.as_str()).map(|m| m.over).unwrap_or_default();
+        for copy in over.into_iter().filter(|c| self.there.contains(c)) {
+            if self.stopped.insert(copy.clone()) {
+                self.send(ToNode::Stop { copy, reason: OVER.into() }).await?;
             }
         }
         if !never.is_empty() {
@@ -754,6 +799,15 @@ impl Conversation {
             self.links.nodes.with(&self.node, self.connection, |l| l.sent_edges.push(d));
             self.edge = Some(new.clone());
             self.send(ToNode::Edge(new.clone())).await?;
+        }
+        Ok(())
+    }
+
+    async fn moving(&mut self, new: &Moving) -> Result<(), Over> {
+        let same = self.moving.as_ref().is_some_and(|m| *m == Moving { revision: m.revision, ..new.clone() });
+        if self.moves && !same {
+            self.moving = Some(new.clone());
+            self.send(ToNode::Moving(new.clone())).await?;
         }
         Ok(())
     }
@@ -929,6 +983,9 @@ impl Conversation {
                 r.encrypted = s.encrypted.or(r.encrypted);
                 r.snapshots = s.snapshots.clone().unwrap_or(r.snapshots);
                 if r != old {
+                    if s.state == kermanich_proto::node::VolumeIs::Ready {
+                        crate::builtin::ceph::moved(v, tx, &r);
+                    }
                     tx.put(r);
                 }
             })

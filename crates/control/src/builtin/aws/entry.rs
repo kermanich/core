@@ -44,6 +44,7 @@ pub fn look(c: &Context) -> Vec<Place> {
         let out = match (&m.blocked, &m.closed) {
             (Some(why), _) => Some(why.clone()),
             _ if m.draining(now) => Some("is drained".into()),
+            _ if m.locked.is_some() => Some("cannot open its keys, and so no certificate".into()),
             (_, Some(_)) => Some("is closed for programs".into()),
             // Silent and unreachable ones may work all the same. The balancer sees for itself.
             _ if m.state == NodeState::Lost => Some(format!("is {}", m.word())),

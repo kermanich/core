@@ -454,17 +454,20 @@ pub struct VolumeRow {
     /// When the snapshots on its node were made, in seconds, the oldest first. As the node said last.
     #[serde(default)]
     pub snapshots: Vec<u64>,
-    /// Only for a disk of the cloud. It can be on another machine later.
+    /// Only for a disk of the cloud or an image of Ceph. It can be on another machine later.
     #[serde(default)]
     pub cloud: Option<CloudDisk>,
 }
-/// Where a disk of the cloud can go, and whether its machine may use it now.
+/// Where a disk of the cloud or an image of Ceph can go, and whether its machine may use it now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CloudDisk {
-    /// It never leaves this zone.
+    /// It never leaves this zone. Empty for an image of Ceph.
     pub zone: String,
     /// The machine is told to let go of it. No copy starts with it until it is in use again.
     pub released: bool,
+    /// The name of the Ceph cluster with the image. `None`: it is a disk of EBS.
+    #[serde(default)]
+    pub ceph: Option<String>,
 }
 row!(VolumeRow, "volumes", self => self.volume.to_string());
 

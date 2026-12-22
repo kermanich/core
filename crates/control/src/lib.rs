@@ -36,6 +36,7 @@ pub mod runs;
 pub mod scale;
 pub mod signin;
 pub mod sources;
+pub mod storage;
 pub mod sync;
 
 #[cfg(test)]

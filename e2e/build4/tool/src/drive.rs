@@ -124,6 +124,27 @@ async fn healthy(i: usize, members: usize) -> Result<String, String> {
     }
     Ok(String::new())
 }
+/// The shop answers through the door of this machine: its proxy runs, and its keys and its tunnel are open.
+async fn answers(i: usize) -> Result<String, String> {
+    on(i, &format!("curl -sS --fail --max-time 3 -H 'Host: shop.test' http://{}/who", address(i))).await
+}
+/// How many power cuts the TPM of this machine took for guesses. One may be, if it came just when a key was
+/// opened. After the third the TPMs of this test open nothing for 1000 s.
+async fn guesses(i: usize) -> Result<String, String> {
+    let line = "[ ! -e /dev/tpmrm0 ] || TPM2TOOLS_TCTI=device:/dev/tpmrm0 tpm2_getcap properties-variable \
+                | awk '/PT_LOCKOUT_COUNTER/ {print $2}'";
+    match on(i, line).await?.trim() {
+        "" => Ok("no TPM".into()),
+        n @ ("0x0" | "0x1") => Ok(n.into()),
+        n => Err(format!("{n} on m{i}")),
+    }
+}
+async fn all_answer() -> Result<String, String> {
+    for i in VMS {
+        answers(i).await.map_err(|e| format!("through m{i}: {e}"))?;
+    }
+    Ok(String::new())
+}
 async fn same_content(members: &[usize]) -> Result<String, String> {
     let mut all = vec![];
     for i in members {
@@ -299,6 +320,8 @@ async fn one(t: &mut Test) {
     }
     publish(t, &[1], "").await;
     t.check("everything on one machine", until(300, async || healthy(1, 1).await).await);
+    // The image of the proxy may still be on its way.
+    t.check("the shop answers from outside", until(300, async || answers(1).await).await);
 }
 /// Token and keys go the way that a person would carry them.
 async fn join(t: &mut Test, first: usize, i: usize, as_name: &str) -> bool {
@@ -343,6 +366,8 @@ async fn grow(t: &mut Test) {
     t.check("1 three members, three nodes", until(300, async || healthy(1, 3).await).await);
     t.check("1 growing from one to three", quiet(&[1], &since).await);
     for i in [2, 3] {
+        // The image of the proxy may still be on its way there too.
+        t.check("the shop answers through another machine", until(300, async || answers(i).await).await);
         t.check("load on another machine", start_load(i).await);
     }
     t.check("1 the same content on all three", until(30, async || same_content(&VMS).await).await);
@@ -461,7 +486,11 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
                 ("restart", boot(i).await)
             }
             5..=9 => {
-                let r = on(i, &format!("systemctl freeze {PROGRAMS}")).await;
+                // After a kill the programs are away for a second, and what does not run cannot be frozen.
+                let up = format!(
+                    "timeout 20 sh -c 'for p in {PROGRAMS}; do until systemctl -q is-active $p; do sleep 0.1; done; done'"
+                );
+                let r = on(i, &format!("{up}; systemctl freeze {PROGRAMS}")).await;
                 sleep(hold).await;
                 ("freeze", r.and(on(i, &format!("systemctl thaw {PROGRAMS}")).await))
             }
@@ -483,7 +512,10 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
         let (mut why, began) = (Vec::<String>::new(), Instant::now());
         let whole = until(240, async || {
             let r = match healthy(others[0], 3).await {
-                Ok(_) if sure => healthy(i, 3).await.map_err(|e| format!("m{i} says {e}")),
+                Ok(_) if sure => match healthy(i, 3).await {
+                    Ok(_) => all_answer().await,
+                    Err(e) => Err(format!("m{i} says {e}")),
+                },
                 r => r,
             };
             if let Err(e) = &r
@@ -524,6 +556,9 @@ async fn faults(t: &mut Test, rounds: u64, seed: u64) {
         }
     }
     stop.store(true, SeqCst);
+    for i in VMS {
+        t.check(&format!("2 the TPM of m{i} took no power cut for a guess"), guesses(i).await);
+    }
     let slowest = writer.await.unwrap_or_default();
     let last = confirmed.load(SeqCst);
     gaps.sort_by(f32::total_cmp);

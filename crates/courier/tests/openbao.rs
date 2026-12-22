@@ -42,7 +42,8 @@ impl World {
             return None;
         }
         static PORT: AtomicU16 = AtomicU16::new(0);
-        let port = 20_000 + (std::process::id() % 9_000) as u16 * 4 + PORT.fetch_add(2, Ordering::SeqCst);
+        // Below 32768: from there on Linux gives ports to outgoing connections.
+        let port = 20_000 + (std::process::id() % 3_000) as u16 * 4 + PORT.fetch_add(2, Ordering::SeqCst);
         // A socket path has at most 104 bytes on a Mac.
         let dir = std::env::temp_dir().join(format!("kc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

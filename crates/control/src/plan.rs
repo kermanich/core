@@ -395,6 +395,7 @@ impl Planner {
                     continue;
                 }
                 notes.extend(crate::builtin::volume::note(o));
+                notes.extend(crate::builtin::ceph::note(o).filter(|_| o.kind == "Volume"));
                 let mut line = PlanLine::new(o.label(), Action::Create);
                 line.why = format!("{}:{}", d.file, d.line);
                 let mut more = self.engine_lines(v, None, o, &mut notes).await;
@@ -604,7 +605,8 @@ impl Planner {
         let mut entries = usize::from(foreign_entry);
         let foreign = v.of_kind("Telemetry").iter().any(|e| e.origin.target.as_ref() != Some(&t.id));
         let mut telemetry = usize::from(foreign);
-        let mut upkeep = v.of_kind("Upkeep").iter().filter(|e| e.origin.target.as_ref() != Some(&t.id)).count();
+        let mut upkeep =
+            v.of_kind("Upkeep").iter().filter(|e| e.origin.target.as_ref() != Some(&t.id)).count();
         for (d, o) in wanted {
             for (path, label) in refs::uses(&o.kind, &o.spec) {
                 // Parts of an add-on can be used by name, although no file describes them.
@@ -732,6 +734,9 @@ impl Planner {
                     for (path, text) in aws::check(v, old.as_ref(), o, account) {
                         bad.at(d, &path, text);
                     }
+                    for (path, text) in crate::builtin::moving::check(v, o) {
+                        bad.at(d, &path, text);
+                    }
                     if entries > 1 {
                         bad.at(d, "spec", "is the second Entry. Build 1 has one for the whole installation");
                     }
@@ -741,6 +746,9 @@ impl Planner {
                         bad.at(d, path, what);
                     }
                     let old = v.named(&o.namespace, &o.label());
+                    for (path, text) in crate::builtin::ceph::check(v, old.as_ref(), o) {
+                        bad.at(d, &path, text);
+                    }
                     let account = t.account.as_ref().map(|a| a.cloud.as_str());
                     for (path, text) in aws::check(v, old.as_ref(), o, account) {
                         bad.at(d, &path, text);

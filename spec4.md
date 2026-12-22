@@ -365,3 +365,33 @@ After a theft both last steps take `--now`. The old tokens are then refused by e
 | `pkg/kubelet/token/token_manager.go`: `requiresRefresh` | early renewal with some chance in the time; the old one is used while there is no new one | at half of the life instead of 80%, so that a fault of half an hour is not noticed |
 
 Checked with OpenBao 2.7.4 and PyJWT 2.15 (`crates/courier/tests/openbao.rs`, `check_token.py`). No cloud has accepted one yet.
+
+## 20. A machine that cannot open its keys
+
+A node has three keys: who it is, the one for its envelopes, and the one of its tunnel. A TPM can refuse them for a while, for example when it takes several power cuts for guesses. The agent of a machine with a core talks to it over the local socket, without any key. So the node counted as `ready`, although it had no secret, no certificate and no tunnel, and callers on it lost their requests.
+
+- **The agent says it:** `Hello.locked` has the reason, worked out once at its start. Every 30 s it tries again. When all keys open it starts anew, which stops no program, and its new hello ends everything below by itself.
+- **The core writes it down** (`MachineRow.locked`), so it also holds after a change of leader. An agent from before this field only leaves its key out: over the local socket that counts as the same, if the core knew its key before.
+- **Nothing new goes there**, neither copies nor moves, not even for a `NodeService` with `alsoClosed`. `kermanich node list` shows `locked` and the reason, and what waits for such a machine says it too (`kermanich why`).
+- **What runs there stays.** It is not stopped or moved for this. The machine answers, so it is neither silent nor lost, and what it says about its copies counts as before.
+- **Alert** `machine:<name>/keys`, urgent, after a minute. Its text does not have the reason, because a machine wrote that.
+- **Updates and drains of other machines** do not begin meanwhile. An update after whose reboot the keys do not open is stopped, and the machine stays drained.
+- **An address that moves**, and the balancer of an `Entry` in AWS, use other machines. An address stays if there is no other machine.
+
+**Whether others still call its copies is decided by the callers.** The core does not take the copies out of the lists. Each agent asks each other one through the tunnel, and after 3 s without an answer it sends nothing new to the copies there, unless no copy answers at all. This is the better evidence:
+- If only the agent has started again, the kernel still has the tunnel, and calls get through. Taking the copies out would be a fault of our own.
+- After a reboot there is no tunnel, and all callers notice within 3 s, also without a core.
+
+For that the others have to go on asking. They did not: an agent that cannot read its key sends an empty tunnel key, the core stored that, and the machine vanished from the lists of all others. Without an entry nobody asked, and its copies counted as any other. **Now an empty tunnel key never replaces a known one.**
+
+**Limits**
+- A machine without a core needs its key to reach one. It becomes silent and then lost, as when it is off, and its agent says why only in its own log.
+- Callers on the locked machine itself reach only copies on the same machine.
+- A rollout still counts a copy there as ready, if its own check says so.
+
+| Prior art (Kubernetes `1218fe6f`) | Taken | Different, and why |
+|---|---|---|
+| `pkg/controller/nodelifecycle/node_lifecycle_controller.go`: `nodeConditionToTaintKeyStatusMap`, `doNoScheduleTaintingPass` | the condition `NetworkUnavailable` becomes a taint with the effect `NoSchedule`: nothing new, nothing is evicted. It goes when the condition goes | one field and one reason instead of conditions, taints and tolerations. No program can ask to be placed there all the same |
+| `pkg/controller/daemon/util/daemonset_util.go:70-100` | | a DaemonSet with host network tolerates that taint, because it may be what brings the network. Our network is part of the agent, so a `NodeService` waits as well |
+
+Tests: `crates/control/src/tests/locked.rs`, and `joining.rs` in the agent.

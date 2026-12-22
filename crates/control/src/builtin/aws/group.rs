@@ -99,7 +99,10 @@ fn template(o: &Object) -> Child {
             ("SpotInstanceType", "persistent".into()),
             ("InstanceInterruptionBehavior", "stop".into()),
         ]);
-        data.push(("InstanceMarketOptions", Value::map([("MarketType", "spot".into()), ("SpotOptions", spot)])));
+        data.push((
+            "InstanceMarketOptions",
+            Value::map([("MarketType", "spot".into()), ("SpotOptions", spot)]),
+        ));
     }
     if let Value::List(g) = aws(o, "securityGroups") {
         data.push(("SecurityGroupIds", Value::List(g)));
@@ -119,7 +122,11 @@ fn instance(o: &Object, n: usize) -> Child {
         ("LaunchTemplateId", link(TEMPLATE, &o.name, "LaunchTemplateId")),
         ("Version", link(TEMPLATE, &o.name, "LatestVersionNumber")),
     ]);
-    part(INSTANCE, format!("{}-{n}", o.name), Value::map([("LaunchTemplate", lt), ("SubnetId", aws(o, "subnet"))]))
+    part(
+        INSTANCE,
+        format!("{}-{n}", o.name),
+        Value::map([("LaunchTemplate", lt), ("SubnetId", aws(o, "subnet"))]),
+    )
 }
 /// For the plan, and for new machines. One that exists keeps what it was made with: a new template applies
 /// to new machines, and replacing a machine would be a delete.
@@ -237,9 +244,12 @@ fn look(c: &Context, s: &Subject) -> Seen {
     let m = (!seen.instance.is_empty()).then(|| by_instance(&v, &seen.instance)).flatten();
     seen.brake = brake(&all, m.as_ref().map(|m| &m.node), o, now);
     if let Some(m) = m {
-        let mut left: Vec<String> = nodes::on(&v, &m.node).iter().map(|c| format!("copy {}", c.id.short())).collect();
+        let mut left: Vec<String> =
+            nodes::on(&v, &m.node).iter().map(|c| format!("copy {}", c.id.short())).collect();
         let disks = v.rows::<VolumeRow>("").into_iter().filter(|r| r.node == m.node);
-        left.extend(disks.map(|r| v.object(&r.volume).map_or_else(|| r.volume.short().into(), |x| x.label())));
+        left.extend(
+            disks.map(|r| v.object(&r.volume).map_or_else(|| r.volume.short().into(), |x| x.label())),
+        );
         seen.drained = m.draining(now);
         seen.member = hosts_core(&c.nodes.cores(), m.key.as_ref(), &hosts(&v, &m.node, Some(victim)));
         (seen.node, seen.machine, seen.left) = (Some(m.node.clone()), m.name, left);
@@ -341,11 +351,15 @@ async fn act(c: &Context, p: &Perform) -> Outcome {
             return Err(refused("NotOurs", format!("{} is not a machine of {}", m.name, o.label())));
         }
         let part = v.children(&o.id).into_iter().find(|x| {
-            x.kind == INSTANCE && m.labels.get(super::volume::INSTANCE).is_some_and(|i| made(v, x).as_ref() == Some(i))
+            x.kind == INSTANCE
+                && m.labels.get(super::volume::INSTANCE).is_some_and(|i| made(v, x).as_ref() == Some(i))
         });
         let hosts = hosts(v, &m.node, part.as_ref());
         if hosts_core(&c.nodes.cores(), m.key.as_ref(), &hosts) != Some(false) {
-            return Err(refused("CoreMember", format!("{} hosts a member of the core, or may do so", m.name)));
+            return Err(refused(
+                "CoreMember",
+                format!("{} hosts a member of the core, or may do so", m.name),
+            ));
         }
         if let Some(why) = brake(&of_group(v, o), Some(&m.node), o, tx.now) {
             return Err(refused("NotNow", format!("{} waits: {why}", m.name)));
@@ -460,7 +474,11 @@ pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<kermanich_mode
         let joined = c.status.get("identifier").and_then(Value::as_text).and_then(|i| by_instance(v, i));
         let mut l = PlanLine::new(c.label(), Action::Delete);
         l.why = match joined {
-            Some(m) => format!("{} has fewer machines: {} is emptied first, one machine at a time", new.label(), m.name),
+            Some(m) => format!(
+                "{} has fewer machines: {} is emptied first, one machine at a time",
+                new.label(),
+                m.name
+            ),
             None => format!("{} has fewer machines", new.label()),
         };
         out.push(l);

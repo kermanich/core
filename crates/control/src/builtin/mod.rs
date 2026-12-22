@@ -1,11 +1,13 @@
 //! The built-in controllers. They have the same interface as any engine: `read` collects what the
 //! store knows, `next` is a pure function that names one step, and `perform` writes rows.
 pub mod aws;
+pub mod ceph;
 pub mod config;
 pub mod cron;
 pub mod domain;
 pub mod identity;
 pub mod job;
+pub mod moving;
 pub mod per_node;
 pub mod place;
 pub mod policy;

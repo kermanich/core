@@ -251,7 +251,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             ClusterRequest::Nodes
             | ClusterRequest::Alerts
             | ClusterRequest::Health
+            | ClusterRequest::Updates
             | ClusterRequest::Power
+            | ClusterRequest::Ceph
             | ClusterRequest::Issuer
             | ClusterRequest::Members
             | ClusterRequest::Content
@@ -265,6 +267,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::OpenNode { .. }
             | ClusterRequest::QuietAlerts { .. }
             | ClusterRequest::TestAlerts
+            | ClusterRequest::StartUpdates
+            | ClusterRequest::StopUpdates { .. }
             | ClusterRequest::CheckPower { .. }
             | ClusterRequest::SwitchOn { .. }
             | ClusterRequest::HandOver => (Operator, root()),
@@ -275,6 +279,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::ConfirmDead { .. }
             | ClusterRequest::RemoveNode { .. }
             | ClusterRequest::SetPower { .. }
+            | ClusterRequest::SetCeph { .. }
             | ClusterRequest::AddMember { .. }
             | ClusterRequest::RetireMember { .. }
             | ClusterRequest::RaiseFormat { .. }

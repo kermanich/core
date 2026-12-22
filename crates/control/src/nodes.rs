@@ -60,6 +60,13 @@ pub struct Closed {
     pub by: String,
     pub at: u64,
 }
+/// Its agent speaks, but the keys of the node do not open: no secrets, no certificates, no way to the others
+/// after a reboot. What runs there stays.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Locked {
+    pub why: String,
+    pub since: u64,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineRow {
     #[serde(skip)]
@@ -85,6 +92,9 @@ pub struct MachineRow {
     pub over: Vec<Id>,
     #[serde(default)]
     pub closed: Option<Closed>,
+    /// Its last hello says so. A hello of an agent whose keys open ends it.
+    #[serde(default)]
+    pub locked: Option<Locked>,
 }
 impl Row for MachineRow {
     const TABLE: &'static str = "machines";
@@ -108,7 +118,7 @@ impl MachineRow {
             _ if self.barred() => Err("came back in a boot that counts as over, so start it again".into()),
             (Some(d), _) if d.until > now => Err(format!("is drained: {}", d.reason)),
             _ if self.state != NodeState::Ready => Err(format!("is {}", self.word())),
-            _ => Ok(()),
+            _ => self.locked.as_ref().map_or(Ok(()), |l| Err(format!("cannot open its keys: {}", l.why))),
         }
     }
     pub fn draining(&self, now: u64) -> bool {
@@ -126,6 +136,7 @@ impl MachineRow {
     pub fn word(&self) -> &'static str {
         match self.state {
             _ if self.barred() => "barred",
+            NodeState::Ready if self.locked.is_some() => "locked",
             NodeState::Ready => "ready",
             NodeState::Silent => "silent",
             NodeState::Unreachable => "unreachable",
@@ -249,6 +260,16 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
                 // It has started again, so whatever it wrote to before is closed.
                 new.dead = None;
             }
+            new.locked = locked(h, &m, tx.now);
+            if new.locked.is_some() != m.locked.is_some() {
+                let what = if new.locked.is_some() {
+                    "the keys of a node do not open"
+                } else {
+                    "the keys of a node open again"
+                };
+                let why = new.locked.as_ref().map_or("", |l| &l.why);
+                tx.audit(None, what, Value::map([("node", m.name.as_str().into()), ("why", why.into())]));
+            }
             if new != m {
                 tx.put(new);
             }
@@ -283,10 +304,23 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
                 blocked: None,
                 over: vec![],
                 closed: h.closed.then(|| by_its_settings(tx.now)),
+                locked: locked_now(h, false, tx.now),
             });
             Ok(())
         }
     }
+}
+fn locked_now(h: &Hello, had_key: bool, now: u64) -> Option<Locked> {
+    // An agent from before the field only leaves its key out.
+    let old =
+        || (had_key && h.key.is_none()).then(|| "its agent does not show the key of the node".to_owned());
+    let why =
+        Some(&h.locked).filter(|l| !l.is_empty()).map(|l| l.chars().take(600).collect()).or_else(old)?;
+    Some(Locked { why, since: now })
+}
+fn locked(h: &Hello, m: &MachineRow, now: u64) -> Option<Locked> {
+    let new = locked_now(h, m.key.is_some(), now)?;
+    Some(Locked { since: m.locked.as_ref().map_or(now, |l| l.since), ..new })
 }
 
 fn copies_over(v: &View, node: &Id) -> bool {
@@ -497,6 +531,7 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
         blocked: None,
         over: vec![],
         closed: t.closed.clone().or_else(|| q.facts.closed.then(|| by_its_settings(tx.now))),
+        locked: None,
     });
     tx.audit(None, "node accepted", Value::map([("name", name.into()), ("key", key.fingerprint().into())]));
     tx.drop_row(t);
@@ -506,6 +541,10 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
 /// Everything that is still on a node and not over.
 pub fn on(v: &View, node: &Id) -> Vec<CopyRow> {
     v.placed(node)
+}
+/// Does the agent of this machine say that it can do this?
+pub fn knows(v: &View, node: &Id, feature: &str) -> bool {
+    v.row::<NodeRow>(node.as_str()).is_some_and(|n| n.hello.features.iter().any(|f| f == feature))
 }
 fn volumes_on(v: &View, node: &Id) -> Vec<Id> {
     let all = v.rows::<crate::db::VolumeRow>("").into_iter().filter(|r| r.node == *node);
@@ -556,7 +595,7 @@ pub(crate) fn is_off(v: &View, tx: &mut Tx, m: MachineRow, boot: &str, who: &str
 fn may_close(v: &View) -> Result<(), Fault> {
     finished(v, "machines without programs")
 }
-fn finished(v: &View, what: &str) -> Result<(), Fault> {
+pub(crate) fn finished(v: &View, what: &str) -> Result<(), Fault> {
     if v.format() >= 2 {
         return Ok(());
     }
@@ -628,18 +667,23 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
             () if m.state == NodeState::Ready && draining => {
                 ("draining".into(), m.drain.as_ref().map(|d| d.reason.clone()).unwrap_or_default())
             }
-            () if m.state == NodeState::Ready && !m.barred() && m.closed.is_some() => {
+            () if m.barred() => {
+                let why =
+                    "it came back in the boot that counts as over, so others may do its work. Start it again";
+                (m.word().to_owned(), why.into())
+            }
+            () if m.state == NodeState::Ready && m.locked.is_some() => {
+                let l = m.locked.as_ref().expect("just checked");
+                let what = "its keys do not open, so it gets nothing new, and what runs there stays";
+                (m.word().to_owned(), format!("{what}: {}", l.why))
+            }
+            () if m.state == NodeState::Ready && m.closed.is_some() => {
                 let c = m.closed.as_ref().expect("just checked");
                 let stay = match here.len() {
                     0 => String::new(),
                     n => format!(". {n} copies stay until they are replaced or drained"),
                 };
                 ("closed".into(), format!("no new programs, says {}: {}{stay}", c.by, c.reason))
-            }
-            () if m.barred() => {
-                let why =
-                    "it came back in the boot that counts as over, so others may do its work. Start it again";
-                (m.word().to_owned(), why.into())
             }
             () => match crate::power::said(v, &m.node) {
                 said if m.state == NodeState::Lost && !said.is_empty() => {

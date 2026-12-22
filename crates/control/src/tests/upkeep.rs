@@ -22,6 +22,15 @@ impl Crew for Crew3 {
     fn members(&self) -> Vec<Member> {
         self.members.lock().unwrap().clone()
     }
+    fn hand_over(&self) -> BoxFuture<'_, ()> {
+        let mut all = self.members.lock().unwrap();
+        if let Some(i) = all.iter().position(|m| m.leads) {
+            let n = all.len();
+            all[i].leads = false;
+            all[(i + 1) % n].leads = true;
+        }
+        Box::pin(async {})
+    }
 }
 const S: u64 = 1_000;
 const M: u64 = 60 * S;
@@ -50,7 +59,7 @@ fn well() -> Hardware {
 fn says(w: &World4, i: usize, f: impl FnOnce(&mut Hardware)) {
     let mut h = well();
     f(&mut h);
-    w.nodes[i].0.state.lock().unwrap().care = Some(Care { hardware: Some(h) });
+    w.nodes[i].0.state.lock().unwrap().care = Some(Care { hardware: Some(h), ..Care::default() });
 }
 fn fails(h: &mut Hardware) {
     let Measured::Known(s) = &mut h.disks[0].state else { panic!() };

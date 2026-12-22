@@ -3,6 +3,7 @@
 //!
 //! Runs on the leader only. What it has begun stands in `UpkeepRow`, so the next leader goes on with it.
 pub mod hardware;
+pub mod updates;
 
 use crate::{
     alerts::Silent,
@@ -13,6 +14,7 @@ use crate::{
 };
 use hardware::Trouble;
 use kermanich_model::{Answer, Id, Object, State, Value};
+use kermanich_proto::BoxFuture;
 use kermanich_proto::{
     Fault,
     care::Care,
@@ -48,6 +50,11 @@ pub struct UpkeepRow {
     /// A person has opened it again in spite of these. Forgotten when the trouble is gone.
     #[serde(default)]
     pub accepted: BTreeSet<String>,
+    /// Updates of the system that are under way here.
+    #[serde(default)]
+    pub update: Option<updates::Update>,
+    #[serde(default)]
+    pub last: Option<updates::Last>,
 }
 impl Row for UpkeepRow {
     const TABLE: &'static str = "upkeep";
@@ -66,6 +73,8 @@ impl UpkeepRow {
             closed_for: BTreeSet::new(),
             drained_for: BTreeSet::new(),
             accepted: BTreeSet::new(),
+            update: None,
+            last: None,
         })
     }
 }
@@ -78,6 +87,7 @@ pub struct Settings {
     pub drain_corrected: Option<u64>,
     /// `failing` or `worn`
     pub drain_disk: Option<String>,
+    pub updates: Option<updates::Updates>,
 }
 pub fn settings(spec: &Value) -> Result<Settings, (String, String)> {
     let mut s = Settings::default();
@@ -90,6 +100,7 @@ pub fn settings(spec: &Value) -> Result<Settings, (String, String)> {
             s.drain_disk = d.get("disk").and_then(text);
         }
     }
+    s.updates = spec.get("updates").map(updates::settings).transpose()?;
     Ok(s)
 }
 /// `None`: nobody has declared anything. One that cannot be read declares nothing either.
@@ -111,6 +122,8 @@ pub struct Member {
 pub trait Crew: Send + Sync {
     /// Empty: this core has no replicated store.
     fn members(&self) -> Vec<Member>;
+    /// This one leads no more after it, if another one can.
+    fn hand_over(&self) -> BoxFuture<'_, ()>;
 }
 
 /// What the machines say now, by their ID. One that is not connected is not in it.
@@ -126,7 +139,7 @@ fn uneasy(c: &Context, v: &View, members: &[Member], m: &MachineRow, own: bool) 
     let facts = facts(c);
     let others: Vec<MachineRow> = v.rows::<MachineRow>("").into_iter().filter(|o| o.node != m.node).collect();
     for o in &others {
-        if o.blocked.is_some() || o.state != NodeState::Ready {
+        if o.blocked.is_some() || o.state != NodeState::Ready || o.locked.is_some() {
             why.push(format!(
                 "the machine {} is {}",
                 o.name,
@@ -142,18 +155,10 @@ fn uneasy(c: &Context, v: &View, members: &[Member], m: &MachineRow, own: bool) 
             why.extend(bad.map(|t| format!("the machine {} has trouble of its own: {}", o.name, t.text)));
         }
     }
-    let votes = members.iter().filter(|x| x.votes).count();
-    let answer = |x: &&Member| x.silent_ms < SILENT_MS;
-    for x in members.iter().filter(|x| !answer(x) && x.name != m.name) {
+    for x in members.iter().filter(|x| x.silent_ms >= SILENT_MS && x.name != m.name) {
         why.push(format!("the core on {} does not answer", x.name));
     }
-    let left = members.iter().filter(|x| x.votes && x.name != m.name).filter(answer).count();
-    if members.iter().any(|x| x.votes && x.name == m.name) && left * 2 <= votes {
-        why.push(format!(
-            "without {} only {left} of {votes} members of the store would be left, and that is no majority",
-            m.name
-        ));
-    }
+    why.extend(votes(members, &m.name));
     let programs: BTreeSet<String> =
         v.rows::<NodeRow>("").into_iter().map(|n| n.hello.program.name).collect();
     if programs.len() > 1 {
@@ -181,6 +186,18 @@ fn uneasy(c: &Context, v: &View, members: &[Member], m: &MachineRow, own: bool) 
     }
     why
 }
+/// Why the store could not write any more without this machine. `None`: it could, or none of its members is there.
+fn votes(members: &[Member], name: &str) -> Option<String> {
+    let all: Vec<&Member> = members.iter().filter(|x| x.votes).collect();
+    all.iter().find(|x| x.name == name)?;
+    let left = all.iter().filter(|x| x.name != name && x.silent_ms < SILENT_MS).count();
+    let all = all.len();
+    (left * 2 <= all).then(|| {
+        format!(
+            "without {name} only {left} of {all} members of the store would be left, and that is no majority"
+        )
+    })
+}
 fn place(v: &View, o: &Object) -> String {
     format!("{}/{}", v.path(&o.namespace).trim_end_matches('/'), o.label())
 }
@@ -207,6 +224,15 @@ impl Upkeep {
             if !tx.is_empty() {
                 // Whoever was faster changed one of them, and the next look sees it.
                 let _ = self.c.db.commit(tx).await;
+                continue;
+            }
+            let mut tx = self.c.db.tx(ME);
+            let hand_over = self.updates(&v, &mut tx);
+            if !tx.is_empty() {
+                let _ = self.c.db.commit(tx).await;
+            }
+            if hand_over {
+                self.crew.hand_over().await;
             }
         }
     }
@@ -297,9 +323,16 @@ impl Upkeep {
     }
 
     /// `None`: not about this.
-    pub async fn answer(&self, _who: &str, q: &ClusterRequest) -> Option<Result<ClusterReply, Fault>> {
+    pub async fn answer(&self, who: &str, q: &ClusterRequest) -> Option<Result<ClusterReply, Fault>> {
         match q {
             ClusterRequest::Health => Some(Ok(ClusterReply::Health(self.health()))),
+            ClusterRequest::Updates => Some(Ok(ClusterReply::Updates(Box::new(self.plan())))),
+            ClusterRequest::StartUpdates => {
+                Some(self.steer(who, None).await.map(|()| ClusterReply::Updates(Box::new(self.plan()))))
+            }
+            ClusterRequest::StopUpdates { reason } => Some(
+                self.steer(who, Some(reason)).await.map(|()| ClusterReply::Updates(Box::new(self.plan()))),
+            ),
             _ => None,
         }
     }

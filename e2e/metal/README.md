@@ -1,4 +1,4 @@
-# Power as a proof, on virtual machines
+# Real machines: power as a proof, and addresses that move
 
 `fence.sh` cuts a machine off the network, and looks whether the core takes its power through a management controller, and only then starts the numbered copy elsewhere. Then it does the same with a controller that lies.
 
@@ -15,3 +15,14 @@ NAME=kerm-closed BMC=<address of this host that the machines reach>:8443 ./fence
 - Most of the time it waits, because a lost machine is given its time.
 
 `redfish/` is the controller: the small part of Redfish that kermanich uses, with a certificate of its own and a fresh login at each start. The file `mode` in its folder makes it lie (`liar`), ignore orders (`deaf`) or say nothing (`silent`).
+
+## Addresses that move
+
+`address.sh` gives `m3`, `m4` and `m5` three addresses that move between them (VRRP). `m1` calls one of them ten times a second, while a machine loses its power, an agent hangs, ends or is replaced, a proxy dies, a machine is drained, the machines do not hear each other, and every core is stopped. At the end it prints the longest time without an answer for each.
+
+```
+NAME=kerm-closed ../protect/closed.sh <programs>
+NAME=kerm-closed ./address.sh
+```
+
+The machines have to be in one network on `eth0`, and it must let ARP, multicast and protocol 112 through. It takes about 12 minutes, most of it for machines that start again.

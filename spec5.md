@@ -60,6 +60,7 @@ Follows [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-reso
 | Alert | When | Urgent |
 |---|---|---|
 | `machine` | lost for 1 min, or silent for 5 min, or the core on it silent for 5 min. Not while it is drained or a person said that it is off | yes |
+| `machine:<name>/keys` | the keys of a machine do not open for 1 min ([`spec4.md`](spec4.md), section 20) | yes |
 | `ready` | an object is not ready for 15 min, one in a cloud for 1 h | yes |
 | `full` | disk for volumes 80 %, disk of the machine 90 %. It ends 5 % below | from 95 % |
 | `renewal` | a certificate or token of a copy is due and could not be renewed for 10 min | yes |
@@ -69,7 +70,8 @@ Follows [`telemetry.md`](https://github.com/kermanich/design/blob/main/base-reso
 | `receiver` | somebody cannot be told for 10 min. The others hear of it | yes |
 
 - **Few messages.** There is one group. A message waits 30 s for more that belongs to it, and 5 min pass between two to one receiver. What goes on is told again after `repeat`, 24 h by default. A lost machine keeps back what is not ready because of it, a parent keeps back its children, and a question keeps back the object that waits.
-- **No flapping.** Something ends after it was away for 5 min. Until then it is the same alert, however often it comes back. The end is a message of its own, to whoever heard of the beginning.
+- **Short things in a row are not one long thing.** The time of the table counts up while something is there, and down while it is away. So a gap of a few seconds every half minute is never told, and what is there most of the time is.
+- **No flapping.** Something ends after it was away for 5 min. Meanwhile `kermanich alert` and the console say since when it was not seen any more. Until then it is the same alert, however often it comes back. The end is a message of its own, to whoever heard of the beginning.
 - **Quiet.** `quiet` in `Telemetry` keeps back every day what is not urgent, until its end. `kermanich alert quiet [<alert>] --for 2h --why …` keeps back one or all, urgent ones too, for at most 30 days.
 - **Told once.** Only the member that leads sends. It writes down that it is about to, under the number of its term, so one that leads no more fails there and sends nothing. Then it sends, then it writes down that it was told. **A message comes twice only if** the member dies or loses its lead between sending and writing, or if the receiver took it and the answer was lost. The second one has the same ID (`id` in the body and `idempotency-key`, or `Message-ID`).
 - **What stands in a message:** names, reason codes, numbers, our own words, and `next` of an own rule. Never the text of a condition, of a log or of an answer from outside, because nobody knows what stands there. A receiver that fails is described with a status number and never with its address.

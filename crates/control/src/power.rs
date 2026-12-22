@@ -10,8 +10,8 @@
 //! first, then the order, then its programs are given up), and KEP-2268 (what a person vouches for with the
 //! taint `out-of-service`). Different: medik8s goes by the exit code of the agent, and we by our own reading.
 use crate::{
-    builtin::{Context, secret},
-    db::{Db, NodeRow, OpKind, OpRow, Row, Tx, View, WriteError},
+    builtin::{Context, ceph, secret},
+    db::{CopyRow, Db, NodeRow, OpKind, OpRow, Row, Tx, View, VolumeRow, WriteError},
     loss::{GRACE_MS, LOST_MS, REPLACE_MS, SILENT_MS},
     nodes::{self, MachineRow, NodeState},
     operations, people,
@@ -150,12 +150,15 @@ fn boot(v: &View, node: &Id) -> String {
 /// Programs that go on elsewhere as soon as it is certain that this machine is off. A program with a disk of
 /// the machine is not among them: it has to wait for the disk in any case.
 pub fn waits(v: &View, node: &Id) -> Vec<String> {
-    // A local disk never leaves its machine, and for one of EBS only the word of AWS counts. A class whose
-    // disks can be used from another machine of ours belongs here.
-    let can_move = |_: &Id| false;
+    // A local disk never leaves its machine, and for one of EBS only the word of AWS counts. An image of Ceph can
+    // be used from another machine. Where taking it away is enough, nobody has to switch anything off.
+    let can_move = |i: &Id| v.row::<VolumeRow>(i.as_str()).is_some_and(|r| ceph::has(&r));
+    let by_power = |c: &CopyRow| c.volumes.is_empty() || ceph::frees(v, c).is_err();
     let mut out: Vec<String> = nodes::on(v, node)
         .into_iter()
-        .filter(|c| c.volumes.iter().all(can_move) && (c.slot.is_some() || !c.volumes.is_empty()))
+        .filter(|c| {
+            c.volumes.iter().all(can_move) && (c.slot.is_some() || !c.volumes.is_empty()) && by_power(c)
+        })
         .filter_map(|c| {
             let o = v.object(&c.workload).filter(|o| o.state == State::Wanted)?;
             let number = c.slot.map(|s| format!(" number {}", s.number)).unwrap_or_default();

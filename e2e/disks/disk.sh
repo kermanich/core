@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by inside.sh: encrypted volumes.
 volume() { printf 'kind: Volume\nname: %s\nspec:\n  size: %s\n%s\n' "$1" "$2" "${3:-}"; }
 with_disk() { printf '  uses: [{ref: Volume/%s, at: /data}]\n' "$1"; }

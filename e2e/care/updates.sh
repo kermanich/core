@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Updates of the system: real packages of Debian's security archive, and real reboots, of members and of the others.
 due() { k updates --json | json "next(m['state'] for m in d['machines'] if m['name']=='$1')"; }
 all_done() { k updates --json | json 'all(m["state"]=="up to date" for m in d["machines"])' | grep -q True; }

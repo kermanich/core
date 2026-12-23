@@ -456,8 +456,18 @@ fn a_disk_and_its_key() {
         // The node lost it, and the secret store as well.
         s.node.state.lock().unwrap().no_keys = true;
         s.m.courier.there.lock().unwrap().remove(&key);
+        // A standby of OpenBao cannot say that it is lost. Nobody is asked then, and the volume says why.
+        let standby = |s: &Shop, is| s.m.courier.standby.store(is, std::sync::atomic::Ordering::SeqCst);
+        standby(&s, true);
         edit(&mut s.files, SHOP, "size: 1Gi", "size: 2Gi");
         s.commit().await.unwrap();
+        let says = |s: &Shop| disk(s).condition("Ready").map(|c| c.text.clone()).unwrap_or_default();
+        s.until(600, "why it waits", async || says(&s).contains("only the active OpenBao")).await;
+        sleep_ms(3 * 3_600_000).await;
+        let questions = s.core().db.view().rows::<OpRow>("");
+        assert!(!questions.iter().any(|o| matches!(&o.kind, OpKind::Question { .. })), "{questions:?}");
+        assert!(!there(&s, &key), "and no new key");
+        standby(&s, false);
         let asked = |s: &Shop| {
             let ops = s.core().db.view().rows::<OpRow>("");
             ops.into_iter().find(

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by inside.sh: a registry with a password.
 login() {
     local p wrong; p=$(random); wrong=$(random)

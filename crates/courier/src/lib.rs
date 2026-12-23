@@ -149,7 +149,9 @@ impl Courier {
         self.bao.call(method, path, Some(&token), body.clone()).await
     }
 
-    async fn read(&self, v: &VersionRef) -> Result<Found, Fault> {
+    /// What our own OpenBao says. `None`: it is not the active one and does not know this version. Then nobody can say
+    /// from here whether it was lost, comes in a moment, or never was.
+    async fn look(&self, v: &VersionRef) -> Result<Option<Found>, Fault> {
         let path = format!("secrets/data/{}", path_of(v));
         for round in 0..2 {
             let a = self.with_token("GET", &path, &Hidden::new(vec![])).await?;
@@ -157,25 +159,66 @@ impl Courier {
                 200 => {
                     let values =
                         values_of(&a)?.ok_or_else(|| odd("OpenBao gave a version without content"))?;
-                    return Ok(Found::Values(values));
+                    return Ok(Some(Found::Values(values)));
                 }
                 // A deleted version still has its metadata.
                 404 if a.read::<serde_json::Value>()?["data"]["metadata"].is_object() => {
-                    return Ok(Found::Deleted);
+                    return Ok(Some(Found::Deleted));
                 }
                 404 => {}
                 _ => return Err(odd(format!("OpenBao cannot read this version ({})", a.status))),
             }
-            // A standby may be late. "Not found" counts when the active member says it, so it must
-            // be active both before and after the second question.
+            // "Not found" counts when the active member says it, so it must be active both before and after
+            // the second question.
             if self.bao.health().await? != Health::Active {
-                return Err(Fault::new("NotSure", "a standby of OpenBao does not know this version"));
+                return Ok(None);
             }
             if round == 1 {
-                return Ok(Found::Nothing);
+                return Ok(Some(Found::Nothing));
             }
         }
         unreachable!("the second round always returns")
+    }
+    /// `NotSure` is no "no": whoever gets it waits.
+    async fn read(&self, v: &VersionRef) -> Result<Found, Fault> {
+        // What was just written needs a moment to get here.
+        for _ in 0..10 {
+            if let Some(f) = self.look(v).await? {
+                return Ok(f);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let text = "this machine's OpenBao is not the active one and does not have this version. That does not mean \
+                    that it is lost: only the active one can say so. It waits until the version arrives, or until the \
+                    core leads on the machine where OpenBao is active";
+        Err(Fault::new("NotSure", text).fix(
+            "nothing at first: it is tried again. If it stays, restart kermanich-core on the member that leads \
+             (kermanich member list), until it leads where OpenBao is active (kermanich doctor)",
+        ))
+    }
+    /// The version as it is, or made now. If this OpenBao is not sure, it is made as well: it hands the write to the
+    /// active one, which only takes a version that is not there (`cas` 0). So nothing is ever replaced.
+    async fn read_or_make(
+        &self,
+        v: &VersionRef,
+        fresh: impl FnOnce() -> Result<Values, Fault>,
+    ) -> Result<Values, Fault> {
+        let deleted = || Err(refused("this version was deleted. Make a new version"));
+        match self.look(v).await? {
+            Some(Found::Values(x)) => return Ok(x),
+            Some(Found::Deleted) => return deleted(),
+            Some(Found::Nothing) | None => {}
+        }
+        let new = fresh()?;
+        if self.create(v, &new).await? {
+            return Ok(new);
+        }
+        // Somebody was faster, or our own answer from before was lost. What is there counts.
+        match self.read(v).await? {
+            Found::Values(x) => Ok(x),
+            Found::Deleted => deleted(),
+            Found::Nothing => Err(odd("OpenBao refused to create this version").fix("kermanich doctor")),
+        }
     }
     async fn must_read(&self, v: &VersionRef) -> Result<Values, Fault> {
         match self.read(v).await? {
@@ -201,22 +244,15 @@ impl Courier {
 
     async fn generate(&self, uid: u32, v: &VersionRef, keys: &[(String, Recipe)]) -> Result<Reply, Fault> {
         check_names(keys.iter().map(|k| &k.0))?;
-        let exists = |f: Found| match f {
-            Found::Values(_) => Ok(true),
-            Found::Nothing => Ok(false),
-            Found::Deleted => Err(refused("this version was deleted. Make a new version")),
-        };
-        if exists(self.read(v).await?)? {
-            return Ok(Reply::Ok);
-        }
-        let values =
-            keys.iter().map(|(k, r)| Ok((k.clone(), make(r)?))).collect::<Result<Values, Fault>>()?;
-        check_size(&values)?;
-        self.log("Generate", uid, &fields(v))?;
-        if self.create(v, &values).await? || exists(self.read(v).await?)? {
-            return Ok(Reply::Ok);
-        }
-        Err(odd("OpenBao refused to create this version").fix("kermanich doctor"))
+        self.read_or_make(v, || {
+            let values =
+                keys.iter().map(|(k, r)| Ok((k.clone(), make(r)?))).collect::<Result<Values, Fault>>()?;
+            check_size(&values)?;
+            self.log("Generate", uid, &fields(v))?;
+            Ok(values)
+        })
+        .await?;
+        Ok(Reply::Ok)
     }
     async fn store(&self, uid: u32, v: &VersionRef, mut keys: Values) -> Result<Reply, Fault> {
         check_names(keys.iter().map(|k| &k.0))?;

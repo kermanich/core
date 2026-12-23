@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by inside.sh: snapshots, and new volumes from them.
 snaps() { field "Volume/$1" status.snapshots; }
 count() { snaps "$1" | python3 -c 'import json,sys; print(len(json.load(sys.stdin) or []))'; }

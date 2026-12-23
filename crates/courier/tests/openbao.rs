@@ -5,11 +5,17 @@ use kermanich_courier::bootstrap::*;
 use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
 use kermanich_model::Id;
 use kermanich_proto::{Fault, mode::Says, secrets::*, tls::PublicKey, wire};
+use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
 
 struct World {
     dir: PathBuf,
@@ -755,5 +761,335 @@ async fn openbao_keeps_whether_this_is_for_tests() {
     ] {
         let a = c.bao.json(method, path, Some(&token), &new).await.unwrap();
         assert_eq!(a.status, 403, "{method} {path}: {}", a.complaint());
+    }
+}
+
+/// Stands before an OpenBao and does what a network and a late copy do.
+#[derive(Default)]
+struct Front {
+    /// So many reads of a version say "not found", as when it has not arrived here yet.
+    late: AtomicUsize,
+    /// So many writes of a version are done, and their answer is lost.
+    lost: AtomicUsize,
+}
+impl Front {
+    fn takes(n: &AtomicUsize) -> bool {
+        let mut now = n.load(Ordering::SeqCst);
+        while now > 0 {
+            match n.compare_exchange(now, now - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(other) => now = other,
+            }
+        }
+        false
+    }
+    async fn one(&self, mut c: UnixStream, to: &Path) -> std::io::Result<()> {
+        let mut q = vec![];
+        let (head, body) = loop {
+            if c.read_buf(&mut q).await? == 0 {
+                return Ok(());
+            }
+            let Some(end) = q.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let head = String::from_utf8_lossy(&q[..end]).to_lowercase();
+            let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok());
+            if q.len() >= end + 4 + length.unwrap_or(0) {
+                break (q[..end].to_vec(), q[end + 4..].to_vec());
+            }
+        };
+        let version = |method: &str| head.starts_with(format!("{method} /v1/secrets/data/").as_bytes());
+        if version("GET") && Front::takes(&self.late) {
+            let no = r#"{"errors":[]}"#;
+            let all = format!("HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\n\r\n{no}", no.len());
+            return c.write_all(all.as_bytes()).await;
+        }
+        let mut s = UnixStream::connect(to).await?;
+        s.write_all(&[&head[..], b"\r\nconnection: close\r\n\r\n", &body].concat()).await?;
+        let mut a = vec![];
+        s.read_to_end(&mut a).await?;
+        if version("POST") && Front::takes(&self.lost) {
+            return Ok(());
+        }
+        c.write_all(&a).await
+    }
+}
+/// Three members, each with a courier of its own.
+struct Three {
+    dir: PathBuf,
+    bao: Vec<Child>,
+    c: Vec<Arc<Courier>>,
+    front: Vec<Arc<Front>>,
+}
+impl Drop for Three {
+    fn drop(&mut self) {
+        for b in &mut self.bao {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+impl Three {
+    async fn new(name: &str) -> Option<Three> {
+        if std::env::var_os("KERMANICH_TEST_BAO").is_none() {
+            println!("skipped: set KERMANICH_TEST_BAO to the OpenBao program");
+            return None;
+        }
+        if std::net::TcpListener::bind("127.0.0.3:0").is_err() {
+            println!("skipped: this system has only one local address");
+            return None;
+        }
+        static PORT: AtomicU16 = AtomicU16::new(0);
+        let port = 19_000 + (std::process::id() % 200) as u16 * 4 + PORT.fetch_add(2, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("kc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = |n: &str| dir.join(n).display().to_string();
+        std::fs::write(shared("seal.key"), *random_key().unwrap()).unwrap();
+        let made = rcgen::generate_simple_self_signed(vec![CLUSTER_NAME.into()]).unwrap();
+        std::fs::write(shared("tls.pem"), made.cert.pem()).unwrap();
+        std::fs::write(shared("tls.key"), made.signing_key.serialize_pem()).unwrap();
+        let key = LoginKey::create(&dir.join("login.key")).unwrap();
+        let me = std::fs::metadata(&dir).unwrap();
+        let (user, group) = (me.uid().to_string(), me.gid().to_string());
+        let mut w = Three { dir: dir.clone(), bao: vec![], c: vec![], front: vec![] };
+        for n in 0..3u8 {
+            let own = dir.join(n.to_string());
+            std::fs::create_dir_all(own.join("data")).unwrap();
+            std::fs::create_dir_all(own.join("nodes")).unwrap();
+            let p = |n: &str| own.join(n).display().to_string();
+            let first = [Ipv4Addr::LOCALHOST];
+            let (certificate, file) = (shared("tls.pem"), shared("tls.key"));
+            let text = Config {
+                folder: &p("data"),
+                seal_key: &shared("seal.key"),
+                socket: &p("bao.sock"),
+                socket_mode: "0660",
+                socket_owner: (&user, &group),
+                port,
+                // The same on each member, as OpenBao wants it: else it can never become the active one.
+                audit: [&shared("audit1.log"), &shared("audit2.log")],
+                cluster: Some(Cluster {
+                    node: &format!("{}", n + 1),
+                    address: Ipv4Addr::new(127, 0, 0, n + 1),
+                    join: if n == 0 { &[] } else { &first },
+                    certificate: &certificate,
+                    key: &file,
+                }),
+            };
+            std::fs::write(own.join("bao.hcl"), text.text()).unwrap();
+            w.bao.push(start(&own));
+            let bao = Bao::new(own.join("bao.sock"));
+            if n == 0 {
+                wait_for(&bao, &[Health::NotInitialized], 20).await.unwrap();
+                let birth = initialize(&bao).await.unwrap();
+                wait_for(&bao, &[Health::Active], 30).await.unwrap();
+                configure(&bao, &birth, &key.public_pem(), "laptop", false).await.unwrap();
+                // What only a person with a root token can do: 90 is deleted, 91 destroyed.
+                let root = Hidden::new(birth.root_token.as_bytes().to_vec());
+                let call = async |method: &str, path: String, body: serde_json::Value| {
+                    let a = bao.json(method, &path, Some(&root), &body).await.unwrap();
+                    assert!(a.ok(), "{path}: {}", a.complaint());
+                };
+                let at = |n| format!("{}/{}/{n}", id(1), id(2));
+                for n in [90, 91] {
+                    let one = serde_json::json!({"options": {"cas": 0}, "data": {"password": "b2xk"}});
+                    call("POST", format!("secrets/data/{}", at(n)), one).await;
+                }
+                call("DELETE", format!("secrets/data/{}", at(90)), serde_json::Value::Null).await;
+                let one = serde_json::json!({"versions": [1]});
+                call("POST", format!("secrets/destroy/{}", at(91)), one).await;
+                revoke_root(&bao, &birth).await.unwrap();
+            } else {
+                wait_for(&bao, &[Health::Standby], 60).await.unwrap();
+            }
+            let front = Arc::new(Front::default());
+            let door = UnixListener::bind(own.join("front.sock")).unwrap();
+            let (f, to) = (front.clone(), own.join("bao.sock"));
+            tokio::spawn(async move {
+                while let Ok((c, _)) = door.accept().await {
+                    let (f, to) = (f.clone(), to.clone());
+                    tokio::spawn(async move { f.one(c, &to).await });
+                }
+            });
+            w.front.push(front);
+            let all =
+                Placements { uses: (0..100).map(|n| (id(9), version(n))).collect(), ..Placements::default() };
+            std::fs::write(own.join("placements.cbor"), wire::encode(&all).unwrap()).unwrap();
+            w.c.push(Arc::new(Courier {
+                token_keys: Default::default(),
+                installation: "laptop".into(),
+                file: Says::Production,
+                bao: Bao::new(own.join("front.sock")),
+                session: Session::new(LoginKey::load(&dir.join("login.key")).unwrap()),
+                audit: Audit::open(&own.join("audit.log"), 1 << 20).unwrap(),
+                placements: own.join("placements.cbor"),
+                nodes: own.join("nodes"),
+            }));
+        }
+        // A login needs what the first member has written.
+        for c in &w.c {
+            let mut last = c.answer(Caller::Core, 501, Request::Health).await;
+            for _ in 0..50 {
+                if last.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                last = c.answer(Caller::Core, 501, Request::Health).await;
+            }
+            last.unwrap();
+        }
+        Some(w)
+    }
+    async fn core(&self, member: usize, q: Request) -> Result<Reply, Fault> {
+        self.c[member].answer(Caller::Core, 501, q).await
+    }
+    /// The value, which must be the same at all of these members.
+    async fn value(&self, members: &[usize], n: u64) -> Vec<u8> {
+        let mut all = vec![];
+        for m in members {
+            let q = Request::Use { what: version(n), for_object: id(9) };
+            all.push(values(self.c[*m].answer(Caller::Engine, 502, q).await)[0].1.reveal().to_vec());
+        }
+        assert!(all.iter().all(|v| *v == all[0]), "version {n} is not the same everywhere");
+        all.remove(0)
+    }
+}
+fn public(r: Result<Reply, Fault>) -> Result<String, Fault> {
+    r.map(|r| format!("{r:?}"))
+}
+
+/// Three real OpenBao. The core may lead where OpenBao is only a standby, for instance after an upgrade.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_makes_what_is_new_and_replaces_nothing() {
+    let Some(mut w) = Three::new("three").await else { return };
+    let all = [0, 1, 2];
+    let generate =
+        |n| Request::Generate { what: version(n), keys: vec![("password".into(), Recipe::Password(40))] };
+    let pair = |n| Request::KeyPair { what: version(n), purpose: KeyUse::Certificate };
+    let exists = |n| Request::Exists { what: version(n) };
+
+    // Three answers: yes, no from the active one only, and "not sure".
+    assert_eq!(code(w.core(1, exists(1)).await), "NotSure");
+    assert!(matches!(w.core(0, exists(1)).await, Ok(Reply::Exists(false))));
+    w.core(1, generate(1)).await.unwrap();
+    let one = w.value(&all, 1).await;
+    assert_eq!(one.len(), 40);
+    for m in all {
+        assert!(matches!(w.core(m, exists(1)).await, Ok(Reply::Exists(true))));
+    }
+    let key = public(w.core(2, pair(2)).await).unwrap();
+    for m in all {
+        assert_eq!(public(w.core(m, pair(2)).await).unwrap(), key);
+    }
+
+    // It is there, and this standby does not know it yet: refused, and the value that is there counts.
+    w.front[2].late.store(1, Ordering::SeqCst);
+    w.core(2, generate(1)).await.unwrap();
+    assert_eq!(w.value(&all, 1).await, one);
+    w.front[2].late.store(1, Ordering::SeqCst);
+    assert_eq!(public(w.core(2, pair(2)).await).unwrap(), key);
+    // It stays late for longer than anybody waits. Nothing is made up.
+    w.front[2].late.store(1000, Ordering::SeqCst);
+    assert_eq!(code(w.core(2, pair(2)).await), "NotSure");
+    assert_eq!(code(w.core(2, generate(1)).await), "NotSure");
+    w.front[2].late.store(0, Ordering::SeqCst);
+    assert_eq!(w.value(&all, 1).await, one);
+    // What was deleted or destroyed is never made again.
+    for n in [90, 91] {
+        for late in [0, 1] {
+            w.front[1].late.store(late, Ordering::SeqCst);
+            assert_eq!(code(w.core(1, generate(n)).await), "NotAllowed", "{n}, late {late}");
+            assert_eq!(w.front[1].late.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    // Many at once through all three, and the standbys are late.
+    for n in 10..20 {
+        let mut many = tokio::task::JoinSet::new();
+        for m in [0, 1, 2, 1, 2, 0] {
+            w.front[m].late.store(2, Ordering::SeqCst);
+            let (c, q) = (w.c[m].clone(), pair(n));
+            many.spawn(async move { public(c.answer(Caller::Core, 501, q).await) });
+        }
+        let got: Vec<String> = many.join_all().await.into_iter().map(Result::unwrap).collect();
+        assert!(got.iter().all(|g| *g == got[0]), "version {n}: {got:?}");
+    }
+    w.front.iter().for_each(|f| f.late.store(0, Ordering::SeqCst));
+
+    // It is written, and nobody hears of it.
+    for (n, late) in [(30, 0), (31, 1)] {
+        w.front[1].lost.store(1, Ordering::SeqCst);
+        assert_eq!(code(w.core(1, generate(n)).await), "OpenBaoDown");
+        let there = w.value(&[0], n).await;
+        w.front[1].late.store(late, Ordering::SeqCst);
+        w.core(1, generate(n)).await.unwrap();
+        assert_eq!(w.value(&all, n).await, there);
+    }
+
+    // The other questions that a standby gets.
+    let authority = public(w.core(0, Request::Authority).await).unwrap();
+    assert_eq!(public(w.core(1, Request::Authority).await).unwrap(), authority);
+    w.core(1, Request::NewTokenKey).await.unwrap();
+
+    // A new member votes only after some seconds. Before that nobody could take over.
+    let login = LoginKey::load(&w.dir.join("login.key")).unwrap();
+    let bao = Bao::new(w.dir.join("0/bao.sock"));
+    let members = login.log_in(&bao, "members").await.unwrap();
+    let mut votes = 0;
+    for _ in 0..300 {
+        let a =
+            bao.json("GET", "sys/storage/raft/configuration", Some(&members), &serde_json::Value::Null).await;
+        let a: serde_json::Value = a.unwrap().read().unwrap();
+        let all = a["data"]["config"]["servers"].as_array().unwrap().clone();
+        votes = all.iter().filter(|s| s["voter"] == true).count();
+        if votes == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(votes, 3);
+
+    // The active one dies while the others make versions.
+    let mut many = tokio::task::JoinSet::new();
+    for m in [1, 2] {
+        let c = w.c[m].clone();
+        many.spawn(async move {
+            let (mut got, mut failed) = (vec![], 0);
+            for n in 100..250 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let until = std::time::Instant::now() + Duration::from_secs(90);
+                loop {
+                    match public(c.answer(Caller::Core, 501, pair(n)).await) {
+                        Ok(k) => break got.push(k),
+                        Err(e) => assert!(std::time::Instant::now() < until, "version {n}: {e:?}"),
+                    }
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            (got, failed)
+        });
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    w.bao[0].kill().unwrap();
+    w.bao[0].wait().unwrap();
+    let got = many.join_all().await;
+    println!("tries that failed while another one took over: {} and {}", got[0].1, got[1].1);
+    assert!(got[0].1 + got[1].1 > 0, "it took over before anybody asked, so this shows nothing");
+    assert_eq!(got[0].0, got[1].0);
+    assert_eq!(w.value(&[1, 2], 1).await, one);
+    w.bao[0] = start(&w.dir.join("0"));
+    wait_for(&Bao::new(w.dir.join("0/bao.sock")), &[Health::Standby], 60).await.unwrap();
+    // Just back, it may still be late and not reach the active one. Then it says so, and never gives another key.
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    for (n, key) in (100..250).zip(&got[0].0) {
+        let back = loop {
+            match public(w.core(0, pair(n)).await) {
+                Ok(k) => break k,
+                Err(e) => assert!(std::time::Instant::now() < end, "version {n}: {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(back, *key, "version {n}");
     }
 }

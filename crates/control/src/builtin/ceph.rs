@@ -458,6 +458,10 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
             Err(fault) => Outcome::Refused { fault, permanent: false },
         };
     }
+    // Somebody has made it meanwhile. It may have data, and gets no other key.
+    if step == "create" && c.db.view().row::<VolumeRow>(o.id.as_str()).is_some() {
+        return done();
+    }
     if matches!(step, "create" | "create-empty") {
         // The key is there before anything names it. To ask again for the same one changes nothing.
         let keys = vec![("key".into(), Recipe::Bytes(KEY_BYTES))];

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # The UPS: Network UPS Tools with its own dummy-ups on m3. The file that it reads lies in memory and says
 # "mains" after each start, as if the power were back.
 ups() {

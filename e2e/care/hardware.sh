@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Hardware: a real broken page of memory, and a disk that says what a file says.
 health() { k node health "$1"; }
 smart() {

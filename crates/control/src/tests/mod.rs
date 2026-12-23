@@ -24,6 +24,7 @@ mod patch;
 mod people;
 pub mod power;
 mod promotion;
+mod quiet;
 mod saved;
 mod scale;
 mod serves;
@@ -131,6 +132,8 @@ pub struct FakeCourier {
     pub used: Mutex<BTreeMap<Id, Vec<(String, secrets::Hidden)>>>,
     /// What OpenBao says about tests. `None`: it does not answer.
     pub mode: Mutex<Option<Says>>,
+    /// OpenBao is not the active one here, so it never says for sure that something is gone.
+    pub standby: std::sync::atomic::AtomicBool,
 }
 impl Default for FakeCourier {
     fn default() -> FakeCourier {
@@ -142,6 +145,7 @@ impl Default for FakeCourier {
             keys,
             now: AtomicU64::new(0),
             mode: Mutex::new(Some(Says::Production)),
+            standby: Default::default(),
         }
     }
 }
@@ -184,7 +188,12 @@ impl Courier for FakeCourier {
                     there.retain(|x| !what.contains(x));
                     secrets::Reply::Ok
                 }
-                secrets::Request::Exists { what } => secrets::Reply::Exists(there.contains(&what)),
+                secrets::Request::Exists { what } => match there.contains(&what) {
+                    false if self.standby.load(std::sync::atomic::Ordering::SeqCst) => {
+                        return Err(Fault::new("NotSure", "only the active OpenBao can say it"));
+                    }
+                    is => secrets::Reply::Exists(is),
+                },
                 secrets::Request::TokenKeys => self.keys(),
                 secrets::Request::NewTokenKey => {
                     let mut k = self.keys.lock().unwrap();

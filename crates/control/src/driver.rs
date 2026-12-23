@@ -960,9 +960,13 @@ impl Driver {
         let text = format!("the step `{step}` waits for a person: {why}");
         r.ready(self.now(), Answer::No, "NeedsPerson", &text, &format!("kermanich approve {id}"));
         let mut tx = r.tx(&self.db);
-        r.also_the_object(&mut tx);
         let open = OpKind::Permit { at: None };
-        match r.v.row::<OpRow>(&id) {
+        let asked = r.v.row::<OpRow>(&id);
+        // Only with a question that is written now. The write wakes the object, so it would never end otherwise.
+        if asked.as_ref().is_none_or(|op| op.kind != open) {
+            r.also_the_object(&mut tx);
+        }
+        match asked {
             None => add_op(&mut tx, &r, 0, id, step, loss, why, open),
             // A permit that has run out must be given again.
             Some(mut op) if op.kind != open => {

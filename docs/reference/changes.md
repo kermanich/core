@@ -49,9 +49,23 @@ What is stored stays as it is and goes on. Only files that still have these fiel
 - What waits when you upgrade comes back by itself. What is gone already comes back when you put the files back and apply.
 - Look at `kermanich status` after the upgrade, and answer the questions there: [Approve a loss](../operate/approvals.md#many-at-once).
 
+### New secrets and encrypted volumes on several machines
+
+**Repaired.** With several members, a new generated secret or a new encrypted volume could stay "not ready", with the words `a standby of OpenBao does not know this version`. That happened while the core led on one member and OpenBao was active on another, which is normal after an upgrade or a restart. Now it makes no difference for them which members these are. For [a backup of the installation](known-faults.md#a-backup-of-the-installation-may-lack-the-newest-secrets-or-fail-on-several-machines) it still can.
+
+Seen on four virtual machines: with the version before, both were still not ready after 2 minutes. After the upgrade they were ready, and two new ones were ready within a minute. The volume lay on the disk of a machine. For volumes of the classes `ceph` and `aws` this was not tried on machines.
+
+You need not do anything. What waited goes on by itself after the upgrade. A secret or a key that is there already is never made anew: if OpenBao cannot say for sure whether it is there, kermanich waits and says so. If the key of a volume is really gone, it asks you, as before.
+
+### A delete that has begun and waits for a signature
+
+**Repaired.** In the version that was published early on 23 December 2026, the core wrote to its disk about ten times a second for each such question, for as long as it was open. Nothing was lost, and nothing was deleted without a signature. Now it writes nothing while it waits.
+
+This was counted in a test with simulated machines, and not on real ones. You need not do anything. It ends with the upgrade of the core, and the questions stay open until somebody [answers them](../operate/approvals.md).
+
 ### Programs that write a lot to a Volume
 
-**Repaired.** Before, a program that wrote a lot at once could be ended with `OutOfMemory`, although it needed little memory itself. What it wrote waited in its memory for the disk, and counted against its limit. With `64Mi`, and a file as the disk for volumes, 1 of 25 writes of 1.6 GB came to their end. Now the machine makes such a program wait for the disk shortly before it reaches its limit. That is a second, softer limit, which kermanich sets by itself.
+**Repaired, except for a `volumeGroup` that lies on a file** (see "What is left"). Before, a program that wrote a lot at once could be ended with `OutOfMemory`, although it needed little memory itself. What it wrote waited in its memory for the disk, and counted against its limit. With `64Mi`, and a file as the disk for volumes, 1 of 25 writes of 1.6 GB came to their end. Now the machine makes such a program wait for the disk shortly before it reaches its limit. That is a second, softer limit, which kermanich sets by itself.
 
 Counted on virtual machines with the repair: 61 of 61 writes with `64Mi`, and 155 more with `16Mi` to `1Gi`. None was ended. In a part of them the disk stood still for up to 3 seconds at a time.
 
@@ -64,6 +78,7 @@ A program that needs most of its memory for itself does not have to wait, on pur
 What is left:
 
 - **A file system without direct access.** If the file for volumes lies on one, the volumes work, but the fault stays: 2 of 5 writes came to their end. The agent says so in its log. ext4, tmpfs and overlay can do it, ramfs cannot. ZFS was not tried. A disk of its own does not have this question: [`volumeGroup`](settings.md).
+- **A `volumeGroup` that lies on a file,** such as a practice disk: [known fault](known-faults.md#a-program-that-writes-a-lot-is-ended-when-its-volumegroup-lies-on-a-file).
 - **Programs that need nearly all of their memory get slower.** One that holds 62 of its 64 MiB took 2.4 seconds for its work and not 0.6, in one run. Give such a program more memory.
 - **While the agent hangs**, it cannot take the softer limit away, and such programs stay slow for longer: 2.7 to 5.0 seconds and not 1.4 to 2.5, and up to 30 seconds and not 0.1 in a test outside of kermanich, in which nobody took the limit away at all. An agent that has ended is back after 0.2 seconds.
 

@@ -1,6 +1,6 @@
 //! Key pairs for public certificates. They are made here and stay in OpenBao: the core gets the public half,
 //! signatures and signing requests, and a node gets the key of a certificate in an envelope.
-use crate::{Courier, Found, bao::Values, bao::odd, fields, refused};
+use crate::{Courier, bao::Values, bao::odd, fields, refused};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kermanich_proto::{Fault, secrets::*};
 use ring::{
@@ -74,17 +74,11 @@ pub fn fresh(p: KeyUse) -> Result<Vec<(String, Hidden)>, Fault> {
 
 impl Courier {
     pub(crate) async fn key_pair(&self, uid: u32, what: &VersionRef, p: KeyUse) -> Result<Reply, Fault> {
-        for _ in 0..2 {
-            match self.read(what).await? {
-                Found::Values(v) => return Ok(Reply::Public(public(one(&v, p)?)?)),
-                Found::Deleted => return Err(refused("this version was deleted. Make a new version")),
-                Found::Nothing => {}
-            }
+        let v = self.read_or_make(what, || {
             self.log("KeyPair", uid, &fields(what))?;
-            // If somebody else was faster, their key counts, so it is read again in both cases.
-            self.create(what, &fresh(p)?).await?;
-        }
-        Err(odd("OpenBao does not give back the key that it was to store").fix("kermanich doctor"))
+            fresh(p)
+        });
+        Ok(Reply::Public(public(one(&v.await?, p)?)?))
     }
     pub(crate) async fn sign_as(&self, uid: u32, what: &VersionRef, text: &[u8]) -> Result<Reply, Fault> {
         let v = self.must_read(what).await?;

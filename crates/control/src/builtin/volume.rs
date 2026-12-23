@@ -257,22 +257,22 @@ impl Controller for Volumes {
             let node = r.node.to_string();
             // Only a clear no counts. A secret store that does not answer has lost nothing.
             let failed = state.as_deref() == Some("Failed");
-            let key_missing = match &r.key {
-                Some(k) if failed => {
-                    matches!(
-                        c.courier.ask(Request::Exists { what: k.clone() }).await,
-                        Ok(Reply::Exists(false))
-                    )
+            let mut text = r.text;
+            let mut key_missing = false;
+            if let Some(what) = r.key.clone().filter(|_| failed) {
+                match c.courier.ask(Request::Exists { what }).await {
+                    Ok(Reply::Exists(there)) => key_missing = !there,
+                    Err(f) if f.code == "NotSure" => text = format!("{text}. About its key: {}", f.text),
+                    _ => {}
                 }
-                _ => false,
-            };
+            }
             Ok(Seen {
                 aws: None,
                 ceph: None,
                 bytes,
                 want: want.into(),
                 state,
-                text: r.text,
+                text,
                 node,
                 trashed_at: r.trashed_at,
                 dead: is_dead(&v, &r.node),
@@ -473,6 +473,10 @@ impl Controller for Volumes {
                     Ok(_) => super::done(),
                     Err(fault) => Outcome::Refused { fault, permanent: false },
                 };
+            }
+            // Somebody has made it meanwhile. It may have data, and gets no other key.
+            if step == "create" && c.db.view().row::<VolumeRow>(o.id.as_str()).is_some() {
+                return super::done();
             }
             // A core or an agent of the release before would make a disk that is not encrypted, without a word.
             // The key is there before anything names it. To ask again for the same one changes nothing.

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by inside.sh: the keys of a node in a TPM. tpm-run.sh calls these, on both machines.
 D=/var/lib/kermanich-node
 . /opt/e2e/disk.sh

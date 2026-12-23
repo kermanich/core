@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by inside.sh: files on an NFS server that is another machine. nfs-run.sh cuts its power between the parts.
 SERVER=$(cat /opt/e2e/server)
 folder() { printf 'kind: Volume\nname: %s\nspec:\n  mode: shared\n  nfs: {server: %s, path: %s}\n---\n' "$1" "$SERVER" "$2"; }

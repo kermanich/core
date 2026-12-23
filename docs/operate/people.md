@@ -11,11 +11,43 @@ After the setup, everybody who is root on a member, or in the group `kermanich` 
 | `operator` | Drain machines, answer questions |
 | `owner` | Give roles, run commands in programs |
 
-A role counts in a namespace and everything below it.
+A role counts in a namespace and everything below it. **Without `--namespace` it counts for the whole installation.** Some things concern everybody, such as machines, alerts and `kermanich status`. They need a role for the whole installation: [Roles and rights](../reference/roles.md#by-role).
 
 **Destroying data is no role.** It needs a [signature](approvals.md) with a key, whatever role somebody has.
 
-> The first role ends the rule that the whole group `kermanich` may do everything. So give yourself `owner` first.
+> The first role ends the rule that the whole group `kermanich` may do everything. So give yourself `owner` first, for the whole installation: `kermanich role grant <you> owner`. **But do the next part before that:** the first role also takes names and cloud accounts away from namespaces that have no share.
+
+### Before the first role
+
+Until there is a role or a share, every namespace may use every name in a `Domain` and every account of a cloud. **The first role or the first share ends that for all namespaces but `/`.** From then on each one needs a share for what it uses, **also for what it has already**. No command warns you. So do this first, on a member, as root:
+
+1. Look what is in use:
+
+   ```sh skip="only before the first role in an installation that is in use"
+   kermanich get Domain -o yaml
+   kermanich status aws
+   ```
+
+   The first one shows each name as `dnsName`, with its `namespace`. The second one shows each account with the folder of its target, and the `target.yaml` there names the namespace. Objects of a target can also be in other namespaces.
+2. Write a line for each zone and for each account that a namespace uses. `--manage` belongs to those whose target has `manage: true`:
+
+   ```sh skip="only before the first role in an installation that is in use"
+   kermanich share zone example.com /shop
+   kermanich share account 123456789012 /shop --manage
+   ```
+
+   A share counts for the namespace and everything below it. With `/` in place of `/shop` it counts for all, and then nothing changes for this zone or account.
+3. Run all lines right after each other. The first one already limits all other namespaces, until their own line has run.
+4. Compare with `kermanich share list`, and then give the first role.
+
+**If you forgot it,** nothing is deleted, and the missing share brings all back within some minutes. Until then:
+
+- `kermanich get Domain` says `this namespace has no share of the zone: kermanich share zone`. Programs inside get no answer for an internal name.
+- The certificate of a public name with `class: aws` is not renewed.
+- Nothing is changed in the account any more. `kermanich why` then says `this target only observes` and advises `manage: true`. **That advice is wrong here:** the share is missing.
+- `kermanich plan` and `kermanich apply` refuse such a target, and name the share that is missing.
+
+This is read in the code. It was not run on machines.
 
 ## Somebody with a key
 
@@ -29,10 +61,12 @@ It prints the public half. On a member, as root:
 
 ```sh skip="needs a second computer"
 kermanich key add ann <key>
-kermanich role grant ann operator
+kermanich role grant ann operator --namespace /shop
 ```
 
-`key add` prints what they need. On their computer: `kermanich key use <token>`. From then on `kermanich status` works there.
+`key add` prints what they need. On their computer: `kermanich key use <token>`. From then on `kermanich get` shows there what is in `/shop`.
+
+Shall they drain machines and see `kermanich status` too? Then give the role without `--namespace`.
 
 ## Signing in with your provider
 
@@ -73,7 +107,7 @@ kermanich person accept <code> --as ann
 kermanich role grant ann developer --namespace /shop
 ```
 
-Google has no groups. With a provider that has them, add `--groups groups`, and then give a role to a whole group: `kermanich role grant group:ops operator`. Its people come in without `accept`.
+Google has no groups. With a provider that has them, add `--groups groups`, and then give a role to a whole group: `kermanich role grant group:ops operator --namespace /shop`. Its people come in without `accept`.
 
 On another computer they use `kermanich signin`, with the code from there at the console.
 

@@ -12,7 +12,7 @@ If only the core on a machine does not run, and the machine does: [The core on o
 
 ## Two of three
 
-You see that on the last member: `kermanich status` still answers, and every change is refused.
+You see that on the last member: every change is refused. `kermanich status` can still answer, or say that [the core did not answer](../reference/known-faults.md#kermanich-status-does-not-answer-after-the-machine-that-led-went-off). `kermanich member list` answers in both cases.
 
 <!-- given stop -->
 

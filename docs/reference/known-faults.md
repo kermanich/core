@@ -2,6 +2,34 @@
 
 What is wrong in this release, how often it happens, and what you can do until it is repaired. What does not exist yet is another list: [Before real users come](../operate/go-live.md#what-does-not-exist-yet).
 
+## A second change of a `Service` does not come for half an hour
+
+**What you see.** The first change came quickly. You change the same `Service` again, and the new version does not start. `kermanich why` says `everything is as described`. If the change comes from a commit, nothing else tells you. `kermanich patch` ends after 10 minutes with `the change is written, but does not serve yet`, and `0 of 3 copies run as asked, and 3 of the version before still run`.
+
+**Why.** The wait is wanted, only the words are missing. A new version is [watched for 30 minutes](../concepts/rollouts.md#the-course) after it runs everywhere, and the next one begins only after that. `rollout.watch` in the file sets another time.
+
+**What it means.** Nothing is lost. The version before goes on serving, and the new one comes by itself when the watch has ended.
+
+**What you can do.**
+
+- Wait. That is right for real users.
+- **The version that runs now is good, and you do not want to wait:** end its watch. The next one then begins.
+
+  ```sh skip="only for an installation in this state"
+  kermanich rollout skip Service/web --reason "I have looked at it"
+  ```
+
+  From then on the version that runs now counts as `stable`. If a later one fails, kermanich goes back to this one.
+- **The version that runs now is bad:** do not use `skip`. `kermanich rollout back Service/web` goes back to the last version that was `stable`, and the newest one follows after that.
+- While you try things out, set shorter times in the file, as our guides do:
+
+  ```yaml part
+  spec:
+    rollout: {firstCopyFor: 5s, watch: 30s}
+  ```
+
+**How sure this is.** The wait, the message of `patch` and the wrong words of `why` were seen on four virtual machines with this release on 23 December 2026. After `rollout skip` the first new copy started within 16 seconds. We did not watch the rest of that change. What counts as `stable` afterwards, and what `rollout back` does here, comes from the code.
+
 ## A backup of the installation may lack the newest secrets, or fail, on several machines
 
 Only with several members. OpenBao keeps the secrets, and it is active on one member. The core leads on one member too, and that can be another one. That is normal after an upgrade or a restart. The backup takes the secrets from the OpenBao on the machine where the core leads.
@@ -79,6 +107,41 @@ Do not simply start the leading core anew until it fits. The lead can go to and 
 - **Closed in both directions:** every try ended with an error.
 - **The way out:** a backup from the member where both were together had them all too, while the port of another member was still closed one way. The four steps were done once from the first to the last, with the port open. Bringing the lead over was also done by hand, 6 of 6 times, in every direction, 11 to 12 seconds each. Starting the leading core anew instead: 14 times in a row, and the lead never came to the third member.
 - **Not tried:** an OpenBao that is behind for another reason, such as a slow network, or a member that was off for a long time. The backup takes what the OpenBao beside the core has.
+
+## Two installations with one place for backups
+
+**When it happens.** You restored an installation from its backups, the old one still runs, and then you gave the new one the same place with `kermanich backup setup`. This can happen in a drill. Both have the same name, so both write into the same folder, and the command does not warn you.
+
+**What it means.** Each of the two takes everything in that folder for its own.
+
+- **Backups go too early.** Before each new backup the old ones are thinned out: the last two days and the 10 newest stay, then one a day for 35 days, then one a month for a year. It does not matter which of the two made them. So of a day that both worked on, only one backup is left in the end, and it can be the one of the drill.
+- **A later restore can take the wrong one.** Without `--backup` it takes the newest, whoever made it. Or it refuses and says `a clock was wrong once`, although no clock was wrong.
+
+**What you can do.**
+
+- **Always give a restored installation a new place,** such as another prefix in the same bucket.
+- **You have set up the old place already:** do this at once on every member of the restored installation, first on the one that leads. The recovery key stays the same.
+
+  ```sh skip="needs two installations with one place"
+  sudo kermanich backup setup --to <new place>
+  ```
+
+  For a bucket add `--region`, `--endpoint` and `--credentials` as you did the first time.
+- Then look at what is left in the old place, on a member of the old installation: `kermanich backup list`. With the recovery key, `sudo kermanich backup check <name>` says from which member and moment a backup is.
+- What was removed is gone, unless the bucket keeps old versions. If the login cannot delete, as [we advise](../operate/backup.md#1-choose-a-place), nothing was removed.
+- **Is the old installation gone for good?** Then nothing is wrong with the old place.
+
+**How sure this is.** Read in the code. Nobody has run it with two installations.
+
+## The first role stops internal names and cloud accounts
+
+**What you see.** You gave the first role with `kermanich role grant`, or the first share with `kermanich share`. After that programs do not find a name of a `Domain` any more, or nothing is changed in the account of a cloud, although `target.yaml` says `manage: true`.
+
+**When it happens.** From the first role or share on, every namespace but `/` needs a share for each zone and each account that it uses, also for those that it had before. That is meant to keep teams apart, but no command warns you.
+
+**What you can do.** Give the missing shares: [Before the first role](../operate/people.md#before-the-first-role) has the commands, and what to do before you begin with roles. Nothing is deleted meanwhile.
+
+**How sure this is.** Read in the code, and a test without machines shows that a name without a share is refused. That names and accounts which are in use stop was not run on machines.
 
 ## A program that writes a lot is ended when its `volumeGroup` lies on a file
 
@@ -300,6 +363,29 @@ Secrets from before: in two runs on 23 December 2026 three of them could be read
 
 That all goes on by itself when `m1` comes back was shown only with simulated machines, 5 of 5 times.
 
+## `kermanich status` does not answer after the machine that led went off
+
+**What you see.** `kermanich status` ends with `the core did not answer within 1.8 s`, again and again, and sends you to the log of `kermanich-core`. But that core runs: `kermanich member list` on the same machine answers.
+
+**When it happens.** The machine that led is switched off, and nobody can take its place, because too few of the members are left, or because [they do not know each other](#two-members-are-up-and-nobody-leads). The core goes on trying to reach that machine, and `status` does not wait so long. It is not so every time.
+
+**What it means.** This fault breaks nothing. Programs that run go on. But what is behind it is serious: nobody leads, so nothing can be changed, and nobody replaces a program that fails.
+
+**What you can do.**
+
+- Look who is there. This answers on each member that still runs:
+
+  ```sh skip="only for an installation in this state"
+  kermanich member list
+  ```
+
+  A member that is away says `silent for … s` or `not heard`.
+- **Bring a member back,** best the one that led. When more than half of them see each other again, all goes on by itself, and `status` answers.
+- Only if they never come back: [Members are lost](../operate/lost-members.md). Read all of its steps before you begin.
+- You need not start the core anew because of this message.
+
+**How sure this is.** Seen on virtual machines with this release on 23 December 2026, in three of three runs. Two members ran, the one that had led was off, and nobody could lead. `status` failed on both of them in two runs, and on one of them in the third. `member list` answered each time.
+
 ## A member that was taken out leads on, without a vote
 
 **What you see.** `kermanich member list` still shows a member that you took out, and it leads. A machine that you make a member after that stays at `catches up` and never gets a vote.
@@ -326,6 +412,31 @@ If that is refused with `4 voting members would remain`, [add another member](..
 - **With four members:** the one without a vote led for a minute and took orders. After `member hand-over` another one led at once. The one before was still in the list, without a vote.
 - **With five members, of which three voted:** 3 seconds after `member hand-over` all five voted, also the one that had led without a vote. To take one out then was refused with `4 voting members would remain`.
 - **Not tried on machines:** to repeat `member retire` with four members, or after another member was added. That it works then comes from the code.
+
+## The last `dev` database of a namespace is not deleted
+
+**What you see.** You took a `Postgres` with `class: dev` out of your files and signed for it. It stays at `retiring`, and `kermanich why` says `cannot find out how it is: error connecting to server` and `nothing to do: it is tried again`. **The second sentence is wrong here:** it does not end by itself. In our test it was still there after 10 minutes.
+
+**Nothing is lost by it.** The server runs on, and what you wanted to delete is still there.
+
+**When it happens.** All of this together:
+
+- The installation has several machines, and [namespaces are closed for each other](../concepts/network.md). A new installation begins that way.
+- The database runs on another machine than the core that leads.
+- It is the last `dev` database of its namespace. With another one in the same namespace the deletion took 4 seconds.
+
+**What you can do.** One of these two:
+
+- **Put another small `Postgres` with `class: dev` into the same namespace** and apply. Both use the same server, and the core reaches it again. The old database was gone after 56 seconds. But the new one has to stay: when you delete it as the last one, it can hang in the same way.
+- **Let the machine of the database lead.** This needs three members. With two, the command says `no other member could take over`.
+  1. `kermanich get Service/pg18 -n <namespace>` shows the machine in the table `copies`, under `NODE`. `kermanich member list` shows who leads, and all three have to say `up to date`.
+  2. On the member that leads: `sudo kermanich member hand-over`. If the machine of the database leads now, you are done: the database was gone 1 second later.
+  3. If another one leads, do not simply repeat it. The lead can go to and fro between the same two members. Stop the core on the member that neither leads nor has the database, hand over again, and start that core again: the commands are in [step 3 here](#a-backup-of-the-installation-may-lack-the-newest-secrets-or-fail-on-several-machines). Never stop two of the three cores.
+
+**How sure this is.** Seen on virtual machines with this release on 23 December 2026: the fault with two and with three members, and both ways out with three, once each. Not tried:
+
+- The second database with only two members. That it works there too comes from the code.
+- Step 3 together with such a database. It brought the lead to the right member in 6 of 6 tries for another reason.
 
 ## A `Volume` with `class: aws` waits for ever on the first machines
 

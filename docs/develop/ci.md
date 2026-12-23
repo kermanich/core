@@ -74,7 +74,7 @@ kermanich key add jenkins <key>
 kermanich role grant jenkins planner --namespace /shop
 ```
 
-This key is a secret that you keep, and it works until you remove it. The first role that you give ends the rule that every member of the group `kermanich` may do everything.
+This key is a secret that you keep, and it works until you remove it. The first role that you give ends the rule that every member of the group `kermanich` may do everything, and it stops names and cloud accounts of namespaces without a share: [Before the first role](../operate/people.md#before-the-first-role).
 
 ## From dev to production
 

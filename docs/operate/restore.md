@@ -157,7 +157,7 @@ If the disks of an old machine are whole, do not put them into the new one: it d
 
 1. **Two more members** under new names: [Survive the loss of a server](../try/lose-a-server.md#2-add-the-second-server).
 2. **The other machines**, installed anew: [Add a machine for programs](add-machine.md).
-3. **The backup.** A restored installation has none, so that a drill never writes among the real ones. [Set it up again](backup.md), at a new place, with a new key.
+3. **The backup.** A restored installation has none, so that a drill never writes among the real ones. [Set it up again](backup.md), at a new place, with a new key. **Not at the old place as long as the old installation may still run,** because the two would [remove each other's backups](../reference/known-faults.md#two-installations-with-one-place-for-backups).
 4. **Your DNS**, if the addresses have changed.
 5. Forget the dead machines: `kermanich node remove <machine>`.
 

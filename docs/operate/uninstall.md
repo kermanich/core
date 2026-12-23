@@ -20,6 +20,8 @@ If it breaks off, run it again. It goes on where it was. What it did is in `/var
 
 ## One machine of several
 
+If `m2` is a member, look at `kermanich member list` first. Every other member has to say `up to date`, and if one of them has only just joined, wait at least a minute. [Why](../reference/known-faults.md#two-members-are-up-and-nobody-leads).
+
 The others have to let it go first. On another machine:
 
 ```sh skip="its test is e2e/release"

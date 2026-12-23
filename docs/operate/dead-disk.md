@@ -130,7 +130,7 @@ Only if the store had [a disk of its own](install.md#3-the-first-member). The co
 **If it is dead**, change it. The machine stays, with its programs and its volumes. It only becomes a member anew:
 
 1. **First another member.** With only three, `retire` is refused, because two would remain. A machine that runs programs is enough: `kermanich member add m5` on a member, and on `m5` the command that it prints.
-2. When that one is `up to date` in `kermanich member list`: `kermanich member retire m3`.
+2. Wait at least a minute after `m5` has joined. Then look at `kermanich member list`: `m5` and every other member that stays have to say `up to date`. Take `m3` out only then: `kermanich member retire m3`. [Why](../reference/known-faults.md#two-members-are-up-and-nobody-leads).
 3. Mount the new, empty disk at `/var/lib/kermanich`.
 4. `kermanich member add m3`, and on `m3` the command that it prints: [as with any new member](../try/lose-a-server.md#2-add-the-second-server). What is left of the old data is moved into a folder `before-…`.
 

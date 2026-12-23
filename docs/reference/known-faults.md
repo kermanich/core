@@ -4,14 +4,27 @@ What is wrong in this release, how often it happens, and what you can do until i
 
 ## A backup of the installation may lack the newest secrets, or fail, on several machines
 
-**When it happens.** Only with several members, when the core leads on one of them and OpenBao is active on another. That is normal after an upgrade or a restart. The backup takes the secrets from the OpenBao on its own machine, and that one is not the active one then.
+Only with several members. OpenBao keeps the secrets, and it is active on one member. The core leads on one member too, and that can be another one. That is normal after an upgrade or a restart. The backup takes the secrets from the OpenBao on the machine where the core leads.
 
-**What you see.**
+**When secrets are missing.** It was seen when these three came together:
 
-- **Secrets are missing:** you see nothing. The backup counts as good and stands in the list. It happens when that OpenBao does not get what the others write, for example because a firewall lets the core through and not OpenBao. Then everything since that moment is missing: secrets, and the keys of new encrypted volumes too.
-- **It fails:** `kermanich backup setup` or `kermanich backup now` ends with `sys/storage/raft/snapshot: no reason given (307)`. The next try comes by itself after 15 minutes.
+- The core leads on a member where OpenBao is not active.
+- Nobody reaches port 8201 of that member, but it reaches the others itself. A firewall on that one machine is enough for this.
+- A secret or an encrypted volume was made after the port was closed.
 
-**What you can do.** Make a backup on a member where both are together, above all before an upgrade, and after you stored something that you cannot replace. These steps are for an installation **with three members**. Do them when nobody else works on the machines.
+**What you see then.** Nothing. `kermanich backup now` ends without an error and says `read back and equal`, and the backup stands in the list. In our test the newest secret and the key of the newest encrypted volume were not in it. After a restore from such a backup, programs that need that secret do not start, and that volume stays closed.
+
+**When it fails instead.** Then no backup is made. `kermanich backup now` ends with an error. The backups that run by themselves fail too, and you hear of it only if you have [alerts](../alerts/backup.md) set up:
+
+- With `sys/storage/raft/snapshot: no reason given (307)`, also when all members are connected, above all for the very first backup on a member. Make it again. In our last test the next one worked 4 seconds later. Without you the next try comes after 15 minutes.
+- With port 8201 closed in both directions, either with the same words or with `OpenBao does not answer: no answer within 20 s`. The full disk that this message speaks of need not be the reason. No backup is made until the port is open.
+
+**Are you in this case?**
+
+- **Port 8201/tcp has always been open between all members, in both directions:** then you have nothing to do. In our tests nothing was missing then, also with the core and OpenBao on different members. What we have not tried stands at the end of this entry.
+- **It is or was closed, or you do not know:** steps 1 and 2 below show where the two are, and they change nothing. If the core leads where OpenBao is active, the next backup is not concerned. That says nothing about the backups from before.
+
+**What you can do.** Open the port, and make a new backup on a member where both are together. These steps are for an installation **with three members**. Do them when nobody else works on the machines.
 
 1. See on which member the core leads. All three have to say `up to date`. If one does not, stop here and repair that first:
 
@@ -25,7 +38,7 @@ What is wrong in this release, how often it happens, and what you can do until i
    sudo kermanich doctor
    ```
 
-   Do not rely on `doctor` to tell you that an OpenBao is cut off from the others.
+   `doctor` does not tell you that an OpenBao is cut off from the others. So if the two are different members, look at the firewall of every member, above all of the one where the core leads. Port 8201/tcp has to be open between all members, in both directions, as in [Ports and addresses](ports.md). Open it first, and then go on.
 3. If both are the same member, go on with step 4. If not, bring the lead of the core to the member where OpenBao is active. The **third** member is the one where neither of them leads. Stop only the core there, and wait 10 seconds:
 
    ```sh skip="only for an installation with several members in this state"
@@ -46,7 +59,7 @@ What is wrong in this release, how often it happens, and what you can do until i
    ```
 
    `kermanich member list` has to say `leads` at the member where OpenBao is active. While the third core is stopped, both others are needed. If one of them fails in these seconds, your programs go on, but nothing is deployed or moved until one is back. Never stop two of the three cores.
-4. Make the backup on the member where both lead now, and look that the new one stands in the list:
+4. On the member where the core leads now, look with `sudo kermanich doctor` that OpenBao is still active there: only `unlocked`. If not, begin again with step 1. Then make the backup there, and look that the new one stands in the list:
 
    ```sh skip="only for an installation with several members in this state"
    sudo kermanich backup now
@@ -55,15 +68,17 @@ What is wrong in this release, how often it happens, and what you can do until i
 
 Do not simply start the leading core anew until it fits. The lead can go to and fro between the same two members and never reach the third.
 
-**If you cannot bring them together,** for example with five members, where nobody has tried this: the backups go on every 15 minutes if something changed, and in our tests nothing was missing while the OpenBao got what the others wrote. But you cannot be sure of it. So keep a copy of every value that you stored yourself with `kermanich secret set` in another safe place, such as the password manager of your company, until this is repaired. Secrets that kermanich generated, and the keys of encrypted volumes, cannot be kept that way.
+**If you cannot bring them together,** for example with five members, where nobody has tried this: open port 8201/tcp between all members in both directions. The backups go on every 15 minutes if something changed. Right after the port was opened, a backup can still lack something: we have not tried how long the OpenBao that was cut off needs to catch up. So keep a copy of every value that you stored yourself with `kermanich secret set` in another safe place, such as the password manager of your company, until this is repaired. Secrets that kermanich generated, and the keys of encrypted volumes, cannot be kept that way.
 
-Do not delete older backups because of this. The list also shows how old the last one is, and [an alert](../alerts/backup.md) tells you when it gets too old, if you have alerts set up. Neither of them notices that secrets are missing.
+**Backups from the time when the port was closed** may lack secrets, and this release cannot tell you which. Do not delete them because of this, and make a new one with the steps above. The list also shows how old the last one is, and [an alert](../alerts/backup.md) tells you when it gets too old, if you have alerts set up. Neither of them notices that secrets are missing.
 
-**How sure this is.**
+**How sure this is.** All backups were made with this release, on virtual machines with three members. On 23 December 2026 the ones below were restored on empty machines. That was done with the programs of the version after this one, because only they name what is missing. One of the good ones was restored with this release too.
 
-- **Missing secrets:** shown with three real OpenBao and the same way of taking their content, not with `kermanich backup now` on machines. One was cut off, 50 secrets were stored, and what it gave had none of them and came without a fault. One that only stood still for up to 30 seconds lacked nothing, in two tries.
-- **The fault with (307):** on virtual machines, with the connection in place. The first backup, the one that `backup setup` makes, failed in two of two new installations. Five later ones were made and read back. Nobody counted whether they had all secrets.
-- **The way out:** done by hand on three virtual machines, 6 of 6 times, in every direction, 11 to 12 seconds each. Starting the leading core anew instead: 14 times in a row, and the lead never came to the third member.
+- **Closed one way:** one backup, made while the core led on the member that was cut off. `kermanich backup now` ended without an error, and the newest secret and the key of the newest encrypted volume were not in it.
+- **All connected, the core and OpenBao on different members:** 9 tries, each soon after a new secret and a new encrypted volume, and three of them as soon as the lead had moved. The first one ended with (307) and made no file. The other 8 had every secret and every key that they name.
+- **Closed in both directions:** every try ended with an error.
+- **The way out:** a backup from the member where both were together had them all too, while the port of another member was still closed one way. The four steps were done once from the first to the last, with the port open. Bringing the lead over was also done by hand, 6 of 6 times, in every direction, 11 to 12 seconds each. Starting the leading core anew instead: 14 times in a row, and the lead never came to the third member.
+- **Not tried:** an OpenBao that is behind for another reason, such as a slow network, or a member that was off for a long time. The backup takes what the OpenBao beside the core has.
 
 ## A program that writes a lot is ended when its `volumeGroup` lies on a file
 
@@ -256,20 +271,61 @@ process <process>.
   data…vol-<id>…
 -->
 
-## A leader without a vote, after two of five members were taken out
+## Two members are up, and nobody leads
 
-**What you see.** `kermanich member list` shows a member that leads and was taken out before, and another one that stays at `catches up` and never ends.
+**Two rules that avoid it.** Keep both:
 
-**When it happens.** Two of five members are taken out, and the lead of the core goes to one of them in the middle of it. It then leads on without a vote, and only three members vote. Orders and answers go on, and nothing is lost. But only **one** more member may fail, and not two.
+- Before `kermanich member retire`, look at `kermanich member list`. Every other member that votes has to say `up to date`. Take nobody out while one of them is `not heard`, `silent for … s` or behind. Bring that one back first. If it is gone for good, take out that one, and not a healthy one.
+- After a member has joined, wait at least a minute before you take another one out. The new one gets its vote in OpenBao, which keeps the secrets, only about 10 seconds after it joined. `kermanich member list` does not show that: it can say `up to date` before, and `retire` does not check it.
 
-**What you can do.** Give the lead away, on the member that leads. After that all five get their votes by themselves:
+**When it happens.** Members trust only those that they know. For example `m1`, `m2` and `m3` vote:
+
+1. `m3` is off.
+2. Somebody adds `m4` and takes out `m2`. This release takes `m2` out all the same, and `m3` does not hear of it. The command can end with a fault of OpenBao and `m2` be out already, so look at `kermanich member list`. From then on it can be that no secret can be stored, although all else works. That happens when `m4` had no vote in OpenBao yet.
+3. `m1` is lost, and `m3` comes back.
+
+Now `m3` and `m4` are enough to go on, but `m3` does not know `m4` and refuses it.
+
+**What you see.** Two of three members run, and still every change is refused, and it does not end by itself. `kermanich status` is no help here: it can say `more than half of the members are missing`, although enough of them run, or `the core did not answer`. Programs go on, but nobody replaces one that fails.
+
+**What you can do.**
+
+- **Bring `m1` back.** That is by far the best way: then all goes on by itself, and nothing is lost.
+- **Only if `m1` never comes back:** let `m4` go on alone, the one that `m3` does not know. It has every change that the core confirmed. About secrets see below. Be sure that it is this case: `m4` joined while `m3` was off. If not, stop here. Then switch `m3` off for good, as in [Members are lost](../operate/lost-members.md#2-take-the-power-of-the-others-away-for-good), and follow that page from there to its step 6, with `m4` as the last member. `kermanich member alone` refuses as long as the core of `m3` still answers. `m3` is lost too then, and has to be installed anew.
+- **But first keep the disks of `m3`, and of `m1` if you have them. Wipe nothing yet.** In two test runs `m4` had the secrets from before, but there it had caught up. One that is further behind can lack some, and that was not tried. Wait until your programs have been started again on `m4` and work with their secrets, and encrypted volumes open. If secrets are missing, those disks and a [backup of the installation](../operate/backup.md) are the places where they still are.
+
+**How sure this is.** Seen on five virtual machines with this release, four times: the member was taken out while another one was off, and then nobody led for 90 seconds. `kermanich member alone` was refused while the core of the other member ran. After that core was stopped, the last one led within 8 seconds, the last order was there, and in the three runs where we tried it a new secret could be stored again.
+
+Secrets from before: in two runs on 23 December 2026 three of them could be read afterwards, by a program that had never run there. The last one was stored seconds before `retire`. In one of the two an encrypted volume opened after a restart of its machine, with what was on it. In both, the member that went on alone had joined 3 seconds before `retire` and not quite 3 minutes before `member alone`, and it had caught up.
+
+That all goes on by itself when `m1` comes back was shown only with simulated machines, 5 of 5 times.
+
+## A member that was taken out leads on, without a vote
+
+**What you see.** `kermanich member list` still shows a member that you took out, and it leads. A machine that you make a member after that stays at `catches up` and never gets a vote.
+
+**When it happens.** You take a member out with `kermanich member retire`, and the lead goes to exactly this one in the middle of it. Orders and answers go on, and nothing is lost. But the list shows more members than vote: of five only three do, so only **one** more may fail, and not two.
+
+**What you can do.** Give the lead away. On the member that leads:
 
 ```sh skip="only for an installation that has this fault"
 sudo kermanich member hand-over
 kermanich member list
 ```
 
-**How sure this is.** Shown with simulated machines, on the code of this release. In 10 of 10 runs the leader still had no vote after two minutes, and `member hand-over` ended it in 10 of 10. The test took the two votes away directly. That it comes about when two members are taken out was seen with simulated machines too, with a later state of the code. Nobody has seen it on real machines, and nobody has tried the way out there.
+Another member has to lead now. The one that you took out is still in the list, and it can get its vote again by itself. So take it out once more, with its own name in place of `m3`:
+
+```sh skip="only for an installation that has this fault"
+sudo kermanich member retire m3
+```
+
+If that is refused with `4 voting members would remain`, [add another member](../operate/add-machine.md#make-it-a-member-and-back) first, and then repeat it.
+
+**How sure this is.** The way out ran on five virtual machines with this release on 23 December 2026. The state was set by hand there: it did not come about by itself in 44 tries. That `member retire` can lead to it comes from the code and from simulated machines.
+
+- **With four members:** the one without a vote led for a minute and took orders. After `member hand-over` another one led at once. The one before was still in the list, without a vote.
+- **With five members, of which three voted:** 3 seconds after `member hand-over` all five voted, also the one that had led without a vote. To take one out then was refused with `4 voting members would remain`.
+- **Not tried on machines:** to repeat `member retire` with four members, or after another member was added. That it works then comes from the code.
 
 ## A `Volume` with `class: aws` waits for ever on the first machines
 
@@ -283,6 +339,20 @@ kermanich member list
 - Leave `class: aws` out. Then the disk is on the machine of its program, and stays there.
 
 **How sure this is.** Seen with a simulated AWS, not in a real account. That it waits for ever was read in the code of this release, and not shown. Nobody has tried the ways out in a real account.
+
+## In AWS a good disk is called worn
+
+**What you see.** An alert `hardware:<machine>/disk-<disk>/worn` with the words `0 % of its spare room is left`, and the advice to replace the disk.
+
+**When it happens.** With disks of EBS. They know nothing of spare room and report 0 % with a limit of 0 %.
+
+**What you can do.**
+
+- Do not replace the disk because of these words. With the words `… % of its life is used` the alert comes from another number, and this fault is not about it.
+- **If your [Upkeep](kinds/Upkeep.md) has `health: {drain: {disk: worn}}`, change it to `disk: failing` now.** With `worn` the programs of such a machine are moved away. There is one `Upkeep` for the whole installation, so this holds for your other machines too: from then on, look at their alerts `worn` yourself.
+- Take the alerts `failing` and `errors` seriously, in AWS too. They do not come from the spare room.
+
+**How sure this is.** Seen with a simulated disk that answers in the same way, and read in the code. Nobody has run it in a real account.
 
 ## After `create-empty`, a second loss without a question, with Ceph or EBS
 

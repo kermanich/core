@@ -4,7 +4,7 @@ You have found a way around one of [these walls](model.md)? Thank you for tellin
 
 ## How
 
-Not in a public issue. On GitHub, open the repository of the part, then "Security" and "Report a vulnerability". Only the people of the project see that. (planned: it is not switched on yet)
+Not in a public issue. On GitHub, open the repository of the part, then "Security" and "Report a vulnerability". Only the people of the project see that.
 
 ## What helps
 

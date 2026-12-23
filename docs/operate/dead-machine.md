@@ -178,6 +178,8 @@ If `m2` was a member of the store, add the new one as a member, as in [Survive t
 
 > **Add first, retire then.** The new member only listens at first and does not count, so it can break nothing. `retire` then exchanges the two in one step. The other way round is refused.
 >
+> **Take nobody out while another member that votes is `not heard` or `silent for … s`** in `kermanich member list`. All others have to be `up to date`, or it can end with [an installation that nobody leads](../reference/known-faults.md#two-members-are-up-and-nobody-leads). **And wait at least a minute after the new member has joined.** It counts for the secrets only some seconds later, and the list does not show that.
+>
 > Until that is done there is no reserve: **if one of the two remaining members fails as well, nothing can be changed** until one of the old ones is back. Programs go on running, but nobody replaces what fails. So do this step soon, and do not restart the other two meanwhile. If the new machine fails, nothing is lost.
 
 ```sh m1
@@ -210,7 +212,7 @@ Ready
 kermanich member accept m4 <code4>
 -->
 
-`retire` refuses as long as the new member has not caught up. Repeat it until it works:
+Wait at least a minute after `m4` has said `Ready`. `retire` refuses as long as the store of the new member has not caught up, but it does not look at the secrets. Repeat it until it works:
 
 ```sh m1 until=5m
 kermanich member retire m2

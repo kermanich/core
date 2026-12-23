@@ -1,5 +1,9 @@
 # Try it on your own computer
 
+> **No release is published yet (planned)**, so `kermanich dev up` has nothing to download, and as it stands below it ends with `this program is no release`. Until then [build the programs](https://github.com/kermanich/core#build-it-from-source) on a computer with Linux. Then use `built/server-linux-amd64/kermanich` as the command `kermanich` on this page, and name the folder at the first start:
+>
+> `kermanich dev up shop/targets/laptop --from built/server-linux-amd64 --unsigned`
+
 It is tested on Linux with a 64-bit Intel or AMD processor. **On a Mac it is (planned):** the code is there, but no virtual machine has run there yet. Until then use [one server](../try/first-service.md).
 
 `kermanich dev up` makes a whole installation in a small virtual machine on your computer. You use the same files and the same commands as on servers. Nothing in it can reach a real installation.

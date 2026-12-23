@@ -16,6 +16,8 @@ pub struct Applied {
     pub commit: String,
     /// A person accepted this commit although it does not follow the last one.
     pub accept: Option<String>,
+    /// The files are wanted even if nothing has changed since.
+    pub again: bool,
 }
 
 #[derive(Clone, Debug)]

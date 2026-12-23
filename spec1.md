@@ -141,12 +141,58 @@ fn gate(call: &Declared, object: &Object, permits: &Permits, recent: &DeleteCoun
 | Situation | Verdict |
 |---|---|
 | `loss` is unset, or says data | `NeedsPerson`, unless a permit names this object, this step and this plan hash and is younger than 1 hour |
-| More than 10 deletes, or more than 20% of a target, within an hour | `NeedsPerson` for all of them |
+| More than 10 deletes, or more than 20% of a target, within an hour. Those that still wait for a permit count for as long as they wait | `NeedsPerson` for all of them |
 | The object is `DETACHED` | `Never`, until it is adopted or retired |
 | The order comes from missing or unreadable input | `Never` |
 | Anything else | `Go` |
 
 The gate has its own tests with every combination of these inputs, and nobody may add a second route to a delete. A test scans the code for calls to `Perform` outside the driver.
+
+### Deletes that wait
+
+**An object whose delete waits for a permit works as if nobody had ordered it.** Its state stays `Wanted`. The order lies beside it (`Work.waits`), and only the write that finds the permit makes it `Retiring`. So no controller, proxy or agent has to know the rule, and a new kind cannot forget it. The code is `control/src/leave.rs`.
+
+| Question | Answer |
+|---|---|
+| Who waits? | Every delete that the gate stops, for whatever reason, and everything that such an object needs: what it names, and what may matter to it without being named (`NetworkPolicy`, `Entry`, `Identity`, `Telemetry` and so on) |
+| In which order do they go? | First who uses something, then what it uses. What nobody names goes last |
+| How long does a question stay? | For ever. Time is no permit: not an hour, not a new leader, not a restart, not an upgrade |
+| What if a plan had too many? | It is written down with each of its objects (`Work.over`). Each needs a person, also when its turn comes after the hour that the gate counts |
+| Another commit takes a little more away meanwhile | It counts together with everything that waits, so it waits too |
+| The files name it again | The order and its question are gone. Nothing starts again, because nothing had stopped |
+| Somebody says no (`kermanich cancel`, `kermanich undelete`) | The object stays, with what it needs. The files still do not name it, so the next plan asks again |
+| Somebody signs a question whose reason has just gone | Nothing is done, and they are told so. A permit is only stored if the object, read in the same write, still waits for it: as an order that waits, or because its status names this very question. And a question is only written together with the object, so whoever takes the delete back at that moment sees it or has to look again |
+| A permit is older than an hour before its turn comes | It is asked again |
+| `allow` of an `Entry` that takes many Routes out | The same gate and the same question: [`spec4.md`](spec4.md), section 22 |
+
+**What the limit means.** It stops one mistake: an empty checkout, a generator that wrote nothing, a wrong folder. It does not stop somebody who takes a few objects away every hour while nothing waits. Each of these commits is small, and the gate lets it go, as the files say. What holds data always asks, one at a time or many.
+
+**Before this rule** (the release of 2026-12-22) such an object was `Retiring` from the first moment, and most readers only look at `Wanted`. Measured with that release in the simulated world (three machines, one target with an object of each of the 21 kinds, a commit that names none of them), and read in its code for the kinds that do nothing there. The line about AWS comes from the tests of the add-on:
+
+| Kind | That release, until somebody permits it | Now |
+|---|---|---|
+| Route | no host is served | serves |
+| Entry | its moving addresses are taken from all machines, so no router hears of them either | they stay and are announced |
+| NetworkPolicy | its rules are gone at once. So are those that a program has through `uses` | all rules stay |
+| Service, StatefulService, NodeService | running copies go on. One that dies is not replaced, no rollout, no scaling | replaced, rolled out and scaled as always |
+| Job | no run starts | runs by its schedule |
+| Secret, Config, Identity | who has them keeps them. A new copy does not get them | a new copy gets them |
+| Domain | names and certificates are not looked after | they are, also the renewal |
+| Alert, Telemetry, Upkeep, Promotion, Workflow, NodeGroup, TargetSet | nothing more is sent, started or looked after | go on |
+| Volume, Postgres, Bucket | the data stays | the same, and they are looked after |
+| Kinds of AWS | records, listeners, target groups and the policy of a bucket went without a permit | nothing goes |
+
+And **after an hour that release forgot that there were many**. The next look, for certain a new leader, let everything go that holds no data, with its running copies and without a permit. Volumes, databases and secrets still asked. Now `time_is_no_permit` in `control/src/tests/waits.rs` waits for two days, with new leaders and with commits that take one more away every 50 minutes, and nothing goes.
+
+**An upgrade from there** needs nobody. The new core finds objects that are `Retiring`, that nobody has permitted, and whose plan has an open question. It makes them `Wanted` again, and parts of them that are gone are made again. The questions stay. What that release has already deleted is not in the store any more: put the files back.
+
+**The test that stays:** `an_empty_repository_stops_nothing_until_somebody_signs` takes an example of every kind from `definitions/examples.yaml` and fails if a kind has none. It empties the target and compares everything that proxies, agents and programs get, for hours, with another leader, and kills a copy.
+
+| Prior art | There | Here |
+|---|---|---|
+| Kubernetes `7a1b75d94198`, `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go` | a delete sets `deletionTimestamp` at once. Finalizers only hold the entry, the controllers already treat the object as gone, and there is no way back | the order lies beside the object until it is permitted, and can be taken back |
+| Argo CD `55b9544d51f4`, `docs/user-guide/sync-options.md` (`Prune=confirm`), `gitops-engine/pkg/sync/sync_context.go` | an object that needs a confirmation is not touched until then, and the sync waits | the same for the object. Not a mark that somebody has to write first: the loss and the number decide. Other changes of the commit go on |
+| OpenTofu `4a6a490e3ab9`, `internal/tofu/node_resource_abstract_instance.go` (`checkPreventDestroy`) | `prevent_destroy` makes the whole plan fail, and is gone together with the block that has it | an object that is no longer in the files is still protected |
 
 ## 7. Git sync
 
@@ -187,7 +233,7 @@ kermanich get <kind>[/<name>] [-n /shop] [-o yaml|json]
 kermanich explain <kind>[.<field>]
 kermanich why <kind>/<name>          what it waits for, last errors, what happens next
 kermanich history <kind>/<name>      audit entries
-kermanich logs | exec | port-forward <kind>/<name>
+kermanich logs | exec | connect <kind>/<name>
 kermanich run Job/<name> [--set key=value]
 kermanich secret set Secret/<name> --key <key>
 kermanich approve <operation>        signs after showing exactly what will be lost

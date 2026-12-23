@@ -21,7 +21,7 @@ fn one(kind: &str) -> Tree {
     let x = format!("kind: {kind}\nname: x\nspec: {{}}\n");
     Tree::from([("t/target.yaml".into(), target.into()), ("t/x.yaml".into(), x.into())])
 }
-fn object(c: &Core, label: &str) -> Object {
+pub fn object(c: &Core, label: &str) -> Object {
     c.db.view().named(&target_id(), label).unwrap_or_else(|| panic!("no {label}"))
 }
 
@@ -322,6 +322,28 @@ fn shared_children_and_their_secrets() {
     });
 }
 
+#[test]
+fn a_field_without_effect_is_said_at_every_apply() {
+    paused(async {
+        let m = Machine::new(6);
+        let c = m.run();
+        let mut t = one("Config");
+        t.remove("t/x.yaml");
+        let secret = |keep: u32| {
+            format!(
+                "kind: Secret\nname: s\nspec:\n  source: {{generate: {{keys: {{k: {{password: 20}}}}}}}}\n  \
+                 keepVersions: {keep}\n"
+            )
+        };
+        for (keep, said) in [(5, false), (2, true), (2, true)] {
+            t.insert("t/s.yaml".into(), secret(keep).into());
+            let plan = c.apply(&t, "t").await.unwrap();
+            let there = plan.notes.iter().any(|n| n == "Secret/s: `spec.keepVersions` has no effect yet");
+            assert_eq!(there, said, "{keep}: {:?}", plan.notes);
+            sleep_ms(5_000).await;
+        }
+    });
+}
 /// 4. A value that can be made again is no loss.
 #[test]
 fn only_secrets_that_cannot_come_back_need_a_person() {

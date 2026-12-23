@@ -1,0 +1,10 @@
+[Unit]
+Description=Images that were built on the laptop
+RequiresMountsFor=/var/cache/kermanich-dev
+Before=kermanich-node.service
+[Service]
+ExecStart=/usr/local/lib/kermanich-dev/kermanich __inside images
+Restart=always
+RestartSec=1
+[Install]
+WantedBy=multi-user.target

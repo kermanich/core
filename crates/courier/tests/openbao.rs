@@ -4,7 +4,7 @@ use kermanich_courier::bao::{Bao, Health, body_of, values_of};
 use kermanich_courier::bootstrap::*;
 use kermanich_courier::{Caller, Courier, audit::Audit, login::LoginKey, login::Session};
 use kermanich_model::Id;
-use kermanich_proto::{Fault, secrets::*, tls::PublicKey, wire};
+use kermanich_proto::{Fault, mode::Says, secrets::*, tls::PublicKey, wire};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,6 +37,9 @@ fn start(dir: &Path) -> Child {
 }
 impl World {
     async fn new(name: &str) -> Option<World> {
+        World::of(name, false).await
+    }
+    async fn of(name: &str, test: bool) -> Option<World> {
         if std::env::var_os("KERMANICH_TEST_BAO").is_none() {
             println!("skipped: set KERMANICH_TEST_BAO to the OpenBao program");
             return None;
@@ -73,14 +76,15 @@ impl World {
         let birth = initialize(&bao).await.unwrap();
         wait_for(&bao, &[Health::Active], 20).await.unwrap();
         // An interrupted setup does it again.
-        configure(&bao, &birth, &key.public_pem(), "laptop").await.unwrap();
-        configure(&bao, &birth, &key.public_pem(), "laptop").await.unwrap();
+        configure(&bao, &birth, &key.public_pem(), "laptop", test).await.unwrap();
+        configure(&bao, &birth, &key.public_pem(), "laptop", test).await.unwrap();
         revoke_root(&bao, &birth).await.unwrap();
         revoke_root(&bao, &birth).await.unwrap();
-        assert!(configure(&bao, &birth, &key.public_pem(), "laptop").await.is_err());
+        assert!(configure(&bao, &birth, &key.public_pem(), "laptop", test).await.is_err());
         let c = Arc::new(Courier {
             token_keys: Default::default(),
             installation: "laptop".into(),
+            file: if test { Says::Test } else { Says::Production },
             bao,
             session: Session::new(LoginKey::load(&dir.join("login.key")).unwrap()),
             audit: Audit::open(&dir.join("audit.log"), 1 << 20).unwrap(),
@@ -329,6 +333,7 @@ async fn nothing_is_delivered_without_an_audit_line() {
     let c = Courier {
         token_keys: Default::default(),
         installation: "laptop".into(),
+        file: Says::Production,
         bao: w.c.bao.clone(),
         session: Session::new(LoginKey::load(&w.dir.join("login.key")).unwrap()),
         // Each line rotates, and the folder of the old file is gone.
@@ -417,6 +422,47 @@ async fn certificates_name_the_workload_of_the_table() {
     assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&node)).await), "NotAllowed");
     // The only member cannot be removed, and an address that nobody has is no mistake.
     assert!(matches!(w.core(Request::RetireMember { address: "10.0.0.9".into() }).await, Ok(Reply::Ok)));
+}
+
+/// The broker of AWS shows a certificate there. AWS trusts one name of this authority, so nobody else may get it.
+#[tokio::test]
+async fn the_broker_gets_its_own_name_and_nothing_else() {
+    let Some(w) = World::new("broker").await else { return };
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut p = rcgen::CertificateParams::new(vec!["orders.example.com".into()]).unwrap();
+    p.distinguished_name.push(rcgen::DnType::CommonName, "admin");
+    let csr = p.serialize_request(&key).unwrap().der().to_vec();
+    let ask = || Request::BrokerCertificate { csr: csr.clone() };
+    let Reply::Certificate(c) = w.c.answer(Caller::Broker, 700, ask()).await.unwrap() else { panic!() };
+    assert!((c.until - c.from).abs_diff(3_600_000) < 120_000, "an hour: {c:?}");
+    let shown = |pem: &str| {
+        let f = w.dir.join("shown.pem");
+        std::fs::write(&f, pem).unwrap();
+        let o = Command::new("openssl").args(["x509", "-noout", "-text", "-in"]).arg(&f).output();
+        String::from_utf8(o.unwrap().stdout).unwrap()
+    };
+    let text = shown(&c.chain);
+    assert!(text.contains("URI:spiffe://laptop.internal/w/kermanich-broker-aws"), "{text}");
+    assert!(!text.contains("admin") && !text.contains("example.com"), "{text}");
+    for who in [Caller::Root, Caller::Core, Caller::Engine, Caller::Nobody] {
+        assert_eq!(code(w.c.answer(who, 0, ask()).await), "NotAllowed", "{who:?}");
+    }
+    // It reads no secret and signs for nobody.
+    let copy = Request::Certificate { copy: id(10), node: id(11), csr: csr.clone() };
+    let use_it = Request::Use { what: version(1), for_object: id(9) };
+    for q in [copy, use_it, Request::Authority, Request::Health] {
+        assert_eq!(code(w.c.answer(Caller::Broker, 700, q).await), "NotAllowed");
+    }
+    // What AWS is told to trust is the authority that signed it.
+    let Reply::Authority { ca, broker } = w.c.answer(Caller::Root, 0, Request::Authority).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(broker, "spiffe://laptop.internal/w/kermanich-broker-aws");
+    assert_eq!(ca.trim(), c.ca.trim());
+    assert!(shown(&ca).contains("CA:TRUE"));
+    let log = std::fs::read_to_string(w.dir.join("audit.log")).unwrap();
+    assert!(log.lines().any(|l| l.contains("BrokerCertificate") && l.contains("700")), "{log}");
 }
 
 /// The way of a restore: an empty OpenBao with the same seal key takes over everything, and knows the old
@@ -680,4 +726,34 @@ async fn tokens_say_who_a_copy_is_and_keys_change() {
     let log = std::fs::read_to_string(w.dir.join("audit.log")).unwrap();
     assert!(log.contains("\"Token\"") && log.contains(good) && log.contains(who.as_str()), "{log}");
     search(&w.dir, second.jwt.reveal());
+}
+
+/// OpenBao says for ever what setup has said once, and the courier cannot change it.
+#[tokio::test(flavor = "multi_thread")]
+async fn openbao_keeps_whether_this_is_for_tests() {
+    let (Some(mut test), Some(mut real)) = (World::of("mt", true).await, World::of("mp", false).await) else {
+        return;
+    };
+    let said = async |w: &World| match w.core(Request::Mode).await.unwrap() {
+        Reply::Mode(s) => s,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!((said(&test).await, said(&real).await), (Says::Test, Says::Production));
+    // Somebody changes the file, in either direction.
+    for (w, other) in [(&mut test, Says::Production), (&mut real, Says::Test)] {
+        Arc::get_mut(&mut w.c).unwrap().file = other;
+        assert!(matches!(said(w).await, Says::Unclear(_)));
+    }
+    // With everything that the courier may do it gets no other authority.
+    let c = &real.c;
+    let token = c.session.token(&c.bao).await.unwrap();
+    let new = serde_json::json!({"common_name": "laptop test workloads", "key_type": "ec", "key_bits": 256});
+    for (method, path) in [
+        ("POST", "identity-ca/root/generate/internal"),
+        ("DELETE", "identity-ca/root"),
+        ("POST", "identity-ca/config/ca"),
+    ] {
+        let a = c.bao.json(method, path, Some(&token), &new).await.unwrap();
+        assert_eq!(a.status, 403, "{method} {path}: {}", a.complaint());
+    }
 }

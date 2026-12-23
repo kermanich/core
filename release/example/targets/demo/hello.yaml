@@ -1,0 +1,25 @@
+kind: Service
+name: hello
+spec:
+  copies: 3
+  ports:
+    - {port: 80, to: http, protocol: http}
+  pod:
+    containers:
+      main:
+        # Comes with kermanich. e2e/example/run.sh puts in the digest of the release.
+        image: ghcr.io/kermanich/hello@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        env: {TEXT: Hello, NAME: {self: node}}
+        user: 10001
+        ports: {http: 8080}
+        resources: {cpu: 50m, memory: 16Mi}
+        checks:
+          ready: {http: /health, every: 1s}
+  rollout: {firstCopyFor: 5s, watch: 1m}
+---
+kind: Route
+name: hello
+spec:
+  hosts: [hello.example.com]
+  to: Service/hello
+  http: serve

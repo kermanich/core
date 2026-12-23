@@ -18,7 +18,7 @@ Written by the one who built it. "Not built" means that nothing exists; a file t
 | `NetworkPolicy`: `deny`, names outside the cluster, a report of what would be refused | not built. `mode: report` opens the namespace and lists nothing |
 | `near`, and moving a copy with a disk to another zone | not built. Copies with disks never move; `spread` of a `StatefulService` decides only about new ones |
 | Displacing `low` copies | not built |
-| Repair of OpenBao after losing two of three | by hand, with `peers.json` as OpenBao describes it |
+| Repair of OpenBao after losing two of three | `kermanich member alone` repairs it together with the store |
 
 ## Works, with a limit that one should know
 

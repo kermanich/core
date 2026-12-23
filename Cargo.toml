@@ -17,6 +17,7 @@ kermanich-proto = { path = "../sdk/crates/proto" }
 kermanich-sign = { path = "../sdk/crates/sign" }
 kermanich-types = { path = "../sdk/crates/types" }
 kermanich-sim = { path = "../sdk/crates/sim" }
+kermanich-gate = { path = "../sdk/crates/gate" }
 kermanich-store = { path = "crates/store" }
 kermanich-control = { path = "crates/control" }
 kermanich-gitsync = { path = "crates/gitsync" }
@@ -25,6 +26,8 @@ kermanich-setup = { path = "crates/setup" }
 kermanich-github = { path = "crates/github" }
 kermanich-acme = { path = "crates/acme" }
 kermanich-backup = { path = "crates/backup" }
+kermanich-docs = { path = "crates/docs" }
+kermanich-release = { path = "crates/release" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
@@ -49,7 +52,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
-rustix = { version = "1", features = ["fs", "process", "termios"] }
+rustix = { version = "1", features = ["fs", "net", "process", "stdio", "termios", "time"] }
+tar = { version = "0.4", default-features = false }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

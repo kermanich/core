@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 pub const BUCKET: &str = "AWS::S3::Bucket";
 pub const POLICY: &str = "AWS::S3::BucketPolicy";
 const DAY: u64 = 86_400_000;
+pub(crate) const KEYS: [&str; 3] = ["bucket", "endpoint", "region"];
 
 /// A length of time in whole days. `None`: it is not written. `Err`: it is not one of whole days.
 fn days(o: &Object, field: &str) -> Option<Result<i64, ()>> {
@@ -113,9 +114,9 @@ impl Controller for Buckets {
             Some((n, e))
         }) {
             let region = endpoint.split('.').nth(1).unwrap_or_default().to_owned();
-            let keys = [("bucket", name), ("endpoint", endpoint), ("region", region)];
-            let keys: BTreeMap<String, Value> =
-                keys.into_iter().map(|(k, v)| (k.to_owned(), Value::text(v))).collect();
+            // The definition names the same ones under `gives`.
+            let keys = KEYS.into_iter().zip([name, endpoint, region]);
+            let keys: BTreeMap<String, Value> = keys.map(|(k, v)| (k.to_owned(), Value::text(v))).collect();
             keys.iter().for_each(|(k, v)| set(&mut n.status, k, v.clone()));
             n.connection = Some(one_role(keys));
         }

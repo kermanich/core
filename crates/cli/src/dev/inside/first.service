@@ -1,0 +1,10 @@
+[Unit]
+Description=Installs kermanich in this VM
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=!/var/lib/kermanich-dev/done
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/kermanich-dev/first.sh
+[Install]
+WantedBy=multi-user.target

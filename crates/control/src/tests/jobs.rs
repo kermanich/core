@@ -151,7 +151,11 @@ fn a_delete_that_nobody_has_seen() {
             let hash = if seen { p.hash } else { "0".repeat(64) };
             s.core().ask(Request::Apply { files, target, expect: Some(hash) }).await.unwrap();
             sleep_ms(MINUTE).await;
-            assert_eq!(s.state("Job/j"), (!seen).then_some(State::Retiring));
+            assert_eq!(
+                s.state("Job/j"),
+                (!seen).then_some(State::Wanted),
+                "it goes on until somebody permits it"
+            );
             if !seen {
                 assert_eq!(s.allow().await.len(), 1);
                 s.until(60, "it goes", async || s.state("Job/j").is_none()).await;

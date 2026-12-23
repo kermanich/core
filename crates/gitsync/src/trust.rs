@@ -8,6 +8,7 @@
 //!     credentials: /etc/kermanich/git/shop.credentials   # https: one line as `git credential-store` writes it
 //!     key: /etc/kermanich/git/shop.key                   # ssh, with known_hosts next to it
 //! ```
+use kermanich_file::known;
 use kermanich_file::parse;
 use kermanich_model::Value;
 
@@ -86,23 +87,15 @@ fn file_path(s: &str) -> bool {
 pub fn read_sources(name: &str, text: &[u8]) -> Result<Vec<Source>, String> {
     let docs = parse(name, text).map_err(|e| e.to_string())?;
     let [doc] = &docs[..] else { return Err(format!("{name}: needs exactly one document")) };
+    known::refuse(name, doc, known::SOURCES)?;
     let Some(list) = doc.value.get("sources").and_then(Value::as_list) else {
         return Err(format!("{name}: `sources` is missing or not a list"));
     };
-    if doc.value.as_map().is_some_and(|m| m.len() > 1) {
-        return Err(format!("{name}: only `sources` is known here"));
-    }
     let mut out: Vec<Source> = Vec::new();
     for (i, s) in list.iter().enumerate() {
         let bad = |w: &str| format!("{name}:{}: {w}", doc.line_of(&["sources".into(), i.to_string()]));
-        let known = ["repository", "branch", "folders", "credentials", "key"];
-        match s.as_map() {
-            Some(m) => {
-                if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
-                    return Err(bad(&format!("`{k}` is not known here")));
-                }
-            }
-            None => return Err(bad("a source is written as {repository: …, folders: […]}")),
+        if s.as_map().is_none() {
+            return Err(bad("a source is written as {repository: …, folders: […]}"));
         }
         let text = |k: &str| match s.get(k) {
             None => Ok(None),

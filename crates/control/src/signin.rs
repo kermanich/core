@@ -47,9 +47,9 @@ const WAITS: u64 = 24 * 60 * MINUTE;
 const SHORTEST: u64 = 5 * MINUTE;
 const LONGEST: u64 = 7 * 24 * 60 * MINUTE;
 /// The description and the keys of the provider are read again after this.
-const OLD: u64 = 60 * MINUTE;
+pub(crate) const OLD: u64 = 60 * MINUTE;
 /// Unknown keys make us read them again, but not more often than this.
-const APART: u64 = 10_000;
+pub(crate) const APART: u64 = 10_000;
 /// Things that strangers can make us remember.
 const PENDING: usize = 5_000;
 const WAITING: usize = 200;
@@ -142,7 +142,7 @@ fn same_code(typed: &str) -> String {
 fn plain(t: &str) -> Hidden {
     Hidden::new(t.as_bytes().to_vec())
 }
-fn crowded() -> Fault {
+pub(crate) fn crowded() -> Fault {
     Fault::new("Busy", "too many people sign in at once").fix("try again in a moment")
 }
 fn ended() -> Fault {
@@ -194,14 +194,18 @@ pub fn unwrap(v: &View, now: u64, who: &str, q: client::Request) -> Result<(Stri
 /// What a sign-in never opens, whatever the role: things that would let its person in without the provider,
 /// or let them approve a deletion.
 pub fn refused(q: &client::Request) -> bool {
-    use ClusterRequest::{AddKey, AddMember, AddNode, ReplaceKey, SetPower, SetProvider};
+    use ClusterRequest::{
+        AcceptMember, AddKey, AddMember, AddNode, CiAllow, ReplaceKey, SetPower, SetProvider,
+    };
     matches!(
         q,
         client::Request::AddApprover(_)
             | client::Request::Cluster(
                 AddKey { .. }
                     | AddMember { .. }
+                    | AcceptMember { .. }
                     | AddNode { .. }
+                    | CiAllow(_)
                     | ReplaceKey { .. }
                     | SetPower { .. }
                     | SetProvider(_)
@@ -277,15 +281,17 @@ fn push<T>(l: &mut VecDeque<T>, most: usize, x: T) {
 }
 
 pub struct SignIn {
-    c: Context,
-    out: Arc<dyn Outward>,
+    pub(crate) c: Context,
+    pub(crate) out: Arc<dyn Outward>,
     m: Mutex<Memory>,
+    /// Keys of those who sign tokens for jobs, by issuer.
+    pub(crate) forges: Mutex<std::collections::BTreeMap<String, (u64, Keys)>>,
     /// People at the provider at once. Each costs a request to it.
-    busy: tokio::sync::Semaphore,
+    pub(crate) busy: tokio::sync::Semaphore,
     /// One change at a time, because a person is unique by name and by who they are at the provider.
-    turn: tokio::sync::Mutex<()>,
+    pub(crate) turn: tokio::sync::Mutex<()>,
 }
-type Told<T> = Result<T, Fault>;
+pub(crate) type Told<T> = Result<T, Fault>;
 fn outside(why: impl std::fmt::Display) -> Fault {
     Fault::new("Provider", format!("the sign-in provider: {why}"))
         .fix("whoever is root on a machine of the core comes in with `kermanich ui` meanwhile")
@@ -297,11 +303,12 @@ impl SignIn {
             c,
             out,
             m: Mutex::default(),
+            forges: Mutex::default(),
             busy: tokio::sync::Semaphore::new(8),
             turn: tokio::sync::Mutex::default(),
         })
     }
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.c.db.world.now()
     }
     fn provider(&self, v: &View) -> Told<ProviderRow> {
@@ -310,7 +317,7 @@ impl SignIn {
                 .fix("kermanich ui, on the server")
         })
     }
-    async fn change<T>(&self, who: &str, mut f: impl FnMut(&View, &mut Tx) -> Told<T>) -> Told<T> {
+    pub(crate) async fn change<T>(&self, who: &str, mut f: impl FnMut(&View, &mut Tx) -> Told<T>) -> Told<T> {
         let _mine = self.turn.lock().await;
         loop {
             let (v, mut tx) = (self.c.db.view(), self.c.db.tx(who));
@@ -327,7 +334,10 @@ impl SignIn {
     }
 
     pub async fn answer(&self, who: &str, q: Request) -> Told<Reply> {
-        let computer = matches!(q, Request::Computer { .. } | Request::Leave { .. });
+        let computer = matches!(
+            q,
+            Request::Computer { .. } | Request::Leave { .. } | Request::Job { .. } | Request::Machine { .. }
+        );
         if who != if computer { COMPUTER } else { CONSOLE } {
             return Err(Fault::new("NotAllowed", "only the web console signs people in"));
         }
@@ -354,12 +364,19 @@ impl SignIn {
             }
             Request::Allow { session: w, code } => self.allow(&w, &code).await,
             Request::Computer { key, name } => self.knock(&v, key, &name),
+            Request::Machine { key, node } => {
+                let by_id = || crate::nodes::machines(&v).into_iter().find(|m| m.node == node);
+                let node = crate::nodes::by_key(&v, &key).or_else(by_id).map(|m| format!("node {}", m.name));
+                let member = || self.c.nodes.cores().iter().any(|c| c.key == key);
+                Ok(Reply::Machine { known: node.or_else(|| member().then(|| "member".into())) })
+            }
+            Request::Job { key, rule, token } => self.job(&key, &rule, &token).await,
         }
     }
 
     // The provider
 
-    async fn read(&self, url: &str) -> Told<Vec<u8>> {
+    pub(crate) async fn read(&self, url: &str) -> Told<Vec<u8>> {
         match self
             .out
             .call("GET", url, vec![("accept", plain("application/json"))], Hidden::new(vec![]))
@@ -513,7 +530,8 @@ impl SignIn {
             });
         }
         let token = j["id_token"].as_str().ok_or_else(|| outside("it sent no ID token"))?;
-        let want = |now| Expected { issuer: &row.is.issuer, client: &row.is.client, nonce: &was.nonce, now };
+        let want =
+            |now| Expected { issuer: &row.is.issuer, client: &row.is.client, nonce: Some(&was.nonce), now };
         let mut keys = self.keys(&row.is.issuer, &p, false).await?;
         let mut done = oidc::check(token, &keys, &want(self.now() / 1000));
         if done == Err(No::Key) {
@@ -727,7 +745,7 @@ impl SignIn {
             ClusterRequest::People => Ok(()),
             ClusterRequest::SetProvider(p) => self.set(who, q, p.as_deref()).await,
             ClusterRequest::ChangePerson { name, change } => self.person(who, q, name, change).await,
-            _ => return None,
+            _ => return self.ci(who, q).await,
         };
         Some(done.map(|()| ClusterReply::People(Box::new(self.view()))))
     }
@@ -893,7 +911,7 @@ impl SignIn {
         }
     }
     /// Where the cores are. There is no secret in it.
-    fn token(&self) -> Option<String> {
+    pub(crate) fn token(&self) -> Option<String> {
         let cores = self.c.nodes.cores();
         (!cores.is_empty())
             .then(|| JoinToken { cores, name: String::new(), secret: String::new() }.write().ok())

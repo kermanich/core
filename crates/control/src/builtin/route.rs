@@ -1,7 +1,7 @@
 //! `Route` and `Entry`: what the proxy of a node serves to the outside. And `Telemetry`: where it sends
 //! what it saw.
 use super::{Context, Controller, aws, moving, next, one_role, refused, retiring, set, wait};
-use crate::traffic;
+use crate::routes;
 use kermanich_model::{State, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
@@ -25,7 +25,7 @@ impl Controller for Routes {
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move {
             let v = c.db.view();
-            let digest = traffic::edge_host(&v, &s.object).map(|h| traffic::digest(&h));
+            let digest = routes::digest(&v, &s.object);
             let (served, refused) = c.nodes.route(s.object.id.as_str());
             Ok(Seen { digest, served, refused })
         })
@@ -46,7 +46,7 @@ impl Controller for Routes {
             Some(why) if served != Some(digest.as_str()) => Step::Failed(
                 Fault::new(
                     "EdgeRefused",
-                    format!("the proxy refused the new configuration and keeps the old one: {why}"),
+                    format!("the proxy cannot serve this and goes on with what it had: {why}"),
                 )
                 .fix("correct the route and commit"),
             ),
@@ -74,17 +74,26 @@ pub struct SeenEntry {
     /// Where the addresses that move are.
     spots: Vec<moving::Spot>,
     routes: bool,
+    /// A list from an older release that does not count yet.
+    not_yet: Option<String>,
 }
 impl Controller for Entries {
     const KIND: &'static str = "Entry";
-    const CHILDREN: &'static [&'static str] =
-        &[aws::entry::GROUP, aws::entry::BALANCER, aws::entry::TARGETS, aws::entry::LISTENER];
+    const CHILDREN: &'static [&'static str] = &[
+        aws::entry::GROUP,
+        aws::entry::BALANCER,
+        aws::entry::TARGETS,
+        aws::entry::LISTENER,
+        aws::entry::RULE,
+    ];
     type Seen = SeenEntry;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Self::Seen, Reading>> {
         Box::pin(async {
+            let not_yet = routes::not_yet(&c.db.view());
             Ok(match aws::is_class(&s.object) {
-                true => SeenEntry { places: aws::entry::look(c), ..SeenEntry::default() },
+                true => SeenEntry { places: aws::entry::look(c), not_yet, ..SeenEntry::default() },
                 false => SeenEntry {
+                    not_yet,
                     spots: moving::spots(c),
                     routes: c.db.view().of_kind("Route").iter().any(|r| r.state != State::Retiring),
                     ..SeenEntry::default()
@@ -93,6 +102,19 @@ impl Controller for Entries {
         })
     }
     fn next(&self, s: &Subject, seen: Self::Seen) -> Next {
+        let not_yet = seen.not_yet.clone();
+        let mut n = self.steps(s, seen);
+        if not_yet.is_some() || n.status.get("allow").is_some() {
+            set(&mut n.status, "allow", not_yet.map_or(Value::Null, Value::Text));
+        }
+        n
+    }
+    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { refused("Bug", "an Entry has no steps") })
+    }
+}
+impl Entries {
+    fn steps(&self, s: &Subject, seen: SeenEntry) -> Next {
         if aws::is_class(&s.object) {
             return aws::entry::decide(s, &seen.places);
         }
@@ -103,9 +125,6 @@ impl Controller for Entries {
         let mut n = next(s, step);
         n.connection = Some(one_role(BTreeMap::new()));
         n
-    }
-    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
-        Box::pin(async { refused("Bug", "an Entry has no steps") })
     }
 }
 

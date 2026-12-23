@@ -46,6 +46,11 @@ fn set(name: &str) -> Done {
 pub(crate) fn plain(name: &str) -> bool {
     !name.is_empty() && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
 }
+/// What the backup says about the installation. One from before this has no word, and is one of production.
+pub(crate) fn mode() -> Result<kermanich_proto::mode::Says, Fault> {
+    let word = read_if_there(&part(backup::MODE))?.unwrap_or_default();
+    Ok(kermanich_proto::mode::Says::of_word(&String::from_utf8_lossy(&word)))
+}
 /// Whether a restore began on this machine and has not ended.
 pub fn begun() -> Result<Option<BackupView>, Fault> {
     let t = read_if_there(&mark("ready"))?;

@@ -85,16 +85,11 @@ pub enum PersonCommand {
         name: String,
     },
     /// Signed out at once, on every computer, and cannot sign in.
-    Block {
-        name: String,
-    },
-    Unblock {
-        name: String,
-    },
+    Block { name: String },
+    /// They may sign in again.
+    Unblock { name: String },
     /// Forget them. Take their roles away first.
-    Remove {
-        name: String,
-    },
+    Remove { name: String },
     /// Let people sign in with an OpenID Connect provider. Whoever is signed in there is not yet somebody
     /// here: an owner accepts them, or a group has a role (`role grant group:<name> …`).
     Provider(ProviderArgs),

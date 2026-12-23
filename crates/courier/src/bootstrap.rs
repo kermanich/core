@@ -1,6 +1,7 @@
 //! Brings an empty OpenBao into the state that the courier needs. Used once by `kermanich setup`;
 //! after an interruption it goes on where it stopped.
 use crate::bao::{Bao, Health, odd};
+use base64::Engine;
 use kermanich_proto::{Fault, secrets::Hidden};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -68,6 +69,7 @@ pub async fn configure(
     birth: &Birth,
     courier_public_pem: &str,
     installation: &str,
+    test: bool,
 ) -> Result<(), Fault> {
     let token = Hidden::new(birth.root_token.as_bytes().to_vec());
     let call = async |method: &str, path: &str, body: Json| {
@@ -99,7 +101,7 @@ pub async fn configure(
     let known: Json = bao.json("GET", "identity-ca/cert/ca", Some(&token), &Json::Null).await?.read()?;
     if known["data"]["certificate"].as_str().is_none_or(str::is_empty) {
         // Five years, because nothing replaces it yet. The design has six months.
-        let root = json!({"common_name": format!("{installation} workloads"), "key_type": "ec", "key_bits": 256,
+        let root = json!({"common_name": root_name(installation, test), "key_type": "ec", "key_bits": 256,
             "ttl": "43800h", "issuer_name": "first", "uri_sans": format!("spiffe://{}", trust_domain(installation))});
         call("POST", "identity-ca/root/generate/internal", root).await?;
     }
@@ -143,6 +145,23 @@ pub async fn configure(
         call("POST", &format!("auth/hosts/role/{name}"), role).await?;
     }
     Ok(())
+}
+
+/// The name of the authority. Also says for ever whether this is an installation for tests: OpenBao makes the
+/// certificate once, and the courier has no right to make another one.
+pub fn root_name(installation: &str, test: bool) -> String {
+    format!("{installation}{} workloads", if test { " test" } else { "" })
+}
+/// Whether a certificate has exactly this name: the identifier of `commonName` (2.5.4.3), and then the text.
+pub fn is_named(pem: &str, name: &str) -> bool {
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body.trim()) else { return false };
+    // UTF8String or PrintableString. Names here are far shorter than 128 bytes.
+    [0x0c, 0x13].into_iter().any(|kind| {
+        let mut want = vec![0x06, 0x03, 0x55, 0x04, 0x03, kind, name.len() as u8];
+        want.extend(name.as_bytes());
+        name.len() < 128 && der.windows(want.len()).any(|w| w == want)
+    })
 }
 
 /// The first part of every name of a workload.

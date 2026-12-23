@@ -154,6 +154,7 @@ mod tests {
                 data,
                 etc,
                 installation,
+                mode: Default::default(),
                 placements,
                 budgets: Budgets::new(world.clone()),
                 archive: kermanich_control::archive::Archive::open(

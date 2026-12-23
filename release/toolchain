@@ -1,0 +1,17 @@
+# Everything that decides what comes out of a build, besides the sources. Read by the scripts here.
+RUST=1.100.1
+# docker.io/library/rust:1.100.1-bookworm for amd64, which builds for both processors. Bookworm has an older glibc than
+# the servers, so programs start on both.
+IMAGE=docker.io/library/rust@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6
+# The compiler for arm64 comes from Debian as it was on this day, shortly before the image was made. With the packages of
+# today two builds would differ.
+DEBIAN_DAY=20261219T022952Z
+# Programs of others, unmodified. Their checksums stand in the code that installs them, and are compared.
+OPENBAO=2.7.4
+GOBGP=4.12.0
+# The source of OpenBao that lies beside the programs, because its licence wants that: the archive that GitHub makes of the
+# tag v2.7.4. The sum is that of one download from there, on 2026-12-22 (38,729,714 bytes). OpenBao publishes none for it, so
+# it says only that the archive is still the same, and not that it is the right one.
+OPENBAO_SOURCE=5a88f22f5a44973760b4b3f3eb4f86fcddc237b2dfc53df795b001f15b94e25d
+# The descriptions of the types of AWS: a commit of github.com/cdklabs/awscdk-service-spec. See schemas.sh.
+SCHEMAS=49b834d3b391c7e5b67a93f10636437d1651c626

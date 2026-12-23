@@ -3,6 +3,7 @@
 //!
 //! Runs on the leader only. What it has begun stands in `UpkeepRow`, so the next leader goes on with it.
 pub mod hardware;
+pub mod power;
 pub mod updates;
 
 use crate::{
@@ -66,7 +67,7 @@ impl Row for UpkeepRow {
     }
 }
 impl UpkeepRow {
-    fn of(v: &View, node: &Id) -> UpkeepRow {
+    pub(crate) fn of(v: &View, node: &Id) -> UpkeepRow {
         v.row(node.as_str()).unwrap_or_else(|| UpkeepRow {
             rev: 0,
             node: node.clone(),
@@ -135,7 +136,7 @@ fn facts(c: &Context) -> BTreeMap<Id, (Option<Box<Care>>, u64)> {
 /// programs that suffer from that do not count.
 fn uneasy(c: &Context, v: &View, members: &[Member], m: &MachineRow, own: bool) -> Vec<String> {
     let now = c.db.world.now();
-    let mut why = vec![];
+    let mut why: Vec<String> = m.battery.iter().map(|b| format!("it {b}")).collect();
     let facts = facts(c);
     let others: Vec<MachineRow> = v.rows::<MachineRow>("").into_iter().filter(|o| o.node != m.node).collect();
     for o in &others {
@@ -145,6 +146,8 @@ fn uneasy(c: &Context, v: &View, members: &[Member], m: &MachineRow, own: bool) 
                 o.name,
                 if o.blocked.is_some() { "blocked" } else { o.word() }
             ));
+        } else if let Some(b) = &o.battery {
+            why.push(format!("the machine {} {b}", o.name));
         } else if o.draining(now) {
             why.push(format!("the machine {} is drained", o.name));
         } else if let Some((Some(care), clock)) = facts.get(&o.node) {
@@ -212,6 +215,9 @@ impl Upkeep {
     }
     /// Ends only when it is dropped, with the term of the one that leads.
     pub async fn run(&self) {
+        tokio::join!(self.watch_machines(), self.watch_power());
+    }
+    async fn watch_machines(&self) {
         loop {
             sleep_ms(EVERY_MS).await;
             let v = self.c.db.view();

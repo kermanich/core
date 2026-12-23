@@ -13,7 +13,7 @@ use hpke::{
     Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256,
 };
 use kermanich_model::Id;
-use kermanich_proto::{Fault, secrets::*, tls::PublicKey, wire};
+use kermanich_proto::{Fault, mode::Says, secrets::*, tls::PublicKey, wire};
 use login::Session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -33,11 +33,15 @@ pub enum Caller {
     Root,
     Core,
     Engine,
+    /// Lends credentials of AWS. It gets its own certificate and nothing else.
+    Broker,
     Nobody,
 }
 
 pub struct Courier {
     pub installation: String,
+    /// What `installation.yaml` says about tests.
+    pub file: Says,
     pub bao: Bao,
     pub session: Session,
     pub audit: Audit,
@@ -84,7 +88,10 @@ impl Courier {
             }
             // The core needs addresses and logins for alerts. Only for an object that the table lists.
             Request::Use { .. } => matches!(who, Caller::Engine | Caller::Core),
-            Request::Health => matches!(who, Caller::Core | Caller::Root),
+            Request::Health | Request::Authority | Request::Mode => {
+                matches!(who, Caller::Core | Caller::Root)
+            }
+            Request::BrokerCertificate { .. } => who == Caller::Broker,
             _ => who == Caller::Core,
         };
         if !allowed {
@@ -110,6 +117,13 @@ impl Courier {
             Request::KeyPair { what, purpose } => self.key_pair(uid, &what, purpose).await,
             Request::SignAs { what, text } => self.sign_as(uid, &what, &text).await,
             Request::SigningRequest { what, name } => self.signing_request(uid, &what, &name).await,
+            Request::BrokerCertificate { csr } => {
+                let name = self.name_of(BROKER);
+                self.log("BrokerCertificate", uid, &[("name", name.clone())])?;
+                self.signed(&csr, BROKER, &name, "1h").await
+            }
+            Request::Authority => self.authority().await,
+            Request::Mode => Ok(Reply::Mode(self.mode().await)),
         }
     }
 
@@ -298,12 +312,43 @@ impl Courier {
         let placed = p.copies.iter().find(|c| c.copy == *copy && c.node == *node);
         let who = placed.and_then(|c| c.identity.clone());
         let who = who.ok_or_else(|| refused("this copy has no certificate on this node"))?;
-        let name = format!("spiffe://{}/w/{who}", bootstrap::trust_domain(&self.installation));
+        let name = self.name_of(who.as_str());
         let f = [("copy", copy.to_string()), ("node", node.to_string()), ("name", name.clone())];
         self.log("Certificate", uid, &f)?;
+        self.signed(csr, who.as_str(), &name, "24h").await
+    }
+    fn name_of(&self, who: &str) -> String {
+        format!("spiffe://{}/w/{who}", bootstrap::trust_domain(&self.installation))
+    }
+    /// The root certificate is made once by setup. The courier may read it, and nobody can change it.
+    async fn mode(&self) -> Says {
+        let ca = match self.authority().await {
+            Ok(Reply::Authority { ca, .. }) => ca,
+            Ok(_) => return Says::Unclear("OpenBao gave no certificate".into()),
+            Err(f) => return Says::Unclear(format!("OpenBao cannot be asked: {}", f.text)),
+        };
+        match (&self.file, bootstrap::is_named(&ca, &bootstrap::root_name(&self.installation, true))) {
+            (Says::Test, true) => Says::Test,
+            (Says::Production, false) => Says::Production,
+            (Says::Unclear(why), _) => Says::Unclear(why.clone()),
+            (Says::Test, false) => Says::Unclear("installation.yaml says test, and OpenBao does not".into()),
+            (Says::Production, true) => {
+                Says::Unclear("OpenBao says test, and installation.yaml does not".into())
+            }
+        }
+    }
+    async fn authority(&self) -> Result<Reply, Fault> {
+        let a = self.with_token("GET", "identity-ca/cert/ca", &Hidden::new(vec![])).await?;
+        let a: serde_json::Value = if a.ok() { a.read()? } else { Default::default() };
+        let ca = a["data"]["certificate"].as_str().filter(|c| !c.is_empty());
+        let ca = ca.ok_or_else(|| odd("OpenBao does not show its authority for workloads"))?;
+        Ok(Reply::Authority { ca: ca.trim().to_owned() + "\n", broker: self.name_of(BROKER) })
+    }
+    /// The role in OpenBao allows no name outside this installation and no more than 24 hours.
+    async fn signed(&self, csr: &[u8], who: &str, name: &str, ttl: &str) -> Result<Reply, Fault> {
         let body = serde_json::json!({
-            "csr": pem("CERTIFICATE REQUEST", csr), "common_name": who.as_str(), "uri_sans": name,
-            "exclude_cn_from_sans": true, "format": "pem",
+            "csr": pem("CERTIFICATE REQUEST", csr), "common_name": who, "uri_sans": name,
+            "exclude_cn_from_sans": true, "format": "pem", "ttl": ttl,
         });
         let body = Hidden::new(body.to_string().into_bytes());
         let a = self.with_token("POST", "identity-ca/sign/workload", &body).await?;

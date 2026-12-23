@@ -15,7 +15,7 @@ use std::{
     process::Command,
 };
 
-const RECORD: &str = "/etc/kermanich/store-disk.yaml";
+pub(crate) const RECORD: &str = "/etc/kermanich/store-disk.yaml";
 const READY: &str = "/etc/kermanich/store-disk.ready";
 const AT: &str = "/var/lib/kermanich.disk";
 const LEAST: u64 = 4 << 30;
@@ -153,6 +153,39 @@ WantedBy=multi-user.target
         (name, text)
     };
     std::iter::once((DISK, disk)).chain(PARTS.map(part)).collect()
+}
+
+/// For `uninstall`: the store goes from its disk, and the disk is free again. Its file system stays.
+pub(crate) fn empty(say: &mut dyn FnMut(String)) -> Done {
+    let Some(r) = record()? else { return Ok(()) };
+    let stop = |unit: &str| command(Command::new("systemctl").args(["disable", "--quiet", "--now", unit]));
+    for (_, at, unit) in PARTS {
+        stop(unit)?;
+        if mounted(at)? {
+            return Err(fault(format!(
+                "{at} is still in use, so nothing on the disk of the store was removed"
+            )));
+        }
+    }
+    if mounted(AT)? {
+        for (folder, ..) in PARTS {
+            let p = Path::new(AT).join(folder);
+            if p.exists() {
+                fs::remove_dir_all(&p).map_err(|e| fault(format!("{}: {e}", p.display())))?;
+            }
+        }
+        stop(DISK)?;
+        say(format!("  removed the store from {}, which has an empty file system now", r.device));
+    }
+    for (name, _) in units(&r.uuid) {
+        let file = Path::new("/etc/systemd/system").join(name);
+        if file.exists() {
+            fs::remove_file(&file).map_err(|e| fault(format!("{}: {e}", file.display())))?;
+        }
+    }
+    // Only an empty folder, never what may be mounted there after all.
+    let _ = fs::remove_dir(AT);
+    command(Command::new("systemctl").arg("daemon-reload"))
 }
 
 impl Setup<'_> {

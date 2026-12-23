@@ -1,0 +1,11 @@
+kind: Telemetry
+name: all
+spec:
+  alerts:
+    to:
+      - name: chat
+        webhook: {address: Secret/chat-address, format: slack}
+      - name: duty
+        mail: {server: "smtp.example.com:587", from: kermanich@example.com, to: [duty@example.com], login: Secret/mail}
+    quiet: {from: "22:00", until: "07:00", zone: Europe/Berlin}
+    alive: {address: Secret/alive-address}

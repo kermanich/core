@@ -1,0 +1,5 @@
+kind: Bucket
+name: receipts
+spec:
+  class: aws
+  versions: {keep: 90d}

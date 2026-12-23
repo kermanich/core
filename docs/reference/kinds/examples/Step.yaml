@@ -1,0 +1,13 @@
+kind: Workflow
+name: report
+spec:
+  inputs:
+    month: {type: text}
+  steps:
+    - id: make
+      deadline: 1h
+      run: {job: Job/report, parameters: {month: $month}}
+    - id: look
+      after: [make]
+      deadline: 2d
+      ask: Is the report right?

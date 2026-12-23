@@ -6,7 +6,7 @@ use crate::{
     unexpected, usage,
 };
 use kermanich_proto::{
-    care::{Care, Measured},
+    care::{Care, Measured, Power, PowerIs},
     cluster::{ClusterReply, ClusterRequest, Grade, HealthView},
 };
 
@@ -60,6 +60,20 @@ fn list(all: &[HealthView]) -> String {
     }
     o
 }
+fn power(p: &Power) -> String {
+    let is = match p.is {
+        PowerIs::Unknown => "unknown",
+        PowerIs::Mains => "mains",
+        PowerIs::Battery => "ON BATTERY",
+        PowerIs::Low => "ON BATTERY, NEARLY EMPTY",
+    };
+    let mut all = vec![format!("{is}, says {}", p.ups)];
+    all.extend(p.charge.map(|c| format!("{c} % full")));
+    all.extend(p.runtime.map(|r| format!("lasts {} minutes", r / 60)));
+    all.extend(p.silent.as_ref().map(|s| format!("NOBODY KNOWS IT NOW: {s}")));
+    all.extend(p.down.map(|_| "the machine goes down".into()));
+    all.join(", ")
+}
 fn one(h: &HealthView) -> String {
     let mut o = format!("{}\n", h.name);
     let Some(Care { hardware: Some(w), .. }) = h.care.as_deref() else {
@@ -109,6 +123,9 @@ fn one(h: &HealthView) -> String {
                 line("", "processors were slowed down because of it within 10 minutes".into());
             }
         }
+    }
+    if let Some(p) = h.care.as_ref().and_then(|c| c.power.as_ref()) {
+        line("power", power(p));
     }
     for p in &w.ports {
         let state = match (p.carrier, p.known) {

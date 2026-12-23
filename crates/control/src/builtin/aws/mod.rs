@@ -23,14 +23,16 @@ fn part(kind: &str, name: impl Into<String>, spec: Value) -> Child {
 fn child<'a>(s: &'a Subject, kind: &str, name: &str) -> Option<&'a Object> {
     s.children.iter().find(|c| c.kind == kind && c.name == name)
 }
-/// True when exactly these parts are ordered, defaults aside.
-fn have(s: &Subject, want: &[Child]) -> bool {
+/// Is this part ordered like this, defaults aside?
+fn is_there(s: &Subject, w: &Child) -> bool {
     let full = |kind: &str, spec: &Value| kermanich_types::get(kind).and_then(|d| d.check(spec).ok());
-    let same = want.iter().all(|w| {
-        child(s, &w.kind, &w.name).is_some_and(|c| {
-            c.state == State::Wanted && (c.spec == w.spec || full(&w.kind, &w.spec) == Some(c.spec.clone()))
-        })
-    });
+    child(s, &w.kind, &w.name).is_some_and(|c| {
+        c.state == State::Wanted && (c.spec == w.spec || full(&w.kind, &w.spec) == Some(c.spec.clone()))
+    })
+}
+/// True when exactly these parts are ordered.
+fn have(s: &Subject, want: &[Child]) -> bool {
+    let same = want.iter().all(|w| is_there(s, w));
     same && s.children.iter().filter(|c| c.state == State::Wanted).count() == want.len()
 }
 fn not_ready(s: &Subject) -> Option<Step> {
@@ -91,6 +93,18 @@ pub fn check(v: &View, old: Option<&Object>, o: &Object, account: Option<&str>) 
     bad
 }
 
+/// What an object of the class `aws` will consist of, as far as its files say it.
+pub fn parts(o: &Object) -> Vec<Child> {
+    match o.kind.as_str() {
+        _ if !is_class(o) => vec![],
+        group::KIND => group::parts(o, None, &Default::default()),
+        "Entry" => entry::parts(o, &[]),
+        "Bucket" => bucket::parts(o),
+        "Volume" => volume::parts(o),
+        "Domain" => domain::parts(o, "", &domain::Lead::default(), Some("")),
+        _ => vec![],
+    }
+}
 /// Lines of the plan for parts that do not exist yet, and for what a change of the parent means for them.
 pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<PlanLine> {
     if !is_class(new) {
@@ -101,13 +115,7 @@ pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<PlanLine> {
     }
     let have: Vec<String> =
         old.map(|o| v.children(&o.id)).unwrap_or_default().iter().map(Object::label).collect();
-    let parts = match new.kind.as_str() {
-        "Entry" => entry::parts(new, &[]),
-        "Bucket" => bucket::parts(new),
-        "Volume" => volume::parts(new),
-        "Domain" => domain::parts(new, "", &domain::Lead::default(), Some("")),
-        _ => vec![],
-    };
+    let parts = parts(new);
     let loss = old.filter(|_| new.kind == "Bucket").and_then(|old| bucket::loss(old, new));
     let new_ones = parts.into_iter().map(|c| format!("{}/{}", c.kind, c.name)).filter(|l| !have.contains(l));
     new_ones

@@ -1,22 +1,48 @@
 //! `kermanich`, also `kerm`: the command line. Data goes to standard output, errors to standard error.
+mod accounts;
+mod alone;
 mod approve;
 mod backup;
+mod book;
+mod check;
+mod ci;
 mod cloud;
 mod cluster;
+mod complete;
+mod connect;
+mod cost;
+mod dead;
+mod dev;
 mod doctor;
+mod files;
 mod health;
+mod init;
+mod leave;
 mod local;
+mod logs;
+mod man;
+mod newcomer;
 mod operate;
+mod patch;
+mod place;
+mod plan;
+#[cfg(test)]
+mod reference;
+mod release;
 mod remote;
+mod schema;
+mod setup;
 mod show;
 mod signin;
 mod status;
 mod store;
 mod terminal;
+mod terraform;
+mod uninstall;
 mod updates;
 mod upgrade;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, FromArgMatches, Parser, Subcommand};
 use kermanich_model::{Id, Value};
 use kermanich_proto::client::{Listed, Plan, Reply, Request};
 use kermanich_proto::node::SessionEvent;
@@ -31,7 +57,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "kermanich",
-    version,
+    version = kermanich_proto::version::shown(),
     about = "Describes what should run, and keeps it running",
     max_term_width = 110
 )]
@@ -39,6 +65,9 @@ struct Cli {
     /// Print data instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Only the installation in the VM of `kermanich dev`.
+    #[arg(long, global = true, env = "KERMANICH_DEV", value_parser = clap::builder::FalseyValueParser::new())]
+    dev: bool,
     #[command(subcommand)]
     what: What,
 }
@@ -53,48 +82,29 @@ struct Named {
 
 #[derive(Subcommand)]
 enum What {
-    /// Install everything on this empty Debian 13 machine. Can be repeated.
-    Setup {
-        /// Folder with the programs of kermanich.
-        #[arg(long)]
-        from: Option<PathBuf>,
-        /// Name of a new installation.
-        #[arg(long)]
-        installation: Option<String>,
-        /// Repository to trust, with all of its `targets/`. Can be repeated.
-        #[arg(long = "source")]
-        sources: Vec<String>,
-        /// Address under which other machines reach this one. Needed for more than one.
-        #[arg(long)]
-        address: Option<std::net::Ipv4Addr>,
-        /// Token from `kermanich member add`: this machine joins the others.
-        #[arg(long, requires = "kit")]
-        member: Option<String>,
-        /// File from `kermanich member kit`.
-        #[arg(long)]
-        kit: Option<PathBuf>,
-        /// Bring the installation back from a backup, on this empty machine: s3://<bucket>/<prefix> or a
-        /// folder. Asks for the recovery key.
-        #[arg(long, requires = "installation", conflicts_with_all = ["member", "kit", "sources"])]
-        restore: Option<String>,
-        /// Which backup, from `kermanich backup list`. Without it the newest.
-        #[arg(long, requires = "restore")]
-        backup: Option<String>,
-        #[command(flatten)]
-        bucket: backup::Bucket,
-        /// Empty disk for the store and OpenBao alone, such as /dev/vdb. It is formatted. Also later, for
-        /// an installation that is in use: the core is off while its files are copied.
-        #[arg(long, value_name = "DEVICE")]
-        store_disk: Option<PathBuf>,
-        /// A new machine that only keeps the store. Later: `kermanich node close` and `open`.
-        #[arg(long)]
-        no_programs: bool,
-    },
-    /// Everything that the installation needs to rise again, encrypted, outside of its machines.
+    /// Install everything on this empty Debian 13 machine.
+    ///
+    /// It can be repeated. What is there and right already stays as it is.
+    Setup(setup::Setup),
+    /// Backups of the installation, encrypted, outside of its machines.
+    ///
+    /// They hold everything that it needs to rise again on empty machines.
     #[command(subcommand)]
     Backup(backup::BackupCommand),
-    /// Replace the programs of all machines with those of a new release, one machine after the other.
+    /// Releases of kermanich: list them, get one, check one.
+    ///
+    /// One that was fetched here installs machines that have no internet.
+    #[command(subcommand)]
+    Release(release::ReleaseCommand),
+    /// Go to a new release, one machine after the other.
+    ///
+    /// Replaces the programs of all machines. Until `finish` there is a way back.
     Upgrade(upgrade::Upgrade),
+    /// Take kermanich off this machine.
+    ///
+    /// Says first what goes and what stays, and refuses while the installation still counts on the machine or
+    /// volumes lie on it.
+    Uninstall(uninstall::Uninstall),
     #[command(subcommand, hide = true)]
     Machine(upgrade::MachineCommand),
     /// What is applied, what waits and what is broken.
@@ -104,9 +114,17 @@ enum What {
     },
     /// Check this machine: services, disks, OpenBao.
     Doctor {
-        /// `aws`: check the roles instead, and print the rights that they lack as a policy.
+        /// `aws`: check the roles instead, and say which rights they lack.
         cloud: Option<String>,
+        /// Only this account, also when no target names it yet.
+        #[arg(long, requires_all = ["cloud", "region"])]
+        account: Option<String>,
+        #[arg(long, requires = "account")]
+        region: Option<String>,
     },
+    /// Connect accounts of a cloud, and take that back.
+    #[command(subcommand)]
+    Cloud(accounts::CloudCommand),
     /// Write what exists in an account to files. Reads only.
     Import {
         /// `aws`
@@ -121,17 +139,40 @@ enum What {
         /// Only this kind, such as AWS::S3::Bucket. Can be repeated.
         #[arg(long = "kind")]
         kinds: Vec<String>,
+        /// Only what Terraform has made: a file with the output of `terraform show -json`, or `-` for the input. Also
+        /// writes a script that takes these things out of the state of Terraform, and the way back.
+        #[arg(long, conflicts_with = "kinds")]
+        terraform: Option<PathBuf>,
     },
-    /// Show what local files would change. Exit code: 0 nothing, 2 changes, 3 a person is needed.
-    Plan { folder: PathBuf },
-    /// Apply local files without Git.
+    /// Write files to begin with: a service, a database, or AWS.
+    ///
+    /// Asks what it needs to know, unless the options say it. Writes over nothing.
+    Init(init::Init),
+    /// Write JSON Schemas, so that an editor completes and checks files.
+    Schema(schema::Schema),
+    /// Say what is wrong with files, and what was probably meant.
+    ///
+    /// Needs no installation, and says what only one could check. Exit code: 0 no mistakes, 1 mistakes.
+    Check(check::Check),
+    /// Show what local files would change. Changes nothing.
+    ///
+    /// Exit code: 0 nothing, 2 changes, 3 a person is needed, 1 an error.
+    Plan(plan::Plan),
+    /// Apply local files, without Git.
+    ///
+    /// Exit code: 0 applied, 3 a person is needed for a part of it, 1 an error.
     Apply {
         folder: PathBuf,
         /// Hash of the plan that was looked at. Anything worse than it stops.
         #[arg(long)]
         expect: Option<String>,
     },
-    /// Fetch now instead of within 30 seconds.
+    /// Change what runs for a while, in an installation for tests.
+    ///
+    /// Nothing of it goes to Git, and new commits of the target wait until the last patch has ended. Exit code: as for
+    /// `plan` and `apply`.
+    Patch(patch::Patch),
+    /// Fetch the repositories now, instead of within 30 seconds.
     Sync { target: Option<String> },
     /// List objects, or show one.
     Get {
@@ -143,7 +184,9 @@ enum What {
         output: Option<String>,
     },
     /// Describe a kind or one of its fields, such as Service.rollout.
-    Explain { path: String },
+    ///
+    /// Without a name: all kinds. Needs no installation.
+    Explain { path: Option<String> },
     /// Why an object is not ready, and what to do.
     Why {
         #[command(flatten)]
@@ -169,11 +212,22 @@ enum What {
         tail: u32,
         #[arg(short, long)]
         follow: bool,
-        /// ID of one copy, from `kermanich get`. Without it: the copy that has a problem, or the newest.
+        /// ID of one copy, from `kermanich get`.
         #[arg(long)]
         copy: Option<String>,
+        /// Only one copy: the one that has a problem, or the newest.
+        #[arg(long, conflicts_with = "copy")]
+        one: bool,
+        /// With the time of each line. Not together with --copy or --one.
+        #[arg(long, conflicts_with_all = ["copy", "one"])]
+        times: bool,
     },
-    /// Run a command in a copy: kermanich exec Service/shop -- ls /
+    /// Open a port here that leads to a service or a database.
+    ///
+    /// Every connection goes over the core to a copy that works, so nothing is opened to the network. It needs the
+    /// role `operator`, and the history of the object says who did it. A program still asks for its password.
+    Connect(connect::Connect),
+    /// Run a command in a copy of a program.
     Exec {
         #[command(flatten)]
         object: Named,
@@ -202,7 +256,9 @@ enum What {
     Secret(SecretCommand),
     /// Sign that something may be lost, after showing what.
     Approve(approve::Approve),
-    /// Sign on the machine with the key, without a core. Prints the signature.
+    /// Sign on the machine with the key, without an installation.
+    ///
+    /// Prints the signature. `kermanich approve` takes it on the other machine.
     Sign(approve::Sign),
     /// People who may approve losses.
     #[command(subcommand)]
@@ -221,37 +277,49 @@ enum What {
     /// Decide about the rollout of a Service.
     #[command(subcommand)]
     Rollout(operate::RolloutCommand),
+    /// Start runs of a Workflow or a Promotion, and list them.
     #[command(subcommand)]
     Workflow(operate::WorkflowCommand),
-    /// Answer a question of the installation. Without a choice it shows the question.
+    /// Answer a question of the installation.
+    ///
+    /// Without a choice it shows the question.
     Answer { question: String, choice: Option<String> },
     /// Bring back an object that was deleted and can still be undone.
     Undelete(Named),
-    /// Start an operation of an object, such as `operate Postgres/shop rotate`.
+    /// Start an operation of an object, such as `rotate` of a database.
+    ///
+    /// `kermanich explain Postgres` says which operations a kind has.
     Operate {
         #[command(flatten)]
         object: Named,
         operation: String,
     },
+    /// Repositories that this installation trusts.
     #[command(subcommand)]
     Source(SourceCommand),
+    /// Machines that run copies.
     #[command(subcommand)]
     Node(cluster::NodeCommand),
     /// Storage for volumes that somebody else runs, such as Ceph.
     #[command(subcommand)]
     Storage(cluster::StorageCommand),
+    /// Machines that keep the store.
     #[command(subcommand)]
     Member(cluster::MemberCommand),
     /// Who may do what.
     #[command(subcommand)]
     Role(cluster::RoleCommand),
-    /// Which namespaces may use which zones of names and which accounts in clouds.
+    /// Which namespaces may use which names and accounts of clouds.
+    ///
+    /// Until there is a role or a share, everybody may use all of them.
     #[command(subcommand)]
     Share(cluster::ShareCommand),
     /// How much a namespace may take, with everything below it.
     #[command(subcommand)]
     Limit(cluster::LimitCommand),
-    /// Security updates of the system on all machines, one after the other: what is due, and what is in the way.
+    /// Security updates of the machines, one after the other.
+    ///
+    /// Without a word after it: what is due, and what is in the way.
     Updates {
         #[command(subcommand)]
         what: Option<updates::UpdatesCommand>,
@@ -261,24 +329,34 @@ enum What {
         #[command(subcommand)]
         what: Option<cluster::AlertCommand>,
     },
-    /// Who signs the tokens that workloads show to outsiders, and with which key.
+    /// The key that signs what programs show to outsiders.
+    ///
+    /// Programs prove with a token who they are, for example to AWS. This is about its issuer and its keys.
     Identity {
         #[command(subcommand)]
         what: Option<cluster::IdentityCommand>,
     },
-    /// Use kermanich from another machine, with a key instead of a login there.
+    /// Use kermanich from another machine, with a key.
+    ///
+    /// Nobody needs a login on the machines of the installation.
     #[command(subcommand)]
     Key(remote::KeyCommand),
-    /// Sign in from this computer, with the sign-in provider of the installation. A person allows it at the
-    /// console with a code.
+    /// Jobs of GitHub Actions or GitLab CI that may plan here.
+    ///
+    /// They keep no key there, and can never apply anything.
+    #[command(subcommand)]
+    Ci(ci::CiCommand),
+    /// Sign in from this computer, with a code at the console.
+    ///
+    /// It uses the sign-in provider of the installation.
     Signin(signin::SignIn),
-    /// People who come from the sign-in provider, and which provider that is.
+    /// People who come from the sign-in provider, and who it is.
     #[command(subcommand)]
     Person(signin::PersonCommand),
-    /// Repairs of the store on this machine, while its core does not run.
+    /// Repair the store on this machine, while its core does not run.
     #[command(subcommand)]
     Store(store::StoreCommand),
-    /// Sign in to the web console: prints a link that works once.
+    /// Open the web console: prints a link that works once.
     Ui {
         /// End your sessions instead. As root: those of everybody.
         #[arg(long)]
@@ -293,6 +371,32 @@ enum What {
     },
     /// Print a new permanent ID.
     Id,
+    /// An installation of your own, in a small VM on this computer.
+    ///
+    /// The same files work as in production. Only the class of some objects differs, such as `class: dev` for a
+    /// database. Linux with KVM. A Mac with
+    /// macOS 13 or later is written and has not run a VM yet (planned).
+    #[command(subcommand)]
+    Dev(dev::Dev),
+    /// Print what completes commands in bash, zsh, fish or PowerShell.
+    ///
+    /// It completes commands, options, kinds and fields, and names of objects from the installation. The scripts
+    /// for bash and zsh are tested. Those for fish and PowerShell have not run yet.
+    Completion(complete::Completion),
+    /// Write the man pages into a folder.
+    Man(man::Man),
+    /// Holds the VM of `kermanich dev`.
+    #[command(name = "__machine", hide = true)]
+    Machine_ {
+        /// Only ask macOS whether it would take the VM.
+        #[arg(long)]
+        check: bool,
+    },
+    /// The part of `kermanich dev` in the VM.
+    #[command(name = "__inside", hide = true, subcommand)]
+    Inside(dev::inside::Inside),
+    #[command(name = "__complete", hide = true, disable_help_flag = true)]
+    Complete(complete::Typed),
     #[command(hide = true)]
     RotateAudit {
         #[arg(long)]
@@ -329,7 +433,8 @@ enum SourceCommand {
 type Out = Result<(String, u8), Fault>;
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let parsed = book::command().try_get_matches().and_then(|m| Cli::from_arg_matches(&m));
+    let cli = match parsed {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
@@ -345,7 +450,8 @@ fn main() -> ExitCode {
         Err(e) => return fail(&Fault::new("Internal", e.to_string()), cli.json),
     };
     let work = async {
-        remote::connect(&cli.what).await?;
+        remote::connect(&cli.what, cli.dev).await?;
+        place::say(&cli.what, cli.json).await;
         run(cli.what, cli.json, &paint).await
     };
     let end = rt.block_on(work);
@@ -362,9 +468,12 @@ fn fail(f: &Fault, json: bool) -> ExitCode {
     if json {
         eprintln!("{}", serde_json::json!({"code": f.code, "text": f.text, "fix": f.fix}));
     } else {
-        eprintln!("error: {}", clean(&f.text));
-        if !f.fix.is_empty() {
-            eprintln!("  next: {}", clean(&f.fix));
+        // Several mistakes come in several lines.
+        for (n, l) in f.text.lines().enumerate() {
+            eprintln!("{} {}", if n == 0 { "error:" } else { "      " }, clean(l));
+        }
+        for (n, l) in f.fix.lines().enumerate() {
+            eprintln!("  {} {}", if n == 0 { "next:" } else { "     " }, clean(l));
         }
     }
     ExitCode::FAILURE
@@ -394,7 +503,8 @@ fn advice(f: Fault) -> Fault {
     }
     let fix = match f.text.contains("ermission denied") {
         true => "use root, or a user of the group `kermanich`",
-        false => "systemctl status kermanich-core",
+        false if remote::is_here() => "systemctl status kermanich-core",
+        false => return remote::nowhere(),
     };
     f.fix(fix)
 }
@@ -451,42 +561,8 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         _ => Err(unexpected()),
     };
     match what {
-        What::Setup {
-            from,
-            installation,
-            sources,
-            address,
-            member,
-            kit,
-            restore,
-            backup,
-            bucket,
-            store_disk,
-            no_programs,
-        } => {
-            let member = match member {
-                Some(t) => Some(
-                    kermanich_proto::cluster::MemberToken::read(&t)
-                        .ok_or(usage("this is not a token from `kermanich member add`"))?,
-                ),
-                None => None,
-            };
-            let restore = restore.map(|to| backup::restore(to, bucket, installation.clone(), backup));
-            let restore = restore.transpose()?.flatten();
-            let o = kermanich_setup::Options {
-                from,
-                installation,
-                sources,
-                address,
-                member,
-                kit,
-                restore,
-                store_disk,
-                no_programs,
-            };
-            kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
-            text(String::new())
-        }
+        What::Setup(s) => setup::run(s).await,
+        What::Release(c) => release::run(c, json),
         What::Backup(c) => backup::run(c, json).await,
         What::Upgrade(u) => upgrade::run(u).await,
         What::Machine(c) => upgrade::machine(c).await,
@@ -494,16 +570,30 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             kermanich_setup::rotate_audit(force)?;
             text(String::new())
         }
-        What::Doctor { cloud: Some(c) } => cloud::doctor(&c, json).await,
-        What::Status { cloud: Some(c) } => cloud::status(&c, json).await,
-        What::Import { cloud, account, region, to, kinds } => {
-            let place = kermanich_proto::cloud::Place { cloud, account, region };
-            cloud::import(place, &to, kinds, json).await
+        What::Doctor { cloud: Some(c), account, region } => {
+            let place = account.zip(region).map(|(account, region)| kermanich_proto::cloud::Place {
+                cloud: c.clone(),
+                account,
+                region,
+            });
+            cloud::doctor(&c, place, json).await
         }
-        What::Doctor { cloud: None } => {
+        What::Cloud(c) => accounts::run(c).await,
+        What::Status { cloud: Some(c) } => cloud::status(&c, json).await,
+        What::Import { cloud, account, region, to, kinds, terraform } => {
+            let place = kermanich_proto::cloud::Place { cloud, account, region };
+            cloud::import(place, &to, kinds, terraform.as_deref(), json).await
+        }
+        What::Doctor { cloud: None, .. } => {
             let (t, bad) = doctor::run(&sockets(), p, json).await;
             Ok((t, bad as u8))
         }
+        What::Completion(c) => text(complete::script(&c).into()),
+        What::Man(m) => man::run(&m),
+        What::Dev(d) => dev::run(d, json, p).await,
+        What::Machine_ { check } => dev::machine::run(dev::folder()?, check).await,
+        What::Inside(c) => dev::inside::run(c).await,
+        What::Complete(t) => complete::run(t).await,
         What::Id => text(format!("{}\n", Id::fresh())),
         What::Fmt { folder, check } => {
             let l = local::fmt(&folder, check)?;
@@ -511,41 +601,39 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         }
         What::Status { cloud: None } => match ask(Request::Status, 1.8).await? {
             Reply::Status(v) if json => text(format!("{:#}\n", show::json_of(&v))),
-            Reply::Status(v) => text(status::print(&v, p)),
+            Reply::Status(v) => text(format!("Asked: {}\n{}", place::words(), status::print(&v, p))),
             _ => Err(unexpected()),
         },
-        What::Plan { folder } => {
-            let (target, files) = local::target(&folder)?;
-            match ask(Request::Plan { files, target }, 120.0).await? {
-                Reply::Plan(x) => Ok((plan(&x, json, p), show::plan_code(&x))),
-                _ => Err(unexpected()),
-            }
+        What::Check(c) => {
+            types();
+            check::run(c, json)
         }
+        What::Init(i) => init::run(i),
+        What::Schema(s) => {
+            types();
+            schema::run(s)
+        }
+        What::Uninstall(c) => uninstall::run(c, json).await,
+        What::Plan(c) => plan::run(c, json, p).await,
+        What::Ci(c) => ci::run(c, json).await,
         What::Apply { folder, expect } => {
             let (target, files) = local::target(&folder)?;
-            match ask(Request::Apply { files, target, expect }, 120.0).await? {
+            let seen = |t: String| if json { t } else { local::seen(&folder, &t) };
+            let r = ask(Request::Apply { files, target, expect }, 120.0).await;
+            match r.map_err(|f| Fault { text: seen(f.text), ..f })? {
                 Reply::Plan(x) => {
-                    let mut t = plan(&x, json, p);
-                    if let Some(all) =
-                        t.strip_suffix(" Nothing was changed.\n").filter(|_| !x.lines.is_empty())
-                    {
-                        t = format!("{all} Applied.\n");
-                    }
-                    Ok((t, if x.waits_for.is_empty() { 0 } else { 3 }))
+                    Ok((seen(plan(&x, true, json, p)), if x.waits_for.is_empty() { 0 } else { 3 }))
                 }
                 r => done(r),
             }
         }
+        What::Patch(c) => patch::run(c, json, p).await,
         What::Sync { target } => done(ask(Request::Sync { target }, 180.0).await?),
         What::Get { what, namespace, output } => {
             let output = output.as_deref().or(json.then_some("json"));
             get(what, namespace, output, p).await
         }
-        What::Explain { path } => {
-            let (k, rest) = path.split_once('.').map_or((path.as_str(), None), |(k, r)| (k, Some(r)));
-            let path = rest.map_or_else(|| kind(k), |r| format!("{}.{r}", kind(k)));
-            done(ask(Request::Explain { path }, SHORT).await?)
-        }
+        What::Explain { path } => explain(path, json, p).await,
         What::Why { object, to } => {
             let (namespace, label) = object.find().await?;
             let q = match to {
@@ -583,8 +671,14 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
                 _ => Err(unexpected()),
             }
         }
-        What::Logs { object, container, tail, follow, copy } => {
+        What::Connect(c) => connect::run(c).await,
+        What::Logs { object, container, tail, follow, copy, one, times } => {
             let (namespace, label) = object.find().await?;
+            // Each run of a job is a story of its own, so of those only one is shown.
+            if copy.is_none() && !one && !label.starts_with("Job/") {
+                let o = logs::Of { namespace, label, container, tail, follow, times };
+                return logs::run(o).await;
+            }
             session(Request::Logs { namespace, label, container, copy, tail, follow }).await
         }
         What::Exec { object, container, copy, terminal: true, input, command } => {
@@ -606,9 +700,9 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         }
         What::Ui { end } => {
             let q = if end { web::Request::SignOut } else { web::Request::Login };
-            let p = std::env::var_os("KERMANICH_UI_RUN")
-                .map_or_else(|| "/run/kermanich-ui".into(), PathBuf::from)
-                .join("login.sock");
+            let own = || std::env::var_os("KERMANICH_UI_RUN").map(PathBuf::from);
+            let p =
+                remote::vm().or_else(own).unwrap_or_else(|| "/run/kermanich-ui".into()).join("login.sock");
             match wire::call(&p, &q).await.map_err(|f| match f.code.as_str() {
                 "Unreachable" if f.text.contains("ermission denied") => {
                     f.fix("use root, or a user of the group `kermanich`")
@@ -716,8 +810,79 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
     }
 }
 
-fn plan(x: &Plan, json: bool, p: &Paint) -> String {
-    if json { format!("{:#}\n", show::json_plan(x)) } else { show::plan(x, p) }
+fn plan(x: &Plan, applied: bool, json: bool, p: &Paint) -> String {
+    if json { format!("{:#}\n", show::json_plan(x)) } else { show::plan(x, applied, p) }
+}
+
+/// From this program itself. Only a kind that it does not know is asked for elsewhere.
+async fn explain(path: Option<String>, json: bool, p: &Paint) -> Out {
+    use kermanich_types::explain as about;
+    types();
+    let Some(path) = path else {
+        let all = about::kinds();
+        if json {
+            let one = |(kind, publisher, about): &(String, String, String)| serde_json::json!({"kind": kind, "publisher": publisher, "about": about});
+            return Ok((format!("{:#}\n", all.iter().map(one).collect::<serde_json::Value>()), 0));
+        }
+        let (ours, cloud): (Vec<_>, Vec<_>) = all.into_iter().partition(|k| !k.0.contains("::"));
+        let wide = ours.iter().map(|k| k.0.len()).max().unwrap_or(0);
+        let mut t: String =
+            ours.iter().map(|k| format!("{}  {}\n", p.bold(&format!("{:wide$}", k.0)), k.2)).collect();
+        if !cloud.is_empty() {
+            t += &format!(
+                "\n{} kinds of clouds, such as {}. All of them: kermanich explain --json\n",
+                cloud.len(),
+                cloud[0].0
+            );
+        }
+        return Ok((
+            t + "\nMore about one, with an example: kermanich explain Service\nAbout a field: kermanich explain Service.rollout\n",
+            0,
+        ));
+    };
+    let give = |t: String| match json {
+        true => (format!("{:#}\n", serde_json::json!({"text": t})), 0),
+        false => (t, 0),
+    };
+    match about::explain(&path) {
+        // What the two do together stands in neither of them.
+        Ok(t) if matches!(&*path, "Target" | "Package") => Ok(give(format!(
+            "{}\nHow targets and packages work together: {}\n",
+            t.trim_end(),
+            kermanich_proto::version::docs("develop/packages")
+        ))),
+        Ok(t) => Ok(give(t)),
+        // An installation may have an add-on or a cloud that this program does not know.
+        Err(text) if about::kind(path.split('.').next().unwrap_or_default()).is_none() => {
+            let far = async {
+                remote::open().await.ok()?;
+                ask(Request::Explain { path }, 3.0).await.ok()
+            };
+            match far.await {
+                Some(Reply::Text(t)) => Ok(give(t)),
+                _ => Err(Fault::new("NotFound", text).fix("kermanich explain")),
+            }
+        }
+        Err(text) => Err(Fault::new("NotFound", text)),
+    }
+}
+/// Types of clouds, where somebody has put them on this computer. A damaged file hides only itself.
+fn types() {
+    let own = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/kermanich/types.yaml"));
+    let named = std::env::var_os("KERMANICH_TYPES").map(PathBuf::from);
+    let all = match named {
+        Some(n) => vec![n],
+        None => own.into_iter().chain([PathBuf::from("/etc/kermanich/types.yaml")]).collect(),
+    };
+    if let Some(list) = all.iter().find(|l| l.exists())
+        && let Err(e) = kermanich_types::install_from(list)
+    {
+        eprintln!("warning: the types of a cloud are not used: {}", clean(&e));
+    }
+}
+/// For people and reports.
+fn version() -> String {
+    kermanich_proto::version::shown()
 }
 
 async fn get(what: Option<String>, namespace: Option<String>, output: Option<&str>, p: &Paint) -> Out {

@@ -27,20 +27,29 @@ pub struct Provider {
 pub fn description_of(issuer: &str) -> String {
     format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'))
 }
-/// Every address has to be as safe as the one of the issuer.
-pub fn describe(issuer: &str, body: &[u8]) -> Result<Provider, String> {
+fn description(issuer: &str, body: &[u8]) -> Result<Json, String> {
     let j: Json = serde_json::from_slice(body).map_err(|_| "the description of the provider is no JSON")?;
-    if j["issuer"].as_str() != Some(issuer) {
-        return Err(format!("it calls itself {}, not {issuer}", j["issuer"]));
+    match j["issuer"].as_str() == Some(issuer) {
+        true => Ok(j),
+        false => Err(format!("it calls itself {}, not {issuer}", j["issuer"])),
     }
-    let address = |k: &str| {
-        let a = j[k].as_str().ok_or_else(|| format!("its description has no `{k}`"))?;
-        let safe = a.starts_with("https://") || issuer.starts_with("http://");
-        if !safe || a.contains('#') || a.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!("its `{k}` is no https:// address"));
-        }
-        Ok::<_, String>(a.to_owned())
-    };
+}
+/// Every address has to be as safe as the one of the issuer.
+fn address(issuer: &str, j: &Json, k: &str) -> Result<String, String> {
+    let a = j[k].as_str().ok_or_else(|| format!("its description has no `{k}`"))?;
+    let safe = a.starts_with("https://") || issuer.starts_with("http://");
+    if !safe || a.contains('#') || a.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("its `{k}` is no https:// address"));
+    }
+    Ok(a.to_owned())
+}
+/// Where the keys are of one that only signs tokens for jobs. Nobody signs in there.
+pub fn describe_keys(issuer: &str, body: &[u8]) -> Result<String, String> {
+    address(issuer, &description(issuer, body)?, "jwks_uri")
+}
+pub fn describe(issuer: &str, body: &[u8]) -> Result<Provider, String> {
+    let j = description(issuer, body)?;
+    let address = |k: &str| address(issuer, &j, k);
     let has = |k: &str, word: &str| j[k].as_array().map(|l| l.iter().any(|x| x.as_str() == Some(word)));
     if has("code_challenge_methods_supported", "S256") == Some(false) {
         return Err("it does not support PKCE with S256".into());
@@ -111,6 +120,14 @@ impl Claims {
     pub fn text(&self, claim: &str) -> Option<&str> {
         self.all.get(claim)?.as_str()
     }
+    /// A number, which GitHub and GitLab write as text.
+    pub fn number(&self, claim: &str) -> Option<u64> {
+        match self.all.get(claim)? {
+            Json::Number(n) => n.as_u64(),
+            Json::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
     pub fn yes(&self, claim: &str) -> bool {
         self.all.get(claim) == Some(&Json::Bool(true))
     }
@@ -126,7 +143,8 @@ impl Claims {
 pub struct Expected<'a> {
     pub issuer: &'a str,
     pub client: &'a str,
-    pub nonce: &'a str,
+    /// `None`: the token is for a job, and no browser is on the way whose sign-in could be mixed up.
+    pub nonce: Option<&'a str>,
     /// Seconds since 1970.
     pub now: u64,
 }
@@ -208,11 +226,13 @@ pub fn check(token: &str, keys: &Keys, want: &Expected) -> Result<Claims, No> {
     if made.saturating_add(OLDEST_S) < want.now {
         return no("it was made long ago");
     }
-    if want.nonce.is_empty() || text("nonce") != Some(want.nonce) {
+    if want.nonce.is_some_and(|n| n.is_empty() || text("nonce") != Some(n)) {
         return no("it belongs to another sign-in");
     }
+    // The one of a job holds the names of its repository, branch and environment.
+    let most = if want.nonce.is_some() { 255 } else { 2000 };
     match text("sub") {
-        Some(s) if !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control) => {
+        Some(s) if !s.is_empty() && s.len() <= most && !s.chars().any(char::is_control) => {
             Ok(Claims { subject: s.into(), all })
         }
         _ => no("it does not say who it is"),

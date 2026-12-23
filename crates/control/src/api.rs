@@ -17,7 +17,7 @@ use crate::{
     why::why,
     world::sleep_ms,
 };
-use kermanich_model::{Answer, Condition, Field, Id, Object, State, Type, Value};
+use kermanich_model::{Answer, Condition, Id, Object, State, Value};
 use kermanich_proto::{
     Fault,
     client::{CopyUsage, Files, Input, Listed, NodeUsage, Point, Reply, Request, Usage},
@@ -117,7 +117,13 @@ impl Api {
         crate::people::check(&v, who, &r)?;
         crate::people::note(self.db(), who).await?;
         // These go on for as long as the caller likes, so the right to them is looked at again.
-        if !matches!(r, Request::Exec { .. } | Request::Watch | Request::Logs { .. }) {
+        let long = |r: &Request| {
+            matches!(
+                r,
+                Request::Exec { .. } | Request::Connect { .. } | Request::Watch | Request::Logs { .. }
+            )
+        };
+        if !long(&r) {
             return self.work(v, who, r, early, more).await;
         }
         let (q, rights) = (r.clone(), Rights::of(&v, who));
@@ -149,13 +155,13 @@ impl Api {
         more: mpsc::Receiver<Input>,
     ) -> Answered {
         match r {
-            Request::Status => Ok(Reply::Status(self.status(&v))),
+            Request::Status => Ok(Reply::Status(self.status(&v, crate::mode::look(&self.c).await))),
             Request::Plan { files, target } => {
-                let (l, from) = self.load(files, &target, who)?;
+                let (l, from) = self.load(files, &target, who, Rights::need_plan)?;
                 Ok(Reply::Plan(self.planner.plan(&l, &from).await?))
             }
             Request::Apply { files, target, expect } => {
-                let (l, from) = self.load(files, &target, who)?;
+                let (l, from) = self.load(files, &target, who, |r, p| r.need(cluster::Role::Developer, p))?;
                 if v.row::<SourceRow>(l.target.id.as_str()).is_some_and(|s| !s.repository.is_empty()) {
                     return Err(Fault::new("ManagedByGit", "this target is applied from its Git repository")
                         .fix("commit the change, then `kermanich sync`"));
@@ -183,7 +189,9 @@ impl Api {
                 Ok(Reply::Objects { revision: v.revision(), objects })
             }
             Request::Get { namespace, label } => {
-                let object = self.find(&v, &namespace, &label)?;
+                let mut object = self.find(&v, &namespace, &label)?;
+                let late = crate::compile::until_the_next_plan(&v, &object, self.db().world.now());
+                object.conditions.extend(late);
                 Ok(Reply::Objects { revision: v.revision(), objects: vec![Listed { namespace, object }] })
             }
             Request::Copies { namespace, label } => {
@@ -194,7 +202,12 @@ impl Api {
                 Ok(Reply::Copies(v.copies(&o.id).iter().map(|c| service::describe(c, &name(c))).collect()))
             }
             Request::Why { namespace, label } => {
-                Ok(Reply::Why(why(&v, &self.find(&v, &namespace, &label)?, self.db().world.now())))
+                let o = self.find(&v, &namespace, &label)?;
+                let mut lines = why(&v, &o, self.db().world.now());
+                if let Some((cause, next)) = crate::patch::over_object(&v, &o) {
+                    lines.insert(0, kermanich_proto::client::WhyLine { what: o.label(), cause, next });
+                }
+                Ok(Reply::Why(lines))
             }
             Request::Reach { namespace, from, to } => {
                 let a = self.find(&v, &namespace, &from)?;
@@ -234,7 +247,9 @@ impl Api {
                     .await,
                 ))
             }
-            Request::Explain { path } => explain(&path).map(Reply::Text),
+            Request::Explain { path } => {
+                kermanich_types::explain::explain(&path).map(Reply::Text).map_err(not_found)
+            }
             Request::Run { namespace, job, parameters } => self.run(who, &namespace, &job, parameters).await,
             Request::SetSecret { namespace, name, keys } => {
                 self.set_secret(who, &namespace, &name, keys).await
@@ -270,6 +285,28 @@ impl Api {
                 };
                 self.session(&v, &o, container, copy, Some(talk), early, order).await
             }
+            Request::Connect { namespace, label, port, copy, look } => {
+                use crate::connect::{ONE_ENTRY_MS, WHAT, end};
+                let o = self.find(&v, &namespace, &label)?;
+                let (of, port, number) = end(&v, &o, port)?;
+                if look {
+                    return Ok(Reply::Text(port.to_string()));
+                }
+                let (now, port) = (self.db().world.now(), Value::Int(port.into()));
+                let same = |a: &kermanich_proto::client::AuditEntry| {
+                    a.who == who && a.what == WHAT && a.detail.get("port") == Some(&port)
+                };
+                if !v.history(&o.id, 200).iter().any(|a| same(a) && a.at + ONE_ENTRY_MS > now) {
+                    self.change(who, |_, tx| {
+                        tx.audit(Some(&o), WHAT, Value::map([("port", port.clone())]));
+                        Ok(())
+                    })
+                    .await?;
+                }
+                let talk = Talk { input: vec![], more: Some(more) };
+                let order = |copy, _| SessionOrder::Connect { copy, port: number };
+                self.session(&v, &of, None, copy, Some(talk), early, order).await
+            }
             Request::SignIn(q) => self.signin.answer(who, q).await.map(Reply::SignIn),
             Request::As { .. } | Request::AsSignedIn { .. } => {
                 Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
@@ -291,7 +328,7 @@ impl Api {
                 self.start_workflow(who, &namespace, &name, inputs).await
             }
             Request::WorkflowRuns { of } => self.workflow_runs(&v, of),
-            Request::Cloud(r) => self.cloud(r, early).await.map(Reply::Cloud),
+            Request::Cloud(r) => self.cloud(who, r, early).await.map(Reply::Cloud),
             Request::Cluster(q) => {
                 if let Some(r) = crate::people::answer(self.db(), self.c.nodes.cores(), who, &q).await {
                     return r.map(Reply::Cluster);
@@ -326,6 +363,7 @@ impl Api {
                 crate::nodes::answer(self.db(), &self.c.nodes, who, q).await.map(Reply::Cluster)
             }
             Request::Look(q) => self.look(&v, q).await.map(Reply::Look),
+            Request::Env(q) => self.env(&v, who, q).await,
             Request::Watch => watch(self.db(), early).await,
             Request::Activity { before, limit } => {
                 let before = if before == 0 { self.db().world.now() + 1 } else { before };
@@ -360,6 +398,10 @@ impl Api {
             Request::Undelete { namespace, label } => {
                 self.change(who, |v, tx| {
                     let old = self.find(v, &namespace, &label)?;
+                    if crate::leave::stay(tx, v, &old) {
+                        tx.audit(Some(&old), "its delete was taken back", Value::Null);
+                        return Ok(());
+                    }
                     if old.state != State::Retiring {
                         return Err(Fault::new("NotDeleted", format!("{label} is not being deleted")));
                     }
@@ -381,7 +423,13 @@ impl Api {
         }
     }
 
-    fn load(&self, files: Files, target: &str, who: &str) -> Result<(kermanich_file::Loaded, From), Fault> {
+    pub(crate) fn load(
+        &self,
+        files: Files,
+        target: &str,
+        who: &str,
+        need: impl Fn(&Rights, &str) -> Result<(), Fault>,
+    ) -> Result<(kermanich_file::Loaded, From), Fault> {
         let files: kermanich_file::Files = files.into_iter().collect();
         let mut get = |commit: Option<&str>| match commit {
             None => Ok(files.clone()),
@@ -398,7 +446,7 @@ impl Api {
                 let its = stored.filter(|n| n.target == t.id);
                 let rights = Rights::of(&v, who);
                 for path in its.map(|n| n.path).chain([t.namespace.clone()]) {
-                    rights.need(cluster::Role::Developer, &path)?;
+                    need(&rights, &path)?;
                 }
                 Ok((l, From { folder: target.trim_matches('/').into(), by: who.into(), ..From::default() }))
             }
@@ -566,8 +614,17 @@ impl Api {
         if silent(v, &c.node) {
             return Err(offline());
         }
-        let mut events =
-            self.c.nodes.open(&c.node, &id, order(c.id.clone(), container)).await.ok_or_else(offline)?;
+        let order = order(c.id.clone(), container);
+        if matches!(order, SessionOrder::Connect { .. })
+            && !crate::nodes::knows(v, &c.node, kermanich_proto::node::CONNECTS)
+        {
+            return Err(Fault::new(
+                "OldAgent",
+                "the agent on the machine of this copy is older and cannot do this",
+            )
+            .fix("kermanich upgrade"));
+        }
+        let mut events = self.c.nodes.open(&c.node, &id, order).await.ok_or_else(offline)?;
         let _close = Close { api: self, node: c.node.clone(), id: id.clone() };
         let say = |o: SessionOrder| self.c.nodes.order(&c.node, &id, o);
 
@@ -681,7 +738,7 @@ impl Api {
         out
     }
 
-    fn status(&self, v: &View) -> Value {
+    fn status(&self, v: &View, mode: crate::mode::Mode) -> Value {
         let ops: Vec<OpRow> = v.rows("");
         let text = |s: &str| Value::text(s);
         let count = |n: usize| Value::Int(n as i64);
@@ -700,7 +757,8 @@ impl Api {
             if o.state == State::Detached {
                 continue;
             }
-            problems.extend(o.conditions.iter().filter(is_problem).map(|c| {
+            let late = crate::compile::until_the_next_plan(v, &o, self.db().world.now());
+            problems.extend(o.conditions.iter().chain(&late).filter(is_problem).map(|c| {
                 Value::map([
                     ("object", o.label().into()),
                     ("namespace", v.path(&o.namespace).into()),
@@ -721,7 +779,7 @@ impl Api {
             let row = rows.iter().find(|s| (&s.repository, &s.folder) == (&k.0, &k.1));
             let s = now.get(&k).cloned().unwrap_or_default();
             let state = if s.state.is_empty() { "New" } else { &s.state };
-            applied &= matches!(state, "Applied" | "Detached");
+            applied &= matches!(state, "Applied" | "Detached" | "Patched");
             let error = |e: &kermanich_file::FileError| {
                 Value::map([
                     ("file", text(&e.file)),
@@ -741,6 +799,18 @@ impl Api {
                 ("errors", Value::List(s.errors.iter().map(error).collect())),
             ]));
         }
+        let over = crate::patch::list(v);
+        let patched = over.iter().map(|p| {
+            Value::map([
+                ("namespace", text(&p.namespace)),
+                ("folder", text(&p.folder)),
+                ("by", text(&p.owner)),
+                ("changes", count(p.patches.iter().map(|p| p.changes.len()).sum())),
+                ("until", Value::Int(p.patches.iter().map(|p| p.until).max().unwrap_or(0) as i64)),
+                ("problem", text(if p.unreadable.is_empty() { &p.stuck } else { &p.unreadable })),
+            ])
+        });
+        let patched: Vec<Value> = patched.collect();
         let waits: Vec<Value> = ops
             .iter()
             .filter(|o| matches!(o.kind, OpKind::Permit { at: None } | OpKind::Question { answer: None, .. }))
@@ -766,6 +836,11 @@ impl Api {
             .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len(), l.network_refused.clone()));
         let mut notes = crate::people::alerts(v, self.db().world.now());
         notes.extend(crate::backup::notes(v, self.db().world.now()));
+        if let crate::mode::Mode::Unclear(why) = &mode {
+            notes.push(format!(
+                "it is not clear that this is a test installation, so it counts as production: {why}"
+            ));
+        }
         let nodes: Vec<Value> = v
             .rows::<NodeRow>("")
             .iter()
@@ -823,12 +898,14 @@ impl Api {
         ];
         Value::map([
             ("installation", text(&self.c.installation)),
+            ("mode", if mode.is_test() { text(kermanich_proto::mode::TEST) } else { Value::Null }),
             ("revision", Value::Int(v.revision() as i64)),
             ("settled", settled.into()),
             ("node", nodes.first().cloned().unwrap_or(Value::Null)),
             ("nodes", Value::List(nodes)),
             ("objects", Value::map(counts)),
             ("sources", Value::List(sources)),
+            ("patched", Value::List(patched)),
             ("waits", Value::List(waits.clone())),
             ("waiting", Value::List(waits)),
             ("problems", Value::List(problems)),
@@ -919,70 +996,5 @@ struct Close<'a> {
 impl Drop for Close<'_> {
     fn drop(&mut self) {
         self.api.c.nodes.close(&self.node, &self.id);
-    }
-}
-
-/// `Service.rollout.deadline`: what a field means, from the definition itself.
-fn explain(path: &str) -> Result<String, Fault> {
-    let mut parts = path.split('.').filter(|p| *p != "spec");
-    let kind = parts.next().unwrap_or_default();
-    let Some(d) = kermanich_types::get(kind) else {
-        let all: Vec<&str> = kermanich_types::all().keys().map(String::as_str).collect();
-        return Err(not_found(format!("there is no kind {kind}. Known are {}", all.join(", "))));
-    };
-    let mut f = &d.spec;
-    for p in parts {
-        while let Type::List(inner) | Type::Map(inner) = f.shape() {
-            f = inner;
-        }
-        let next = if let Type::Object(m) = f.shape() { m.get(p) } else { None };
-        f = next.ok_or_else(|| not_found(format!("{kind} has no field `{p}` there")))?;
-    }
-    let about = if std::ptr::eq(f, &d.spec) { &d.about } else { &f.about };
-    let mut out = format!("{path}  {}\n", type_name(f));
-    if !about.is_empty() {
-        out += &format!("{about}\n");
-    }
-    while let Type::List(inner) | Type::Map(inner) = f.shape() {
-        f = inner;
-    }
-    if let Type::Object(m) = f.shape() {
-        let mut fields: Vec<_> = m.iter().collect();
-        fields.sort_by_key(|(_, f)| f.order);
-        for (k, f) in fields {
-            let mut notes = vec![];
-            if f.required {
-                notes.push("required".to_owned());
-            }
-            if let Some(j) = f.default.as_ref().and_then(|d| d.to_json().ok()) {
-                notes.push(format!("default {j}"));
-            }
-            if f.since > kermanich_model::definition::BUILD {
-                notes.push(format!("comes with build {}", f.since));
-            }
-            let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
-            out += &format!("  {k}: {}{notes}  {}\n", type_name(f), f.about);
-        }
-    }
-    Ok(out)
-}
-fn type_name(f: &Field) -> String {
-    match f.shape() {
-        Type::Any | Type::Shared(_) => "any data".into(),
-        Type::Number => "number".into(),
-        Type::Bool => "true or false".into(),
-        Type::Int { min, max } if *max == i64::MAX => format!("number from {min}"),
-        Type::Int { min, max } => format!("number from {min} to {max}"),
-        Type::Text { .. } => "text".into(),
-        Type::Enum(v) => v.join(" | "),
-        Type::Size => "size, such as 512Mi".into(),
-        Type::Cpu => "CPUs, such as 500m".into(),
-        Type::Duration => "time, such as 30s".into(),
-        Type::Count => "number or share, such as 25%".into(),
-        Type::Ref(k) if k.is_empty() => "reference".into(),
-        Type::Ref(k) => format!("reference to {}", k.join(" or ")),
-        Type::List(f) => format!("list of {}", type_name(f)),
-        Type::Map(f) => format!("map of {}", type_name(f)),
-        Type::Object(_) => "map".into(),
     }
 }

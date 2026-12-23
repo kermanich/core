@@ -2,18 +2,20 @@
 use super::{node::FakeNode, *};
 use crate::{
     builtin::place,
-    db::{CopyRow, NodeRow, VolumeRow},
+    db::{CopyRow, NodeRow, Tx, View, VolumeRow},
     loss::{self, Known, judge},
     nodes::{self, MachineRow, NodeState},
     world::sleep_ms,
 };
-use kermanich_model::{Object, State};
+use kermanich_model::{Id, Object, State};
 use kermanich_proto::{
-    cluster::{ClusterReply, ClusterRequest, NodeView},
+    cluster::{ClusterReply, ClusterRequest, JoinMember, NodeView},
     engine::{Again, Call, Effect, Outcome, Perform},
     network::End,
     node::{Hello, JoinAnswer, JoinRequest, JoinToken, Phase, Pool},
-    tls::SecretKey,
+    signin,
+    tls::{PublicKey, SecretKey},
+    version::Program,
 };
 
 pub(super) const HEAD: &str = "target: 01k9x3m7q2v8r4t6w0y1z5abcd\ninstallation: e2e\nnamespace: /x\n";
@@ -54,7 +56,9 @@ pub(super) struct World4 {
 }
 impl World4 {
     pub async fn new(seed: u64, count: u8) -> World4 {
-        let m = Machine::new(seed);
+        World4::of(Machine::new(seed), count).await
+    }
+    pub async fn of(m: Machine, count: u8) -> World4 {
         let net = Arc::<Mutex<BTreeSet<Id>>>::default();
         let mut w =
             World4 { m, core: None, nodes: vec![], net, wrong: Arc::default(), _checker: JoinSet::new() };
@@ -537,6 +541,7 @@ fn a_dead_machine_needs_the_word_of_a_person() {
             reason: "burnt".into(),
         };
         assert_eq!(w.ask(dead("b")).await.unwrap_err().code, "NotLost");
+        let about = || ClusterRequest::AboutNode { name: name.clone() };
         let replace = || Request::Operate {
             namespace: "/x".into(),
             label: "StatefulService/db".into(),
@@ -545,6 +550,16 @@ fn a_dead_machine_needs_the_word_of_a_person() {
         w.power_off(i);
         w.until(60, "lost", || w.state(i) == NodeState::Lost).await;
         sleep_ms(5_000).await;
+        // What a person sees before they say it.
+        let q = Request::Cluster(about());
+        let Ok(Reply::Cluster(ClusterReply::About(a))) = w.core().ask(q).await else { panic!() };
+        assert_eq!(
+            (a.node.name.as_str(), a.node.state.as_str(), a.node.boot.as_str()),
+            (&*name, "lost", "b")
+        );
+        assert!(a.heard.is_some_and(|h| h < a.now && a.now - h < 120_000), "{a:?}");
+        assert_eq!(a.seen, Some(false), "the neighbours were asked");
+        assert!(a.copies.iter().any(|c| c.contains("db")) && a.disks.len() == 1, "{a:?}");
         assert_eq!(w.ask(dead("other")).await.unwrap_err().code, "OtherBoot");
         w.ask(dead("b")).await.unwrap();
         // Even now its disk is elsewhere, so an empty one does not just take its place.
@@ -626,6 +641,71 @@ fn a_dead_machine_can_be_forgotten() {
         }
         w.until(600, "the deletion ends", || disks(&w).is_empty()).await;
         w.ask(remove()).await.unwrap();
+        w.fine();
+    });
+}
+
+/// The same while the StatefulService goes on: the disk of a number that was given up is no reason to keep a dead
+/// machine for ever, and nothing is given up without a signature.
+#[test]
+fn a_dead_machine_can_be_forgotten_after_replace() {
+    paused(async {
+        let mut w = World4::new(5, 4).await;
+        w.apply(&program("StatefulService", "db", "db", &DB.replace("1Gi,", "1Gi, keepAfterDelete: 30m,")))
+            .await;
+        w.ready(120, "StatefulService/db").await;
+        let i = w.on("StatefulService/db")[0];
+        let name = format!("n{}", i + 1);
+        w.power_off(i);
+        w.until(60, "lost", || w.state(i) == NodeState::Lost).await;
+        w.ask(ClusterRequest::ConfirmDead { name: name.clone(), boot: "b".into(), reason: "burnt".into() })
+            .await
+            .unwrap();
+        let operate = Request::Operate {
+            namespace: "/x".into(),
+            label: "StatefulService/db".into(),
+            operation: "replace".into(),
+        };
+        w.core().ask(operate).await.unwrap();
+        sleep_ms(30_000).await;
+        let permits = |w: &World4| {
+            let open = |o: &crate::db::OpRow| matches!(o.kind, crate::db::OpKind::Permit { at: None });
+            let all = w.core().db.view().rows::<crate::db::OpRow>("");
+            all.into_iter().filter(open).collect::<Vec<_>>()
+        };
+        let sign = async |w: &World4, step: &str| {
+            let all = permits(w);
+            assert_eq!(all.iter().map(|o| o.step.as_str()).collect::<Vec<_>>(), [step]);
+            w.core().approve(&all[0].id).await.unwrap();
+        };
+        let disks = |w: &World4| {
+            let on = |r: &crate::db::VolumeRow| w.nodes[i].0.id == r.node;
+            w.core().db.view().rows::<crate::db::VolumeRow>("").iter().filter(|r| on(r)).count()
+        };
+        let remove = || ClusterRequest::RemoveNode { name: name.clone() };
+        sign(&w, "replace").await;
+        w.ready(120, "StatefulService/db").await;
+        // Without a word of a person the disk stays in the books, however long it takes.
+        sleep_ms(45 * 60_000).await;
+        assert_eq!(disks(&w), 1);
+        assert_eq!(w.ask(remove()).await.unwrap_err().code, "NotEmpty");
+        sign(&w, "trash").await;
+        sleep_ms(20 * 60_000).await;
+        assert_eq!(disks(&w), 1, "it is kept for 30 minutes");
+        assert_eq!(w.ask(remove()).await.unwrap_err().code, "NotEmpty");
+        sleep_ms(20 * 60_000).await;
+        sign(&w, "destroy").await;
+        w.until(600, "the disk is out of the books", || disks(&w) == 0).await;
+        w.ask(remove()).await.unwrap();
+        // The others were not touched, and no empty disk takes the place of the old number.
+        sleep_ms(10 * 60_000).await;
+        w.ready(10, "StatefulService/db").await;
+        let v = w.core().db.view();
+        assert_eq!(
+            v.children(&w.object("StatefulService/db").id).iter().filter(|c| c.kind == "Volume").count(),
+            3
+        );
+        assert!(permits(&w).is_empty());
         w.fine();
     });
 }
@@ -780,6 +860,57 @@ fn a_version_that_fails_changes_one_node_only() {
     });
 }
 
+/// `only`, `container` and `readOnly` of `uses`: what is not named does not get into the copy.
+#[test]
+fn a_program_gets_no_more_than_its_uses_say() {
+    paused(async {
+        let w = World4::new(9, 1).await;
+        let side = format!(
+            "      side: {{image: r.example/side@sha256:{}, role: sidecar, resources: {{cpu: 10m, memory: 10Mi}}}}\n",
+            "b".repeat(64)
+        );
+        let more = "  oneVersionOnly: true
+  uses:
+    - {ref: Volume/data, at: /data, readOnly: true, container: side}
+    - {ref: Volume/photos, at: /photos, readOnly: true, container: side}
+    - {ref: Secret/keys, as: K, only: [one], container: main}
+---
+kind: Volume
+name: data
+spec: {size: 1Gi}
+---
+kind: Volume
+name: photos
+spec: {mode: shared, nfs: {server: files.example.com, path: /srv/photos}}
+---
+kind: Secret
+name: keys
+spec:
+  source: {generate: {keys: {one: {password: 20}, two: {password: 20}}}}
+  access: [{to: Service/a}]
+";
+        let a =
+            program("Service", "a", "a", more).replacen("  ports: [{name", &(side + "  ports: [{name"), 1);
+        w.apply(&a).await;
+        w.ready(120, "Service/a").await;
+        w.nodes[0].0.see(|s| {
+            let a = &s.copies.values().next().unwrap().a;
+            let mounts: Vec<_> =
+                a.volumes.iter().map(|m| (m.container.as_str(), m.path.as_str(), m.read_only)).collect();
+            assert_eq!(mounts, [("side", "/data", true)]);
+            let shared: Vec<_> =
+                a.shared.iter().map(|m| (m.container.as_str(), m.path.as_str(), m.read_only)).collect();
+            assert_eq!(shared, [("side", "/photos", true)]);
+            assert_eq!(a.containers.len(), 2);
+            for c in &a.containers {
+                let keys: Vec<_> =
+                    c.env.iter().map(|e| e.0.as_str()).filter(|k| k.starts_with("K_")).collect();
+                assert_eq!(keys, if c.name == "main" { vec!["K_ONE"] } else { vec![] }, "{}", c.name);
+            }
+        });
+        w.fine();
+    });
+}
 #[test]
 fn who_may_talk_to_whom() {
     paused(async {
@@ -812,6 +943,7 @@ spec:
   allow:
     - {from: {addresses: [10.0.0.0/8]}, to: Service/a, port: 80, why: office}
     - {from: Service/b, to: StatefulService/c, port: 80, why: old, until: 2026-01-01}
+    - {from: StatefulService/c, to: Service/a, port: 53, protocol: udp, why: names}
 ";
         w.apply(&(all.clone() + policy)).await;
         w.ready(60, "NetworkPolicy/outside").await;
@@ -823,7 +955,9 @@ spec:
         assert!(may(id("Service/a"), id("Service/b")).unwrap().because.contains("uses.0"));
         assert!(may(id("Service/b"), id("Service/a")).is_none());
         assert!(may(id("Service/b"), id("StatefulService/c")).is_none(), "this rule has ended");
-        assert!(may(End::Addresses("10.0.0.0/8".into()), id("Service/a")).is_some());
+        assert!(may(End::Addresses("10.0.0.0/8".into()), id("Service/a")).is_some_and(|x| !x.udp));
+        let names: Vec<_> = n.allows.iter().filter(|x| x.port == Some(53)).map(|x| x.udp).collect();
+        assert_eq!(names, [true], "one line opens one protocol");
         let own =
             n.allows.iter().any(|x| x.from == id("StatefulService/c") && x.to == x.from && x.port.is_none());
         assert!(own, "copies of one program reach each other");
@@ -852,6 +986,11 @@ spec:
         assert_eq!(ask("Service/b", "/x/Service/a").await, "Service/b does not reach /x/Service/a");
         // The policy goes, and so does the closed door.
         w.apply(&all).await;
+        sleep_ms(60_000).await;
+        assert!(net(0).enforce, "three of six objects are much, so it waits for a person");
+        for op in w.core().db.view().rows::<crate::db::OpRow>("") {
+            w.core().approve(&op.id).await.unwrap();
+        }
         w.until(60, "open again", || !net(0).enforce).await;
         w.fine();
     });
@@ -940,6 +1079,7 @@ fn a_token_admits_one_machine_once() {
                 name: "x".into(),
                 facts: facts.clone(),
                 routes: vec!["0.0.0.0/0".into(), route.into()],
+                proof: None,
             };
             let db = &w.core().db;
             let mut tx = db.tx("test");
@@ -1015,6 +1155,7 @@ fn a_node_gets_a_new_key_and_stays_what_it_is() {
                 name: "n2".into(),
                 facts: hello.clone(),
                 routes: vec![],
+                proof: None,
             };
             let mut tx = db.tx("test");
             let a = nodes::join(&db.view(), &mut tx, &q, &key.public(), "e2e", &[]);
@@ -1041,6 +1182,23 @@ fn a_node_gets_a_new_key_and_stays_what_it_is() {
         assert_eq!((after.key, &after.labels, after.blocked), (Some(new.public()), &before.labels, None));
         assert_eq!(nodes::machines(&db.view()).len(), 2);
         assert!(admit(&old, true).is_err() && admit(&new, true).is_ok(), "the old key opens nothing");
+        // What `kermanich uninstall` asks. A machine that is still here must never be told that it is not.
+        let known = async |key: &SecretKey, node: Id| {
+            let q = signin::Request::Machine { key: key.public(), node };
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            match w.core().api.answer(crate::signin::COMPUTER, Request::SignIn(q), &tx).await {
+                Ok(Reply::SignIn(signin::Reply::Machine { known })) => known,
+                x => panic!("{x:?}"),
+            }
+        };
+        assert_eq!(known(&new, Id::fresh()).await.as_deref(), Some("node n2"), "by its key");
+        assert_eq!(known(&old, before.node.clone()).await.as_deref(), Some("node n2"), "by its number");
+        assert_eq!(known(&old, Id::fresh()).await, None);
+        w.core().links.nodes.set_cores(vec![kermanich_proto::node::CoreAt {
+            address: "10.0.0.3:14610".parse().unwrap(),
+            key: other.public(),
+        }]);
+        assert_eq!(known(&other, Id::fresh()).await.as_deref(), Some("member"));
         // On the machine itself, over the socket that only root opens, a new key needs no token.
         assert!(admit(&other, false).is_ok());
     });
@@ -1091,9 +1249,21 @@ fn a_member_token_admits_one_key() {
         let secret = nodes::token(&db.view(), &mut tx, "m2", BTreeMap::new(), true, None).unwrap();
         db.commit(tx).await.unwrap();
         let (one, two) = (SecretKey::fresh().public(), SecretKey::fresh().public());
+        let join = |v: &View, tx: &mut Tx, name: &str, key: &PublicKey, member| {
+            let q = JoinMember {
+                secret: secret.clone(),
+                id: 7,
+                name: name.into(),
+                address: "192.0.2.12:14611".into(),
+                key: *key,
+                program: Program::default(),
+                proof: vec![],
+            };
+            crate::newcomers::join(v, tx, &q, "e2e", true, member)
+        };
         let show = async |name: &str, key| {
             let mut tx = db.tx("test");
-            let r = nodes::use_member_token(&db.view(), &mut tx, &secret, name, key, false);
+            let r = join(&db.view(), &mut tx, name, key, false);
             db.commit(tx).await.unwrap();
             r.is_ok()
         };
@@ -1102,15 +1272,13 @@ fn a_member_token_admits_one_key() {
         assert!(!show("m2", &two).await, "somebody else has seen the token");
         // It admits a member, not a node.
         let facts = db.view().rows::<NodeRow>("")[0].hello.clone();
-        let q = JoinRequest { secret: secret.clone(), name: "m2".into(), facts, routes: vec![] };
+        let q = JoinRequest { secret: secret.clone(), name: "m2".into(), facts, routes: vec![], proof: None };
         let a = nodes::join(&db.view(), &mut db.tx("test"), &q, &one, "e2e", &[]);
         assert!(matches!(a, JoinAnswer::Refused { .. }));
         // Later only a member may ask again, and one that was taken out is none.
         sleep_ms(16 * 60_000).await;
         assert!(!show("m2", &one).await);
-        let late = |member| {
-            nodes::use_member_token(&db.view(), &mut db.tx("test"), &secret, "m2", &one, member).is_ok()
-        };
+        let late = |member| join(&db.view(), &mut db.tx("test"), "m2", &one, member).is_ok();
         assert!(late(true));
         let mut tx = db.tx("test");
         nodes::forget_member_tokens(&db.view(), &mut tx, "m2", &one);
@@ -1605,7 +1773,7 @@ fn a_tunnel_key_belongs_to_one_machine() {
             let secret = nodes::token(&db.view(), &mut tx, "n8", BTreeMap::new(), false, None).unwrap();
             db.commit(tx).await.unwrap();
             let facts = Hello { tunnel_key: tunnel_key.clone(), ..theirs.clone() };
-            let q = JoinRequest { secret, name: "n8".into(), facts, routes: vec![] };
+            let q = JoinRequest { secret, name: "n8".into(), facts, routes: vec![], proof: None };
             let a = nodes::join(&db.view(), &mut db.tx("test"), &q, &SecretKey::fresh().public(), "e2e", &[]);
             assert_eq!(matches!(a, JoinAnswer::Pending { .. }), fine, "{tunnel_key}");
         }
@@ -1617,7 +1785,7 @@ fn a_disk_gets_only_what_it_has_room_for() {
         let w = World4::new(34, 2).await;
         let pool = |i: usize, bytes: u64, promised: u64, used| {
             w.nodes[i].0.state.lock().unwrap().pool =
-                Some(Pool { bytes: bytes << 30, promised: promised << 30, used });
+                Some(Pool { bytes: bytes << 30, promised: promised << 30, used, held: None });
         };
         pool(0, 10, 0, 0);
         pool(1, 100, 0, 0);

@@ -333,6 +333,58 @@ struct Finding {
     after: u64,
     machine: String,
 }
+/// Which page of the docs is about which alert. `*` stands for names. The first one that fits counts.
+/// A test looks for the pages, and every finding in every test has to be in here.
+pub(crate) const PAGES: [(&str, &str); 29] = [
+    ("machine:*/keys", "machine-keys"),
+    ("machine:*/power", "machine-power"),
+    ("machine:*/core", "machine-core"),
+    ("machine:*", "machine-lost"),
+    ("question:*", "question"),
+    ("ready:*", "not-ready"),
+    ("address:*/router", "address-router"),
+    ("address:*/mute", "address-mute"),
+    ("address:*/twice", "address-twice"),
+    ("address:*/stranger", "address-stranger"),
+    ("address:*", "address-nowhere"),
+    ("backup:store", "backup"),
+    ("full:*/volumes", "volumes-full"),
+    ("full:*/disk", "disk-full"),
+    ("hardware:*/memory/*", "memory"),
+    ("hardware:*/heat/*", "heat"),
+    ("hardware:*/disk-*/silent", "disk-silent"),
+    ("hardware:*/disk-*/*", "disk-failing"),
+    ("hardware:*/port-*/down", "port-down"),
+    ("renewal:*", "renewal"),
+    ("updates:stopped", "updates-stopped"),
+    ("updates:*/skipped", "updates-skipped"),
+    ("updates:*/old", "updates-old"),
+    ("updates:*/alone", "updates-alone"),
+    ("ups:*/battery", "ups-battery"),
+    ("ups:*/silent", "ups-silent"),
+    ("receiver:*", "receiver"),
+    // An own rule may be called `blind` itself.
+    ("alert:*/Alert/*/blind", "own-rule-blind"),
+    ("alert:*/Alert/*", "own-rule"),
+];
+pub(crate) fn page_of(alert: &str) -> &'static str {
+    let fits = |form: &str| {
+        let mut parts = form.split('*');
+        let Some(mut rest) = alert.strip_prefix(parts.next().unwrap_or_default()) else { return false };
+        let parts: Vec<&str> = parts.collect();
+        let Some((last, between)) = parts.split_last() else { return rest.is_empty() };
+        for p in between {
+            let Some(at) = rest.find(p) else { return false };
+            rest = &rest[at + p.len()..];
+        }
+        rest.len() >= last.len() && rest.ends_with(last)
+    };
+    PAGES.iter().find(|p| fits(p.0)).map_or("index", |p| p.1)
+}
+/// Address of the page about this alert.
+pub fn docs(alert: &str) -> String {
+    kermanich_proto::version::docs(&format!("alerts/{}", page_of(alert)))
+}
 /// A member of the store that has not answered for so many milliseconds.
 pub type Silent = (String, u64);
 
@@ -520,6 +572,13 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
         }
     }
     let live = c.nodes.each(|id, l| (id.clone(), l.name.clone(), l.pulse.clone()));
+    if on("power") {
+        let said =
+            live.iter().filter_map(|(_, name, p)| Some((name.as_str(), p.care.as_ref()?.power.as_ref()?)));
+        for (name, text, next, urgent, after) in upkeep::power::findings(said) {
+            add(name, text, next, urgent, now, after);
+        }
+    }
     if on("updates") {
         let said = live.iter().map(|(_, name, p)| (name.clone(), (p.care.clone(), p.clock))).collect();
         for (name, text, next, urgent) in upkeep::updates::findings(v, &said) {
@@ -540,8 +599,12 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
                 }
             };
             if let Some(p) = &p.pool {
-                let then = "At 100 % every volume there fails";
-                say(format!("full:{name}/volumes"), "the disk for volumes", p.used.into(), 80, then);
+                let mut then = "At 100 % every volume there fails".to_owned();
+                if let Some(held) = p.held.filter(|h| *h > 0) {
+                    let held = crate::why::room(held);
+                    then += &format!(". Snapshots hold {held} that no volume has any more, until they go");
+                }
+                say(format!("full:{name}/volumes"), "the disk for volumes", p.used.into(), 80, &then);
             }
             if let Some(free) = (p.disk_free.min(p.disk_size) * 100).checked_div(p.disk_size) {
                 let used = 100 - free;
@@ -599,7 +662,8 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
     for a in v.of_kind("Alert").iter().filter(|a| a.state == State::Wanted) {
         // Without a machine there are also no numbers from it, and the machine is told already.
         out.extend(
-            own_finding(c, v, a, now, &place(a)).filter(|f| away.is_empty() || !f.name.ends_with("/blind")),
+            own_finding(c, v, a, now, &place(a))
+                .filter(|f| away.is_empty() || f.name != format!("alert:{}/blind", place(a))),
         );
     }
     // Several copies of one service on several machines are one finding.
@@ -807,11 +871,12 @@ impl Message {
         for a in self.new.iter().take(SHOWN) {
             let word = if a.urgent { "ALERT" } else { "alert" };
             o.push(format!(
-                "{word}: {}\n  for {}, since {}\n  next: {}",
+                "{word}: {}\n  for {}, since {}\n  next: {}\n  docs: {}",
                 a.text,
                 duration(now.saturating_sub(a.since)),
                 clock(a.since),
-                a.next
+                a.next,
+                docs(&a.name)
             ));
         }
         o.extend((self.new.len() > SHOWN).then(|| format!("and {} more alerts", self.new.len() - SHOWN)));
@@ -831,7 +896,7 @@ impl Message {
     fn json(&self, installation: &str, now: u64) -> Vec<u8> {
         let one = |a: &AlertRow| {
             json!({"name": a.name, "text": a.text, "next": a.next, "urgent": a.urgent, "since": clock(a.since),
-                "ended": (a.ended > 0).then(|| clock(a.ended))})
+                "docs": docs(&a.name), "ended": (a.ended > 0).then(|| clock(a.ended))})
         };
         json!({"version": 1, "id": self.id, "installation": installation, "at": clock(now), "subject": self.subject,
             "alerts": self.new.iter().map(one).collect::<Vec<_>>(),
@@ -894,6 +959,15 @@ impl Alerts {
         let known: BTreeSet<String> = rows.iter().filter(|r| r.ended == 0).map(|r| r.name.clone()).collect();
         let mut found = look(&self.c, &v, &s, &self.out.silent(), &known);
         found.extend(self.broken(&v, &s));
+        #[cfg(test)]
+        for f in &found {
+            assert_ne!(
+                page_of(&f.name),
+                "index",
+                "`{}` needs a page in docs/alerts, and a line in PAGES",
+                f.name
+            );
+        }
         let seen: BTreeSet<String> = self.c.nodes.each(|_, l| l.name.clone()).into_iter().collect();
         let there: BTreeSet<String> = v.rows::<MachineRow>("").into_iter().map(|m| m.name).collect();
         let (fire, end) = {
@@ -1338,6 +1412,7 @@ pub fn list(v: &View) -> Vec<AlertView> {
         return vec![];
     }
     let one = |a: AlertRow| AlertView {
+        docs: docs(&a.name),
         name: a.name,
         text: a.text,
         next: a.next,

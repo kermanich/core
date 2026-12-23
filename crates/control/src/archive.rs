@@ -139,6 +139,9 @@ impl Archive {
             Err(e) => return Err(format!("cannot read {name}: {e}")),
         };
         let docs = kermanich_file::parse(&name, &text).map_err(|e| e.to_string())?;
+        // Not ignored: records would then be deleted earlier than somebody wanted.
+        docs.first()
+            .map_or(Ok(()), |d| kermanich_file::known::refuse(&name, d, kermanich_file::known::AUDIT))?;
         let Some(Value::Map(m)) = docs.first().map(|d| &d.value) else { return Ok(l) };
         for (k, v) in m {
             let n = match v {

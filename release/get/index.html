@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Get kermanich</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color-scheme:light dark}pre{overflow:auto;padding:.8rem;border:1px solid #8886;border-radius:.4rem}</style>
+<h1>Get kermanich</h1>
+<p>These are early versions: try them out, and do not trust them with anything that you cannot lose.</p>
+<h2>On your own computer</h2>
+<p>The command line, for macOS and Linux:</p>
+<pre>curl -fsSL https://kermanich.github.io/get/install.sh | sh</pre>
+<p>Read it first, and see what it would do:</p>
+<pre>curl -fsSLO https://kermanich.github.io/get/install.sh
+less install.sh
+sh install.sh --plan</pre>
+<h2>On a server with Debian 13</h2>
+<p>All programs, then <code>kermanich setup</code>. Take an empty machine:</p>
+<pre>curl -fsSL https://kermanich.github.io/get/install.sh | sudo sh -s -- --server --installation prod</pre>
+<h2>What is checked</h2>
+<p>Every release is signed with a key that is not on GitHub. The installer checks the signature with <code>ssh-keygen</code> and stops if it is wrong. <a href="https://kermanich.github.io/docs/">Read more in the docs</a>.</p>

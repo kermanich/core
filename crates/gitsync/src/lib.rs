@@ -159,7 +159,7 @@ impl GitSources {
         let mut applied = vec![];
         for f in folders(&m, &s, &main).await.map_err(unreadable)? {
             let repository = s.repository.clone();
-            applied.push(Applied { repository, folder: f, commit: main.clone(), accept: None });
+            applied.push(Applied { repository, folder: f, commit: main.clone(), accept: None, again: false });
         }
         let looks = looks(&m, &s, &new, &applied).await.map_err(unreadable)?;
         Ok(looks.into_iter().filter(|l| !matches!(l.found, Found::Unchanged)).collect())
@@ -337,6 +337,7 @@ async fn target(m: &Mirror, head: &str, folder: &str, applied: Option<&Applied>)
         None => vec![],
     };
     if let Some(old) = before
+        && !applied.is_some_and(|a| a.again)
         && m.tree(old, folder).await? == Some(tree)
     {
         let mut same = true;

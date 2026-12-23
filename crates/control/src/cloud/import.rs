@@ -6,6 +6,7 @@ use kermanich_proto::{
     Fault,
     cloud::{
         AdoptRequest, AdoptResult, ImportReport, Imported, InCloud, Look, Outside, Place, Role, Urgency,
+        same_identifier,
     },
     engine::{Reading, Step, Subject},
 };
@@ -35,6 +36,7 @@ impl Api {
         place: Place,
         folder: &str,
         kinds: Vec<String>,
+        only: Vec<(String, String)>,
     ) -> Result<ImportReport, Fault> {
         let engines = self.planner.engines.clone();
         let b = engines.of_cloud(&place.cloud).cloned();
@@ -54,11 +56,17 @@ impl Api {
             credential: None,
             urgency: Urgency::PersonWaits,
         };
+        engines.lend.forget(&place);
         engines.lend.fill(&mut cloud, Role::Reader, "import").await?;
         let installation = self.c.installation.clone();
         let mut report = ImportReport::default();
 
-        let all = if kinds.is_empty() {
+        let all = if !only.is_empty() {
+            // Most are read without a list. An identifier with several parts is looked up, because AWS may write it in
+            // another way than whoever asks.
+            let several = only.iter().filter(|(_, id)| id.contains('|')).map(|(k, _)| k.clone());
+            several.collect::<BTreeSet<_>>().into_iter().collect()
+        } else if kinds.is_empty() {
             b.manifest().await?.types.iter().map(|t| t.kind.clone()).collect()
         } else {
             kinds
@@ -90,6 +98,19 @@ impl Api {
                 }
                 (k, Err(f)) => report.not_listed.push((k, f.text)),
             }
+        }
+        if !only.is_empty() {
+            let is =
+                |f: &Outside, (k, id): &(String, String)| f.kind == *k && same_identifier(&f.identifier, id);
+            found.retain(|f: &Outside| only.iter().any(|o| is(f, o)));
+            let rest: Vec<Outside> = only
+                .iter()
+                .filter(|o| !found.iter().any(|f| is(f, o)))
+                .map(|(k, id)| Outside { kind: k.clone(), handle: place.handle(id), identifier: id.clone() })
+                .collect();
+            found.extend(rest);
+            // Whatever could not be listed is read now, and the answer to that says more.
+            report.not_listed.clear();
         }
         // Nothing could be listed: then the account is not empty, we are blind.
         if found.is_empty() && !report.not_listed.is_empty() {

@@ -1,0 +1,14 @@
+kind: Job
+name: nightly-report
+spec:
+  schedule: {cron: "30 2 * * *", timeZone: Europe/Berlin}
+  deadline: 30m
+  guarantee: neverTwiceAtOnce
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:…
+        args: [report]
+        resources: {cpu: 200m, memory: 256Mi}
+  uses:
+    - {ref: Postgres/orders, as: DB}

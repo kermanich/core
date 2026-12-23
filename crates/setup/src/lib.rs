@@ -2,12 +2,18 @@
 //! and changes only what differs, so it can be repeated, and goes on after an interruption.
 //!
 //! A key or a value that exists is never made again: a new one would make the old data unreadable.
+pub mod accounts;
+pub mod alone;
 pub mod backup;
 pub mod bundle;
 pub mod disk;
 mod files;
+pub mod handing;
+pub mod leave;
 pub mod member;
+mod plain;
 pub mod restore;
+pub mod uninstall;
 pub mod units;
 pub mod upgrade;
 
@@ -17,7 +23,8 @@ use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
 use kermanich_courier::login::{LoginKey, Session};
 use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
 use kermanich_model::{Id, Value};
-use kermanich_proto::{Fault, cluster::MemberToken, secrets, version::Program, wire};
+use kermanich_proto::{Fault, cluster::MemberToken, mode::Says, secrets, version::Program, wire};
+pub use plain::Joins;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -51,6 +58,23 @@ const PROGRAMS: [&str; 7] = [
     "kermanich-engine-postgres",
     "kermanich-ui",
 ];
+/// For AWS. They come with every release. A folder with programs that a person built may lack them, and then
+/// everything else works.
+pub(crate) const AWS: [&str; 3] = ["kermanich-broker-aws", "kermanich-engine-aws", kermanich_types::AWS];
+/// Images that come with a release, as an OCI layout. The agent looks here before it asks a registry.
+pub const IMAGES: &str = "images.tar";
+/// What a folder with programs may lack. Everything else works without it.
+pub(crate) fn may_lack(name: &str) -> bool {
+    name == IMAGES || AWS.contains(&name)
+}
+/// Files that belong to the programs, and that nobody runs.
+pub(crate) fn is_plain_file(name: &str) -> bool {
+    name == IMAGES || name.ends_with(".types")
+}
+/// Units that read this file at their start, if it is not a program.
+fn readers(file: &str) -> &'static [&'static str] {
+    if file == kermanich_types::AWS { &["kermanich-core", "kermanich-engine-aws"] } else { &[] }
+}
 const PACKAGES: [&str; 15] = [
     "ca-certificates",
     "conntrack",
@@ -71,7 +95,15 @@ const PACKAGES: [&str; 15] = [
 /// Only where there is a TPM: the libraries with which systemd uses it. The agent seals its keys there.
 const TPM_PACKAGE: &str = "tpm2-tools";
 const GROUPS: [&str; 2] = ["kermanich-run", "kermanich-engines"];
-const USERS: [&str; 5] = ["kermanich", "kermanich-secrets", "kermanich-postgres", "kermanich-ui", "openbao"];
+const USERS: [&str; 7] = [
+    "kermanich",
+    "kermanich-secrets",
+    "kermanich-postgres",
+    "kermanich-ui",
+    "kermanich-broker",
+    "kermanich-aws",
+    "openbao",
+];
 pub const SOCKET: &str = "/run/openbao/bao.sock";
 const UNITS: &str = "/etc/systemd/system";
 const ETC: &str = "/etc/kermanich";
@@ -96,14 +128,21 @@ const AUDIT_KEEP: u32 = 8;
 pub struct Options {
     /// Folder with the programs. Not needed when they are installed already.
     pub from: Option<PathBuf>,
+    /// Who vouches for them, in words.
+    pub origin: String,
     pub installation: Option<String>,
+    /// A new installation is one for tests, for ever.
+    pub test: bool,
     /// Repositories to trust, with all of their `targets/`.
     pub sources: Vec<String>,
     /// Where other machines reach this one, to have more than one.
     pub address: Option<std::net::Ipv4Addr>,
+    /// From `kermanich node add`, or from a group of machines: this machine only runs programs.
+    pub join: Option<Joins>,
     /// What `kermanich member add` printed: this machine joins an installation that exists.
     pub member: Option<MemberToken>,
-    /// File from `kermanich member kit`, which comes with it.
+    /// File from `kermanich member kit`. Without it the keys come over the connection, once a person has typed
+    /// the code of this machine there.
     pub kit: Option<PathBuf>,
     /// Instead of a new installation: one that a backup holds.
     pub restore: Option<restore::Restore>,
@@ -142,16 +181,53 @@ fn dpkg_was_cut_off(updates: &Path) -> bool {
     fs::read_dir(updates).is_ok_and(|d| d.flatten().any(|e| number(e.file_name())))
 }
 
+/// Whether setup can work on this machine at all. Looks only.
+pub fn fits() -> Done {
+    if !cfg!(target_os = "linux") {
+        return Err(fault("setup is for servers with Debian 13, and this is another system")
+            .fix("run it there. This program here can reach the installation later: kermanich key new"));
+    }
+    if !rustix::process::geteuid().is_root() {
+        return Err(fault("setup needs root").fix("sudo kermanich setup …"));
+    }
+    let os = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let has = |l: &str| os.lines().any(|x| x.replace('"', "") == l);
+    if !has("ID=debian") || !has("VERSION_ID=13") {
+        return Err(fault("this is not Debian 13, the only system that build 1 supports"));
+    }
+    if !Path::new("/run/systemd/system").is_dir() {
+        return Err(fault("systemd does not run here"));
+    }
+    Ok(())
+}
+/// All programs are in place already.
+pub fn is_installed() -> bool {
+    PROGRAMS.iter().all(|p| Path::new(LIB).join(p).is_file())
+}
+/// Those of a machine that only runs programs.
+pub fn is_plain_installed() -> bool {
+    plain::PROGRAMS.iter().all(|p| Path::new(LIB).join(p).is_file())
+}
+
 pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let mut s = Setup { o, say, restart: vec![], here: None, restored: None };
+    if let Some(t) = s.o.join.clone() {
+        return s.plain(&t).await;
+    }
     if let Some(t) = &s.o.member {
         s.o.installation = Some(t.installation.clone());
-        if s.o.address.is_none() || s.o.kit.is_none() {
-            return Err(fault("a new member needs `--address` and `--kit`"));
+        if s.o.kit.is_none() && !t.asks {
+            return Err(fault("the installation has a release that gives its keys only as a file")
+                .fix("there: sudo kermanich member kit <file>. Here: the same command with --kit <file>"));
         }
     }
     s.machine()?;
     let _lock = alone()?;
+    if Path::new(uninstall::BEGUN).exists() {
+        return Err(
+            fault("kermanich was half taken off this machine").fix("kermanich uninstall, which goes on")
+        );
+    }
     let programs = s.programs_to_copy()?;
     s.fetch().await?;
     s.installation()?;
@@ -169,11 +245,13 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     if new {
         write(&Path::new(DATA).join(NEW_STORE), b"", "kermanich", "kermanich", 0o640)?;
     }
-    s.member()?;
-    s.without_programs()?;
+    s.same_address()?;
+    // A new member asks with the key of its agent as well, and only the agent can make that one.
     s.programs(programs)?;
+    s.member().await?;
+    s.without_programs()?;
     s.sources()?;
-    s.units(&units::all().iter().map(|u| u.name).collect::<Vec<_>>())?;
+    s.units(&units::all().iter().filter(|u| u.is_installed()).map(|u| u.name).collect::<Vec<_>>())?;
     s.openbao().await?;
     s.node()?;
     s.start().await?;
@@ -204,11 +282,22 @@ async fn newest_format() -> Done {
 
 /// Two at the same time would each make keys. The kernel gives the lock back, whatever ends us.
 fn alone() -> Result<fs::File, Fault> {
-    let path = "/run/kermanich-setup.lock";
-    let f = fs::File::create(path).map_err(|e| fault(format!("{path}: {e}")))?;
-    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(f),
-        Err(_) => Err(fault("another setup is running").fix("wait until it ends")),
+    lock(Path::new(LOCK))
+}
+const LOCK: &str = "/run/kermanich-setup.lock";
+fn lock(path: &Path) -> Result<fs::File, Fault> {
+    use std::os::unix::fs::MetadataExt;
+    let at = |e: std::io::Error| fault(format!("{}: {e}", path.display()));
+    loop {
+        let f = fs::File::create(path).map_err(at)?;
+        if rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            return Err(fault("another setup is running").fix("wait until it ends"));
+        }
+        // `uninstall` removes the file at its end. Whoever has opened it just before holds a lock that nobody else sees.
+        let mine = f.metadata().map_err(at)?;
+        if fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (mine.dev(), mine.ino())) {
+            return Ok(f);
+        }
     }
 }
 
@@ -260,17 +349,7 @@ impl Setup<'_> {
 
     fn machine(&mut self) -> Done {
         (self.say)("Looking at this machine".into());
-        if !rustix::process::geteuid().is_root() {
-            return Err(fault("setup needs root").fix("sudo kermanich setup …"));
-        }
-        let os = fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let has = |l: &str| os.lines().any(|x| x.replace('"', "") == l);
-        if !has("ID=debian") || !has("VERSION_ID=13") {
-            return Err(fault("this is not Debian 13, the only system that build 1 supports"));
-        }
-        if !Path::new("/run/systemd/system").is_dir() {
-            return Err(fault("systemd does not run here"));
-        }
+        fits()?;
         let f = rustix::fs::statvfs("/var/lib").map_err(|e| fault(format!("/var/lib: {e}")))?;
         let free = f.f_bavail * f.f_frsize;
         if free < 2 << 30 {
@@ -286,14 +365,18 @@ impl Setup<'_> {
     fn programs_to_copy(&mut self) -> Result<Option<Copy>, Fault> {
         let mut copy = vec![];
         let mut missing = vec![];
-        for p in PROGRAMS {
+        for p in self.wanted() {
             match self.o.from.as_ref().map(|f| f.join(p)).filter(|f| f.is_file()) {
-                Some(_) => copy.push(p),
+                Some(_) => copy.push(*p),
                 None if Path::new(LIB).join(p).is_file() => {}
-                None => missing.push(p),
+                None => missing.push(*p),
             }
         }
         if let (true, Some(from)) = (missing.is_empty(), self.o.from.clone()) {
+            if self.o.join.is_none() {
+                copy.extend(AWS.into_iter().filter(|p| from.join(p).is_file()));
+            }
+            copy.extend([IMAGES].into_iter().filter(|p| from.join(p).is_file()));
             let m = match bundle::Manifest::read(&from)? {
                 Some(m) => m,
                 None if copy.is_empty() => return Ok(None),
@@ -303,18 +386,23 @@ impl Setup<'_> {
                         from.display(),
                         bundle::MANIFEST
                     ));
-                    bundle::Manifest::of(&from, Program::this(), &PROGRAMS)?
+                    let plain = self.o.join.is_some();
+                    let names = if plain { self.wanted().to_vec() } else { [&PROGRAMS[..], &AWS].concat() };
+                    let names = [&names[..], &[IMAGES]].concat();
+                    bundle::Manifest::of(&from, Program::this(), &names)?
                 }
             };
             if m.cpu != std::env::consts::ARCH {
                 return Err(fault(format!("these programs are for {}, and this machine is not", m.cpu)));
             }
             // In the middle of a cluster the order matters, and the way back.
-            if let Some(is) = upgrade::release()?.filter(|r| *r != m.program.release) {
+            let other = |p: &Program| p.newer_than(&m.program) || m.program.newer_than(p);
+            if let Some(is) = upgrade::program()?.filter(other) {
                 return Err(fault(format!(
-                    "release {is} is installed here, and {} has release {}",
+                    "release {} is installed here, and {} has release {}",
+                    is.name,
                     from.display(),
-                    m.program.release
+                    m.program.name
                 ))
                 .fix(format!(
                     "{}/kermanich upgrade --from {}",
@@ -322,6 +410,8 @@ impl Setup<'_> {
                     from.display()
                 )));
             }
+            // What the list does not name lies there by chance.
+            copy.retain(|p| !may_lack(p) || m.sums.contains_key(*p));
             let programs = m.programs(&from, &copy)?;
             return Ok(Some(Copy { manifest: m, programs }));
         }
@@ -348,6 +438,7 @@ impl Setup<'_> {
             else {
                 return Err(fault(format!("{name} has no `installation` or no `node.id`")));
             };
+            for_tests(&is, Some(Says::of_file(v.unwrap_or(&Value::Null))), self.o.test)?;
             return match wanted {
                 Some(w) if w != is => {
                     Err(fault(format!("this machine belongs to the installation `{is}`, not `{w}`")))
@@ -355,9 +446,11 @@ impl Setup<'_> {
                 _ => Ok(()),
             };
         }
+        // One that only ran programs until now stays the same node.
+        let joined = plain::joined()?.filter(|_| self.o.member.is_some());
         // Without its file but with data, a new node ID would make this machine forget its own copies.
         for d in ["/var/lib/kermanich/log", "/var/lib/kermanich-node", "/var/lib/openbao/raft"] {
-            if Path::new(d).exists() {
+            if Path::new(d).exists() && !(joined.is_some() && d.ends_with("-node")) {
                 return Err(fault(format!("{d} exists, but {} is missing", path.display()))
                     .fix("bring the file back from a backup"));
             }
@@ -379,7 +472,34 @@ impl Setup<'_> {
             .filter(|h| kermanich_file::load::valid_name(h))
             .unwrap_or("node-1")
             .to_owned();
-        let text = format!("installation: {name}\ncell: a1\nnode:\n  id: {}\n  name: {host}\n", Id::fresh());
+        if let Some(j) = &joined
+            && (&j.installation, &j.name) != (&name, &host)
+        {
+            return Err(fault(format!(
+                "this machine is {} of `{}`, and not {host} of `{name}`",
+                j.name, j.installation
+            ))
+            .fix(format!("there: kermanich member add {}", j.name)));
+        }
+        // Whoever joins or comes back is what the others were. What a token says is compared with their keys later.
+        let is = match (&self.o.member, &self.o.kit, &self.restored) {
+            (Some(_), Some(k), _) => Some(member::mode_of_kit(k)?),
+            (Some(t), None, _) => Some(Says::of_word(&t.mode)),
+            (None, _, Some(_)) => Some(restore::mode()?),
+            _ => None,
+        };
+        let test = for_tests(&name, is, self.o.test)?;
+        if joined.as_ref().is_some_and(|j| Says::of_word(&j.mode).is_test() != test) {
+            return Err(fault("this machine and the others do not agree whether they are for tests")
+                .fix("take kermanich off this machine, and let it join again: sudo kermanich uninstall"));
+        }
+        let mode = if test {
+            "# For tests, for ever. Changing this word makes nothing else believe it.\nmode: test\n"
+        } else {
+            ""
+        };
+        let id = joined.map_or_else(Id::fresh, |j| j.node);
+        let text = format!("installation: {name}\n{mode}cell: a1\nnode:\n  id: {id}\n  name: {host}\n");
         make_folder(Path::new(ETC), "root", "root", 0o755)?;
         write(&path, text.as_bytes(), "root", "root", 0o644)?;
         self.changed(format!("{} for `{name}`", path.display()));
@@ -411,7 +531,7 @@ impl Setup<'_> {
             !o.is_ok_and(|o| o.stdout == b"install ok installed")
         };
         let tpm = Path::new("/dev/tpmrm0").exists().then_some(TPM_PACKAGE);
-        let missing: Vec<&str> = PACKAGES.into_iter().chain(tpm).filter(there).collect();
+        let missing: Vec<&str> = self.packages_wanted().into_iter().chain(tpm).filter(there).collect();
         if missing.is_empty() {
             return Ok(());
         }
@@ -465,6 +585,8 @@ impl Setup<'_> {
             ("/etc/kermanich/git", "root", "kermanich", 0o750),
             // `ui.yaml` may name credentials for writing to a repository. They lie here, and not in `git`.
             ("/etc/kermanich/ui", "root", "kermanich-ui", 0o750),
+            // What proves to AWS who we are. Only the broker reads it.
+            ("/etc/kermanich/aws", "root", "kermanich-broker", 0o750),
             ("/etc/kermanich/recovery", "root", "root", 0o700),
             ("/etc/openbao", "root", "openbao", 0o750),
             ("/var/lib/openbao", "openbao", "openbao", 0o700),
@@ -487,15 +609,24 @@ impl Setup<'_> {
         if let Some(Copy { manifest, programs }) = copy {
             for (name, b) in programs {
                 let unit = units::all().iter().find(|u| u.program == name).map(|u| u.name);
+                let units: Vec<_> = unit.into_iter().chain(readers(&name).iter().copied()).collect();
                 // Copies keep the program that holds them. New ones take the new one.
-                if self.put(Path::new(LIB), vec![(name, b)])?
-                    && let Some(u) = unit
-                {
-                    self.restarts(u)?;
+                if self.put(Path::new(LIB), vec![(name, b)])? {
+                    for u in units {
+                        self.restarts(u)?;
+                    }
                 }
             }
-            upgrade::installs(&manifest)?;
+            upgrade::installs(&manifest, &[upgrade::Part::Services, upgrade::Part::Agent])?;
+            upgrade::write_origin(&self.o.origin)?;
         }
+        self.links()?;
+        if let Some(from) = self.o.from.clone() {
+            upgrade::gobgp(&from)?;
+        }
+        self.openbao_program()
+    }
+    fn links(&mut self) -> Done {
         for link in ["/usr/local/bin/kermanich", "/usr/local/bin/kerm"] {
             let to = format!("{LIB}/kermanich");
             if fs::read_link(link).ok().as_deref() != Some(Path::new(&to)) {
@@ -504,7 +635,7 @@ impl Setup<'_> {
                 self.changed(link);
             }
         }
-        self.openbao_program()
+        Ok(())
     }
 
     /// Takes the archive from `--from` if it lies there, for machines without internet.
@@ -628,9 +759,7 @@ impl Setup<'_> {
                 self.changed(file);
             }
         }
-        for (file, text) in
-            units::timer().into_iter().chain([units::copies(), (units::SLICE.0, units::SLICE.1.into())])
-        {
+        for (file, text) in units::timer().into_iter().chain(units::for_agent()) {
             write(&folder.join(file), text.as_bytes(), "root", "root", 0o644)?;
         }
         write(
@@ -738,7 +867,14 @@ impl Setup<'_> {
             serde_json::from_slice(&birth).map_err(|_| fault(format!("{BIRTH} is damaged")))?;
         // Written after everything is configured, so from then on the root token may be revoked already.
         if !Path::new(RECOVERY).exists() {
-            bootstrap::configure(&bao, &birth, &key.public_pem(), &member::installation()?.0).await?;
+            bootstrap::configure(
+                &bao,
+                &birth,
+                &key.public_pem(),
+                &member::installation()?.0,
+                member::mode()?.is_test(),
+            )
+            .await?;
             self.recovery_file(&birth)?;
         }
         bootstrap::revoke_root(&bao, &birth).await?;
@@ -821,28 +957,42 @@ impl Setup<'_> {
             "kermanich-backup.timer",
             units::copies().0,
         ]))?;
-        for u in units::all().iter().filter(|u| u.name != "openbao") {
+        if Path::new(units::ACCOUNTS).is_file() {
+            own(Path::new(units::ACCOUNTS), "root", "kermanich-broker", 0o640)?;
+        }
+        // Without an account systemd takes note of the start of the two for AWS and lets them be.
+        for u in units::all().iter().filter(|u| u.name != "openbao" && u.is_installed()) {
             self.enable(u.name)?;
         }
         // A program that ends at once would look fine for a moment.
         let end = Instant::now() + Duration::from_secs(60);
-        let sockets = ["client.sock", "courier.sock", "engines/postgres.sock"]
-            .map(|s| Path::new("/run/kermanich").join(s));
+        let sockets: Vec<_> = sockets().iter().map(|s| Path::new("/run/kermanich").join(s)).collect();
         loop {
-            let off: Vec<&str> = units::all().iter().map(|u| u.name).filter(|u| !is_active(u)).collect();
+            let wanted = units::all().into_iter().filter(units::Unit::is_wanted).map(|u| u.name);
+            let off: Vec<&str> = wanted.filter(|u| !is_active(u)).collect();
             let quiet: Vec<_> =
                 sockets.iter().filter(|s| std::os::unix::net::UnixStream::connect(s).is_err()).collect();
             let courier = if quiet.is_empty() { courier_health(&sockets[1]).await } else { Ok(()) };
-            if off.is_empty() && quiet.is_empty() && courier.is_ok() {
+            let placed = match (&self.here, &self.o.member) {
+                (Some(h), None) if off.is_empty() && quiet.is_empty() => h.is_placed(&sockets[0]).await,
+                (Some(h), Some(_)) if off.is_empty() && quiet.is_empty() => h.is_heard(&sockets[0]).await,
+                _ => Ok(()),
+            };
+            let placed = match placed.is_ok() && off.is_empty() && quiet.is_empty() {
+                true => member::has_a_node(&sockets[0], self.here.is_none()).await,
+                false => placed,
+            };
+            if off.is_empty() && quiet.is_empty() && courier.is_ok() && placed.is_ok() {
                 mark_store()?;
                 (self.say)("Ready".into());
                 return Ok(());
             }
             if Instant::now() > end {
-                let what = match (off.first(), quiet.first(), courier) {
+                let what = match (off.first(), quiet.first(), courier, placed) {
                     (Some(u), ..) => format!("{u} does not stay up"),
-                    (_, Some(s), _) => format!("nobody answers at {}", s.display()),
-                    (.., Err(f)) => format!("the courier is not ready: {}", f.text),
+                    (_, Some(s), ..) => format!("nobody answers at {}", s.display()),
+                    (_, _, Err(f), _) => format!("the courier is not ready: {}", f.text),
+                    (.., Err(f)) => f.text,
                     _ => continue,
                 };
                 let unit = off.first().copied().unwrap_or("'kermanich-*'");
@@ -853,6 +1003,14 @@ impl Setup<'_> {
     }
 }
 
+/// Where somebody has to answer on this machine.
+pub fn sockets() -> Vec<&'static str> {
+    let mut all = vec!["client.sock", "courier.sock", "engines/postgres.sock"];
+    if units::all().iter().any(|u| u.name == "kermanich-engine-aws" && u.is_wanted()) {
+        all.extend(["broker.sock", "engines/aws.sock"]);
+    }
+    all
+}
 pub fn sum(b: &[u8]) -> String {
     sha256(b)
 }
@@ -916,9 +1074,75 @@ pub fn rotate_audit(force: bool) -> Result<bool, Fault> {
     Ok(moved)
 }
 
+/// Whether this machine gets an installation for tests. `is`: what the installation that it belongs to is already.
+fn for_tests(name: &str, is: Option<Says>, wanted: bool) -> Result<bool, Fault> {
+    match is {
+        Some(Says::Unclear(why)) => Err(fault(format!("nobody can tell what this belongs to: {why}"))),
+        Some(Says::Production) if wanted => {
+            Err(fault(format!("`{name}` is a production installation, and stays one"))
+                .fix("the same without --test"))
+        }
+        Some(is) => Ok(is.is_test()),
+        None => Ok(wanted),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_whose_file_was_removed_locks_nobody_out() {
+        let p = std::env::temp_dir().join(format!("kerm-lock-{}", std::process::id()));
+        let first = lock(&p).unwrap();
+        assert!(lock(&p).unwrap_err().text.contains("another setup"));
+        fs::remove_file(&p).unwrap();
+        let second = lock(&p).unwrap();
+        drop(first);
+        assert!(lock(&p).is_err(), "the second one still has it");
+        drop(second);
+        lock(&p).unwrap();
+        fs::remove_file(&p).unwrap();
+    }
+    #[test]
+    fn only_a_new_installation_can_become_one_for_tests() {
+        assert!(for_tests("lab", None, true).unwrap());
+        assert!(!for_tests("lab", None, false).unwrap());
+        // A second member or a restore is what the others were, with or without the word.
+        for wanted in [true, false] {
+            assert!(for_tests("lab", Some(Says::Test), wanted).unwrap());
+            assert!(for_tests("lab", Some(Says::Unclear("x".into())), wanted).is_err());
+        }
+        assert!(!for_tests("lab", Some(Says::Production), false).unwrap());
+        let f = for_tests("lab", Some(Says::Production), true).unwrap_err();
+        assert!(f.text.contains("stays one"), "{f:?}");
+    }
+    #[test]
+    fn a_token_and_the_keys_say_the_same_about_tests() {
+        use Says::*;
+        for (here, others, fits) in [
+            (Test, Test, true),
+            (Production, Production, true),
+            (Test, Production, false),
+            (Production, Test, false),
+            (Production, Unclear("x".into()), false),
+        ] {
+            assert_eq!(member::same_mode(&here, &others).is_ok(), fits, "{here:?} {others:?}");
+        }
+    }
+    /// A kit from a member of the version before has no word, and belongs to production.
+    #[test]
+    fn a_kit_without_the_word_is_one_of_production() {
+        let p = std::env::temp_dir().join(format!("kerm-kit-{}", std::process::id()));
+        for (word, says) in [("", Says::Production), (r#""mode":"test","#, Says::Test)] {
+            let kit = r#""installation":"lab","seal":[],"login":[],"certificate":"","key":"","state":[]"#;
+            fs::write(&p, format!("{{{word}{kit}}}")).unwrap();
+            assert_eq!(member::mode_of_kit(&p).unwrap(), says);
+        }
+        fs::write(&p, "{}").unwrap();
+        assert!(member::mode_of_kit(&p).is_err());
+        fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn work_that_dpkg_left_is_seen() {

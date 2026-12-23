@@ -121,7 +121,7 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
         // A group shrinks one machine at a time and has its own brakes.
         if !free && (n > MAX_DELETES || n * 100 > objects * MAX_SHARE) {
             return Verdict::NeedsPerson(format!(
-                "{n} of {objects} objects of this target are to be deleted within one hour"
+                "{n} of {objects} objects of this target are to be deleted, those of the last hour and those that wait"
             ));
         }
     }

@@ -1,0 +1,132 @@
+# Builds a release from the signed tags `v0.x.y` of all six repositories and puts it on GitHub as a draft that nobody
+# else sees. It has no key: the owner compares it with a second build, signs, and publishes (release/sign.sh and
+# release/publish.sh). See spec12-release.md, sections 3 and 4.
+name: release
+on:
+  push:
+    tags: ["v0.*"]
+permissions: {}
+concurrency:
+  group: release-${{ github.ref }}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      hello: ${{ steps.build.outputs.hello }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: core
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - &others
+        name: The other repositories, at the same tag
+        run: core/release/checkout.sh "$GITHUB_REF_NAME" core
+      - id: build
+        run: |
+          core/release/schemas.sh types.zip
+          TYPES=types.zip core/release/build.sh "${GITHUB_REF_NAME#v}" built
+          echo "hello=$(cat built/hello)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-linux
+          path: built
+          if-no-files-found: error
+          retention-days: 7
+  # After Linux, because the program for a Mac names an image that is built there.
+  macos:
+    needs: linux
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *others
+      - run: |
+          . core/release/toolchain
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          core/release/build.sh "${GITHUB_REF_NAME#v}" built
+        env:
+          HELLO: ${{ needs.linux.outputs.hello }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-macos
+          path: built
+          if-no-files-found: error
+          retention-days: 7
+  assemble:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *others
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: built-*
+          path: parts
+      - run: |
+          core/release/merge.sh built parts/built-linux parts/built-macos
+          core/release/others.sh others
+          core/release/assemble.sh "${GITHUB_REF_NAME#v}" built others release
+          python3 -I core/release/check-keys.py release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 14
+  # The programs for arm64 are built on amd64, so only this shows that they start.
+  starts:
+    needs: assemble
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, kind: linux-amd64 }
+          - { runner: ubuntu-24.04-arm, kind: linux-arm64 }
+          - { runner: macos-15, kind: macos-arm64 }
+          - { runner: macos-15-intel, kind: macos-amd64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      KIND: ${{ matrix.kind }}
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - run: core/release/starts.sh release "$KIND"
+  # The only job that may write, and it runs nothing that was built here.
+  draft:
+    needs: starts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
+            --title "kermanich ${GITHUB_REF_NAME#v} (early version)" \
+            --notes "Early version: try it out, and do not trust it with anything that you cannot lose. How to install and to check it: https://kermanich.github.io/get/" \
+            release/*

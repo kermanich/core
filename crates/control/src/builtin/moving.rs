@@ -1,6 +1,9 @@
 //! `Entry` with addresses that move between machines. The core only says which addresses there are and which
 //! machines may have them. The machines settle the rest among themselves with VRRP (`node`, `vrrp.rs`), so an
 //! address also moves while no core is there. What the core knows about it comes from their reports.
+//!
+//! With `announce.bgp` nothing moves: every machine has all addresses and announces them to the routers (`bgp.rs`
+//! in `node`). The list and the reports are the same.
 use super::{Context, aws, next, one_role, retiring, set, wait};
 use crate::{
     db::{NodeRow, View},
@@ -9,7 +12,7 @@ use crate::{
 use kermanich_model::{Id, Object, State, Value};
 use kermanich_proto::{
     engine::{Next, Step, Subject},
-    node::{EdgeMachine, MOVES, Moving, MovingAddress, MovingHere, contains},
+    node::{Bgp, EdgeMachine, MOVES, Moving, MovingAddress, MovingHere, Router, SPEAKS_BGP, contains},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,20 +33,83 @@ fn first_number(o: &Object) -> usize {
     let n = o.spec.get("announce.l2.firstNumber").and_then(Value::as_int);
     n.and_then(|n| usize::try_from(n).ok()).unwrap_or(200)
 }
+fn is_there(o: &Object, k: &str) -> bool {
+    o.spec.get(k).is_some_and(|x| *x != Value::Null)
+}
+fn bgp(o: &Object) -> Option<Bgp> {
+    let b = o.spec.get("announce.bgp").filter(|b| **b != Value::Null)?;
+    let asn = |v: &Value| v.get("asn").and_then(Value::as_int).and_then(|n| u32::try_from(n).ok());
+    let router =
+        |r: &Value| Some(Router { address: r.get("address")?.as_text()?.parse().ok()?, asn: asn(r)? });
+    let routers = b.get("peers").and_then(Value::as_list).unwrap_or_default();
+    Some(Bgp {
+        asn: asn(b)?,
+        routers: routers.iter().filter_map(router).collect(),
+        bfd: b.get("bfd").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+/// What is wrong with the routers. `own`: addresses of the machines.
+fn check_bgp(o: &Object, own: &BTreeMap<IpAddr, String>, say: &mut dyn FnMut(&str, String)) {
+    // RFC 7607, 6793, 7300.
+    let odd = |n: Option<i64>| matches!(n, Some(0 | 23_456 | 65_535 | 4_294_967_295));
+    let at = "spec.announce.bgp";
+    let Some(b) = o.spec.get("announce.bgp") else { return };
+    if odd(b.get("asn").and_then(Value::as_int)) {
+        say(&format!("{at}.asn"), "is reserved. Private ones are 64512 to 65534".into());
+    }
+    let peers = b.get("peers").and_then(Value::as_list).unwrap_or_default();
+    if peers.is_empty() {
+        say(&format!("{at}.peers"), "is empty: without a router nobody hears of the addresses".into());
+    }
+    let mut seen = BTreeSet::new();
+    for (i, p) in peers.iter().enumerate() {
+        if odd(p.get("asn").and_then(Value::as_int)) {
+            say(&format!("{at}.peers.{i}.asn"), "is reserved".into());
+        }
+        let text = p.get("address").and_then(Value::as_text).unwrap_or_default();
+        let mut no = |why: String| say(&format!("{at}.peers.{i}.address"), format!("{text} {why}"));
+        match text.parse::<IpAddr>() {
+            Err(_) => no("is no address such as 10.0.0.1".into()),
+            Ok(IpAddr::V6(x)) if x.is_unicast_link_local() => {
+                no("is link-local. Take another address of the router".into());
+            }
+            Ok(a) if a.is_loopback() || a.is_multicast() || a.is_unspecified() => {
+                no("cannot be a router".into())
+            }
+            Ok(a) if own.contains_key(&a) => no(format!("is the machine {} itself", own[&a])),
+            Ok(a) if addresses(o).contains(&a) => no("is one of the addresses themselves".into()),
+            Ok(a) if !seen.insert(a.to_canonical()) => no("is there twice".into()),
+            Ok(_) => {}
+        }
+    }
+    for a in addresses(o) {
+        // An address is announced over a session of its own kind only.
+        if !seen.is_empty() && !seen.iter().any(|r| r.is_ipv4() == a.is_ipv4()) {
+            let kind = if a.is_ipv4() { "IPv4" } else { "IPv6" };
+            say(&format!("{at}.peers"), format!("has no router with an {kind} address, which {a} needs"));
+        }
+    }
+}
 /// What is wrong with it, besides what its definition finds.
 pub fn check(v: &View, o: &Object) -> Vec<(String, String)> {
     let mut bad: Vec<(String, String)> = vec![];
     let mut say = |at: &str, text: String| bad.push((at.into(), text));
-    let (all, l2) = (list(o), o.spec.get("announce.l2").is_some_and(|x| *x != Value::Null));
+    let (all, l2, bgp) = (list(o), is_there(o, "announce.l2"), is_there(o, "announce.bgp"));
     if aws::is_class(o) {
         for k in ["addresses", "announce", "nodes"].iter().filter(|k| o.spec.get(k).is_some()) {
             say(&format!("spec.{k}"), "is not for the class aws, whose load balancer has its own".into());
         }
         return bad;
     }
-    match (all.is_empty(), l2) {
+    if l2 && bgp {
+        say(
+            "spec.announce",
+            "has `l2` and `bgp`. Either the machines share the addresses out, or all have them".into(),
+        );
+    }
+    match (all.is_empty(), l2 || bgp) {
         (false, false) => {
-            say("spec.announce", "is missing. Without `l2: {}` nobody finds the addresses".into());
+            say("spec.announce", "is missing. Without `l2: {}` or `bgp` nobody finds the addresses".into());
         }
         (true, true) => say("spec.addresses", "is missing: there is nothing to announce".into()),
         (true, false) if o.spec.get("nodes").is_some() => {
@@ -60,6 +126,9 @@ pub fn check(v: &View, o: &Object) -> Vec<(String, String)> {
         .into_iter()
         .flat_map(|n| n.hello.networks.into_iter().map(move |a| (a.0, n.hello.name.clone())))
         .collect();
+    if bgp {
+        check_bgp(o, &own, &mut say);
+    }
     let mut seen = BTreeSet::new();
     for (i, a) in all.iter().enumerate() {
         let text = a.as_text().unwrap_or_default();
@@ -112,7 +181,7 @@ pub fn row(v: &View, now: u64) -> Moving {
     let Some(e) = entry(v) else {
         return Moving { revision: v.revision(), on_purpose_empty: true, ..Moving::default() };
     };
-    let all = addresses(&e);
+    let (all, bgp) = (addresses(&e), bgp(&e));
     let first = first_number(&e);
     let number = |i: usize| u8::try_from(first + i).unwrap_or(255);
     let labels = e.spec.get("nodes.labels").and_then(Value::as_map).cloned().unwrap_or_default();
@@ -122,12 +191,16 @@ pub fn row(v: &View, now: u64) -> Moving {
     // Only the networks that matter here, so that other cards of a machine change nothing.
     let six = all.iter().any(IpAddr::is_ipv6);
     let matters = |n: &(IpAddr, u8)| {
+        if let Some(b) = &bgp {
+            return b.routers.iter().any(|r| contains(*n, r.address));
+        }
         all.iter().any(|a| contains(*n, *a))
             || six && matches!(n.0, IpAddr::V6(a) if a.is_unicast_link_local())
     };
+    let able = if bgp.is_some() { SPEAKS_BGP } else { MOVES };
     let machine = |m: MachineRow| {
         let hello = v.row::<NodeRow>(m.node.as_str())?.hello;
-        hello.features.iter().any(|f| f == MOVES).then(|| EdgeMachine {
+        hello.features.iter().any(|f| f == able).then(|| EdgeMachine {
             out: out(&m, now),
             node: m.node,
             name: m.name,
@@ -153,6 +226,7 @@ pub fn row(v: &View, now: u64) -> Moving {
             .collect(),
         machines,
         preempt: e.spec.get("announce.l2.preempt").and_then(Value::as_bool).unwrap_or(false),
+        bgp,
         on_purpose_empty: false,
     }
 }
@@ -169,22 +243,26 @@ pub struct Spot {
     pub stranger: Option<String>,
     /// Machines that have it and do not speak with the others, and why.
     pub but: Vec<(String, String)>,
+    /// Every machine announces it to routers.
+    pub bgp: bool,
 }
 impl Spot {
     /// `None`: nobody says so, and not everybody was heard.
-    fn known(&self) -> Option<&str> {
+    fn known(&self) -> Option<String> {
         match (&self.on[..], self.silent.is_empty()) {
             ([], false) => None,
-            ([], true) => Some(""),
-            (l, _) => Some(&l[0]),
+            ([], true) => Some(String::new()),
+            (l, _) if self.bgp => Some(l.join(", ")),
+            (l, _) => Some(l[0].clone()),
         }
     }
     pub fn nowhere(&self) -> bool {
-        self.known() == Some("")
+        self.known().is_some_and(|k| k.is_empty())
     }
     fn why(&self) -> String {
         let l: Vec<String> = self.not.iter().map(|(n, w)| format!("{n}: {w}")).collect();
         match l.is_empty() {
+            true if self.bgp => "no machine may announce it, or can".into(),
             true => "no machine has a network with it".into(),
             false => l.join("; "),
         }
@@ -197,8 +275,15 @@ pub fn spots(c: &Context) -> Vec<Spot> {
         c.nodes.each(|id, l| (id.clone(), l.pulse.moving.clone())).into_iter().collect();
     let recent = |n: &Id| c.nodes.last_pulse(n).is_some_and(|t| t + RECENT > now);
     let spot = |a: &MovingAddress| {
-        let mut s =
-            Spot { address: a.address, on: vec![], not: vec![], silent: vec![], stranger: None, but: vec![] };
+        let mut s = Spot {
+            address: a.address,
+            on: vec![],
+            not: vec![],
+            silent: vec![],
+            stranger: None,
+            but: vec![],
+            bgp: row.bgp.is_some(),
+        };
         for m in &row.machines {
             let here = live.get(&m.node).filter(|_| recent(&m.node));
             match here.and_then(|l| l.iter().find(|h| h.address == a.address)) {
@@ -213,7 +298,7 @@ pub fn spots(c: &Context) -> Vec<Spot> {
                         false => s.not.push((m.name.clone(), h.why.clone())),
                     }
                 }
-                None if !m.out && m.networks.iter().any(|n| contains(*n, a.address)) => {
+                None if !m.out && (s.bgp || m.networks.iter().any(|n| contains(*n, a.address))) => {
                     s.silent.push(m.name.clone());
                 }
                 None => {}
@@ -232,6 +317,17 @@ pub fn trouble(all: &[Spot]) -> Vec<(String, String, String)> {
         if s.nowhere() {
             let text = format!("the address {a} is on no machine, so callers do not get in");
             out.push((format!("address:{a}"), text, "kermanich why Entry/<name>".into()));
+        }
+        if s.bgp {
+            let l: Vec<&str> = s.but.iter().map(|b| &b.0[..]).collect();
+            if !l.is_empty() {
+                let text = format!(
+                    "{} announces the address {a}, but not all is well with the routers",
+                    l.join(", ")
+                );
+                out.push((format!("address:{a}/router"), text, "kermanich why Entry/<name>".into()));
+            }
+            continue;
         }
         if s.on.len() == 1 && !s.but.is_empty() {
             // The text of the machine is not sent to anybody, only shown by `why`.
@@ -269,7 +365,7 @@ pub fn decide(s: &Subject, all: &[Spot], routes: bool) -> Option<Next> {
     let mut waits = vec![];
     for p in all {
         // Nobody says anything new, so what was last known stands.
-        let on = p.known().map(Value::text).or_else(|| before(&p.address)).unwrap_or_else(|| Value::text(""));
+        let on = p.known().map(Value::Text).or_else(|| before(&p.address)).unwrap_or_else(|| Value::text(""));
         if on.as_text() == Some("") {
             waits.push(match p.silent.is_empty() {
                 true => format!("{} is on no machine. {}", p.address, p.why()),
@@ -286,6 +382,9 @@ pub fn decide(s: &Subject, all: &[Spot], routes: bool) -> Option<Next> {
     let mut warnings: Vec<String> = trouble(all).into_iter().map(|t| t.1).collect();
     warnings
         .extend(all.iter().flat_map(|p| &p.but).map(|(n, w)| format!("{n}: {w}")).collect::<BTreeSet<_>>());
+    // Those that announce nothing are no trouble for callers, but the others carry more.
+    let idle = all.iter().filter(|p| p.bgp && !p.on.is_empty()).flat_map(|p| &p.not);
+    warnings.extend(idle.map(|(n, w)| format!("{n} announces nothing: {w}")).collect::<BTreeSet<_>>());
     if !routes {
         warnings = vec!["there is no Route yet, so no machine takes the addresses".into()];
     }
@@ -310,6 +409,7 @@ mod tests {
             silent: own(silent),
             stranger: None,
             but: vec![],
+            bgp: false,
         }
     }
     #[test]
@@ -317,7 +417,7 @@ mod tests {
         assert!(spot(&[], &["m1", "m2"], &[]).nowhere());
         let s = spot(&[], &["m1"], &["m2"]);
         assert!(!s.nowhere() && s.known().is_none(), "m2 may have it");
-        assert_eq!(spot(&["m1"], &[], &["m2"]).known(), Some("m1"));
+        assert_eq!(spot(&["m1"], &[], &["m2"]).known(), Some("m1".into()));
         let t = trouble(&[spot(&["m1", "m2"], &[], &[])]);
         assert!(t.len() == 1 && t[0].1.contains("m1 and m2"), "{t:?}");
         let mut s = spot(&["m1"], &[], &[]);

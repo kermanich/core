@@ -17,6 +17,7 @@ use kermanich_proto::{
     Fault,
     client::Request,
     cloud::{BudgetReply, BudgetRequest},
+    mode::Says,
     wire,
 };
 use kermanich_store::{DiskStore, Store as _};
@@ -37,13 +38,14 @@ use tokio::{net::UnixListener, sync::watch};
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable).map_or_else(|| default.into(), PathBuf::from)
 }
-fn installation(etc: &Path) -> Result<String, String> {
+fn installation(etc: &Path) -> Result<(String, Says), String> {
     let p = etc.join("installation.yaml");
     let name = p.display().to_string();
     let text = fs::read(&p).map_err(|e| format!("cannot read {name}: {e}"))?;
     let docs = kermanich_file::parse(&name, &text).map_err(|e| e.to_string())?;
     let found = docs.first().and_then(|d| d.value.get("installation")?.as_text().map(str::to_owned));
-    found.filter(|s| !s.is_empty()).ok_or(format!("{name} has no `installation`"))
+    let mode = docs.first().map_or(Says::Production, |d| Says::of_file(&d.value));
+    Ok((found.filter(|s| !s.is_empty()).ok_or(format!("{name} has no `installation`"))?, mode))
 }
 /// Only a socket that an earlier run left is ever removed.
 fn listen(p: &Path, mode: u32) -> Result<UnixListener, String> {
@@ -54,6 +56,18 @@ fn listen(p: &Path, mode: u32) -> Result<UnixListener, String> {
     let l = UnixListener::bind(p).map_err(at)?;
     fs::set_permissions(p, fs::Permissions::from_mode(mode)).map_err(at)?;
     Ok(l)
+}
+/// Engines ask here before each call, and must not reach `client.sock`. So the socket belongs to their group.
+/// Without that group, as in a test, everything has one user.
+fn for_engines(socket: &Path) {
+    let all = fs::read_to_string("/etc/group").unwrap_or_default();
+    let group =
+        all.lines().find_map(|l| l.strip_prefix("kermanich-engines:")?.split(':').nth(1)?.parse().ok());
+    if let Some(g) = group
+        && let Err(e) = std::os::unix::fs::chown(socket, None, Some(g))
+    {
+        eprintln!("core: engines cannot ask at {}, so they make one call a second: {e}", socket.display());
+    }
 }
 /// Name for the audit log.
 fn name_of(uid: u32) -> String {
@@ -86,13 +100,10 @@ async fn run() -> Result<(), String> {
     let data = path("KERMANICH_DATA", "/var/lib/kermanich");
     let etc = path("KERMANICH_ETC", "/etc/kermanich");
     let here = members::Here::read(&etc, &data)?;
-    let installation = installation(&etc)?;
+    let (installation, mode) = installation(&etc)?;
 
-    // Without a list there are only the built-in types.
-    let list = etc.join("types.yaml");
-    if list.exists() {
-        kermanich_types::install_from(&list).map_err(|e| format!("{}: {e}", list.display()))?;
-    }
+    // Without a package there are only the built-in types.
+    kermanich_types::install_here(&etc, &path("KERMANICH_PROGRAMS", "/usr/local/lib/kermanich"))?;
     // Refused when another core runs, before anything is touched.
     let audit = data.join("audit");
     let archive = Archive::open(&audit, Archive::read_limits(&etc.join("audit.yaml"))?)
@@ -111,6 +122,7 @@ async fn run() -> Result<(), String> {
     // One owner of the calls to each account, also when the lead of the cores comes and goes.
     let budgets = Budgets::new(World::real());
     let calls = listen(&run.join("budget.sock"), 0o660)?;
+    for_engines(&run.join("budget.sock"));
     let asked = budgets.clone();
     let budget = wire::serve(calls, move |_, r: BudgetRequest, _| {
         let budgets = asked.clone();
@@ -121,7 +133,8 @@ async fn run() -> Result<(), String> {
     });
     let node = listen(&run.join("node.sock"), 0o600)?;
     let placements = Arc::new(PlacementFile::new(Some(data.join("placements.cbor"))));
-    let at = Places { name: here.name.clone(), run, data, etc, installation, placements, budgets, archive };
+    let at =
+        Places { name: here.name.clone(), run, data, etc, installation, mode, placements, budgets, archive };
     eprintln!(
         "core: listening in {}, the store is at revision {}",
         at.run.display(),

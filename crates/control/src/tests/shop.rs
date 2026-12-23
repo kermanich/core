@@ -5,7 +5,7 @@ use crate::{
     sources::Found,
     world::sleep_ms,
 };
-use kermanich_model::{Loss, PlanLine, State};
+use kermanich_model::{Loss, Object, PlanLine, State};
 use kermanich_proto::{
     client::WhyLine,
     engine::{
@@ -51,9 +51,14 @@ impl Engine for Postgres {
         let o = &s.object;
         // As the real engine, it says how often the data was made anew; a test sets that in its memory.
         let made = o.engine_state.get("made").and_then(Value::as_int);
+        let mut memory = o.engine_state.as_map().cloned().unwrap_or_default();
+        if s.operation.as_deref() == Some("rotate") {
+            memory.insert("rotates".into(), Value::Int(s.now as i64 + 60_000));
+        }
+        let rotates = memory.get("rotates").and_then(Value::as_int).is_some_and(|t| t > s.now as i64);
         let next = |step, connection| Next {
             step,
-            engine_state: o.engine_state.clone(),
+            engine_state: Value::Map(memory.clone()),
             status: made.map_or(Value::Null, |m| Value::map([("dataGeneration", Value::Int(m))])),
             connection,
             drift: vec![],
@@ -122,6 +127,9 @@ impl Engine for Postgres {
         if !found {
             return next(call("create-database", Effect::Create, Loss::Nothing), None);
         }
+        if rotates {
+            return next(Step::Wait { seconds: 5, why: "copies still hold the old password".into() }, None);
+        }
         let app = s.children.iter().find(|c| c.name.ends_with("-app")).unwrap();
         let role = |user: &str| {
             let password = Value::Secret {
@@ -135,7 +143,8 @@ impl Engine for Postgres {
                 ("port".into(), 5432.into()),
             ])
         };
-        let roles = [("app".to_owned(), role("a")), ("owner".into(), role("o"))].into();
+        let roles =
+            [("app", "a"), ("reader", "r"), ("owner", "o")].map(|(k, u)| (k.to_owned(), role(u))).into();
         next(Step::Settled { recheck_seconds: 300 }, Some(Connection { roles, default_role: "app".into() }))
     }
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
@@ -398,6 +407,213 @@ fn the_shop_from_a_commit() {
     });
 }
 
+const DATABASE: &str = "packages/shop/database.yaml";
+const OWNER: &str = "    - {to: Job/migrate, role: owner}\n";
+const PLAIN: &str = "{ref: Postgres/orders, as: DB}";
+fn users(s: &Shop) -> BTreeSet<String> {
+    let ready = s.node.ready("Service/shop");
+    s.node.see(|n| {
+        let env = ready.iter().flat_map(|c| &n.copies[c].a.containers[0].env);
+        env.filter(|e| e.0 == "DB_USERNAME").map(|e| format!("{:?}", e.1)).collect()
+    })
+}
+fn as_user(u: &str) -> BTreeSet<String> {
+    [format!("{:?}", kermanich_proto::node::EnvValue::Text(u.into()))].into()
+}
+/// Whoever stands in `access` gets what stands there, and no more.
+#[test]
+fn a_program_gets_the_roles_of_its_entries() {
+    paused(async {
+        let mut s = Shop::new(21);
+        let entry = |role: &str| format!("{OWNER}    - {{to: Service/shop, role: {role}}}\n");
+        let notes = async |s: &Shop| {
+            let l = load(&s.files, "targets/dev").unwrap();
+            let p =
+                s.core().planner.apply(&l, &from("targets/dev"), None).await.map_err(|e| format!("{e:?}"));
+            p.map(|p| p.notes.join("\n"))
+        };
+        // Not listed: `app`, as ever.
+        notes(&s).await.unwrap();
+        s.settles(300).await;
+        assert_eq!(users(&s), as_user("a"));
+        let copies = s.node.ready("Service/shop");
+
+        // Listed as reader, and it asks for `app`: refused with both ways out, and nothing changes.
+        edit(&mut s.files, DATABASE, OWNER, &entry("reader"));
+        let said = notes(&s).await.unwrap_err();
+        for part in [
+            "needs Postgres/orders as `app`, because it names no role",
+            "gives Service/shop only `reader`",
+            "`access: reader` here",
+            "`{to: Service/shop, role: app}` there",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        sleep_ms(120_000).await;
+        assert_eq!(s.node.ready("Service/shop"), copies);
+
+        // The first way out. The plan says what the program still knows, once.
+        let listed = s.files.clone();
+        edit(&mut s.files, SHOP, PLAIN, "{ref: Postgres/orders, as: DB, access: reader}");
+        let said = notes(&s).await.unwrap();
+        assert!(said.contains("Service/shop loses `app` of Postgres/orders, and still knows"), "{said}");
+        assert!(!said.contains("Job/migrate"), "{said}");
+        s.settles(300).await;
+        assert_eq!(users(&s), as_user("r"));
+        assert!(!notes(&s).await.unwrap().contains("loses"));
+        // The database goes on saying it, also after a restart of the core.
+        let known = |s: &Shop| {
+            let o = super::contract::object(s.core(), "Postgres/orders");
+            let is = o.conditions.into_iter().filter(|c| c.reason == "TakenAway");
+            is.map(|c| c.text).collect::<Vec<_>>()
+        };
+        let text = "Service/shop still knows the password of `app`";
+        assert_eq!(known(&s), [text]);
+        s.start(i64::MAX, false);
+        sleep_ms(600_000).await;
+        assert_eq!(known(&s), [text]);
+        let said = format!("{:?}", s.core().status().await);
+        assert!(said.contains(text) && said.contains("kermanich operate Postgres/orders rotate"), "{said}");
+
+        // The second: two entries add up.
+        s.files = listed;
+        let both = entry("reader") + "    - {to: Service/shop, role: app}\n";
+        edit(&mut s.files, DATABASE, &entry("reader"), &both);
+        assert!(!notes(&s).await.unwrap().contains("loses"));
+        s.settles(300).await;
+        assert_eq!(users(&s), as_user("a"));
+        assert!(known(&s).is_empty(), "it may have it again");
+
+        // A rotation ends it.
+        let rotate = async |s: &Shop| {
+            let (namespace, label) = ("/shop".into(), "Postgres/orders".into());
+            s.core().ask(Request::Operate { namespace, label, operation: "rotate".into() }).await.unwrap()
+        };
+        let (free, both) = (s.files.clone(), both);
+        let mut taken = free.clone();
+        edit(&mut taken, DATABASE, &both, &entry("reader"));
+        edit(&mut taken, SHOP, PLAIN, "{ref: Postgres/orders, as: DB, access: reader}");
+        s.files = taken.clone();
+        notes(&s).await.unwrap();
+        assert_eq!(known(&s), [text]);
+        sleep_ms(30_000).await;
+        rotate(&s).await;
+        sleep_ms(30_000).await;
+        assert_eq!(known(&s), [text], "the old login is not locked yet");
+        s.until(120, "the rotation ends", async || known(&s).is_empty()).await;
+
+        // One that had begun before may have given out the new password already.
+        s.files = free;
+        notes(&s).await.unwrap();
+        sleep_ms(120_000).await;
+        rotate(&s).await;
+        sleep_ms(20_000).await;
+        s.files = taken;
+        notes(&s).await.unwrap();
+        sleep_ms(300_000).await;
+        assert_eq!(known(&s), [text]);
+        rotate(&s).await;
+        s.until(120, "the next one ends", async || known(&s).is_empty()).await;
+        s.fine();
+    });
+}
+/// Whoever may read the backups of a database is always named, and it is no login.
+#[test]
+fn to_restore_from_a_database_is_no_login() {
+    paused(async {
+        let mut s = Shop::new(23);
+        s.commit().await.unwrap();
+        let mut o = super::contract::object(s.core(), "Postgres/orders");
+        let other = "Postgres/orders-again";
+        let may = |o: &Object, role: &str| crate::compile::may(o, other, role);
+        assert!(!may(&o, "restore") && !may(&o, "owner") && may(&o, "app"));
+        let entry = Value::map([("to", other.into()), ("role", "restore".into())]);
+        let Value::Map(spec) = &mut o.spec else { panic!("a map") };
+        spec.insert("access".into(), Value::List(vec![entry]));
+        assert!(may(&o, "restore") && !may(&o, "app"), "it gives no right on the living one");
+
+        edit(&mut s.files, SHOP, PLAIN, "{ref: Postgres/orders, as: DB, access: restore}");
+        let l = load(&s.files, "targets/dev").unwrap();
+        let e = s.core().planner.apply(&l, &from("targets/dev"), None).await.map(drop).unwrap_err();
+        assert!(format!("{e:?}").contains("is no login for a program"), "{e:?}");
+    });
+}
+/// A release before took such an entry and gave `app` all the same. After an upgrade the program runs on, and
+/// a copy that breaks is replaced. Only the next apply of the files says no.
+#[test]
+fn an_upgrade_takes_no_role_from_a_running_program() {
+    paused(async {
+        let mut s = Shop::new(22);
+        let shop = String::from_utf8(s.files[SHOP].clone()).unwrap();
+        let count = shop.split("---\n").find(|t| t.starts_with("kind: Job")).unwrap();
+        let count = count.replace("name: migrate", "name: count").replace("  runOnce: orders-1\n", "");
+        let count = count.replace(", access: owner", "");
+        s.files.insert("packages/shop/count.yaml".into(), count.into());
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let before = s.files.clone();
+        let old = super::contract::object(s.core(), "Postgres/orders");
+        let mut listed = old.clone();
+        let entry = |to: &str, role: &str| Value::map([("to", to.into()), ("role", role.into())]);
+        let list = vec![
+            entry("Job/migrate", "owner"),
+            entry("Service/shop", "reader"),
+            entry("Job/count", "reader"),
+        ];
+        let Value::Map(spec) = &mut listed.spec else { panic!("a map") };
+        spec.insert("access".into(), Value::List(list));
+        let mut tx = s.core().db.tx("the release before");
+        tx.save(Some(&old), &listed);
+        s.core().db.commit(tx).await.unwrap();
+
+        let copies = s.node.ready("Service/shop");
+        s.start(i64::MAX, false);
+        sleep_ms(600_000).await;
+        assert_eq!(s.node.ready("Service/shop"), copies, "no copy was stopped");
+        assert_eq!(users(&s), as_user("a"));
+
+        // Until somebody applies a plan, `status`, `get` and `why` say what will change with it.
+        const SAYS: &str = "Service/shop uses `app`, and `access` does not give it";
+        async fn told(s: &Shop) -> [bool; 3] {
+            let (namespace, label) = ("/shop".to_owned(), "Postgres/orders".to_owned());
+            let get = Request::Get { namespace: namespace.clone(), label: label.clone() };
+            let mut out = [false; 3];
+            for (i, r) in [Request::Status, get, Request::Why { namespace, label }].into_iter().enumerate() {
+                out[i] = format!("{:?}", s.core().ask(r).await.unwrap()).contains(SAYS);
+            }
+            out
+        }
+        assert_eq!(told(&s).await, [true; 3]);
+        assert!(super::contract::object(s.core(), "Service/shop").is_ready());
+        let run = Request::Run { namespace: "/shop".into(), job: "count".into(), parameters: vec![] };
+        s.core().ask(run).await.unwrap();
+        s.until(120, "a job can still run", async || s.node.see(|n| n.done("Job/count")) == 1).await;
+
+        // More copies than before: the program can still be started with what it has.
+        let shop = super::contract::object(s.core(), "Service/shop");
+        let mut more = shop.clone();
+        let Value::Map(spec) = &mut more.spec else { panic!("a map") };
+        spec.insert("copies".into(), Value::Int(4));
+        let mut tx = s.core().db.tx("a person");
+        tx.save(Some(&shop), &more);
+        s.core().db.commit(tx).await.unwrap();
+        s.until(300, "a fourth copy", async || s.node.ready("Service/shop").len() == 4).await;
+        assert_eq!(users(&s), as_user("a"));
+
+        edit(&mut s.files, DATABASE, OWNER, &format!("{OWNER}    - {{to: Service/shop, role: reader}}\n"));
+        let l = load(&s.files, "targets/dev").unwrap();
+        let e = s.core().planner.apply(&l, &from("targets/dev"), None).await.map(drop).unwrap_err();
+        assert!(format!("{e:?}").contains("only `reader`"), "{e:?}");
+        sleep_ms(60_000).await;
+        assert_eq!(s.node.ready("Service/shop").len(), 4, "a refusal stops nothing");
+        assert_eq!(told(&s).await, [true; 3]);
+        s.files = before;
+        s.commit().await.unwrap();
+        assert_eq!(told(&s).await, [false; 3], "the files give everybody `app` again");
+        s.fine();
+    });
+}
+
 /// The login for a private registry: who may have it, where it goes, and what a new password does.
 #[test]
 fn a_login_for_a_private_registry() {
@@ -410,7 +626,7 @@ fn a_login_for_a_private_registry() {
         let host = kermanich_model::registry::repository(&image(&s.files)).0;
         let secret = |registry: &str, access: &str, source: &str| -> Vec<u8> {
             format!(
-                "kind: Secret\nname: images\nspec:\n  registry: {registry}\n  source: {{{source}}}\n  \
+                "kind: Secret\nname: images\nspec:\n  registry: {registry}\n  loginAt: login.example.com\n  source: {{{source}}}\n  \
                  access: [{access}]\n"
             )
             .into()
@@ -473,6 +689,7 @@ fn a_login_for_a_private_registry() {
             for c in copies.iter().map(|c| &n.copies[c].a) {
                 assert!(c.needs.contains(&"registry-logins".to_owned()));
                 assert_eq!((&c.logins[0].secret, c.logins[0].registry.as_str()), (&id, host.as_str()));
+                assert_eq!(c.logins[0].login_at.as_deref(), Some("login.example.com"));
                 assert!(c.secrets.iter().all(|x| x.secret != id), "it is no value for the program");
             }
         });
@@ -562,7 +779,7 @@ fn removing_a_database_waits_for_a_person() {
         s.files.insert(SHOP.into(), rest.join("---\n").into());
         s.commit().await.unwrap();
         sleep_ms(600_000).await;
-        assert_eq!(s.state("Postgres/orders"), Some(State::Retiring));
+        assert_eq!(s.state("Postgres/orders"), Some(State::Wanted));
         assert!(s.node.ready("Service/pg").len() == 1, "the server runs until a person agrees");
         assert_eq!(s.allow().await, ["Postgres/orders drop-database"]);
         s.until(180, "it goes", async || s.state("Postgres/orders").is_none()).await;

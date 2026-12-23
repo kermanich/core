@@ -13,6 +13,10 @@ fn entry(spec: &str) -> String {
 fn with(addresses: &str) -> String {
     entry(&format!("addresses: [{addresses}], announce: {{l2: {{}}}}"))
 }
+const ROUTER: &str = "{address: 10.0.0.254, asn: 64601}";
+fn routed(peers: &str, addresses: &str) -> String {
+    entry(&format!("addresses: [{addresses}], announce: {{bgp: {{asn: 64512, peers: [{peers}]}}}}"))
+}
 fn here(a: &str, holds: bool, why: &str) -> MovingHere {
     MovingHere { address: a.parse().unwrap(), holds, why: why.into(), stranger: None, but: String::new() }
 }
@@ -38,11 +42,67 @@ fn what_cannot_work_is_refused() {
             (with("100.64.0.9"), "cannot be an address for callers"),
             (with("\"fe80::1\""), "cannot be an address for callers"),
             (entry("addresses: [10.0.0.80, 10.0.0.81], announce: {l2: {firstNumber: 255}}"), "beyond 255"),
-            (entry("addresses: [10.0.0.80], announce: {bgp: {}}"), "is not supported yet"),
+            (entry("addresses: [10.0.0.80], announce: {bgp: {}}"), "asn"),
+            (routed("", "10.0.0.80"), "without a router"),
+            (routed("{address: 10.0.0.254, asn: 23456}", "10.0.0.80"), "is reserved"),
+            (routed("{address: router, asn: 64601}", "10.0.0.80"), "is no address such as"),
+            (routed("{address: \"fe80::1\", asn: 64601}", "10.0.0.80"), "is link-local"),
+            (routed("{address: 10.0.0.2, asn: 64601}", "10.0.0.80"), "is the machine n1 itself"),
+            (routed("{address: 10.0.0.80, asn: 64601}", "10.0.0.80"), "is one of the addresses themselves"),
+            (routed(&[ROUTER, ROUTER].join(", "), "10.0.0.80"), "is there twice"),
+            (routed(ROUTER, "10.0.0.80, \"2001:db8::80\""), "no router with an IPv6 address"),
+            (
+                entry(&format!(
+                    "addresses: [10.0.0.80], announce: {{l2: {{}}, bgp: {{asn: 64512, peers: [{ROUTER}]}}}}"
+                )),
+                "Either the machines share the addresses out, or all have them",
+            ),
         ] {
             let e = w.core().apply(&files(&text), "targets/dev").await.map(drop).unwrap_err();
             assert!(format!("{e:?}").contains(says), "{says}: {e:?}");
         }
+    });
+}
+/// Releases before took `entry` of a `Route` and never read it. Such an object stays as it is and goes on
+/// serving after an upgrade. Only files that still say it are refused.
+#[test]
+fn a_field_that_is_refused_now_harms_no_stored_object() {
+    paused(async {
+        let mut w = World4::new(6, 2).await;
+        let all = program("Service", "web", "web", "") + ROUTE + &with("10.0.0.80");
+        w.apply(&all).await;
+        w.ready(60, "Route/web").await;
+        let serves = |w: &World4| {
+            let edge = crate::traffic::edge(&w.core().db.view());
+            edge.hosts.iter().any(|h| h.hosts.contains(&"web.example.com".to_owned()))
+        };
+        assert!(serves(&w));
+        let old = w.object("Route/web");
+        let mut with_entry = old.clone();
+        let Value::Map(spec) = &mut with_entry.spec else { panic!("a map") };
+        spec.insert("entry".into(), "Entry/public".into());
+        let mut tx = w.core().db.tx("the release before");
+        tx.save(Some(&old), &with_entry);
+        w.core().db.commit(tx).await.unwrap();
+
+        // Everything starts anew, as after an upgrade.
+        w.start();
+        sleep_ms(120_000).await;
+        w.ready(60, "Route/web").await;
+        assert!(w.object("Route/web").spec.get("entry").is_some(), "nobody has touched it");
+        assert!(serves(&w));
+
+        let still = all.replace("to: Service/web}", "to: Service/web, entry: Entry/public}");
+        assert_ne!(still, all);
+        let e = w.core().apply(&files(&still), "targets/dev").await.map(drop).unwrap_err();
+        assert!(format!("{e:?}").contains("is not supported yet"), "{e:?}");
+        sleep_ms(60_000).await;
+        assert!(serves(&w), "a refusal takes nothing away");
+
+        w.apply(&all).await;
+        w.until(60, "it is gone", || w.object("Route/web").spec.get("entry").is_none()).await;
+        w.ready(60, "Route/web").await;
+        assert!(serves(&w));
     });
 }
 #[test]
@@ -201,5 +261,50 @@ fn whose_messages_do_not_go_out_is_named() {
         w.until(150, "two have it", || alerts(&w).contains(&"address:10.0.0.80/twice".into())).await;
         say(&w, 0, vec![here("10.0.0.80", false, "")]);
         w.until(700, "it is over", || alerts(&w).is_empty()).await;
+    });
+}
+/// With BGP every machine has every address, so several are no trouble, and none is.
+#[test]
+fn routers_hear_of_every_machine() {
+    paused(async {
+        let mut w = World4::new(7, 3).await;
+        // An agent that would settle it with VRRP must not hear of the addresses.
+        let (mut old, life) = FakeNode::numbered(&w.m, 4, Some(w.net.clone()));
+        old.hello.features.retain(|f| f != kermanich_proto::node::SPEAKS_BGP);
+        w.nodes.push((old, life, Default::default()));
+        w.connect(3);
+        w.apply(&(program("Service", "web", "web", "") + ROUTE + &with("10.0.0.80"))).await;
+        w.until(20, "VRRP on all", || (0..4).all(|i| told(&w, i).machines.len() == 4)).await;
+        w.apply(&(program("Service", "web", "web", "") + ROUTE + &routed(ROUTER, "10.0.0.80"))).await;
+        w.until(20, "the routers", || (0..3).all(|i| told(&w, i).bgp.is_some())).await;
+        let m = told(&w, 0);
+        let b = m.bgp.clone().unwrap();
+        assert_eq!((b.asn, b.routers.len(), b.routers[0].asn, b.bfd), (64_512, 1, 64_601, true));
+        assert_eq!(m.machines.iter().map(|m| &m.name[..]).collect::<Vec<_>>(), ["n1", "n2", "n3"]);
+        w.until(20, "the old one gives up", || told(&w, 3).addresses.is_empty()).await;
+        assert!(told(&w, 3).on_purpose_empty && told(&w, 3).bgp.is_none());
+
+        for i in 0..3 {
+            say(&w, i, vec![here("10.0.0.80", true, "")]);
+        }
+        sleep_ms(200_000).await;
+        assert_eq!(alerts(&w), Vec::<String>::new(), "three have it, as they should");
+        let text = |w: &World4| format!("{:?}", w.object("Entry/public").status);
+        w.until(20, "all are named", || text(&w).contains("n1, n2, n3")).await;
+
+        // One has lost its router. Callers do not notice, and somebody is told.
+        let mut one = here("10.0.0.80", true, "");
+        one.but = "no session with the router 10.0.0.253".into();
+        say(&w, 0, vec![one]);
+        say(&w, 1, vec![here("10.0.0.80", false, "it broke")]);
+        w.until(150, "an alert", || alerts(&w) == ["address:10.0.0.80/router"]).await;
+        assert!(text(&w).contains("n1: no session with the router 10.0.0.253"), "{}", text(&w));
+        assert!(text(&w).contains("n2 announces nothing: it broke"), "{}", text(&w));
+
+        // Nobody announces it.
+        for i in 0..3 {
+            say(&w, i, vec![here("10.0.0.80", false, "GoBGP is not installed")]);
+        }
+        w.until(150, "it is nowhere", || alerts(&w).contains(&"address:10.0.0.80".into())).await;
     });
 }

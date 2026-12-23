@@ -24,7 +24,7 @@ use sim::seen;
 #[inline(always)]
 fn seen(_: &'static str) {}
 mod state;
-pub use disk::{DiskStore, Leading, MemberState, OpenError, Options, Room, Start, format_of};
+pub use disk::{DiskStore, Leading, MemberState, OpenError, Options, Room, Start, format_of, newest_format};
 pub use member::Member;
 pub use memory::MemoryStore;
 pub use net::MemberError;

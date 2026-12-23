@@ -1,0 +1,7 @@
+kind: Upkeep
+name: all
+spec:
+  health:
+    close: [memory, disk]
+  updates:
+    window: {days: [tue, wed, thu], from: "02:00", until: "05:00", zone: Europe/Berlin}

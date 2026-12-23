@@ -1,0 +1,9 @@
+[Unit]
+Description=Answers at the door of kermanich dev
+[Service]
+ExecStart=/usr/local/lib/kermanich-dev/kermanich __inside door
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=1

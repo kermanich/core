@@ -1,0 +1,7 @@
+kind: TargetSet
+name: shop
+spec:
+  package: packages/shop
+  groups:
+    - {name: first, targets: [targets/test]}
+    - {name: rest, targets: [targets/berlin, targets/oslo], policy: pullRequest}

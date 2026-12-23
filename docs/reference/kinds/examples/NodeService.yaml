@@ -1,0 +1,9 @@
+kind: NodeService
+name: log-shipper
+spec:
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:…
+        args: [ship-logs]
+        resources: {cpu: 50m, memory: 64Mi}

@@ -16,7 +16,9 @@ use crate::{
 use kermanich_model::{Id, Object, State, Value};
 use kermanich_proto::{
     BoxFuture,
+    cloud::{access_boundary, access_path},
     engine::{Child, Next, Outcome, Perform, Reading, Step, Subject},
+    join::base64,
     node::CoreAt,
     tls::PublicKey,
 };
@@ -26,6 +28,8 @@ use std::net::IpAddr;
 pub const KIND: &str = "NodeGroup";
 pub const TEMPLATE: &str = "AWS::EC2::LaunchTemplate";
 pub const INSTANCE: &str = "AWS::EC2::Instance";
+pub const ROLE: &str = "AWS::IAM::Role";
+pub const PROFILE: &str = "AWS::IAM::InstanceProfile";
 /// The label that says which group a machine is of.
 pub const GROUP: &str = "group";
 
@@ -67,15 +71,74 @@ pub fn number(group: &str, name: &str) -> Option<usize> {
 fn aws(o: &Object, k: &str) -> Value {
     o.spec.get(&format!("aws.{k}")).cloned().unwrap_or(Value::Null)
 }
-fn template(o: &Object) -> Child {
+/// The role of the machines, by which they join by themselves. `None`: they join with a token.
+pub(crate) fn role(o: &Object) -> Option<String> {
+    aws(o, "role").as_text().filter(|r| !r.is_empty()).map(str::to_owned)
+}
+/// What the machines of a group with a role need to join by themselves.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Joining {
+    /// Where its role lies, and the policy that limits it: the writer may make no other.
+    path: String,
+    boundary: String,
+    /// The first start of a machine runs it. `None`: no member of the core is known, so there is nobody to ask.
+    script: Option<String>,
+}
+fn joining(c: &Context, v: &View, o: &Object) -> Option<Joining> {
+    role(o)?;
+    let account = crate::proof::account_of(v, o)?.place.account;
+    // In a fixed order, or the template would change each time that somebody else leads.
+    let mut cores = c.nodes.cores();
+    cores.sort_by_key(|c| (c.address, c.key));
+    let token = crate::proof::token(v, o, &cores, &c.installation).and_then(|t| t.write().ok());
+    Some(Joining {
+        path: access_path(&c.installation),
+        boundary: format!("arn:aws:iam::{account}:policy/{}", access_boundary(&c.installation)),
+        script: token.map(|t| script(&t)),
+    })
+}
+/// cloud-init runs it once, as root, with the programs of the image. The agent asks by itself from then on.
+fn script(token: &str) -> String {
+    let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    format!("#!/bin/sh\nPATH={path}\nexport PATH\nexec kermanich setup --join {token}\n")
+}
+/// A role that may do nothing, and the profile with which EC2 gives it to a machine. It only says who the machine is.
+fn identity(name: &str, j: &Joining) -> [Child; 2] {
+    let trust = Value::map([
+        ("Version", "2012-10-17".into()),
+        (
+            "Statement",
+            Value::List(vec![Value::map([
+                ("Effect", "Allow".into()),
+                ("Principal", Value::map([("Service", "ec2.amazonaws.com".into())])),
+                ("Action", "sts:AssumeRole".into()),
+            ])]),
+        ),
+    ]);
+    let role = Value::map([
+        ("RoleName", name.into()),
+        ("Path", Value::text(&j.path)),
+        ("PermissionsBoundary", Value::text(&j.boundary)),
+        ("AssumeRolePolicyDocument", trust),
+    ]);
+    let profile = Value::map([
+        ("InstanceProfileName", name.into()),
+        ("Path", Value::text(&j.path)),
+        ("Roles", Value::List(vec![link(ROLE, name, "RoleName")])),
+    ]);
+    [part(ROLE, name, role), part(PROFILE, name, profile)]
+}
+fn template(o: &Object, j: &Joining) -> Child {
+    let mut meta = vec![("HttpTokens", "required".into()), ("HttpEndpoint", "enabled".into())];
+    if role(o).is_some() {
+        // An answer does not live long enough to reach a copy, whose network is one step further.
+        meta.push(("HttpPutResponseHopLimit", Value::Int(1)));
+    }
     let mut data = vec![
         ("ImageId", aws(o, "image")),
         ("InstanceType", aws(o, "type")),
         // Only with a token from IMDSv2, and no tags in the metadata: nothing there is a secret anyway.
-        (
-            "MetadataOptions",
-            Value::map([("HttpTokens", "required".into()), ("HttpEndpoint", "enabled".into())]),
-        ),
+        ("MetadataOptions", Value::map(meta)),
         (
             "BlockDeviceMappings",
             Value::List(vec![Value::map([
@@ -107,6 +170,12 @@ fn template(o: &Object) -> Child {
     if let Value::List(g) = aws(o, "securityGroups") {
         data.push(("SecurityGroupIds", Value::List(g)));
     }
+    if let Some(r) = role(o) {
+        let name = link(PROFILE, &r, "InstanceProfileName");
+        data.push(("IamInstanceProfile", Value::map([("Name", name)])));
+        let script = j.script.as_deref().unwrap_or_default();
+        data.push(("UserData", Value::text(base64(script.as_bytes()))));
+    }
     let spec = Value::map([
         ("LaunchTemplateName", Value::text(format!("kermanich-{}", o.name))),
         ("LaunchTemplateData", Value::map(data)),
@@ -117,10 +186,14 @@ fn disk_gib(o: &Object) -> u64 {
     let bytes = o.spec.get("aws.disk").and_then(Value::as_text).and_then(kermanich_model::units::size);
     bytes.unwrap_or(20u64 << 30).div_ceil(1 << 30)
 }
-fn instance(o: &Object, n: usize) -> Child {
+const VERSION: &str = "LatestVersionNumber";
+/// `version`: the one that it is made with, for good. A link would follow the template, and then every change of
+/// the group would want to replace the machines that are there.
+fn instance(o: &Object, n: usize, version: Option<Value>) -> Child {
     let lt = Value::map([
-        ("LaunchTemplateId", link(TEMPLATE, &o.name, "LaunchTemplateId")),
-        ("Version", link(TEMPLATE, &o.name, "LatestVersionNumber")),
+        // Its name stays the same, also when somebody deletes it in AWS and it is made again.
+        ("LaunchTemplateName", link(TEMPLATE, &o.name, "LaunchTemplateName")),
+        ("Version", version.unwrap_or_else(|| link(TEMPLATE, &o.name, VERSION))),
     ]);
     part(
         INSTANCE,
@@ -128,15 +201,49 @@ fn instance(o: &Object, n: usize) -> Child {
         Value::map([("LaunchTemplate", lt), ("SubnetId", aws(o, "subnet"))]),
     )
 }
+/// The newest version of the template, as text.
+fn version(s: &Subject, group: &str) -> Option<Value> {
+    let v = child(s, TEMPLATE, group)?.status.get(VERSION)?;
+    v.as_text().filter(|t| !t.is_empty()).map(Value::text)
+}
+/// A machine that is there, as it was made. Those of earlier programs have a link to the version. Nothing has
+/// changed the template since, or they would have been asked about already, so it is the one that it has now.
+fn as_made(s: &Subject, c: &Object) -> Child {
+    let mut spec = c.spec.clone();
+    if let Value::Map(m) = &mut spec
+        && let Some(Value::Map(t)) = m.get_mut("LaunchTemplate")
+        && t.get("Version").is_some_and(|v| v.as_text().is_none())
+        && let Some(v) = version(s, &s.object.name)
+    {
+        t.insert("Version".into(), v);
+    }
+    part(INSTANCE, &c.name, spec)
+}
 /// For the plan, and for new machines. One that exists keeps what it was made with: a new template applies
-/// to new machines, and replacing a machine would be a delete.
-pub fn parts(o: &Object, s: Option<&Subject>) -> Vec<Child> {
-    let have = |n: usize| {
-        let c = s.and_then(|s| child(s, INSTANCE, &format!("{}-{n}", o.name)))?;
-        (c.state == State::Wanted).then(|| part(INSTANCE, &c.name, c.spec.clone()))
+/// to new machines, and replacing a machine would be a delete. A new one waits until the template is ready.
+pub fn parts(o: &Object, now: Option<(&Subject, &Seen)>, j: &Joining) -> Vec<Child> {
+    let s = now.map(|n| n.0);
+    let mut all: Vec<Child> = role(o).iter().flat_map(|r| identity(r, j)).collect();
+    let is = s.and_then(|s| child(s, TEMPLATE, &o.name)).filter(|c| c.state == State::Wanted);
+    let template = match is {
+        // Who knows no member has no better one.
+        Some(c) if role(o).is_some() && j.script.is_none() => part(TEMPLATE, &c.name, c.spec.clone()),
+        _ => template(o, j),
     };
-    let mut all = vec![template(o)];
-    all.extend((1..=count(o)).map(|n| have(n).unwrap_or_else(|| instance(o, n))));
+    let ready = now.is_some_and(|(s, seen)| seen.template && super::is_there(s, &template));
+    all.push(template);
+    all.extend((1..=count(o)).filter_map(|n| {
+        let Some(s) = s else { return Some(instance(o, n, None)) };
+        let stays = |c: &&Object| {
+            c.state == State::Wanted || now.is_some_and(|(_, seen)| seen.back.contains(&c.name))
+        };
+        let there = child(s, INSTANCE, &format!("{}-{n}", o.name)).filter(stays);
+        match there {
+            Some(c) => Some(as_made(s, c)),
+            None if ready => version(s, &o.name).map(|v| instance(o, n, Some(v))),
+            None => None,
+        }
+    }));
     all
 }
 
@@ -164,6 +271,22 @@ pub struct Seen {
     making: bool,
     /// A machine that is going now.
     going: Option<String>,
+    /// Ordered to go, still there, and wanted again: the files have the old number again, or an order to delete the
+    /// whole group was taken back. They are named again, or a question about them would stay, and whoever answers it
+    /// late would delete a machine that is wanted.
+    #[serde(default)]
+    back: Vec<String>,
+    /// Of machines that join by themselves: those that do not work, and why.
+    #[serde(default)]
+    missing: Vec<String>,
+    /// One whose machine was taken off the list by a person. It gets another instance.
+    #[serde(default)]
+    used_up: Option<String>,
+    /// The template is in AWS as it is ordered now, and its status names that version.
+    #[serde(default)]
+    template: bool,
+    #[serde(default)]
+    joining: Option<Joining>,
 }
 
 /// Does this machine host a member of the core? A member and the node beside it have different keys, so
@@ -207,7 +330,7 @@ pub fn by_instance(v: &View, instance: &str) -> Option<MachineRow> {
 }
 /// `i-0abc`, from the handle that the engine's create gave. `None`: it was never made, as far as we know.
 /// After the delete, the handle that went.
-fn made(v: &View, o: &Object) -> Option<String> {
+pub(crate) fn made(v: &View, o: &Object) -> Option<String> {
     let w = v.work(&o.id);
     let h = w.handle.or(w.removed)?;
     h.splitn(3, '/').nth(2).filter(|i| !i.is_empty()).map(str::to_owned)
@@ -216,10 +339,33 @@ fn ours(by: &str, o: &Object) -> bool {
     by == o.label()
 }
 
+/// Can this instance, which was ordered to go, be a machine of the group again? Not if its delete has begun, and not if
+/// the machine has left the list: it joins only once.
+fn can_stay(v: &View, c: &Object) -> bool {
+    let w = v.work(&c.id);
+    let begun = w.removed.is_some() || v.row::<crate::db::Intent>(c.id.as_str()).is_some();
+    let left =
+        made(v, c).is_none_or(|i| v.row::<GoneMachineRow>(&i).is_some()) || crate::proof::used_up(v, c);
+    !begun && !left
+}
+
 fn look(c: &Context, s: &Subject) -> Seen {
     let (v, o, now) = (c.db.view(), &s.object, c.db.world.now());
     let all = of_group(&v, o);
     let mut seen = Seen { joined: all.iter().map(|m| m.name.clone()).collect(), ..Seen::default() };
+    seen.joining = joining(c, &v, o);
+    // Ready alone can still speak of the template before its last change.
+    let settled = |c: &Object| c.is_ready() && v.work(&c.id).settled == c.spec_version;
+    seen.template = child(s, TEMPLATE, &o.name).is_some_and(settled);
+    if role(o).is_some() && !retiring(s) {
+        let its = |c: &&Object| {
+            let wanted = c.kind == INSTANCE && c.state == State::Wanted;
+            wanted && number(&o.name, &c.name).is_some_and(|n| n <= count(o))
+        };
+        let mine: Vec<&Object> = s.children.iter().filter(its).collect();
+        seen.missing = mine.iter().filter_map(|c| crate::proof::missing(&v, c, now)).collect();
+        seen.used_up = mine.iter().find(|c| crate::proof::used_up(&v, c)).map(|c| c.name.clone());
+    }
     // The last one first.
     let mut extra: Vec<(usize, &Object)> = s
         .children
@@ -229,9 +375,14 @@ fn look(c: &Context, s: &Subject) -> Seen {
         .filter(|(n, _)| *n > count(o))
         .collect();
     extra.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let (back, going): (Vec<&Object>, Vec<&Object>) = s
+        .children
+        .iter()
+        .filter(|c| c.kind == INSTANCE && c.state == State::Retiring && !retiring(s))
+        .partition(|c| number(&o.name, &c.name).is_some_and(|n| n <= count(o)) && can_stay(&v, c));
+    seen.back = back.into_iter().map(|c| c.name.clone()).collect();
     // One at a time: the last one is gone first.
-    let going = s.children.iter().find(|c| c.kind == INSTANCE && c.state == State::Retiring);
-    if let Some(c) = going.filter(|_| !retiring(s)) {
+    if let Some(c) = going.first() {
         seen.going = Some(c.name.clone());
         return seen;
     }
@@ -263,26 +414,52 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
         // Not by the exception: every instance goes past the gate with its own signature.
         return retire(s);
     }
-    if let Some(c) = &seen.going {
-        return wait(30, format!("{c} goes first"));
+    if let Some(c) = seen.going.as_ref().filter(|_| seen.back.is_empty()) {
+        return wait(
+            30,
+            match number(&o.name, c).is_some_and(|n| n <= count(o)) {
+                true => {
+                    format!("{c} gets a new machine once the old one is deleted, which needs a signature")
+                }
+                false => format!("{c} goes first"),
+            },
+        );
     }
-    let mut want = parts(o, Some(s));
+    let j = seen.joining.clone().unwrap_or_default();
+    if role(o).is_some()
+        && (j.boundary.is_empty() || j.script.is_none() && child(s, TEMPLATE, &o.name).is_none())
+    {
+        return wait(30, "no member of the core is known yet, so its machines would have nobody to ask");
+    }
+    let mut want = parts(o, Some((s, seen)), &j);
+    let waiting = want.iter().filter(|c| c.kind == INSTANCE).count() < count(o);
+    if let Some(name) = &seen.used_up {
+        // Its delete goes past the gate, and always with a signature, because the group does not shrink. When it has
+        // gone, the part is missing and a new one is made.
+        want.retain(|c| c.name != *name || c.kind != INSTANCE);
+    }
     // Those beyond the number stay until their turn.
     let beyond = s.children.iter().filter(|c| c.kind == INSTANCE && c.state == State::Wanted);
     let beyond: Vec<Child> = beyond
         .filter(|c| number(&o.name, &c.name).is_some_and(|n| n > count(o)))
         .filter(|c| seen.victim.as_deref() != Some(c.name.as_str()))
-        .map(|c| part(INSTANCE, &c.name, c.spec.clone()))
+        .map(|c| as_made(s, c))
         .collect();
     want.extend(beyond);
     let Some(victim) = &seen.victim else {
         if !super::have(s, &want) {
             return Step::Children(want);
         }
+        if let (None, true) = (not_ready(s), waiting) {
+            return wait(10, "waits for the launch template, whose version new machines are made with");
+        }
+        if let (None, false) = (not_ready(s), seen.missing.is_empty()) {
+            return wait(30, seen.missing.join(". "));
+        }
         return not_ready(s).unwrap_or(Step::Settled { recheck_seconds: 300 });
     };
     let keep = |mut want: Vec<Child>| {
-        want.push(part(INSTANCE, victim, child(s, INSTANCE, victim).map_or(Value::Null, |c| c.spec.clone())));
+        want.push(child(s, INSTANCE, victim).map_or(part(INSTANCE, victim, Value::Null), |c| as_made(s, c)));
         want
     };
     if !super::have(s, &keep(want.clone())) {
@@ -322,16 +499,20 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
 pub struct Groups;
 impl Controller for Groups {
     const KIND: &'static str = KIND;
-    const CHILDREN: &'static [&'static str] = &[TEMPLATE, INSTANCE];
+    const CHILDREN: &'static [&'static str] = &[ROLE, PROFILE, TEMPLATE, INSTANCE];
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
         Box::pin(async move { Ok(look(c, s)) })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         let step = decide(s, &seen);
+        let missing = seen.missing.iter().map(Value::text).collect();
         let mut n = next(s, step);
-        let names = seen.joined.iter().map(|x| Value::text(x));
+        let names = seen.joined.iter().map(Value::text);
         crate::builtin::set(&mut n.status, "machines", Value::List(names.collect()));
+        if role(&s.object).is_some() {
+            crate::builtin::set(&mut n.status, "notReady", Value::List(missing));
+        }
         n
     }
     fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
@@ -453,9 +634,23 @@ pub fn machine(v: &View, o: &Object) -> Option<kermanich_proto::engine::Machine>
 pub fn lines(v: &View, old: Option<&Object>, new: &Object) -> Vec<kermanich_model::PlanLine> {
     use kermanich_model::{Action, PlanLine};
     let kids = old.map(|o| v.children(&o.id)).unwrap_or_default();
-    let has = |label: &str| kids.iter().any(|c| c.label() == label && c.state == State::Wanted);
+    // One that was ordered to go and is still there is taken back, and no new one is made.
+    let stays = |c: &Object| c.state == State::Wanted || c.kind == INSTANCE && can_stay(v, c);
+    let has = |label: &str| kids.iter().any(|c| c.label() == label && stays(c));
     let mut out = vec![];
-    for c in parts(new, None) {
+    let all = parts(new, None, &Joining::default());
+    // Its role, if the file does not name it any more.
+    let of_it = |c: &&Object| {
+        [ROLE, PROFILE].contains(&c.kind.as_str())
+            && c.state == State::Wanted
+            && !all.iter().any(|p| p.kind == c.kind && p.name == c.name)
+    };
+    for c in kids.iter().filter(of_it) {
+        let mut l = PlanLine::new(c.label(), Action::Delete);
+        l.why = format!("{} does not name this role any more", new.label());
+        out.push(l);
+    }
+    for c in all {
         let label = format!("{}/{}", c.kind, c.name);
         if !has(&label) {
             let mut l = PlanLine::new(label, Action::Create);

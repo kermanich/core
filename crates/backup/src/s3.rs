@@ -4,7 +4,11 @@ use crate::{Credentials, bad};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1, header::HeaderValue};
 use hyper_util::rt::TokioIo;
-use kermanich_proto::Fault;
+use kermanich_gate::{self as gate, Said, Sender};
+use kermanich_proto::{
+    Fault,
+    backup::{Ask, File, Kind, Signed},
+};
 use ring::{digest, hmac};
 use std::{
     sync::Arc,
@@ -37,6 +41,7 @@ struct Keys {
 struct Answer {
     status: u16,
     etag: String,
+    length: Option<u64>,
     body: Bytes,
 }
 enum Trouble {
@@ -69,14 +74,13 @@ fn encode(s: &str, keep_slash: bool) -> String {
 fn sign(
     [method, path, query]: [&str; 3],
     headers: &mut Vec<(String, String)>,
-    body: &[u8],
+    hash: &str,
     keys: &Keys,
     region: &str,
     time: &str,
 ) {
-    let hash = sha256(body);
     headers.push(("x-amz-date".into(), time.into()));
-    headers.push(("x-amz-content-sha256".into(), hash.clone()));
+    headers.push(("x-amz-content-sha256".into(), hash.into()));
     if !keys.session.is_empty() {
         headers.push(("x-amz-security-token".into(), keys.session.clone()));
     }
@@ -145,6 +149,17 @@ impl S3 {
         more: &[(&str, String)],
         body: Bytes,
     ) -> Result<Answer, Trouble> {
+        let q = self.signed([method, key], query, more, &sha256(&body)).await?;
+        send(&q, body).await
+    }
+    /// `hash` is the SHA-256 of the content. S3 refuses any other content under this signature.
+    async fn signed(
+        &self,
+        [method, key]: [&str; 2],
+        query: &[(&str, &str)],
+        more: &[(&str, String)],
+        hash: &str,
+    ) -> Result<Signed, Trouble> {
         let (host, tls, base) = self.place().map_err(Trouble::No)?;
         let keys = keys(&self.credentials).await?;
         let path = match (base.as_str(), key) {
@@ -160,31 +175,40 @@ impl S3 {
         headers.extend(more.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
         let now = jiff::Timestamp::try_from(SystemTime::now()).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
         let time = now.strftime("%Y%m%dT%H%M%SZ").to_string();
-        sign([method, &path, &query], &mut headers, &body, &keys, &self.region, &time);
+        sign([method, &path, &query], &mut headers, hash, &keys, &self.region, &time);
         let target = if query.is_empty() { path } else { format!("{path}?{query}") };
-        let mut q = Request::builder().method(method).uri(target);
-        for (k, v) in headers {
-            let mut v = HeaderValue::from_str(&v)
-                .map_err(|_| Trouble::No(bad("the credentials have characters that do not belong there")))?;
-            v.set_sensitive(k == "authorization" || k == "x-amz-security-token");
-            q = q.header(k, v);
-        }
-        let q = q.body(Full::new(body)).map_err(|e| Trouble::No(bad(e.to_string())))?;
-        let again = |e: &dyn std::fmt::Display| Trouble::Again(format!("{host}: {e}"));
-        let (name, port) = match host.rsplit_once(':') {
-            Some((n, p)) if p.parse::<u16>().is_ok() => (n.to_owned(), host.clone()),
-            _ => (host.clone(), format!("{host}:443")),
+        Ok(Signed { method: method.into(), host, tls, target, headers })
+    }
+    /// One request about one file below `at`, for somebody who has no login. Whether they may do that was decided
+    /// before. It is good for 15 minutes: S3 refuses an older date.
+    pub async fn sign_for(&self, at: &str, ask: &Ask) -> Result<Signed, Fault> {
+        let file = |f: &File| format!("{at}{}", f.path());
+        let r = match ask {
+            Ask::List { kind, after } => {
+                let folder = format!("{at}{}/", kind.folder());
+                let after = after.clone().map(|name| file(&File { kind: *kind, name }));
+                let mut q = vec![("list-type", "2"), ("prefix", folder.as_str())];
+                q.extend(after.as_deref().map(|a| ("start-after", a)));
+                self.signed(["GET", ""], &q, &[], &sha256(b"")).await
+            }
+            Ask::Size(f) => self.signed(["HEAD", &file(f)], &[], &[], &sha256(b"")).await,
+            Ask::Read { file: f, from, to } => {
+                let to = to.map(|t| t.saturating_sub(1).to_string()).unwrap_or_default();
+                let range = [("range", format!("bytes={from}-{to}"))];
+                self.signed(["GET", &file(f)], &[], &range, &sha256(b"")).await
+            }
+            Ask::Write { file: f, sha256 } => {
+                // The one file whose name does not say what is in it.
+                let once = [("if-none-match", "*".to_owned())];
+                let more = if f.kind == Kind::Config { &once[..] } else { &[] };
+                self.signed(["PUT", &file(f)], &[], more, sha256).await
+            }
+            Ask::Remove(f) => self.signed(["DELETE", &file(f)], &[], &[], &sha256(b"")).await,
         };
-        let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&port)).await;
-        let tcp = tcp.map_err(|_| again(&"no connection within 10 s"))?.map_err(|e| again(&e))?;
-        if !tls {
-            return exchange(tcp, q).await.map_err(|e| again(&e));
-        }
-        let name =
-            rustls::pki_types::ServerName::try_from(name).map_err(|e| Trouble::No(bad(e.to_string())))?;
-        let s = timeout(Duration::from_secs(10), connector().map_err(Trouble::No)?.connect(name, tcp)).await;
-        let s = s.map_err(|_| again(&"no TLS within 10 s"))?.map_err(|e| again(&e))?;
-        exchange(s, q).await.map_err(|e| again(&e))
+        r.map_err(|t| match t {
+            Trouble::Again(why) => bad(why),
+            Trouble::No(f) => f,
+        })
     }
     /// Until there is an answer that another try would not change.
     async fn call(
@@ -321,6 +345,53 @@ impl S3 {
         if matches!(a.status, 200 | 204 | 404) { Ok(()) } else { Err(self.refused("a delete", &a)) }
     }
 }
+/// Without another try, and without looking at the answer.
+async fn send(s: &Signed, body: Bytes) -> Result<Answer, Trouble> {
+    let mut q = Request::builder().method(s.method.as_str()).uri(&s.target);
+    for (k, v) in &s.headers {
+        let mut v = HeaderValue::from_str(v)
+            .map_err(|_| Trouble::No(bad("the credentials have characters that do not belong there")))?;
+        v.set_sensitive(k == "authorization" || k == "x-amz-security-token");
+        q = q.header(k, v);
+    }
+    let q = q.body(Full::new(body)).map_err(|e| Trouble::No(bad(e.to_string())))?;
+    let host = &s.host;
+    let again = |e: &dyn std::fmt::Display| Trouble::Again(format!("{host}: {e}"));
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) if p.parse::<u16>().is_ok() => (n.to_owned(), host.clone()),
+        _ => (host.clone(), format!("{host}:443")),
+    };
+    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(&port)).await;
+    let tcp = tcp.map_err(|_| again(&"no connection within 10 s"))?.map_err(|e| again(&e))?;
+    if !s.tls {
+        return exchange(tcp, q).await.map_err(|e| again(&e));
+    }
+    let name = rustls::pki_types::ServerName::try_from(name).map_err(|e| Trouble::No(bad(e.to_string())))?;
+    let tls = timeout(Duration::from_secs(10), connector().map_err(Trouble::No)?.connect(name, tcp)).await;
+    let tls = tls.map_err(|_| again(&"no TLS within 10 s"))?.map_err(|e| again(&e))?;
+    exchange(tls, q).await.map_err(|e| again(&e))
+}
+/// For the member that leads: it has the login, so nobody else has to sign. Volumes are at `at`.
+pub struct Direct {
+    pub s3: S3,
+    pub at: String,
+}
+impl Sender for Direct {
+    fn sign(&self, ask: Ask) -> Said<'_, Signed> {
+        Box::pin(
+            async move { self.s3.sign_for(&self.at, &ask).await.map_err(|f| gate::Trouble::Away(f.text)) },
+        )
+    }
+    fn send(&self, q: Signed, body: Bytes) -> Said<'_, gate::Answer> {
+        Box::pin(async move {
+            match send(&q, body).await {
+                Ok(a) => Ok(gate::Answer { status: a.status, length: a.length, body: a.body }),
+                Err(Trouble::Again(why)) => Err(gate::Trouble::Away(why)),
+                Err(Trouble::No(f)) => Err(gate::Trouble::No(f.text)),
+            }
+        })
+    }
+}
 fn said(a: &Answer) -> String {
     let text = String::from_utf8_lossy(&a.body).into_owned();
     let word = |t| {
@@ -354,10 +425,11 @@ where
         let a = send.send_request(q).await.map_err(|e| e.to_string())?;
         let status = a.status().as_u16();
         let etag = a.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        let length = a.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
         let body =
             Limited::new(a.into_body(), PART + (1 << 20)).collect().await.map_err(|e| e.to_string())?;
         connection.abort();
-        Ok(Answer { status, etag, body: body.to_bytes() })
+        Ok(Answer { status, etag, length, body: body.to_bytes() })
     };
     timeout(ANSWER, work).await.map_err(|_| "no answer within two minutes".to_owned())?
 }
@@ -435,7 +507,7 @@ mod tests {
             ("range".to_owned(), "bytes=0-9".to_owned()),
         ];
         let what = ["GET", "/a%20b/c", "list-type=2&prefix=x%2Fy"];
-        sign(what, &mut h, b"", &keys, "eu-central-1", "20261220T100000Z");
+        sign(what, &mut h, &sha256(b""), &keys, "eu-central-1", "20261220T100000Z");
         let a = &h.last().unwrap().1;
         assert!(
             a.ends_with("Signature=fdbaada217e0d741136cdae9dbc844657684687ae80ce44c33f9362f49668f7c"),

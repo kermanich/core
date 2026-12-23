@@ -1,8 +1,13 @@
 //! Looks at this machine itself, so it also helps when the core does not run.
 use crate::show::{Paint, clean};
 use kermanich_courier::bao::{Bao, Health};
+use kermanich_file::known;
 use kermanich_gitsync::trust::read_sources;
-use kermanich_proto::{secrets, wire};
+use kermanich_proto::{
+    cloud::{BrokerReply, BrokerRequest},
+    secrets, wire,
+};
+use kermanich_setup::units;
 use serde_json::{Value as Json, json};
 use std::path::Path;
 use std::time::Duration;
@@ -20,6 +25,50 @@ struct Finding {
     next: String,
 }
 
+/// Names in the setting files that nobody knows. `sources.yaml` has its own line above.
+fn names(etc: &Path) -> Vec<Finding> {
+    let restart = |file: &str| match file {
+        "node.yaml" => "correct it, then: systemctl restart kermanich-node",
+        "ui.yaml" => "correct it, then: systemctl restart kermanich-ui",
+        "audit.yaml" => "correct it, then: systemctl restart kermanich-core",
+        "accounts.yaml" => "correct it, then start kermanich-broker-aws again",
+        "backup.yaml" => "kermanich backup setup writes this file",
+        _ => "correct it. Until then nothing is applied from Git",
+    };
+    let mild = known::MILD.iter().map(|f| (f, Grade::Warning, "It does nothing"));
+    let strict =
+        known::STRICT.iter().map(|f| (f, Grade::Problem, "The whole file does not count because of it"));
+    let mut out = vec![];
+    for ((file, names), grade, then) in mild.chain(strict).filter(|f| f.0.0 != "sources.yaml") {
+        let path = etc.join(file);
+        let mut say = |grade, text, next: &str| {
+            out.push(Finding { grade, what: "settings".into(), text, next: next.into() });
+        };
+        let text = match std::fs::read(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                say(Grade::Warning, format!("only root can look at {file}"), "sudo kermanich doctor");
+                continue;
+            }
+            Err(e) => {
+                say(Grade::Problem, format!("{}: {e}", path.display()), "look at the disk");
+                continue;
+            }
+        };
+        match kermanich_file::parse(file, &text) {
+            Ok(docs) => {
+                for l in docs.first().map(|d| known::unknown(file, d, names)).unwrap_or_default() {
+                    let end = if l.ends_with('?') { "" } else { "." };
+                    say(grade, format!("{l}{end} {then}"), restart(file));
+                }
+            }
+            Err(e) => say(Grade::Problem, e.to_string(), restart(file)),
+        }
+    }
+    out
+}
+
 /// The report, and whether there is a problem.
 pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
     let mut l: Vec<Finding> = Vec::new();
@@ -27,13 +76,13 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         l.push(Finding { grade, what: what.into(), text: clean(&text), next: next.into() })
     };
     use Grade::*;
-    for u in kermanich_setup::units::all() {
+    for u in kermanich_setup::units::all().into_iter().filter(units::Unit::is_wanted) {
         match kermanich_setup::is_active(u.name) {
             true => add(Good, u.name, "runs".into(), ""),
             false => add(Problem, u.name, "does not run".into(), &format!("journalctl -u {} -n 50", u.name)),
         }
     }
-    for s in ["client.sock", "courier.sock", "engines/postgres.sock"] {
+    for s in kermanich_setup::sockets() {
         let path = sockets.join(s);
         match std::os::unix::net::UnixStream::connect(&path) {
             Ok(_) => add(Good, s, "answers".into(), ""),
@@ -65,6 +114,11 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
             }
             Err(e) => add(Problem, d, e.to_string(), "kermanich setup"),
         }
+    }
+    if let Some(o) = kermanich_setup::upgrade::origin() {
+        // No fault: whoever builds them has none to compare with.
+        let version = kermanich_proto::version::shown();
+        add(Good, "programs", if o.is_empty() { version } else { format!("{version}: {o}") }, "");
     }
     match kermanich_setup::disk::shared() {
         Ok(l) if l.is_empty() => add(Good, "disk of the store", "programs do not use it".into(), ""),
@@ -110,6 +164,46 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         Ok(Ok(secrets::Reply::Health(Err(f)))) | Ok(Err(f)) => add(Problem, "courier", f.text, &f.fix),
         _ => add(Problem, "courier", "does not answer".into(), "journalctl -u kermanich-courier -n 50"),
     }
+    let aws = units::all().into_iter().filter(|u| u.needs == Some(units::ACCOUNTS));
+    let aws: Vec<_> = aws.map(|u| (u.is_installed(), u.is_wanted())).collect();
+    let connected = Path::new(units::ACCOUNTS).exists();
+    match (connected, aws.iter().all(|u| u.0)) {
+        (false, true) => add(Good, "AWS", "no account is connected".into(), ""),
+        (false, false) => add(Good, "AWS", "these programs have no part for it".into(), ""),
+        (true, false) => {
+            let next = format!("install a release, or remove {}", units::ACCOUNTS);
+            add(Problem, "AWS", "an account is connected, and its programs are missing".into(), &next)
+        }
+        (true, true) => {
+            let path = sockets.join("broker.sock");
+            let ask = wire::call::<_, BrokerReply>(&path, &BrokerRequest::Health);
+            // It asks AWS for each account.
+            match tokio::time::timeout(Duration::from_secs(20), ask).await {
+                Ok(Ok(BrokerReply::Health(l))) if l.is_empty() => {
+                    add(Warning, "AWS", format!("{} names no account", units::ACCOUNTS), "")
+                }
+                Ok(Ok(BrokerReply::Health(l))) => {
+                    for (account, r) in l {
+                        let what = format!("AWS account {account}");
+                        match r {
+                            Ok(_) => add(Good, &what, "gives us the role that reads".into(), ""),
+                            Err(f) => add(Problem, &what, f.text, &f.fix),
+                        }
+                    }
+                }
+                Ok(Err(f)) if f.code == "Forbidden" => {
+                    add(Warning, "AWS", "only root can ask the broker".into(), "sudo kermanich doctor")
+                }
+                Ok(Err(f)) => add(Problem, "AWS", f.text, "journalctl -u kermanich-broker-aws -n 50"),
+                _ => add(
+                    Problem,
+                    "AWS",
+                    "the broker does not answer".into(),
+                    "journalctl -u kermanich-broker-aws -n 50",
+                ),
+            }
+        }
+    }
     let file = "/etc/kermanich/sources.yaml";
     match std::fs::read(file).map_err(|e| format!("{file}: {e}")).and_then(|t| read_sources(file, &t)) {
         Ok(s) if s.is_empty() => {
@@ -117,6 +211,9 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         }
         Ok(s) => add(Good, "sources", format!("{} trusted repositories", s.len()), ""),
         Err(e) => add(Problem, "sources", e, "correct the file"),
+    }
+    for f in names(Path::new("/etc/kermanich")) {
+        add(f.grade, &f.what, f.text, &f.next);
     }
     match kermanich_setup::backup::doctor() {
         Ok(Some(t)) => add(Good, "backup", t, ""),
@@ -157,4 +254,28 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         }
     }
     (t, bad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_name_in_a_setting_file_is_found() {
+        let dir = std::env::temp_dir().join(format!("doctor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(names(&dir).is_empty(), "every file may be missing");
+        std::fs::write(dir.join("node.yaml"), "address: 192.0.2.11\nvolumeGruop: data\n").unwrap();
+        std::fs::write(dir.join("audit.yaml"), "file_days: 4000\n").unwrap();
+        std::fs::write(dir.join("ui.yaml"), "names: [console.example.com]\n").unwrap();
+        let l = names(&dir);
+        assert_eq!(l.len(), 2);
+        assert!(l[0].grade == Grade::Warning && l[1].grade == Grade::Problem);
+        assert_eq!(
+            l[0].text,
+            "node.yaml:2: `volumeGruop` is not known here. Did you mean `volumeGroup`? It does nothing"
+        );
+        assert!(l[0].next.ends_with("restart kermanich-node") && l[1].text.contains("`file-days`"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

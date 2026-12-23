@@ -1,0 +1,6 @@
+# One address that moves to another machine when its machine fails.
+kind: Entry
+name: public
+spec:
+  addresses: [192.0.2.10]
+  announce: {l2: {}}

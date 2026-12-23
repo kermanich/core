@@ -1,9 +1,9 @@
 //! `import aws`, `status aws` and `doctor aws`.
-use crate::{ask, show::clean, unexpected, usage};
+use crate::{ask, show::clean, terraform::HandOver, unexpected, usage};
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cloud::{CloudReply, CloudRequest, ImportReport, Place, Role, RoleCheck},
+    cloud::{CloudReply, CloudRequest, ImportReport, Place, Role, RoleCheck, same_identifier},
     wire,
 };
 use serde_json::{Value as Json, json};
@@ -41,14 +41,39 @@ fn ago(ms: u64) -> String {
 }
 
 /// Writes a new target. Nothing that exists is changed.
-pub async fn import(place: Place, to: &Path, kinds: Vec<String>, as_json: bool) -> Out {
+pub async fn import(place: Place, to: &Path, kinds: Vec<String>, from: Option<&Path>, as_json: bool) -> Out {
     known(&place.cloud)?;
     let folder = to.to_str().ok_or_else(|| usage("the folder's name is not readable text"))?.to_owned();
     if std::fs::read_dir(to).is_ok_and(|mut d| d.next().is_some()) {
         return Err(usage(format!("{folder} is not empty")).fix("name a new folder"));
     }
+    let name = folder.trim_matches('/').rsplit('/').next().unwrap_or_default().to_owned();
+    let beside = [format!("{name}-leave-terraform.sh"), format!("{name}-back-to-terraform.tf")];
+    let state = match from {
+        None => None,
+        Some(f) => {
+            if let Some(b) = beside.iter().find(|b| Path::new(b).exists()) {
+                return Err(usage(format!("{b} exists already")).fix("move it away, or go to another folder"));
+            }
+            let bad = |e: std::io::Error| Fault::new("CannotRead", format!("{}: {e}", f.display()));
+            let text = if f == Path::new("-") {
+                std::io::read_to_string(std::io::stdin())
+            } else {
+                std::fs::read_to_string(f)
+            };
+            Some(crate::terraform::read(&text.map_err(bad)?, &place)?)
+        }
+    };
+    let only = state.as_ref().map(crate::terraform::State::wanted).unwrap_or_default();
+    if state.is_some() && only.is_empty() {
+        return Err(usage("nothing in this state can be taken over in this account and region"));
+    }
+    // A core from before does not know `only`. Then at least the kinds are the right ones.
+    let mut kinds = kinds;
+    kinds.extend(only.iter().map(|o| o.0.clone()));
+    kinds.dedup();
     // An account with thousands of objects takes a while, and reading again costs nothing but calls.
-    let q = Request::Cloud(CloudRequest::Import { place, folder: folder.clone(), kinds });
+    let q = Request::Cloud(CloudRequest::Import { place, folder: folder.clone(), kinds, only: only.clone() });
     let socket = crate::sockets().join("client.sock");
     let mut answers = wire::ask::<_, Reply>(&socket, &q).await.map_err(crate::advice)?;
     let mut r = ImportReport::default();
@@ -57,6 +82,16 @@ pub async fn import(place: Place, to: &Path, kinds: Vec<String>, as_json: bool) 
             Reply::Cloud(CloudReply::Import(part)) => r.add(*part),
             _ => return Err(unexpected()),
         }
+    }
+    let more = |i: &kermanich_proto::cloud::Imported| {
+        !only.iter().any(|(k, id)| *k == i.kind && same_identifier(id, &i.identifier))
+    };
+    if state.is_some() && r.imported.iter().any(more) {
+        return Err(Fault::new(
+            "OldCore",
+            "the core is older than this program and cannot choose single objects",
+        )
+        .fix("kermanich upgrade"));
     }
     let broken = |e: std::io::Error| Fault::new("CannotWrite", format!("{folder}: {e}"));
     let inside = format!("{}/", folder.trim_matches('/'));
@@ -72,17 +107,71 @@ pub async fn import(place: Place, to: &Path, kinds: Vec<String>, as_json: bool) 
         std::fs::write(&file, text).map_err(broken)?;
     }
     let bad = !r.not_empty.is_empty() || !r.unreadable.is_empty();
-    Ok((if as_json { report_json(&r) } else { report(&r, &folder) }, bad as u8))
+    let hands = state.map(|s| s.hand_over(&r));
+    if let Some(h) = hands.as_ref().filter(|h| !h.goes.is_empty()) {
+        for (file, text) in beside.iter().zip([h.leave(&folder), h.back(&folder)]) {
+            std::fs::write(file, text)
+                .map_err(|e| Fault::new("CannotWrite", format!("{}: {e}", clean(file))))?;
+        }
+    }
+    let text = match (&hands, as_json) {
+        (h, true) => report_json(&r, h.as_ref(), &beside),
+        (None, false) => report(&r, &folder),
+        (Some(h), false) => report(&r, &folder) + &handed(h, &folder, &beside),
+    };
+    Ok((text, bad as u8))
 }
-fn report_json(r: &ImportReport) -> String {
+/// What changes hands, and the steps after it.
+fn handed(h: &HandOver, folder: &str, beside: &[String; 2]) -> String {
+    let mut o = String::from("\n");
+    let (parts, whole): (Vec<_>, Vec<_>) = h.goes.iter().partition(|g| g.part);
+    for (title, l) in [("From Terraform to kermanich", whole), ("Goes along, as a part of these", parts)] {
+        if !l.is_empty() {
+            o += &format!("{title}: {}\n", l.len());
+            l.iter().for_each(|g| o += &format!("  {}: {}\n", clean(&g.address), clean(&g.to)));
+        }
+    }
+    if !h.stays.is_empty() {
+        o += &format!("Stays in Terraform: {}\n", h.stays.len());
+        h.stays.iter().for_each(|(a, why)| o += &format!("  {}: {}\n", clean(a), clean(why)));
+        o += "If one of these sets something on an object above, leave that object to Terraform as well: delete it \
+              from the files and from the script. Never let both write the same object.\n";
+    }
+    if h.goes.is_empty() {
+        return o;
+    }
+    let folder = clean(folder);
+    o + &format!(
+        "\nNothing has changed hands yet. Next:\n\
+         1. kermanich plan {folder}\n   It has to say that nothing changes. Then apply it. kermanich only looks, and \
+         Terraform goes on as before.\n\
+         2. After some days: kermanich status aws\n   Differences that nobody made are a fault of ours. Leave these \
+         objects to Terraform.\n\
+         3. {}\n   It takes them out of the state of Terraform. How stands at its top.\n\
+         4. Write `manage: true` into {folder}/target.yaml, plan and apply. The plan names only the account. Our tags \
+         are the first thing that is written.\n\
+         The way back is in {}.\n",
+        clean(&beside[0]),
+        clean(&beside[1])
+    )
+}
+fn report_json(r: &ImportReport, h: Option<&HandOver>, beside: &[String; 2]) -> String {
     let pairs = |l: &[(String, String)]| -> Json { l.iter().map(|(a, b)| json!([a, b])).collect() };
-    let j = json!({
+    let mut j = json!({
         "files": r.files.iter().map(|f| &f.0).collect::<Vec<_>>(),
         "imported": r.imported.iter().map(|i| json!({"kind": i.kind, "name": i.name, "identifier": i.identifier})).collect::<Vec<_>>(),
         "unreadable": pairs(&r.unreadable), "notListed": pairs(&r.not_listed),
         "madeByCloud": pairs(&r.made_by_cloud), "others": pairs(&r.others),
         "cannotCheck": pairs(&r.cannot_check), "notEmpty": pairs(&r.not_empty), "secrets": pairs(&r.secrets),
     });
+    if let Some(h) = h {
+        let one = |g: &crate::terraform::Goes| json!({"address": g.address, "object": g.to, "part": g.part});
+        j["terraform"] = json!({
+            "goes": h.goes.iter().map(one).collect::<Vec<_>>(),
+            "stays": pairs(&h.stays),
+            "scripts": if h.goes.is_empty() { &[][..] } else { &beside[..] },
+        });
+    }
     format!("{j:#}\n")
 }
 fn report(r: &ImportReport, folder: &str) -> String {
@@ -210,13 +299,21 @@ pub async fn status(name: &str, as_json: bool) -> Out {
     Ok((o, 0))
 }
 
-pub async fn doctor(name: &str, as_json: bool) -> Out {
+pub async fn doctor(name: &str, place: Option<Place>, as_json: bool) -> Out {
     known(name)?;
-    let l = match cloud(CloudRequest::Doctor { place: None }, 600.0).await? {
+    let l = match cloud(CloudRequest::Doctor { place }, 600.0).await? {
         CloudReply::Doctor(l) => l,
         _ => return Err(unexpected()),
     };
-    let bad = l.iter().any(|c| c.problem.is_some() || !c.missing.is_empty());
+    let CloudReply::Status(s) = cloud(CloudRequest::Status, 20.0).await? else { return Err(unexpected()) };
+    let manages = |p: &Place| s.accounts.iter().any(|a| a.manage && a.place == *p);
+    // Reading is the first step, and somebody may want to stay there.
+    let reads_only = |c: &RoleCheck| {
+        let refused = c.problem.as_ref().is_some_and(|p| p.code == "RoleRefused");
+        let reader = l.iter().any(|r| r.place == c.place && r.role == Role::Reader && r.problem.is_none());
+        c.role == Role::Writer && refused && reader && !manages(&c.place)
+    };
+    let bad = l.iter().any(|c| (c.problem.is_some() || !c.missing.is_empty()) && !reads_only(c));
     if as_json {
         let one = |c: &RoleCheck| json!({"account": c.place.account, "region": c.place.region, "role": word(c.role), "problem": c.problem.as_ref().map(|p| &p.text), "missing": c.missing});
         return Ok((format!("{:#}\n", l.iter().map(one).collect::<Json>()), bad as u8));
@@ -228,6 +325,14 @@ pub async fn doctor(name: &str, as_json: bool) -> Out {
     for c in &l {
         let who = format!("{} {}", at(&c.place), word(c.role));
         match &c.problem {
+            Some(_) if reads_only(c) => {
+                o += &format!(
+                    "{who}: not allowed, so nothing can be changed. To allow it:\n  kermanich cloud connect aws \
+                     --account {} --region {} --write\n",
+                    clean(&c.place.account),
+                    clean(&c.place.region)
+                );
+            }
             Some(p) => {
                 o += &format!("{who}: {}\n", clean(&p.text));
                 if !p.fix.is_empty() {
@@ -236,8 +341,11 @@ pub async fn doctor(name: &str, as_json: bool) -> Out {
             }
             None if c.missing.is_empty() => o += &format!("{who}: has all rights that are needed\n"),
             None => {
-                o +=
-                    &format!("{who}: {} rights are missing. Add this policy to the role:\n", c.missing.len());
+                o += &format!(
+                    "{who}: {} rights are missing. If `kermanich cloud connect` made the role, run it again with \
+                     `--from <folder>` and apply the new file. If you made it, add this policy:\n",
+                    c.missing.len()
+                );
                 o += &format!("{:#}\n", policy(&c.missing));
             }
         }

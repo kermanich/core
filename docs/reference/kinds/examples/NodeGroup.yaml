@@ -1,0 +1,9 @@
+kind: NodeGroup
+name: workers
+spec:
+  class: aws
+  machines: 3
+  aws:
+    type: t4g.small
+    image: ami-0123456789abcdef0
+    subnet: subnet-0123456789abcdef0

@@ -280,7 +280,8 @@ fn a_plan_says_what_the_class_cannot_do() {
     paused(async {
         let s = Shop::service(29, 3).await;
         for (more, why) in [
-            (", snapshots: {every: 1h, keep: 1d}", "are not made for the class ceph"),
+            (", snapshots: {every: 1m, keep: 1d}", "is less than 5m"),
+            (", from: \"Volume/data@2026-12-21T10:00:00Z\"", "has no snapshots"),
             (", ceph: {cluster: other}", "no Ceph cluster `other`"),
         ] {
             let text = format!("---\nkind: Volume\nname: two\nspec: {{class: ceph, size: 1Gi{more}}}\n");
@@ -288,5 +289,185 @@ fn a_plan_says_what_the_class_cannot_do() {
             let e = format!("{:?}", s.w.core().apply(&files(&all), "targets/dev").await.unwrap_err());
             assert!(e.contains(why), "{e}");
         }
+    });
+}
+
+const TWO_DISKS: &str = "  copies: 3\n  volumes:\n    data: {class: ceph, size: 1Gi, mount: /data}\n    log: {class: ceph, size: 1Gi, mount: /log}\n";
+/// Numbers with their machines, as the copies that are not over say.
+fn numbers(s: &Shop) -> BTreeMap<u32, Id> {
+    let all = s.copies().into_iter().filter(|c| c.phase.is_some());
+    all.filter_map(|c| Some((c.slot?.number, c.node))).collect()
+}
+#[test]
+fn numbered_copies_take_their_disks_along() {
+    paused(async {
+        const DB: &str = "StatefulService/db";
+        // `Volume/data` is there as well. No program uses it, so it may leave a lost machine at once.
+        let cuts = |s: &Shop| {
+            let unused = s.w.object("Volume/data").id;
+            let all = s.storage.lock().unwrap();
+            all.cut.iter().filter(|c| c.0 != unused).map(|c| c.2).collect::<Vec<_>>()
+        };
+        let mut s = Shop::new(31, 4, &program("StatefulService", "db", "db", TWO_DISKS)).await;
+        s.w.ready(300, DB).await;
+        let first = numbers(&s);
+        assert_eq!(
+            first.values().collect::<BTreeSet<_>>().len(),
+            3,
+            "each on a machine of its own: {first:?}"
+        );
+        let of = |s: &Shop, n: &Id| s.w.nodes.iter().position(|x| x.0.id == *n).unwrap();
+        // A drain takes the copy and both disks elsewhere, and nobody is shut out.
+        let (i, old) = (of(&s, &first[&1]), first[&1].clone());
+        let q =
+            ClusterRequest::Drain { name: format!("n{}", i + 1), reason: "work".into(), for_ms: 3_600_000 };
+        s.w.ask(q).await.unwrap();
+        s.w.until(400, "number 1 runs elsewhere", || numbers(&s).get(&1).is_some_and(|n| *n != old)).await;
+        s.w.ready(200, DB).await;
+        assert!(cuts(&s).is_empty() && numbers(&s).len() == 3);
+        s.w.ask(ClusterRequest::Undrain { name: format!("n{}", i + 1) }).await.unwrap();
+
+        // A lost machine: nothing happens without the proof, because there must never be two of one number.
+        let node = numbers(&s)[&0].clone();
+        let j = of(&s, &node);
+        s.w.unplug(j);
+        sleep_ms(400_000).await;
+        assert!(cuts(&s).is_empty());
+        assert!(!crate::power::waits(&s.w.core().db.view(), &node).is_empty(), "here switching it off helps");
+        assert!(s.w.why(DB).contains("confirm-dead"), "{}", s.w.why(DB));
+        s.w.power_off(j);
+        s.dead(j).await;
+        s.w.until(400, "number 0 runs elsewhere", || numbers(&s).get(&0).is_some_and(|n| *n != node)).await;
+        s.w.ready(300, DB).await;
+        assert!(cuts(&s) == [TakeOver::Off; 2], "{:?}", cuts(&s));
+        let now = s.w.object(DB);
+        let retired = now.status.get("retired").and_then(|r| r.as_list()).unwrap().len();
+        assert_eq!((retired, numbers(&s).into_keys().collect::<Vec<_>>()), (0, vec![0, 1, 2]));
+        s.w.fine();
+    });
+}
+#[test]
+fn numbered_copies_are_told_in_the_plan_what_their_disks_cannot_do() {
+    paused(async {
+        let s = Shop::service(32, 3).await;
+        for (more, why) in [
+            ("class: ceph, ceph: {cluster: other}", "no Ceph cluster `other`"),
+            ("ceph: {cluster: main}", "is only for the class ceph"),
+        ] {
+            let disks = format!("  volumes: {{data: {{size: 1Gi, mount: /data, {more}}}}}\n");
+            let all = LOGIN.to_owned()
+                + DATA
+                + &program("Service", "app", "a", USES)
+                + &program("StatefulService", "db", "db", &disks);
+            let e = format!("{:?}", s.w.core().apply(&files(&all), "targets/dev").await.unwrap_err());
+            assert!(e.contains(why) && e.contains("volumes.data"), "{e}");
+        }
+    });
+}
+
+/// `data` with a rule, and more volumes after it.
+fn with(rule: &str, more: &str) -> String {
+    let data = DATA.replace("size: 1Gi", &format!("size: 1Gi{rule}"));
+    LOGIN.to_owned() + &data + &program("Service", "app", "a", USES) + more
+}
+async fn snapshot(s: &Shop) -> u64 {
+    let before = s.row().snapshots.len();
+    let (namespace, label) = ("/x".into(), "Volume/data".into());
+    s.w.core().ask(Request::Operate { namespace, label, operation: "snapshot".into() }).await.unwrap();
+    s.w.until(100, "a snapshot", || s.row().snapshots.len() > before).await;
+    *s.row().snapshots.iter().max().unwrap()
+}
+fn begins(name: &str, at: u64) -> String {
+    let from = format!("from: \"Volume/data@{}\"", crate::builtin::cron::rfc3339(at * 1000));
+    format!("---\nkind: Volume\nname: {name}\nspec: {{class: ceph, size: 2Gi, {from}}}\n")
+}
+#[test]
+fn snapshots_go_where_the_image_goes() {
+    paused(async {
+        let mut s = Shop::service(33, 4).await;
+        let (volume, storage) = (s.w.object("Volume/data").id, s.storage.clone());
+        let rule = || storage.lock().unwrap().rules[&volume];
+        assert_eq!(rule(), None);
+        s.w.apply(&with(", snapshots: {every: 1h, keep: 1d}", "")).await;
+        s.w.until(100, "the rule is there", || rule() == Some((3600, 86_400))).await;
+        let at = snapshot(&s).await;
+        // The machine is lost, and the next one neither forgets the snapshot nor makes the last one again.
+        let i = s.at();
+        s.w.unplug(i);
+        s.w.until(400, "it runs elsewhere", || s.at() != i && s.writes() == Some(s.at())).await;
+        s.w.ready(200, "Service/app").await;
+        assert_eq!((s.row().snapshots, rule()), (vec![at], Some((3600, 86_400))));
+        assert!(matches!(s.row().want, VolumeWant::Image { take: 0, .. }));
+        let second = snapshot(&s).await;
+        assert!(second > at && s.row().snapshots.len() == 2);
+        s.w.plug(i);
+        sleep_ms(60_000).await;
+
+        // To keep less loses some, so a person has to say yes.
+        s.w.approver().await;
+        s.w.apply(&with(", snapshots: {every: 1h, keep: 2h}", "")).await;
+        sleep_ms(60_000).await;
+        assert_eq!(rule(), Some((3600, 86_400)), "nobody has signed");
+        let all = s.w.core().db.view().rows::<OpRow>("");
+        let op = all.into_iter().find(|o| o.object == volume && waits(o)).expect("a request to sign");
+        s.w.sign(op.id.as_str()).await.unwrap();
+        s.w.until(100, "the rule is there", || rule() == Some((3600, 7200))).await;
+        s.w.fine();
+    });
+}
+#[test]
+fn a_new_image_begins_with_a_snapshot_on_the_machine_that_has_it() {
+    paused(async {
+        let s = Shop::service(34, 4).await;
+        let data = s.w.object("Volume/data").id;
+        let at = snapshot(&s).await;
+        s.w.apply(&with("", &begins("two", at))).await;
+        s.w.ready(200, "Volume/two").await;
+        let two = s.w.object("Volume/two").id;
+        let row = |id: &Id| s.w.core().db.view().row::<VolumeRow>(id.as_str()).unwrap();
+        assert_eq!(s.storage.lock().unwrap().begun, [(two.clone(), data.clone(), at)]);
+        assert_eq!(row(&two).node, row(&data).node);
+        // It has its content now, and moves like any other.
+        let i = s.at();
+        let q =
+            ClusterRequest::Drain { name: format!("n{}", i + 1), reason: "work".into(), for_ms: 3_600_000 };
+        s.w.ask(q).await.unwrap();
+        s.w.until(400, "both are elsewhere", || {
+            let l = s.storage.lock().unwrap();
+            [&two, &data].into_iter().all(|v| l.images[v].0.as_ref().is_some_and(|n| *n != s.node(i).id))
+        })
+        .await;
+        assert_eq!(s.storage.lock().unwrap().begun.len(), 1);
+        assert!(s.cuts().is_empty());
+        s.w.fine();
+    });
+}
+/// The machine with the snapshot is lost before the new volume is complete.
+#[test]
+fn a_new_image_follows_its_snapshot_and_never_begins_empty() {
+    paused(async {
+        let mut s = Shop::service(35, 4).await;
+        let at = snapshot(&s).await;
+        let (i, data) = (s.at(), s.w.object("Volume/data").id);
+        s.w.unplug(i);
+        s.w.apply(&with("", &begins("two", at))).await;
+        s.w.until(600, "the first one has moved", || s.at() != i && s.writes().is_some()).await;
+        s.w.ready(600, "Volume/two").await;
+        let two = s.w.object("Volume/two").id;
+        assert_eq!(s.storage.lock().unwrap().begun, [(two.clone(), data, at)]);
+        let r = s.w.core().db.view().row::<VolumeRow>(two.as_str()).unwrap();
+        assert_ne!(r.node, s.node(i).id);
+        s.w.fine();
+    });
+}
+#[test]
+fn a_snapshot_of_another_class_is_refused_in_the_plan() {
+    paused(async {
+        let s = Shop::service(36, 3).await;
+        let at = snapshot(&s).await;
+        let local = begins("two", at).replace("class: ceph, ", "");
+        let e =
+            format!("{:?}", s.w.core().apply(&files(&with("", &local)), "targets/dev").await.unwrap_err());
+        assert!(e.contains("another `class`"), "{e}");
     });
 }

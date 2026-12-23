@@ -171,10 +171,8 @@ fn what_is_passed_over_and_what_never_begins() {
         assert!(of(&p, "n1").why.iter().any(|w| w.contains("no majority")), "{p:?}");
 
         // Whoever can say nothing is not up to date, and nothing happens to it.
-        let mut s = w.nodes[2].0.state.lock().unwrap();
-        s.care.as_mut().unwrap().updates.as_mut().unwrap().due =
+        w.nodes[2].0.state.lock().unwrap().care.as_mut().unwrap().updates.as_mut().unwrap().due =
             Measured::Missing("no server answers".into());
-        drop(s);
         play(&mut w, 10 * 60, &[]).await;
         assert_eq!(of(&plan(&w).await, "n3").state, "unknown: no server answers");
         let stop = ClusterRequest::StopUpdates { reason: "a holiday".into() };

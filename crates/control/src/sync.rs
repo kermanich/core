@@ -124,6 +124,7 @@ impl Syncer {
                 folder: s.folder.clone(),
                 commit: s.commit.clone(),
                 accept: s.accept.clone(),
+                again: s.again,
             })
             .collect();
         let looks = self.sources.look(&applied).await;
@@ -163,6 +164,24 @@ impl Syncer {
         let mut say = |state: &str, text: String, fix: &str| {
             (s.state, s.text, s.fix) = (state.into(), text, fix.into());
         };
+        // Whatever the repository has now waits, also a folder that is gone. Mistakes and a lost repository are said as
+        // always, and change nothing either.
+        if let Some((why, fix)) =
+            row().and_then(|r| crate::patch::waits(&self.db.view(), &r, self.db.world.now()))
+        {
+            let new = match &l.found {
+                Found::Unchanged => Some(String::new()),
+                Found::Loaded(_) => {
+                    Some(format!("the commit {} waits: ", l.seen.get(..8).unwrap_or(&l.seen)))
+                }
+                Found::Removed => Some("the folder is gone, and that waits: ".into()),
+                _ => None,
+            };
+            if let Some(new) = new {
+                say("Patched", new + &why, &fix);
+                return s;
+            }
+        }
         match &l.found {
             Found::Unchanged if row().is_some_and(|r| r.detached) => {
                 say(

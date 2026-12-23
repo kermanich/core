@@ -22,32 +22,33 @@ use tokio::{net::UnixListener, task::JoinSet};
 const APART: Duration = Duration::from_millis(250);
 /// Folder of the socket that leads to another machine.
 pub static SOCKETS: OnceLock<PathBuf> = OnceLock::new();
+/// They lead into the VM of `kermanich dev`, and belong to the process that holds it.
+static IN_VM: OnceLock<()> = OnceLock::new();
+pub fn use_vm(run: PathBuf) {
+    let _ = (SOCKETS.set(run), IN_VM.set(()));
+}
+/// Folder of the sockets, if they lead into the VM.
+pub fn vm() -> Option<PathBuf> {
+    IN_VM.get().and_then(|()| SOCKETS.get()).cloned()
+}
 
 #[derive(Subcommand)]
 pub enum KeyCommand {
     /// On the other machine: make a key there and print its public half.
     New,
     /// On the core: whoever has this key is this person. Prints what that person needs.
-    Add {
-        person: String,
-        key: String,
-    },
+    Add { person: String, key: String },
     /// On the other machine: use what `add` has printed.
-    Use {
-        token: String,
-    },
+    Use { token: String },
     /// As root on a member: make a key that may do everything, for emergencies, in a new folder. Keep it
     /// with the recovery kit, not on a machine. Everybody sees when it is used.
-    Administrator {
-        folder: PathBuf,
-    },
+    Administrator { folder: PathBuf },
+    /// Keys that open this installation, whose they are, and when they were used.
     List,
     /// The key with this fingerprint opens nothing any more.
-    Remove {
-        fingerprint: String,
-    },
+    Remove { fingerprint: String },
 }
-fn folder() -> Result<PathBuf, Fault> {
+pub fn folder() -> Result<PathBuf, Fault> {
     if let Some(f) = std::env::var_os("KERMANICH_REMOTE") {
         return Ok(f.into());
     }
@@ -147,27 +148,102 @@ pub async fn keys(c: KeyCommand, json: bool) -> Out {
     Ok((table(&rows), 0))
 }
 
+/// The installation that this computer talks to, if the token has said its name.
+pub fn installation() -> Option<String> {
+    let t = fs::read_to_string(folder().ok()?.join("cores")).ok()?;
+    JoinToken::read(&t).map(|t| t.name).filter(|n| !n.is_empty())
+}
+
 /// Only where there is no core, and only if somebody has set it up.
-pub async fn connect(what: &What) -> Result<(), Fault> {
+pub async fn connect(what: &What, dev: bool) -> Result<(), Fault> {
     let here = !matches!(
         what,
-        What::Setup { .. }
+        What::Setup(_)
+            | What::Release(_)
+            | What::Uninstall(_)
             | What::Machine(_)
             | What::Store(_)
             | What::Key(KeyCommand::New | KeyCommand::Use { .. })
             // It opens the way itself.
             | What::Signin(_)
+            // Only when it does not know an answer.
+            | What::Explain { .. }
+            // It has its own way.
+            | What::Dev(_)
+            | What::Machine_ { .. }
+            | What::Inside(_)
+            // Files, and nothing else.
+            | What::Check(_)
+            | What::Init(_)
+            | What::Schema(_)
+            | What::Fmt { .. }
+            | What::Id
+            | What::Completion(_)
+            | What::Man(_)
+            // Later and silently, and only for a name.
+            | What::Complete(_)
+            | What::Ci(crate::ci::CiCommand::Login { .. })
+            // Writes a file for an account in which nothing is yet.
+            | What::Cloud(crate::accounts::CloudCommand::Start(_))
     );
-    if here { open().await.map(drop) } else { Ok(()) }
+    if !here {
+        return Ok(());
+    }
+    if !dev {
+        return open().await.map(drop);
+    }
+    // Never another one, also not when the VM is off.
+    let run = crate::dev::running();
+    use_vm(run.ok_or_else(|| {
+        Fault::new("Dev", "the VM of `kermanich dev` does not run").fix("kermanich dev up")
+    })?);
+    Ok(())
+}
+/// Whether this is a machine of an installation, or somebody says so.
+pub fn is_here() -> bool {
+    // Whoever names a folder means it, also on a machine that has a core: a job of CI there is not that core.
+    let named = std::env::var_os("KERMANICH_REMOTE").is_some();
+    std::env::var_os("KERMANICH_RUN").is_some() || !named && Path::new("/run/kermanich").exists()
+}
+/// Somebody asks for an installation, and nothing on this computer says where one is.
+pub fn nowhere() -> Fault {
+    if vm().is_some() {
+        return Fault::new("Unreachable", "the core in the VM does not answer").fix("kermanich dev status");
+    }
+    if SOCKETS.get().is_some() {
+        let text = "none of the machines in your key answers";
+        return Fault::new("Unreachable", text)
+            .fix("check the network, or ask whoever runs the installation");
+    }
+    let place = folder().map_or("~/.config/kermanich".into(), |f| f.display().to_string());
+    let text = format!(
+        "there is no installation to ask. Looked for one on this machine (/run/kermanich) and for a key to one elsewhere ({place}/cores)"
+    );
+    let mut next = vec![
+        "one runs elsewhere:  kermanich key new, and an owner says how to go on",
+        "you have a token:    kermanich key use <token>",
+        "only files to check: kermanich check <folder>, which needs none",
+    ];
+    if cfg!(target_os = "linux") {
+        next.push("make one to try:     kermanich dev up, in a small VM on this computer");
+        next.push("make one here:       kermanich setup, on an empty Debian 13 machine");
+    } else {
+        next.push("make one:            kermanich setup, on an empty Debian 13 machine. Not on this system");
+    }
+    Fault::new("Unreachable", text).fix(next.join("\n"))
 }
 /// `false`: there is a core here, or nobody has said where one is.
 pub async fn open() -> Result<bool, Fault> {
-    if std::env::var_os("KERMANICH_RUN").is_some() || Path::new("/run/kermanich").exists() {
+    if is_here() {
         return Ok(false);
     }
     let (dir, list) = (folder()?, folder()?.join("cores"));
     let text = match fs::read_to_string(&list) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Nobody has said where one is. Then the VM is the only one that can be meant.
+            crate::dev::running().into_iter().for_each(use_vm);
+            return Ok(false);
+        }
         r => r.map_err(io(&list))?,
     };
     let cores = JoinToken::read(&text).ok_or_else(|| usage(format!("{} is damaged", list.display())))?.cores;
@@ -222,7 +298,7 @@ pub async fn open() -> Result<bool, Fault> {
     Ok(true)
 }
 pub fn clean_up() {
-    if let Some(p) = SOCKETS.get() {
+    if let Some(p) = SOCKETS.get().filter(|_| vm().is_none()) {
         let _ = fs::remove_dir_all(p);
     }
 }

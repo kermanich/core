@@ -7,11 +7,12 @@ use crate::{
     cloud::{self, drift::DriftRow},
     courier::PlacementFile,
     db::{
-        Db, DetachedRow, Intent, OpKind, OpRow, Row as _, StrayRow, TimerRow, Tx, View, VolumeRow, Work,
-        WriteError, new_object, op_id, stray_plan, target_key, touched,
+        Db, DetachedRow, Intent, Leave, OpKind, OpRow, Row as _, StrayRow, TimerRow, Tx, View, VolumeRow,
+        Work, WriteError, new_object, op_id, stray_plan, target_key, touched,
     },
     engines::{Backend, Engines},
     gate::{Declared, Pass, Permit, Verdict, gate},
+    leave::Now,
     operations::finish,
     refs,
     world::{pause, sleep_ms},
@@ -156,6 +157,11 @@ impl Round {
         }
         tx
     }
+    /// With every question. Whoever takes the delete back at the same moment drops the questions that they see, and
+    /// this one is not among them. So one of the two writes has to fail, also when nothing else about the object changes.
+    fn also_the_object(&self, tx: &mut Tx) {
+        tx.save(Some(&self.old), &self.o);
+    }
     fn ready(&mut self, now: u64, answer: Answer, reason: &str, text: &str, fix: &str) {
         self.o.set_condition(Condition {
             name: "Ready".into(),
@@ -227,6 +233,7 @@ fn answers(v: &View, id: &Id) -> Vec<(OpRow, String, String)> {
 }
 /// Asks the gate about one call of this object, as things are now.
 /// `cores`: the members of the core now. Empty: nobody can tell, and no machine goes without a signature.
+#[allow(clippy::too_many_arguments)]
 pub fn ask_gate(
     v: &View,
     cores: &[CoreAt],
@@ -241,6 +248,16 @@ pub fn ask_gate(
     let moves = crate::builtin::aws::volume::moves(v, o);
     let facts =
         crate::builtin::aws::group::facts(v, cores, o, work.handle.as_deref().or(work.removed.as_deref()));
+    // Once a person was asked, only a person decides, also when the reason is gone. Anything can wake the object
+    // meanwhile, such as a new core.
+    let asked = |op: &OpRow| {
+        !op.operation
+            && !op.used
+            && op.step == step
+            && op.plan == plan
+            && matches!(op.kind, OpKind::Permit { .. })
+    };
+    let facts = facts.filter(|_| !v.operations(&o.id).iter().any(asked));
     let machine = facts.as_ref();
     let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves, machine };
     // Counting reads every key of the target, and only a delete needs it.
@@ -277,7 +294,8 @@ pub fn lost(loss: &Loss, o: &Object) -> Vec<Lost> {
     let namespace = String::new();
     vec![Lost { object: o.id.clone(), namespace, kind: o.kind.clone(), name: o.name.clone(), what }]
 }
-/// Orders a delete. Whether it may happen is decided later, by the gate, for every single step.
+/// Lets a delete begin. Whether it may happen is decided by the gate, for every single step. A delete that a person has
+/// to permit first does not come here before that: see `leave.rs`.
 pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: bool) {
     if old.state == State::Retiring {
         return;
@@ -287,6 +305,9 @@ pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: b
     tx.save(Some(old), &o);
     let mut w = v.work(&o.id);
     w.restart(plan, surprise);
+    w.waits = None;
+    w.over.clear();
+    w.begun = true;
     tx.put(w);
     drop_stale(tx, v, &o.id);
     if let Some(d) = v.row::<DetachedRow>(o.id.as_str()) {
@@ -300,7 +321,11 @@ pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: b
 }
 /// Forgets questions and pauses that belong to an earlier plan or have been answered.
 pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
+    let w = v.work(id);
     for op in v.operations(id).into_iter().filter(|op| !op.plan.starts_with("stray ")) {
+        if crate::leave::is_open(&op, &w) {
+            continue;
+        }
         match op.kind {
             // These are about the object and not about one plan for it.
             OpKind::Claim { .. } | OpKind::Plain => {}
@@ -446,6 +471,15 @@ impl Driver {
 
     /// One step for one object.
     pub async fn turn(&self, id: &Id) -> Result<Pause, WriteError> {
+        let p = self.step(id).await?;
+        // One that waits for others, and not for a person, looks now and then whether they are gone.
+        Ok(match (p, crate::leave::waits_for_others(&self.db.view(), id)) {
+            (Pause::Idle, true) => Pause::After(30_000),
+            (Pause::After(ms), true) => Pause::After(ms.min(30_000)),
+            (p, _) => p,
+        })
+    }
+    async fn step(&self, id: &Id) -> Result<Pause, WriteError> {
         // In the line before anything is read from the store: what is seen there after hours would be
         // old, and an old view of the store costs memory.
         let few = self.few.acquire().await;
@@ -475,6 +509,12 @@ impl Driver {
         }
         if matches!(r.o.state, State::Detached | State::Gone) {
             return Ok(Pause::Idle);
+        }
+        if let Some(p) = self.leaves(&r).await? {
+            return Ok(p);
+        }
+        if let Some(p) = self.list(&r).await? {
+            return Ok(p);
         }
         if let Some(t) = r.timer.as_ref().filter(|t| t.due > now) {
             return Ok(Pause::After(t.due - now));
@@ -655,7 +695,18 @@ impl Driver {
         Ok(p)
     }
     /// The same, and no question about this object is open any more.
-    async fn answered(&self, r: Round, p: Pause) -> Result<Pause, WriteError> {
+    async fn answered(&self, mut r: Round, p: Pause) -> Result<Pause, WriteError> {
+        // A rotation is over: the logins of before are locked. Whoever lost a role after it was asked for
+        // may have got the new password already.
+        let rotated = r.v.operations(&r.o.id).into_iter().find(|op| {
+            op.operation
+                && op.phase == Phase::Running
+                && op.step == "rotate"
+                && r.begins.as_ref().is_none_or(|b| b.id != op.id)
+        });
+        if let Some(op) = rotated {
+            r.o.conditions.retain(|c| !c.name.starts_with(crate::plan::OLD_PASSWORD) || c.since > op.created);
+        }
         let mut tx = r.tx(&self.db);
         for mut op in r.v.operations(&r.o.id) {
             let now = tx.now;
@@ -664,6 +715,7 @@ impl Driver {
                 // It begins with this very write.
                 _ if r.begins.as_ref().is_some_and(|b| b.id == op.id) => {}
                 _ if op.plan.starts_with("stray ") => {}
+                _ if crate::leave::is_open(&op, &r.work) => {}
                 OpKind::Claim { .. } => {}
                 OpKind::Question { .. } if op.asked.from == AskedFrom::Run => {}
                 _ if op.operation && op.phase == Phase::Running => finish(&mut tx, op, Phase::Done, ""),
@@ -908,6 +960,7 @@ impl Driver {
         let text = format!("the step `{step}` waits for a person: {why}");
         r.ready(self.now(), Answer::No, "NeedsPerson", &text, &format!("kermanich approve {id}"));
         let mut tx = r.tx(&self.db);
+        r.also_the_object(&mut tx);
         let open = OpKind::Permit { at: None };
         match r.v.row::<OpRow>(&id) {
             None => add_op(&mut tx, &r, 0, id, step, loss, why, open),
@@ -922,6 +975,103 @@ impl Driver {
         }
         self.db.commit(tx).await?;
         Ok(Pause::Idle)
+    }
+
+    /// Asks with what somebody has read before.
+    #[cfg(test)]
+    pub async fn asks(&self, v: View, id: &Id, step: &str) -> Result<(), WriteError> {
+        let r = Round::load(v, id).unwrap();
+        self.needs_permit(r, step, &Loss::Nothing, "a test").await.map(drop)
+    }
+
+    /// A delete that waits for a permit, or for those that need the object. `None`: the object goes on.
+    async fn leaves(&self, r: &Round) -> Result<Option<Pause>, WriteError> {
+        let (v, o, now) = (&r.v, &r.o, self.now());
+        let mut tx = self.db.tx("core");
+        tx.urgent = true;
+        let Some(order) = r.work.waits.clone().filter(|_| o.state == State::Wanted) else {
+            let all = crate::leave::from_before(v, o);
+            if all.is_empty() {
+                return Ok(None);
+            }
+            all.iter().for_each(|x| crate::leave::turn_back(&mut tx, v, x));
+            self.db.commit(tx).await?;
+            return Ok(Some(Pause::Now));
+        };
+        tx.expect_object(&r.old);
+        match crate::leave::now(v, o, now) {
+            Now::Stay => return Ok(None),
+            Now::Begin => crate::leave::begin(&mut tx, v, o, &order),
+            Now::AskAgain(mut op) => {
+                (op.kind, op.used, op.signed_by) = (OpKind::Permit { at: None }, false, vec![]);
+                op.created = tx.now;
+                r.also_the_object(&mut tx);
+                tx.put(*op);
+            }
+            Now::Decide => {
+                let f = first_step(&self.engines, v, o, &self.installation, now).await;
+                let gone = Object { state: State::Retiring, ..o.clone() };
+                let work = Work {
+                    plan: order.plan.clone(),
+                    surprise: order.surprise,
+                    done: vec![],
+                    ..r.work.clone()
+                };
+                let cores = self.engines.cores();
+                // It is a delete, whatever its first step does.
+                match ask_gate(v, &cores, &gone, &work, &f.step, Effect::Delete, &f.loss, now) {
+                    Verdict::Go(_) if !work.over.is_empty() => {
+                        r.also_the_object(&mut tx);
+                        ask(&mut tx, v, o, &order, &f.step, &f.loss, &work.over)
+                    }
+                    Verdict::Go(_) => crate::leave::begin(&mut tx, v, o, &order),
+                    Verdict::NeedsPerson(why) => {
+                        r.also_the_object(&mut tx);
+                        ask(&mut tx, v, o, &order, &f.step, &f.loss, &why)
+                    }
+                    Verdict::Never(_) => return Ok(None),
+                }
+            }
+        }
+        self.db.commit(tx).await?;
+        Ok(Some(Pause::Now))
+    }
+
+    /// An `allow` that would take many Routes out. Until somebody permits it, the list before it counts.
+    async fn list(&self, r: &Round) -> Result<Option<Pause>, WriteError> {
+        let Some(order) = r.work.list.clone().filter(|_| r.o.state == State::Wanted) else { return Ok(None) };
+        let (v, now) = (&r.v, self.now());
+        let mut tx = self.db.tx("core");
+        tx.urgent = true;
+        tx.expect_object(&r.old);
+        let asked = v.operations(&r.o.id).into_iter().find(|op| crate::leave::is_list(op, &r.work));
+        let permitted = asked
+            .as_ref()
+            .is_some_and(|op| matches!(op.kind, OpKind::Permit { at: Some(t) } if covers_now(t, now)));
+        // The gate counts only one hour. An open question stays open for longer, as long as the list takes anything out.
+        if asked.as_ref().is_some_and(|op| op.kind == OpKind::Permit { at: None })
+            && !crate::routes::taken_out(v, &r.o).is_empty()
+        {
+            return Ok(None);
+        }
+        match crate::routes::too_many(v, &r.o, now).filter(|_| !permitted) {
+            None => {
+                let mut o = r.o.clone();
+                crate::routes::put_in_force(&mut o);
+                tx.save(Some(&r.old), &o);
+                crate::routes::taken_out(v, &o).iter().for_each(|x| tx.count_delete(v, x));
+                let mut w = r.work.clone();
+                crate::leave::end_list(&mut tx, v, &o, &mut w);
+                tx.put(w);
+                tx.audit(Some(&o), "its `allow` is in force", Value::Null);
+            }
+            Some(why) => {
+                r.also_the_object(&mut tx);
+                ask(&mut tx, v, &r.o, &order, crate::leave::ALLOW, &Loss::Nothing, &why)
+            }
+        }
+        self.db.commit(tx).await?;
+        Ok(Some(Pause::Now))
     }
 
     /// Gate, intent, call, outcome: the only way to act outside.
@@ -1588,6 +1738,42 @@ fn orders(r: &Round, i: &Intent) -> Work {
 }
 fn question_id(o: &Object, code: &str) -> String {
     op_id(&o.id, code, &stamp(o).to_string())
+}
+/// Asks for the permit of a delete that has not begun.
+pub fn ask(tx: &mut Tx, v: &View, o: &Object, order: &Leave, step: &str, loss: &Loss, why: &str) {
+    let mut r = Round::load(v.clone(), &o.id).expect("it is in this picture");
+    r.work.plan = order.plan.clone();
+    let id = op_id(&o.id, step, &order.plan);
+    let rev = v.row::<OpRow>(&id).map_or(0, |op| op.rev);
+    add_op(tx, &r, rev, id, step, loss, why, OpKind::Permit { at: None });
+}
+/// Is a permit from then still good?
+pub fn covers_now(at: u64, now: u64) -> bool {
+    at <= now && now < at + crate::gate::PERMIT_MS
+}
+/// The first step of a delete.
+pub struct First {
+    pub step: String,
+    pub effect: Effect,
+    pub loss: Loss,
+    /// `false`: it cannot be known yet, because something else has to happen before.
+    pub known: bool,
+}
+pub async fn first_step(engines: &Engines, v: &View, old: &Object, installation: &str, now: u64) -> First {
+    let first = |loss, known| First { step: "remove".into(), effect: Effect::Delete, loss, known };
+    let data = kermanich_types::get(&old.kind).is_none_or(|d| d.holds_data);
+    let fallback = if data { Loss::Data } else { Loss::Nothing };
+    let Ok(b) = engines.of(&old.kind) else { return first(fallback, false) };
+    let o = Object { state: State::Retiring, ..old.clone() };
+    let mut work = v.work(&o.id);
+    work.done.clear();
+    let mut s = subject(v, &o, &work, installation, None, now);
+    s.reading = Some(b.read(&s).await);
+    match b.next(s).await.map(|n| n.step) {
+        Ok(Step::Call(c)) => First { step: c.step, effect: c.effect, loss: c.loss, known: true },
+        Ok(Step::Gone) => first(Loss::Nothing, true),
+        _ => first(fallback, false),
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss, reason: &str, kind: OpKind) {

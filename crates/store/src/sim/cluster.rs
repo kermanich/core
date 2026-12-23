@@ -118,7 +118,8 @@ impl Wires for Wired {
 
 fn place(i: usize, round: u8) -> Place {
     let mut key = [round; 32];
-    key[0] = i as u8;
+    // Never all zeros: that stands for a member that had no key yet.
+    key[0] = i as u8 + 1;
     Place { name: format!("m{i}-{round}"), address: i.to_string(), key: PublicKey(key) }
 }
 

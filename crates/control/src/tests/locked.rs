@@ -32,6 +32,24 @@ fn is_peer(w: &World4, of: usize, who: usize) -> bool {
 }
 
 #[test]
+fn a_wrong_name_in_its_settings_is_shown_and_changes_nothing() {
+    paused(async {
+        let mut w = World4::new(17, 2).await;
+        let said = "node.yaml:2: `volumeGruop` is not known here. Did you mean `volumeGroup`?";
+        w.nodes[1].0.state.lock().unwrap().unknown = vec![said.into()];
+        w.connect(1);
+        sleep_ms(5_000).await;
+        let n = listed(&w, "n2").await;
+        assert_eq!((n.state.as_str(), n.why.as_str()), ("ready", said));
+        assert_eq!(listed(&w, "n1").await.why, "");
+        // Corrected, and the agent started again.
+        w.nodes[1].0.state.lock().unwrap().unknown.clear();
+        w.connect(1);
+        sleep_ms(5_000).await;
+        assert_eq!(listed(&w, "n2").await.why, "");
+    });
+}
+#[test]
 fn a_machine_that_cannot_open_its_keys_gets_nothing_new_and_loses_nothing() {
     paused(async {
         let mut w = World4::new(3, 3).await;

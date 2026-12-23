@@ -100,21 +100,28 @@ fn a_role_reaches_as_far_as_its_namespace() {
             terminal: None,
             more: false,
         };
+        let connect = || Request::Connect {
+            namespace: "/shop".into(),
+            label: "Secret/s".into(),
+            port: None,
+            copy: None,
+            look: true,
+        };
         let remove = || Request::Cluster(ClusterRequest::RemoveNode { name: "n1".into() });
         let confirm = || Request::Cluster(ClusterRequest::Undrain { name: "n1".into() });
-        // Person, and what is open to them: look, apply, set a secret, exec, undrain, remove a node.
+        // Person, and what is open to them: look, apply, set a secret, connect, exec, undrain, remove a node.
         let table = [
-            ("stranger", [false, false, false, false, false, false]),
-            ("kermanich-ui", [true, false, false, false, false, false]),
-            ("eve", [true, false, false, false, false, false]),
-            ("dev", [true, true, false, false, false, false]),
-            ("ops", [true, true, true, false, false, false]),
-            ("ann", [true, true, true, true, true, true]),
-            ("ann (ui)", [true, true, true, true, true, true]),
-            ("root", [true, true, true, true, true, true]),
+            ("stranger", [false, false, false, false, false, false, false]),
+            ("kermanich-ui", [true, false, false, false, false, false, false]),
+            ("eve", [true, false, false, false, false, false, false]),
+            ("dev", [true, true, false, false, false, false, false]),
+            ("ops", [true, true, true, true, false, false, false]),
+            ("ann", [true, true, true, true, true, true, true]),
+            ("ann (ui)", [true, true, true, true, true, true, true]),
+            ("root", [true, true, true, true, true, true, true]),
         ];
         for (who, open) in table {
-            let all = [get("/shop"), apply("/shop", shop), set(), exec(), confirm(), remove()];
+            let all = [get("/shop"), apply("/shop", shop), set(), connect(), exec(), confirm(), remove()];
             for (n, (q, open)) in all.into_iter().zip(open).enumerate() {
                 let refused = ask(who, q).await.err().is_some_and(|f| f.code == "NotAllowed");
                 assert_eq!(!refused, open, "{who}, request {n}");

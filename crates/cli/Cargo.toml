@@ -12,22 +12,51 @@ kermanich-backup.workspace = true
 kermanich-control.workspace = true
 kermanich-courier.workspace = true
 kermanich-file.workspace = true
+kermanich-github.workspace = true
 kermanich-gitsync.workspace = true
 kermanich-model.workspace = true
 kermanich-proto.workspace = true
+kermanich-release.workspace = true
 kermanich-setup.workspace = true
 kermanich-store.workspace = true
 kermanich-types.workspace = true
 base64.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["string"] }
+jiff.workspace = true
 rpassword.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+# Apple's framework for VMs, for `kermanich dev`. Exactly these versions: they are bindings that a program made.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSData", "NSError", "NSObject", "NSString", "NSURL",
+] }
+objc2-virtualization = { version = "=0.3.2", default-features = false, features = [
+    "std", "block2", "dispatch2",
+    "VZBootLoader", "VZDiskImageStorageDeviceAttachment", "VZEFIBootLoader", "VZEFIVariableStore",
+    "VZEntropyDeviceConfiguration", "VZError", "VZFileSerialPortAttachment", "VZGenericMachineIdentifier",
+    "VZGenericPlatformConfiguration", "VZMACAddress", "VZMemoryBalloonDeviceConfiguration",
+    "VZNATNetworkDeviceAttachment", "VZNetworkDeviceAttachment", "VZNetworkDeviceConfiguration",
+    "VZPlatformConfiguration", "VZSerialPortAttachment", "VZSerialPortConfiguration", "VZSocketDevice",
+    "VZSocketDeviceConfiguration", "VZStorageDeviceAttachment", "VZStorageDeviceConfiguration",
+    "VZVirtioBlockDeviceConfiguration", "VZVirtioConsoleDeviceSerialPortConfiguration",
+    "VZVirtioEntropyDeviceConfiguration", "VZVirtioNetworkDeviceConfiguration", "VZVirtioSocketConnection",
+    "VZVirtioSocketDevice", "VZVirtioSocketDeviceConfiguration",
+    "VZVirtioTraditionalMemoryBalloonDeviceConfiguration", "VZVirtualMachine", "VZVirtualMachineConfiguration",
+] }
 [dev-dependencies]
+rustix = { workspace = true, features = ["pty"] }
+kermanich-docs.workspace = true
 kermanich-sign.workspace = true
 ed25519-dalek.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 [lints]
 workspace = true

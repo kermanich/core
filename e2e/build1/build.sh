@@ -16,8 +16,12 @@ docker run --rm -v "$ROOT:/src:ro" -v "$OUT:/out" -v kerm-e2e-target:/target -v 
     build node kermanich-node kermanich-hold
     build postgres kermanich-engine-postgres
     build ui kermanich-ui
+    build aws kermanich-broker-aws kermanich-engine-aws kermanich-aws-sim
     cd /target/release
-    for p in kermanich kermanich-core kermanich-courier kermanich-node kermanich-hold kermanich-engine-postgres kermanich-ui; do
+    for p in kermanich kermanich-core kermanich-courier kermanich-node kermanich-hold kermanich-engine-postgres kermanich-ui \
+        kermanich-broker-aws kermanich-engine-aws kermanich-aws-sim; do
         install -m 755 "$p" "/out/$p.new" && mv "/out/$p.new" "/out/$p"
     done'
+# Setup installs without it too, but only without the parts for AWS (../../aws/schemas/README.md).
+[ ! -f "$ROOT/aws/schemas/aws.types" ] || install -m 644 "$ROOT/aws/schemas/aws.types" "$OUT/"
 ls -l "$OUT"

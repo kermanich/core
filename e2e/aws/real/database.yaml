@@ -1,0 +1,18 @@
+kind: AWS::RDS::DBSubnetGroup
+name: db
+spec:
+  DBSubnetGroupDescription: test
+  SubnetIds: ["@A@", "@B@"]
+---
+kind: AWS::RDS::DBInstance
+name: db
+spec:
+  DBInstanceIdentifier: "@RUN@"
+  Engine: postgres
+  DBInstanceClass: db.t4g.micro
+  AllocatedStorage: "20"
+  StorageType: gp3
+  MasterUsername: shop
+  ManageMasterUserPassword: true
+  PubliclyAccessible: false
+  DBSubnetGroupName: {from: AWS::RDS::DBSubnetGroup/db}

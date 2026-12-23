@@ -149,6 +149,19 @@ fn a_lost_machine_is_one_message_and_its_end_another() {
     });
 }
 #[test]
+fn an_alert_that_is_off_is_not_told() {
+    paused(async {
+        let mut w = World4::new(1, 3).await;
+        begin(&w, &program("Service", "web", "web", "  copies: 3\n"), "    off: [machine]\n").await;
+        w.ready(60, "Service/web").await;
+        sleep_ms(17 * M).await;
+        w.power_off(1);
+        sleep_ms(30 * M).await;
+        let told: Vec<_> = got(&w).iter().flat_map(|g| names(g, "alerts")).collect();
+        assert!(!told.iter().any(|n| n.starts_with("machine:")), "{told:?}");
+    });
+}
+#[test]
 fn what_falls_and_stands_up_again_is_told_once() {
     paused(async {
         let mut w = World4::new(2, 1).await;
@@ -281,6 +294,25 @@ fn a_time_to_be_quiet() {
             Some(kermanich_proto::node::Pool { used: 96, ..Default::default() });
         sleep_ms(10 * M).await;
         assert_eq!(got(&w)[2]["alerts"][0]["urgent"], true);
+    });
+}
+/// Deleted files come back with a trim, but not what a snapshot holds. So whoever deletes and sees nothing change has
+/// to read why.
+#[test]
+fn a_full_pool_says_what_snapshots_hold() {
+    let pool = |used, held| Some(kermanich_proto::node::Pool { used, held, ..Default::default() });
+    paused(async {
+        let w = World4::new(16, 2).await;
+        begin(&w, "", "").await;
+        w.nodes[0].0.state.lock().unwrap().pool = pool(85, Some(12 << 30));
+        sleep_ms(5 * M).await;
+        let a = ask(w.core(), "root", ClusterRequest::Alerts).await.unwrap().alerts;
+        assert!(a.len() == 1 && a[0].text.contains("Snapshots hold 12 GiB"), "{a:?}");
+        // They are gone, and the room of deleted files is back.
+        w.nodes[0].0.state.lock().unwrap().pool = pool(20, None);
+        sleep_ms(10 * M).await;
+        let a = ask(w.core(), "root", ClusterRequest::Alerts).await.unwrap().alerts;
+        assert!(a.iter().all(|a| a.ended > 0), "{a:?}");
     });
 }
 #[test]
@@ -447,4 +479,60 @@ fn a_test_message_and_who_may_send_it() {
         assert!(got(&w)[0]["subject"].as_str().unwrap().contains("this is a test"));
         assert!(w.core().db.view().rows::<ReceiverRow>("").is_empty());
     });
+}
+
+/// The program and the docs are two things, and the address between them breaks without a word.
+#[test]
+fn every_alert_has_a_page() {
+    use crate::alerts::{PAGES, page_of};
+    let folder = kermanich_docs::folder().join("alerts");
+    let read = |slug: &str| std::fs::read_to_string(folder.join(format!("{slug}.md"))).unwrap_or_default();
+    let index = read("index");
+    let mut bad = vec![];
+    for (form, slug) in PAGES {
+        let t = read(slug);
+        // `machine:<machine>/keys` on the page is `machine:*/keys` here.
+        let mut named = String::new();
+        for p in t.split('<') {
+            named.push_str(p.split_once('>').map_or(p, |x| x.1));
+            named.push('*');
+        }
+        if !named.contains(&format!("`{form}"))
+            && !named.contains(&format!("`{}", form.trim_end_matches('*')))
+        {
+            bad.push(format!("{slug}.md does not name `{form}`"));
+        }
+        for h in ["What it means", "What to do", "When it is over"] {
+            if !t.contains(&format!("\n## {h}\n")) {
+                bad.push(format!("{slug}.md does not say: {h}"));
+            }
+        }
+        if !index.contains(&format!("]({slug}.md)")) {
+            bad.push(format!("index.md does not name {slug}.md"));
+        }
+    }
+    for f in std::fs::read_dir(folder).unwrap() {
+        let f = f.unwrap().file_name().into_string().unwrap();
+        let slug = f.trim_end_matches(".md");
+        if slug != "index" && !PAGES.iter().any(|p| p.1 == slug) {
+            bad.push(format!("no alert leads to {f}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    for (alert, slug) in [
+        ("machine:m2", "machine-lost"),
+        ("machine:m2/keys", "machine-keys"),
+        ("ready:/shop/Service/keys", "not-ready"),
+        ("address:2001:db8::80", "address-nowhere"),
+        ("address:10.0.0.80/twice", "address-twice"),
+        ("hardware:m1/disk-sda/silent", "disk-silent"),
+        ("hardware:m1/disk-sda/worn", "disk-failing"),
+        ("hardware:m1/memory/corrected", "memory"),
+        ("updates:m3/old", "updates-old"),
+        ("alert:/shop/Alert/blind", "own-rule"),
+        ("alert:/shop/Alert/slow/blind", "own-rule-blind"),
+        ("something new", "index"),
+    ] {
+        assert_eq!(page_of(alert), slug, "{alert}");
+    }
 }

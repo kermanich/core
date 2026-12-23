@@ -8,7 +8,7 @@ set -uo pipefail
 NAME=${NAME:-kerm-closed} FAILED=0
 A=10.77.0.80 B=10.77.0.81 SIX=fd77::80
 vm() { echo "$NAME-$1"; }
-on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep -v 'level=' >&2); }
+on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep --line-buffered -v 'level=' >&2); }
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 check() { local what=$1; shift; if "$@"; then say "PASS  $what"; else say "FAIL  $what"; FAILED=$((FAILED + 1)); fi; }
 until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done; }
@@ -18,6 +18,11 @@ who() { local i; for i in ${EDGES:-3 4 5}; do on $i "ip -o address show to $1" 2
 one() { [[ $(who "$1") =~ ^[345]$ ]]; }
 is_on() { [ "$(who "$1")" = "$2" ]; }
 moved() { local n; n=$(who "$1"); [[ $n =~ ^[345]$ ]] && [ "$n" != "$2" ]; }
+# On how many machines the shop's copies are, by their addresses (100.64.<machine>.x). After a machine was lost all
+# of them are on one, and they part a minute after another is there. Until then a power cut takes the whole shop,
+# and that is not what is measured here.
+copies() { on 1 'kermanich get Service/shop -n /shop' | grep -oE '^100\.64\.[0-9]+' | grep -oE '[0-9]+$' | sort -n | uniq -c | tr -s ' \n' ' '; }
+apart() { [ "$(copies | wc -w)" -ge 4 ]; }
 start() { ${KERM_VM_START:-limactl --tty=false start} "$(vm "$1")" >/dev/null; }
 
 trap 'on 1 "systemctl stop caller" 2>/dev/null' EXIT
@@ -84,15 +89,21 @@ check "status says where they are" until_ok 60 eval 'on 1 "kermanich get Entry/p
 on 1 "systemctl reset-failed caller 2>/dev/null; systemd-run -q --unit caller python3 -I /root/caller.py $A"
 sleep 3
 measure "nothing happens" 500 20 true
+say "copies and the machine's part of their address:$(copies)"
+check "the shop runs on two machines" until_ok 240 apart; say "now:$(copies)"
 
 # ---- a machine loses its power ----
-h=$(who $A); say "$A is on m$h"
+# m3 runs no copy of the shop. The hard case is a machine that has the address and copies too.
+[ "$(who $A)" != 3 ] || { on 3 'systemctl restart kermanich-node'; sleep 15; }
+h=$(who $A); say "$A is on m$h"; check "and copies of the shop too" eval '[ "$h" = 4 ] || [ "$h" = 5 ]'
 measure "power cut of the machine with the address" 5000 12 limactl stop -f "$(vm "$h")"
 EDGES=$(tr -d "$h" <<< 345 | sed 's/./& /g')
 check "another machine has it" one $A
 unset EDGES; n=$(who $A)
 measure "the machine comes back" 500 5 start "$h"
-check "m$h is ready" until_ok 300 state "m$h" ready
+# m3 is a member that runs no programs, so it is closed when all is well.
+well=ready; [ "$h" = 3 ] && well=closed
+check "m$h is $well" until_ok 300 state "m$h" $well
 sleep 20; check "the address stays where it is" is_on $A "$n"
 
 # ---- the agent hangs ----
@@ -130,6 +141,7 @@ measure "they hear each other again" 2000 10 on "$h" 'nft delete table inet deaf
 check "one machine has it" one $A
 
 # ---- no core ----
+check "the shop runs on two machines again" until_ok 240 apart; say "copies:$(copies)"
 off() { local i; for i in 1 2 3; do on $i 'systemctl stop kermanich-core'; done; }
 measure "every core stops" 500 15 off
 h=$(who $A); [ "$h" = 3 ] && say "NOTE  the holder is a member of the core too"

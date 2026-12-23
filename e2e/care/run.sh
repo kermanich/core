@@ -7,7 +7,7 @@ set -uo pipefail
 OUT=$1 HERE=$(cd "$(dirname "$0")" && pwd) NAME=${NAME:-kerm-care} FAILED=0
 REPO=$HERE/../build4/repo ALL="1 2 3 4 5"
 vm() { echo "$NAME-$1"; }
-on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep -v 'level=' >&2); }
+on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep --line-buffered -v 'level=' >&2); }
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 check() { local what=$1; shift; if "$@"; then say "PASS  $what"; else say "FAIL  $what"; FAILED=$((FAILED + 1)); fi; }
 until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 2; done; }

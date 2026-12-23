@@ -1,0 +1,72 @@
+# kermanich in GitLab CI: checks the files of each merge request, and shows what they would change.
+#
+#   include:
+#     - remote: https://kermanich.github.io/get/gitlab/v0.yml
+#       inputs: {installation: prod, server: kj1.…, rule: shop}
+#
+# `kermanich ci allow` prints these lines. None of them is a secret. Without `server` the files are only checked.
+spec:
+  inputs:
+    version:
+      description: Release of kermanich, such as 0.3.1. Without it the newest
+      default: ""
+    targets:
+      default: targets/*
+    installation:
+      default: ""
+    server:
+      default: ""
+    rule:
+      default: ""
+    stage:
+      default: test
+    image:
+      description: Any Linux with a shell, curl and ssh-keygen. Others are installed with apt
+      default: debian:13-slim
+---
+.kermanich:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  # A cache would be shared with branches of others.
+  cache: []
+  variables:
+    KERMANICH_VERSION: $[[ inputs.version ]]
+    KERMANICH_TARGETS: $[[ inputs.targets ]]
+    KERMANICH_SERVER: $[[ inputs.server ]]
+    KERMANICH_RULE: $[[ inputs.rule ]]
+  before_script:
+    - command -v curl >/dev/null && command -v ssh-keygen >/dev/null || { apt-get -q update && apt-get -q install -y --no-install-recommends ca-certificates curl openssh-client; }
+    # The key of this job. On a runner of your own the next job must not find it.
+    - export KERMANICH_REMOTE=$(mktemp -d); trap 'rm -rf "$KERMANICH_REMOTE"' EXIT; export PATH="$KERMANICH_REMOTE:$PATH"
+    - curl -fsSL --proto =https -o "$KERMANICH_REMOTE/install.sh" https://kermanich.github.io/get/install.sh
+    - sh "$KERMANICH_REMOTE/install.sh" --to "$KERMANICH_REMOTE" ${KERMANICH_VERSION:+--version "$KERMANICH_VERSION"}
+kermanich-check:
+  extends: .kermanich
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - kermanich check $KERMANICH_TARGETS --format junit --output check.xml || { kermanich check $KERMANICH_TARGETS; exit 1; }
+  artifacts:
+    when: always
+    reports:
+      junit: check.xml
+kermanich-plan:
+  extends: .kermanich
+  rules:
+    # A merge request from a fork runs in the fork, and the installation would refuse it.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID && "$[[ inputs.server ]]" != ""
+  id_tokens:
+    KERMANICH_ID_TOKEN:
+      aud: kermanich:$[[ inputs.installation ]]
+  script:
+    - kermanich ci login
+    # Whoever may read the project may read this. Names of objects only where few can.
+    - if [ "$CI_PROJECT_VISIBILITY" = private ]; then counts=; else counts=--counts; fi
+    - code=0; kermanich plan $KERMANICH_TARGETS $counts --format junit --output plan.xml || code=$?
+    - kermanich plan $KERMANICH_TARGETS --format markdown $counts || true
+    # 0 nothing changes, 2 changes, 3 a person has to approve something after the merge.
+    - case $code in 0|2|3) ;; *) exit 1;; esac
+  artifacts:
+    when: always
+    reports:
+      junit: plan.xml

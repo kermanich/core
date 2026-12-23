@@ -35,6 +35,29 @@ use kermanich_proto::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Kinds that a core takes care of itself. All others belong to an add-on, whose engine checks them too.
+pub const KINDS: &[&str] = &[
+    "Service",
+    "StatefulService",
+    "NodeService",
+    "NetworkPolicy",
+    "Job",
+    "Config",
+    "Identity",
+    "Domain",
+    "Bucket",
+    "Entry",
+    "Alert",
+    "Telemetry",
+    "Upkeep",
+    "Route",
+    "Secret",
+    "Workflow",
+    "TargetSet",
+    "Promotion",
+    "Volume",
+    "NodeGroup",
+];
 pub fn is_workload(kind: &str) -> bool {
     matches!(kind, "Service" | "Job" | "StatefulService" | "NodeService")
 }
@@ -101,7 +124,7 @@ impl<K: Controller> Engine for Local<K> {
         };
         Manifest {
             name: "core".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: kermanich_proto::version::NAME.into(),
             types: vec![t],
             child_kinds: K::CHILDREN.iter().map(|k| (*k).into()).collect(),
             needs_network: false,

@@ -58,7 +58,13 @@ impl World {
     }
     fn applied(&self, commit: &str) -> Applied {
         let repository = self.url();
-        Applied { repository, folder: "targets/dev".into(), commit: commit.into(), accept: None }
+        Applied {
+            repository,
+            folder: "targets/dev".into(),
+            commit: commit.into(),
+            accept: None,
+            again: false,
+        }
     }
     /// The one finding for `targets/dev`.
     async fn see(&self, a: Option<&Applied>) -> Found {
@@ -118,6 +124,31 @@ async fn the_table() {
     assert!(matches!(w.see(Some(&w.applied(&gone))).await, Found::Loaded(_)));
 }
 
+#[tokio::test]
+async fn parameters() {
+    let w = World::new("parameters");
+    let with = |set: &str| TARGET.replace("shop}\n", &format!("shop, parameters: {{{set}}}}}\n"));
+    let value = |f: Found| match f {
+        Found::Loaded(l) => l.objects[0].spec.get("values.x").unwrap().as_text().unwrap().to_owned(),
+        f => panic!("{f:?}"),
+    };
+    w.write("packages/shop/a.yaml", "kind: Config\nname: a\nspec: {values: {x: \"at {domain}\"}}\n");
+    w.write("packages/shop/package.yaml", "parameters: {domain: {type: host}}\n");
+    w.write("targets/dev/target.yaml", &with("domain: a.example.com"));
+    let one = w.applied(&w.commit());
+    assert_eq!(value(w.see(None).await), "at a.example.com");
+    assert!(matches!(w.see(Some(&one)).await, Found::Unchanged));
+    // Nothing but the value, in one place or the other.
+    w.write("targets/dev/target.yaml", &with("domain: b.example.com"));
+    let two = w.applied(&w.commit());
+    assert_eq!(value(w.see(Some(&one)).await), "at b.example.com");
+    w.write("targets/dev/target.yaml", TARGET);
+    w.commit();
+    assert!(broken(w.see(Some(&two)).await).contains("targets/dev/target.yaml:5"), "it asks for one");
+    w.write("packages/shop/package.yaml", "parameters: {domain: {type: host, default: c.example.com}}\n");
+    w.commit();
+    assert_eq!(value(w.see(Some(&two)).await), "at c.example.com");
+}
 #[tokio::test]
 async fn pins() {
     let w = World::new("pins");

@@ -125,6 +125,55 @@ fn a_terminal_both_ways() {
     });
 }
 
+/// From a laptop to a port of a copy: which one, by whom, and never through an agent that cannot do it.
+#[test]
+fn a_connection_from_outside() {
+    paused(async {
+        let mut s = Shop::new(14);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let to = |port, look| Request::Connect {
+            namespace: "/shop".into(),
+            label: "Service/shop".into(),
+            port,
+            copy: None,
+            look,
+        };
+        let Reply::Text(port) = s.core().ask(to(None, true)).await.unwrap() else { panic!("no port") };
+        let e = s.core().ask(to(Some(9), true)).await.unwrap_err();
+        assert!(e.code == "NoPort" && e.text.contains(&port), "{e:?}");
+        let entries = |s: &Shop| {
+            let audit = s.core().db.view().audit();
+            audit.into_iter().filter(|a| a.what == crate::connect::WHAT).collect::<Vec<_>>()
+        };
+        assert!(entries(&s).is_empty(), "whoever only looks connects to nothing");
+        let open = |s: &Shop, who: &'static str| {
+            let (say, more) = mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(4);
+            let (api, q) = (s.core().api.clone(), to(None, false));
+            (tokio::spawn(async move { api.talk(who, q, &tx, more).await }), say, rx)
+        };
+        // Two at the same time, as a browser does it, and one entry for both.
+        let (one, say, mut rx) = open(&s, "root");
+        assert!(text(rx.recv().await.unwrap()).starts_with("port "));
+        let (two, _say, mut other) = open(&s, "root");
+        assert!(text(other.recv().await.unwrap()).starts_with("port "));
+        say.send(Input::Bytes(b"hello".to_vec())).await.unwrap();
+        assert_eq!(text(rx.recv().await.unwrap()), "hello");
+        let all = entries(&s);
+        assert_eq!((all.len(), all[0].who.as_str(), all[0].label.as_str()), (1, "root", "Service/shop"));
+        // Much later it is worth a new one.
+        sleep_ms(crate::connect::ONE_ENTRY_MS + 1).await;
+        let (three, _say, mut rx) = open(&s, "root");
+        rx.recv().await.unwrap();
+        assert_eq!(entries(&s).len(), 2);
+        // Whoever closes the laptop ends it on the machine too.
+        [one, two, three].iter().for_each(|t| t.abort());
+        sleep_ms(100).await;
+        assert!(s.node.state.lock().unwrap().talks.is_empty());
+    });
+}
+
 #[test]
 fn nobody_fills_the_memory_of_the_other() {
     paused(async {

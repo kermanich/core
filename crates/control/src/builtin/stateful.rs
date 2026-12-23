@@ -20,7 +20,7 @@ use kermanich_model::{Id, Loss, Object, State, Value, units};
 use kermanich_proto::{
     BoxFuture, Fault,
     engine::{Child, Effect, Next, Outcome, Perform, Reading, Step, Subject},
-    node::Mount,
+    node::{Mount, VolumeWant},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -59,6 +59,15 @@ pub struct Where {
     /// Why a copy cannot start there now.
     #[serde(default)]
     blocked: Option<String>,
+    /// All its disks can go to another machine.
+    #[serde(default)]
+    follow: bool,
+    /// Its disks are ordered away for good, so they do not come back with their machine.
+    #[serde(default)]
+    destroyed: bool,
+    /// There is such a machine now. Only known while this one is being emptied.
+    #[serde(default)]
+    may_go: bool,
 }
 /// Kept between turns.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -70,6 +79,10 @@ pub struct Numbers {
     next: u32,
     /// No longer run. Their disks stay until a person decides.
     retired: BTreeSet<u32>,
+    /// Those of the retired whose machine is confirmed dead. Their disks go the way of a deleted `Volume`: a
+    /// signature, the days for which it is kept, another signature. Else that machine could not be forgotten
+    /// for as long as this object exists.
+    lost: BTreeSet<u32>,
     /// All have been ready once, so a later start needs no order.
     complete: bool,
     version: String,
@@ -88,12 +101,13 @@ fn disk(o: &Object, volume: &str, n: u32) -> String {
 fn address(o: &Object, n: u32) -> Option<Ipv4Addr> {
     o.status.get("addresses")?.as_map()?.get(&n.to_string())?.as_text()?.parse().ok()
 }
-/// Every disk of every number, also of those that have retired: a disk that is not named would go.
+/// Every disk of these numbers. One that is not named goes, so those that have retired are named as well.
 fn children(o: &Object, all: impl Iterator<Item = u32>) -> Vec<Child> {
     all.flat_map(|n| {
         volumes(o).map(move |(name, spec)| {
             let mut s: BTreeMap<String, Value> = spec.as_map().cloned().unwrap_or_default();
-            s.retain(|k, _| matches!(k.as_str(), "size" | "filesystem" | "keepAfterDelete" | "snapshots"));
+            let its = ["class", "ceph", "size", "filesystem", "keepAfterDelete", "snapshots"];
+            s.retain(|k, _| its.contains(&k.as_str()));
             Child { kind: "Volume".into(), name: disk(o, name, n), spec: Value::Map(s), shared: false }
         })
     })
@@ -113,6 +127,8 @@ impl Controller for Sets {
                 let number = d.name.rsplit_once('-').and_then(|(_, n)| n.parse().ok());
                 let row = v.row::<VolumeRow>(d.id.as_str());
                 let m = row.as_ref().and_then(|r| v.row::<MachineRow>(r.node.as_str()));
+                let follows = row.as_ref().is_some_and(super::ceph::has);
+                let row_want = row.as_ref().map(|r| r.want.clone());
                 if let (Some(n), Some(m)) = (number, m) {
                     let holder = row.and_then(|r| r.holder).and_then(|h| v.copy(&h)).filter(|h| !h.is_over());
                     let taken = holder.map(|_| "another copy still writes to its disk".to_owned());
@@ -120,8 +136,19 @@ impl Controller for Sets {
                         let t = compiled.as_ref().ok()?;
                         Some(place::full(c, o, t, Some(&m.node), &[], now)?.why)
                     };
-                    let before = places.get(&n).and_then(|w| w.blocked.clone());
+                    let old = places.get(&n);
+                    let before = old.and_then(|w| w.blocked.clone());
+                    let follow = follows && old.is_none_or(|w| w.follow);
+                    let may_go = follow
+                        && m.draining(now)
+                        && old.is_none_or(|w| w.may_go)
+                        && super::volume::can_move(c, &v, &d.id, now);
+                    let destroyed = old.is_some_and(|w| w.destroyed)
+                        || row_want.is_some_and(|w| w == VolumeWant::Destroyed);
                     let w = Where {
+                        follow,
+                        destroyed,
+                        may_go,
                         blocked: before.or(taken).or_else(room),
                         node: m.name.clone(),
                         state: m.word().into(),
@@ -309,7 +336,8 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     // Which numbers there should be.
     let want = o.spec.get("copies").and_then(Value::as_int).unwrap_or(1) as usize;
     if s.operation.as_deref() == Some("replace") {
-        let dead = |n: &u32| seen.places.get(n).is_some_and(|p| p.dead);
+        // One whose disks are elsewhere has lost nothing with its machine.
+        let dead = |n: &u32| seen.places.get(n).is_some_and(|p| p.dead && !p.follow);
         let gone: Vec<u32> = st.now.iter().copied().filter(dead).collect();
         st.now.retain(|n| !gone.contains(n));
         st.retired.extend(gone);
@@ -332,7 +360,10 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
         let r = Value::map([("numbers", Value::List(without))]);
         return call("addresses", Effect::Create, Loss::Nothing, r);
     }
-    let parts = children(o, st.now.iter().chain(&st.retired).copied());
+    // If the machine comes back in time, they are wanted again, and nothing on them was touched.
+    st.lost.retain(|n| seen.places.get(n).is_none_or(|p| p.dead || p.destroyed));
+    st.lost.extend(st.retired.iter().filter(|n| seen.places.get(n).is_some_and(|p| p.dead && !p.follow)));
+    let parts = children(o, st.now.iter().chain(st.retired.difference(&st.lost)).copied());
     let same = |p: &Child| {
         s.children.iter().any(|c| {
             let fields = p.spec.as_map().into_iter().flatten();
@@ -379,7 +410,8 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     let mut waits: Option<String> = None;
     for n in &st.now {
         if of(*n).next().is_none() {
-            let lost = seen.places.get(n).filter(|p| ["lost", "dead", "off"].contains(&p.state.as_str()));
+            let away = |p: &&Where| !p.follow && ["lost", "dead", "off"].contains(&p.state.as_str());
+            let lost = seen.places.get(n).filter(away);
             if let Some(p) = lost {
                 if p.state == "off" {
                     waits.get_or_insert(format!(
@@ -432,12 +464,13 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     // 3. Copies that work, a few at a time, and only while the new version is fine.
     let young = live.iter().find(|c| good(c) && now.saturating_sub(c.ready_since) < STABLE_MS);
     let old: Vec<&Copy> = live.iter().copied().filter(|c| c.version != target).collect();
-    // A copy without disks can leave a machine that is being emptied.
-    let away: Vec<&Copy> = live
-        .iter()
-        .copied()
-        .filter(|c| c.away && c.version == target && volumes(o).next().is_none())
-        .collect();
+    // A copy without disks can leave a machine that is being emptied, and one whose disks go with it.
+    let goes = |c: &&Copy| {
+        volumes(o).next().is_none()
+            || c.number.and_then(|n| seen.places.get(&n)).is_some_and(|p| p.follow && p.may_go)
+    };
+    let away: Vec<&Copy> =
+        live.iter().copied().filter(|c| c.away && c.version == target && goes(c)).collect();
     if st.failed.is_none() {
         let bad = live.iter().find(|c| c.version == target && !c.ready && c.restarts >= STARTS);
         let late = now > st.progress.max(seen.up_since) + DEADLINE_MS;
@@ -491,6 +524,12 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     wait(30, format!("{ready} of {want} copies are ready: {why}"))
 }
 
+/// The disks of one copy as Volumes, by their names in the set.
+pub fn disks(o: &Object) -> Vec<(String, Object)> {
+    let named = volumes(o).map(|(name, _)| name.clone());
+    let child = |c: Child| Object { kind: c.kind, name: c.name, spec: c.spec, ..o.clone() };
+    named.zip(children(o, [0].into_iter()).into_iter().map(child)).collect()
+}
 /// Mistakes that only this kind can make.
 pub fn check(o: &Object) -> Vec<(String, String)> {
     let mut out = vec![];

@@ -9,22 +9,31 @@
 mod order;
 mod site;
 
-use crate::{Out, cluster::cluster, show::clean, unexpected, usage};
+pub use site::Site;
+
+use crate::{
+    Out,
+    cluster::cluster,
+    release::{self, Programs},
+    show::clean,
+    unexpected, usage,
+};
 use clap::{Args, Subcommand};
 use kermanich_model::Value;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest},
+    cluster::{ClusterReply, ClusterRequest, NodeView},
     version::{FORMAT, Program},
 };
+use kermanich_release::Version;
 use kermanich_setup::{
     bundle::{MANIFEST, Manifest},
     units::LIB,
     upgrade::Part,
 };
 use order::*;
-use site::{Site, TOOL};
+use site::TOOL;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{IsTerminal, Write},
@@ -35,9 +44,15 @@ use std::{
 
 #[derive(Args)]
 pub struct Upgrade {
-    /// Folder with the programs of the new release and their `manifest.json`. Once for each kind of processor.
+    /// Folder with the new release, from `kermanich release get`. Without it the next release is downloaded.
+    /// For programs that you built: the folder with them, once for each kind of processor.
     #[arg(long)]
     from: Vec<PathBuf>,
+    #[command(flatten)]
+    source: release::Source,
+    /// Only say whether there is something newer, and whether this release was taken back.
+    #[arg(long, conflicts_with_all = ["from", "version"])]
+    check: bool,
     #[command(flatten)]
     how: How,
     #[command(subcommand)]
@@ -47,10 +62,10 @@ pub struct Upgrade {
 pub struct How {
     /// Only show what would be done.
     #[arg(long, global = true)]
-    plan: bool,
+    pub plan: bool,
     /// Do not ask.
     #[arg(long, global = true)]
-    yes: bool,
+    pub yes: bool,
     /// Program and options that reach a machine.
     #[arg(long, global = true, default_value = "ssh")]
     ssh: String,
@@ -80,11 +95,28 @@ pub enum UpgradeCommand {
 #[derive(Subcommand)]
 pub enum MachineCommand {
     Look,
-    Replace { part: String, from: PathBuf },
-    Back { part: String },
+    Replace {
+        part: String,
+        from: PathBuf,
+        /// Who vouches for the programs.
+        #[arg(long, default_value = "")]
+        origin: String,
+    },
+    Back {
+        part: String,
+    },
     HandOver,
-    Raise { to: u32 },
+    Raise {
+        to: u32,
+    },
     Tidy,
+    /// Account, reader and writer, and for a certificate region and alias.
+    Connect {
+        words: Vec<String>,
+    },
+    Disconnect {
+        account: String,
+    },
 }
 
 pub async fn machine(c: MachineCommand) -> Out {
@@ -96,13 +128,17 @@ pub async fn machine(c: MachineCommand) -> Out {
             let core = if machine.member { Some(core().await.map_err(|f| f.text)) } else { None };
             return Ok((format!("{}\n", serde_json::json!(Seen { machine, core })), 0));
         }
-        MachineCommand::Replace { part: p, from } => {
-            kermanich_setup::upgrade::replace(part(&p)?, &from, say).await?
+        MachineCommand::Replace { part: p, from, origin } => {
+            kermanich_setup::upgrade::replace(part(&p)?, &from, &origin, say).await?
         }
         MachineCommand::Back { part: p } => kermanich_setup::upgrade::back(part(&p)?, say).await?,
         MachineCommand::HandOver => cluster(ClusterRequest::HandOver).await.map(|_| ())?,
         MachineCommand::Raise { to } => cluster(ClusterRequest::RaiseFormat { to }).await.map(|_| ())?,
         MachineCommand::Tidy => kermanich_setup::upgrade::tidy()?,
+        MachineCommand::Connect { words } => {
+            kermanich_setup::accounts::connect(&kermanich_setup::accounts::Connection::from_words(&words)?)?
+        }
+        MachineCommand::Disconnect { account } => kermanich_setup::accounts::disconnect(&account)?,
     }
     Ok((String::new(), 0))
 }
@@ -130,7 +166,7 @@ fn tell(since: Instant, t: impl std::fmt::Display) {
     eprintln!("{:6.1} s  {t}", since.elapsed().as_secs_f32());
 }
 /// Shows the plan, and goes on only when a person agrees.
-fn agreed(plan: &str, yes: bool) -> Result<(), Fault> {
+pub fn agreed(plan: &str, yes: bool) -> Result<(), Fault> {
     eprintln!("{plan}");
     if yes {
         return Ok(());
@@ -151,7 +187,7 @@ fn bundles(from: &[PathBuf]) -> Result<BTreeMap<String, Manifest>, Fault> {
         let m =
             Manifest::read(f)?.ok_or_else(|| usage(format!("{} is missing", f.join(MANIFEST).display())))?;
         for p in [Part::Services, Part::Agent] {
-            m.programs(f, p.programs())?;
+            m.programs(f, &p.programs_in(&m))?;
         }
         let this = Program::this();
         if m.program != this {
@@ -177,7 +213,21 @@ fn folder_for(from: &[PathBuf], cpu: &str) -> Result<Option<PathBuf>, Fault> {
     Ok(None)
 }
 
+/// The oldest version that a machine of the cluster has.
+async fn installed() -> Result<Version, Fault> {
+    let ClusterReply::Nodes(nodes) = cluster(ClusterRequest::Nodes).await? else { return Err(unexpected()) };
+    let all = nodes.iter().filter(|n| n.state != "joining");
+    let v = |n: &NodeView| Version { release: n.program.release, repair: n.program.repair() };
+    all.map(v).min().ok_or_else(|| stop("nobody says which release is installed").fix("--version <version>"))
+}
+
 pub async fn run(u: Upgrade) -> Out {
+    if u.check {
+        return Ok((release::news(&u.source, installed().await?)?, 0));
+    }
+    let since = Instant::now();
+    let mut site = None;
+    let mut programs = Programs::none();
     let (goal, how, finish) = match u.what {
         Some(UpgradeCommand::Pack { folder }) => {
             let m = Manifest::pack(&folder)?;
@@ -187,12 +237,33 @@ pub async fn run(u: Upgrade) -> Out {
         Some(_) if !u.from.is_empty() => return Err(usage("--from is for the way forward only")),
         Some(UpgradeCommand::Back) => (Goal::Back, u.how, false),
         Some(UpgradeCommand::Finish) => (Goal::Back, u.how, true),
-        None => (Goal::Forward(bundles(&u.from)?), u.how, false),
+        None => {
+            // Everything of a folder is checked before anybody is asked. What to download depends on the machines.
+            let mut cpus = vec![];
+            let mut now = Version { release: 0, repair: 0 };
+            if u.from.is_empty() {
+                let s = Site::find(u.how.clone()).await?;
+                for n in s.hosts.keys() {
+                    let cpu = s.run(n, "uname -m", 20).await.map_err(|e| unreached(&s, n, &e))?;
+                    cpus.push(cpu.trim().to_owned());
+                }
+                now = installed().await?;
+                site = Some(s);
+            }
+            match release::for_upgrade(&u.source, &u.from, now, &cpus)? {
+                Some(p) => programs = p,
+                None => return Ok((format!("{now} is installed, and there is nothing newer.\n"), 0)),
+            }
+            (Goal::Forward(bundles(&programs.folders)?), u.how, false)
+        }
     };
-    let since = Instant::now();
-    let site = Arc::new(Site::find(how.clone()).await?);
+    let site = match site {
+        Some(s) => s,
+        None => Site::find(how.clone()).await?,
+    };
+    let site = Arc::new(site);
     for n in site.hosts.keys() {
-        tool_there(&site, n, &goal, &u.from).await?;
+        tool_there(&site, n, &goal, &programs.folders).await?;
     }
     let all = site.look().await;
     if finish {
@@ -209,7 +280,7 @@ pub async fn run(u: Upgrade) -> Out {
         return Ok((plan, 0));
     }
     agreed(&plan, how.yes)?;
-    let done = go(&site, &goal, &start, &u.from, since).await;
+    let done = go(&site, &goal, &start, &programs, since).await;
     let (said, next) = match goal {
         Goal::Forward(_) => (
             "Every machine has the new release. Look at it for a while. Then:\n\n  kermanich upgrade finish\n\n\
@@ -221,19 +292,23 @@ pub async fn run(u: Upgrade) -> Out {
         }
     };
     match done {
-        Ok(()) => Ok((said.into(), 0)),
+        Ok(()) => {
+            programs.done();
+            Ok((said.into(), 0))
+        }
         Err(f) if f.fix.is_empty() => Err(f.fix(next)),
         Err(f) => Err(f),
     }
 }
+fn unreached(site: &Site, n: &str, e: &str) -> Fault {
+    stop(format!("{n} cannot be reached: {e}")).fix(format!(
+        "SSH as {} has to work without a question. --without {n} leaves this machine out",
+        site.how.user
+    ))
+}
 /// The new program looks at machines that still have the old ones. It lies beside them and changes nothing.
 async fn tool_there(site: &Site, n: &str, goal: &Goal, from: &[PathBuf]) -> Result<(), Fault> {
-    let cpu = site.run(n, "uname -m", 20).await.map_err(|e| {
-        stop(format!("{n} cannot be reached: {e}")).fix(format!(
-            "SSH as {} has to work without a question. --without {n} leaves this machine out",
-            site.how.user
-        ))
-    })?;
+    let cpu = site.run(n, "uname -m", 20).await.map_err(|e| unreached(site, n, &e))?;
     let done = match (folder_for(from, cpu.trim())?, goal) {
         (Some(f), _) => site.send(n, &f.join("kermanich"), TOOL).await,
         (None, Goal::Forward(_)) => Err(format!("there are no programs for {} in --from", cpu.trim())),
@@ -249,7 +324,7 @@ async fn go(
     site: &Arc<Site>,
     goal: &Goal,
     start: &Start,
-    from: &[PathBuf],
+    from: &Programs,
     since: Instant,
 ) -> Result<(), Fault> {
     let patience = Duration::from_secs(site.how.patience);
@@ -317,24 +392,29 @@ async fn go(
         (calm, ill_since, said) = (false, Instant::now(), String::new());
     }
 }
-async fn step(site: &Site, goal: &Goal, s: &Step, all: &All, from: &[PathBuf]) -> Result<(), String> {
+async fn step(site: &Site, goal: &Goal, s: &Step, all: &All, from: &Programs) -> Result<(), String> {
     let (m, part) = (&s.machine, s.part.name());
     if *goal == Goal::Back {
         return site.tool(m, &format!("machine back {part}"), 300).await.map(|_| ());
     }
     let cpu = &all[m].as_ref().map_err(Clone::clone)?.machine.cpu;
-    let folder = folder_for(from, cpu).map_err(|f| f.text)?.ok_or("there are no programs for it")?;
-    let mut files: Vec<PathBuf> = s.part.programs().iter().map(|p| folder.join(p)).collect();
+    let folder = folder_for(&from.folders, cpu).map_err(|f| f.text)?.ok_or("there are no programs for it")?;
+    let manifest = Manifest::read(&folder).map_err(|f| f.text)?.ok_or("its manifest is gone")?;
+    let mut files: Vec<PathBuf> = s.part.programs_in(&manifest).iter().map(|p| folder.join(p)).collect();
     if s.part == Part::Secrets {
         // Without it the machine gets it from the internet. Setup knows its checksum.
         files.extend(kermanich_setup::openbao_archive(cpu).map(|f| folder.join(f)).filter(|f| f.is_file()));
+    }
+    if s.part == Part::Agent {
+        files.extend(kermanich_setup::upgrade::gobgp_archives(&folder, cpu));
     }
     files.push(folder.join(MANIFEST));
     for f in files {
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         site.send(m, &f, &format!("incoming/{name}")).await?;
     }
-    site.tool(m, &format!("machine replace {part} {LIB}/incoming"), 900).await?;
+    let origin = from.origin.replace(|c: char| !c.is_ascii_alphanumeric() && !" .,-".contains(c), "");
+    site.tool(m, &format!("machine replace {part} {LIB}/incoming --origin '{origin}'"), 900).await?;
     if s.part == Part::Agent {
         site.run(m, &format!("rm -rf {LIB}/incoming"), 30).await?;
     }

@@ -1,0 +1,58 @@
+name: kermanich
+description: Checks files for kermanich, and shows on the pull request what they would change
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  version:
+    description: Release of kermanich, such as 0.3.1. Without it the newest
+    default: ""
+  targets:
+    description: Folders of targets, separated by spaces. `*` works
+    default: targets/*
+  server:
+    description: Where the cores are, as `kermanich ci allow` prints it. No secret. Without it the files are only checked
+    default: ""
+  rule:
+    description: Name of the rule from `kermanich ci allow`
+    default: ""
+  comment:
+    description: Write the plan as a comment on the pull request. Needs `pull-requests` with `write`
+    default: "true"
+  names:
+    description: "`auto` shows names of objects only if the repository is private. `always`, `never`"
+    default: auto
+  strict:
+    description: Fail also if something would be lost, or a person has to approve a step
+    default: "false"
+  mirror:
+    description: Get the release from this address instead of GitHub, for runners without internet
+    default: ""
+outputs:
+  result:
+    description: "`checked`, `nothing`, `changes`, `approval` or `broken`"
+    value: ${{ steps.run.outputs.result }}
+  junit:
+    description: File with the results, for a step that shows reports of tests
+    value: ${{ steps.run.outputs.junit }}
+runs:
+  using: composite
+  steps:
+    # Everything goes in through the environment: text put into a script would be run.
+    - id: run
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/run.sh"'
+      env:
+        VERSION: ${{ inputs.version }}
+        TARGETS: ${{ inputs.targets }}
+        SERVER: ${{ inputs.server }}
+        RULE: ${{ inputs.rule }}
+        COMMENT: ${{ inputs.comment }}
+        NAMES: ${{ inputs.names }}
+        STRICT: ${{ inputs.strict }}
+        KERMANICH_MIRROR: ${{ inputs.mirror }}
+        PRIVATE: ${{ github.event.repository.private }}
+        PULL: ${{ github.event.pull_request.number }}
+        FROM: ${{ github.event.pull_request.head.repo.full_name }}
+        HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        GH_TOKEN: ${{ github.token }}

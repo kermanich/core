@@ -1,6 +1,6 @@
 //! `kermanich-courier`: the service around the library. No options; paths come from the environment.
 use kermanich_courier::{Caller, Courier, audit::Audit, bao::Bao, login::LoginKey, login::Session};
-use kermanich_proto::{secrets::Request, wire};
+use kermanich_proto::{mode::Says, secrets::Request, wire};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs, process::ExitCode, sync::Arc};
@@ -34,17 +34,19 @@ fn caller(uid: u32) -> Caller {
     let name = passwd(|n, id| (id == uid).then(|| n.to_owned()));
     match name.as_deref() {
         Some("kermanich") => Caller::Core,
+        Some("kermanich-broker") => Caller::Broker,
         Some(n) if ENGINES.contains(&n) => Caller::Engine,
         Some(_) | None => Caller::Nobody,
     }
 }
-fn installation(etc: &Path) -> Result<String, String> {
+fn installation(etc: &Path) -> Result<(String, Says), String> {
     let p = etc.join("installation.yaml");
     let name = p.display().to_string();
     let text = fs::read(&p).map_err(|e| format!("cannot read {name}: {e}"))?;
     let docs = kermanich_file::parse(&name, &text).map_err(|e| e.to_string())?;
     let found = docs.first().and_then(|d| d.value.get("installation")?.as_text().map(str::to_owned));
-    found.filter(|s| !s.is_empty()).ok_or(format!("{name} has no `installation`"))
+    let mode = docs.first().map_or(Says::Production, |d| Says::of_file(&d.value));
+    Ok((found.filter(|s| !s.is_empty()).ok_or(format!("{name} has no `installation`"))?, mode))
 }
 
 async fn run() -> Result<(), String> {
@@ -60,9 +62,11 @@ async fn run() -> Result<(), String> {
     fs::create_dir_all(&nodes).map_err(at(&nodes))?;
     let key = LoginKey::load(&own.join("login.key")).map_err(at(&own.join("login.key")))?;
     let audit = own.join("audit.log");
+    let (installation, file) = installation(&etc)?;
     let c = Arc::new(Courier {
         token_keys: Default::default(),
-        installation: installation(&etc)?,
+        installation,
+        file,
         bao: Bao::new(path("KERMANICH_BAO", "/run/openbao/bao.sock")),
         session: Session::new(key),
         audit: Audit::open(&audit, 64 << 20).map_err(at(&audit))?,

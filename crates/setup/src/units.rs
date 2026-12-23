@@ -1,5 +1,6 @@
 //! systemd units of all programs. Every unit restarts for ever: a program that gives up after some
 //! crashes is one that a person has to find at night.
+use std::path::Path;
 
 pub const LIB: &str = "/usr/local/lib/kermanich";
 pub const BAO: &str = "/usr/local/lib/kermanich/openbao/bao";
@@ -8,8 +9,22 @@ pub struct Unit {
     pub name: &'static str,
     /// Program whose change means a restart.
     pub program: &'static str,
+    /// It runs only while this file is there.
+    pub needs: Option<&'static str>,
     pub text: String,
 }
+impl Unit {
+    /// A folder with programs that a person built may lack those for AWS.
+    pub fn is_installed(&self) -> bool {
+        !crate::AWS.contains(&self.program) || Path::new(LIB).join(self.program).is_file()
+    }
+    /// Whether it has to run on this machine.
+    pub fn is_wanted(&self) -> bool {
+        self.is_installed() && self.needs.is_none_or(|f| Path::new(f).is_file())
+    }
+}
+/// The accounts of AWS that the broker may use. With this file its two programs run, and without it they do not.
+pub const ACCOUNTS: &str = "/etc/kermanich/accounts.yaml";
 
 /// What every program except the node agent gives up.
 const CLOSED: &str = "\
@@ -37,6 +52,9 @@ SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 LimitCORE=0
 ";
+/// Where a machine in AWS gets the login of its own role. Only the broker may ask there: with that role it takes
+/// on the ones that change things. Containers are kept away by the rules of the node agent.
+const NOT_THE_ROLE: &str = "IPAddressDeny=169.254.169.254 fd00:ec2::254\n";
 /// What every program gets before any copy, as `(least memory, weight, OOM score)`. The kernel takes
 /// nothing below the least memory, a higher weight means more of a busy CPU or disk, and a low score keeps
 /// the kernel away when memory runs out. Without the store nothing goes on, the console can wait.
@@ -86,8 +104,12 @@ fn unit(name: &'static str, program: &'static str, about: &str, after: &str, ser
     let mounts = match name {
         "openbao" => "RequiresMountsFor=/var/lib/openbao /var/log/openbao\n",
         "kermanich-core" => "RequiresMountsFor=/var/lib/kermanich\n",
+        "kermanich-broker-aws" | "kermanich-engine-aws" => {
+            "ConditionPathExists=/etc/kermanich/accounts.yaml\n"
+        }
         _ => "",
     };
+    let needs = mounts.starts_with("ConditionPathExists").then_some(ACCOUNTS);
     let text = format!(
         "# Written by `kermanich setup`. Put changes into `systemctl edit {name}`.
 [Unit]
@@ -104,7 +126,7 @@ RestartSec=1
 WantedBy=multi-user.target
 "
     );
-    Unit { name, program, text }
+    Unit { name, program, needs, text }
 }
 
 pub fn all() -> Vec<Unit> {
@@ -113,7 +135,7 @@ pub fn all() -> Vec<Unit> {
 /// `cluster`: OpenBao talks to the ones on other machines.
 pub fn all_of(cluster: bool) -> Vec<Unit> {
     let (network, up) = match cluster {
-        true => ("", "network-online.target "),
+        true => (NOT_THE_ROLE, "network-online.target "),
         // A network of its own with nothing in it: the Unix socket is the only way in.
         false => ("PrivateNetwork=yes\n", ""),
     };
@@ -175,7 +197,41 @@ ReadWritePaths=/run/kermanich/engines
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 MemoryMax=256M
+{THEN}{NO_SWAP}{CLOSED}{NOT_THE_ROLE}"
+            ),
+        ),
+        unit(
+            "kermanich-broker-aws",
+            "kermanich-broker-aws",
+            "kermanich broker: lends short-lived logins of AWS to the core",
+            &format!("network-online.target {local}"),
+            // The only one that sees what proves to AWS who we are.
+            &format!(
+                "User=kermanich-broker
+SupplementaryGroups=kermanich-run
+ExecStart={LIB}/kermanich-broker-aws
+ReadWritePaths=/run/kermanich
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=128M
 {THEN}{NO_SWAP}{CLOSED}"
+            ),
+        ),
+        unit(
+            "kermanich-engine-aws",
+            "kermanich-engine-aws",
+            "kermanich engine for AWS",
+            &format!("network-online.target {local}"),
+            &format!(
+                "User=kermanich-aws
+SupplementaryGroups=kermanich-engines
+ExecStart={LIB}/kermanich-engine-aws
+ReadWritePaths=/run/kermanich/engines
+InaccessiblePaths=-/etc/kermanich/aws
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+MemoryMax=1G
+{THEN}{NO_SWAP}{CLOSED}{NOT_THE_ROLE}"
             ),
         ),
         unit(
@@ -186,13 +242,16 @@ MemoryMax=256M
             // New files belong to the group of their folder, so the courier can read the placement table.
             &format!(
                 "User=kermanich
-SupplementaryGroups=kermanich-run
+SupplementaryGroups=kermanich-run kermanich-engines
 ExecStart={LIB}/kermanich-core
 ReadWritePaths=/var/lib/kermanich /run/kermanich
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0027
 LimitNOFILE=65536
-{FIRST_STORE}{CLOSED}"
+{FIRST_STORE}{CLOSED}# For the group of the socket where engines ask before each call. Without a capability it can only give
+# what it may give anyway.
+SystemCallFilter=@chown
+{NOT_THE_ROLE}"
             ),
         ),
         unit(
@@ -240,7 +299,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 MemoryMax=512M
 LimitNOFILE=65536
-{THEN}{CLOSED}"
+{THEN}{CLOSED}{NOT_THE_ROLE}"
             ),
         ),
     ]
@@ -271,6 +330,11 @@ WantedBy=multi-user.target
 "
     );
     ("kermanich-copies.service", text)
+}
+
+/// What the agent needs beside its own unit.
+pub fn for_agent() -> [(&'static str, String); 2] {
+    [copies(), (SLICE.0, SLICE.1.into())]
 }
 
 /// Looks at the size of OpenBao's audit files every five minutes, and makes a backup every 15.
@@ -338,3 +402,27 @@ pub const TMPFILES: &str = "\
 d /run/kermanich 1775 root kermanich-run -
 d /run/kermanich/engines 1775 root kermanich-engines -
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_broker_and_the_agent_reach_the_role_of_the_machine() {
+        for u in all_of(false).into_iter().chain(all_of(true)) {
+            let kept_away = u.text.contains(NOT_THE_ROLE) || u.text.contains("PrivateNetwork=yes");
+            let may = ["kermanich-broker-aws", "kermanich-node"].contains(&u.name);
+            assert_eq!(kept_away, !may, "{}", u.name);
+        }
+    }
+    #[test]
+    fn the_two_for_aws_wait_for_an_account() {
+        for u in all() {
+            let aws = u.name.ends_with("-aws");
+            assert_eq!(u.needs, aws.then_some(ACCOUNTS), "{}", u.name);
+            assert_eq!(u.text.contains(&format!("ConditionPathExists={ACCOUNTS}\n")), aws, "{}", u.name);
+            // The condition belongs to [Unit].
+            assert!(!aws || u.text.find("Condition") < u.text.find("[Service]"));
+        }
+    }
+}

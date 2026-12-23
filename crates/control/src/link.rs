@@ -19,7 +19,8 @@ use kermanich_proto::{
     network::{List, NetworkState},
     node::{
         CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, MOVES, Moving, PROTOCOL,
-        PROTOCOL_MAX, Phase, Pulse, Services, SessionEvent, SessionOrder, ToNode, VolumeOrder, VolumeState,
+        PROTOCOL_MAX, Phase, Pulse, SPEAKS_BGP, Services, SessionEvent, SessionOrder, ToNode, Trimmed,
+        VolumeOrder, VolumeState,
     },
     numbers::ProxyState,
     tls::PublicKey,
@@ -54,6 +55,8 @@ pub struct Nodes {
     /// Questions to neighbours that nobody has answered yet.
     questions: Mutex<BTreeMap<u64, Question>>,
     cores: Mutex<Vec<CoreAt>>,
+    /// Questions to a cloud about machines that want to join.
+    pub(crate) proofs: tokio::sync::Semaphore,
     picture: tokio::sync::Mutex<Option<Arc<Picture>>>,
 }
 /// What all nodes are told about, made once for a revision and not once for each node.
@@ -84,6 +87,8 @@ pub struct Live {
     sent_edges: Vec<(u64, Routes)>,
     served: Option<Routes>,
     refused: Option<String>,
+    /// Routes that its proxy does not serve as it was told, and why. All others are in force.
+    left_out: Routes,
     /// What it has confirmed about services is true for the store up to here.
     confirmed: u64,
     /// Why it could not do what it was told about services.
@@ -104,6 +109,7 @@ impl Nodes {
             heard: Mutex::default(),
             questions: Mutex::default(),
             cores: Mutex::default(),
+            proofs: tokio::sync::Semaphore::new(crate::proof::AT_ONCE),
             picture: Default::default(),
         };
         (Arc::new(n), wakes)
@@ -225,6 +231,10 @@ impl Nodes {
     /// Hash of what the proxies serve for this route, and why they refused something newer.
     pub fn route(&self, id: &str) -> (Option<String>, Option<String>) {
         let live = self.live.lock().unwrap();
+        let left = |l: &Live| l.left_out.get(id).map(|why| (why.clone(), l.served.clone()));
+        if let Some((why, served)) = live.values().find_map(left) {
+            return (served.map(|s| s.get(id).cloned().unwrap_or_default()), Some(why));
+        }
         let served = live.values().find_map(|l| l.served.as_ref());
         let refused = live.values().find_map(|l| l.refused.clone());
         (served.map(|s| s.get(id).cloned().unwrap_or_default()), refused)
@@ -298,6 +308,8 @@ impl Nodes {
 pub struct Links {
     pub db: Db,
     pub nodes: Arc<Nodes>,
+    /// To ask a cloud who a machine is.
+    pub engines: Arc<crate::engines::Engines>,
     pub placements: Arc<PlacementFile>,
     pub installation: String,
     /// Changes when the store was restored from a copy.
@@ -319,6 +331,7 @@ struct Conversation {
     edge: Option<Edge>,
     /// Its agent can take over addresses.
     moves: bool,
+    speaks: bool,
     moving: Option<Moving>,
     network: Option<NetworkState>,
     /// When it is sent again after a refusal, and how often that was done.
@@ -338,8 +351,13 @@ fn gone<T>(_: mpsc::error::SendError<T>) -> Over {
 impl Links {
     /// Talks to one node until either side ends it. The result says why.
     /// `key` is what TLS has proven. Without it the node came over the socket of this machine.
-    pub async fn serve(self, mut link: Link<ToNode, FromNode>, key: Option<PublicKey>) -> Over {
-        self.talk(&mut link, key).await.err().unwrap_or_default()
+    pub async fn serve(
+        self,
+        mut link: Link<ToNode, FromNode>,
+        key: Option<PublicKey>,
+        from: Option<std::net::IpAddr>,
+    ) -> Over {
+        self.talk(&mut link, key, from).await.err().unwrap_or_default()
     }
     /// Answers a machine that is no node yet until a person has decided.
     async fn join(&self, link: &mut Link<ToNode, FromNode>, q: JoinRequest, key: PublicKey) -> Over {
@@ -389,12 +407,24 @@ impl Links {
         .await?;
         Err(why.into())
     }
-    async fn talk(self, link: &mut Link<ToNode, FromNode>, key: Option<PublicKey>) -> Result<(), Over> {
+    async fn talk(
+        self,
+        link: &mut Link<ToNode, FromNode>,
+        key: Option<PublicKey>,
+        from: Option<std::net::IpAddr>,
+    ) -> Result<(), Over> {
         let first = tokio::time::timeout(FIRST, link.inn.recv()).await;
         let hello = match first.map_err(|_| "it did not say who it is")? {
             Some(FromNode::Hello(h)) => h,
             Some(FromNode::Join(q)) => {
                 return Err(match key {
+                    // One answer for each signature. The machine comes again with a new one.
+                    Some(k) if q.proof.is_some() => {
+                        let answer = self.prove(&q, &k, from).await;
+                        let _ = link.out.send(ToNode::Joining(answer)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), link.inn.recv()).await;
+                        "the machine has its answer".into()
+                    }
                     Some(k) => self.join(link, *q, k).await,
                     None => "a machine joins over the network, where it proves its key".into(),
                 });
@@ -467,6 +497,7 @@ impl Links {
                 sent_edges: vec![],
                 served: None,
                 refused: None,
+                left_out: Routes::new(),
                 confirmed: 0,
                 services_refused: None,
                 network_refused: None,
@@ -487,6 +518,7 @@ impl Links {
             held.iter().filter(fine).map(|h| h.copy.clone()).collect()
         };
         let moves = hello.features.iter().any(|f| f == MOVES);
+        let speaks = hello.features.iter().any(|f| f == SPEAKS_BGP);
         let proven = self.db.view().row::<MachineRow>(node.as_str()).map(|m| m.key);
         let mut c = Conversation {
             links: self.clone(),
@@ -500,6 +532,7 @@ impl Links {
             services: None,
             edge: None,
             moves,
+            speaks,
             moving: None,
             network: None,
             network_again: None,
@@ -604,7 +637,7 @@ impl Links {
         let v = self.db.view();
         Ok(held.iter().map(|h| &h.copy).filter(|i| v.copy(i).is_none()).cloned().collect())
     }
-    async fn change(&self, mut f: impl FnMut(&View, &mut crate::db::Tx)) -> Result<(), Over> {
+    pub(crate) async fn change(&self, mut f: impl FnMut(&View, &mut crate::db::Tx)) -> Result<(), Over> {
         loop {
             let v = self.db.view();
             let mut tx = self.db.tx("node");
@@ -795,7 +828,7 @@ impl Conversation {
             *e == Edge { revision: e.revision, ..new.clone() }
         });
         if !same {
-            let d = (new.revision, traffic::digests(new));
+            let d = (new.revision, traffic::digests(&new.hosts));
             self.links.nodes.with(&self.node, self.connection, |l| l.sent_edges.push(d));
             self.edge = Some(new.clone());
             self.send(ToNode::Edge(new.clone())).await?;
@@ -804,6 +837,10 @@ impl Conversation {
     }
 
     async fn moving(&mut self, new: &Moving) -> Result<(), Over> {
+        // It would settle by VRRP who has the addresses.
+        let none = || Moving { revision: new.revision, on_purpose_empty: true, ..Moving::default() };
+        let less = (new.bgp.is_some() && !self.speaks).then(none);
+        let new = less.as_ref().unwrap_or(new);
         let same = self.moving.as_ref().is_some_and(|m| *m == Moving { revision: m.revision, ..new.clone() });
         if self.moves && !same {
             self.moving = Some(new.clone());
@@ -827,7 +864,7 @@ impl Conversation {
                 nodes.with(&self.node, self.connection, |l| l.pulse = p);
                 Ok(false)
             }
-            FromNode::Applied { services, edge, network } => {
+            FromNode::Applied { services, edge, network, left_out } => {
                 let fits = nodes.with(&self.node, self.connection, |l| {
                     let fits = l.network_refused.as_ref().is_some_and(|r| network >= r.0);
                     fits.then(|| l.network_refused = None).is_some()
@@ -846,12 +883,20 @@ impl Conversation {
                     let last = l.sent_edges.iter().rposition(|(r, _)| *r <= edge)?;
                     l.refused = None;
                     l.sent_edges.drain(..last);
-                    let new = Some(l.sent_edges[0].1.clone());
-                    if l.served == new {
+                    let mut new = l.sent_edges[0].1.clone();
+                    let mut left = Routes::new();
+                    for (of, why) in left_out {
+                        for id in of.split(',') {
+                            new.remove(id);
+                            left.insert(id.into(), why.clone());
+                        }
+                    }
+                    if l.served.as_ref() == Some(&new) && l.left_out == left {
                         return None;
                     }
-                    l.served = new;
-                    l.served.as_ref().map(|s| s.keys().cloned().collect::<Vec<_>>())
+                    let ids = new.keys().chain(left.keys()).chain(l.left_out.keys()).cloned().collect();
+                    (l.served, l.left_out) = (Some(new), left);
+                    Some::<Vec<_>>(ids)
                 });
                 self.wake(routes.flatten().unwrap_or_default());
                 Ok(more)
@@ -982,6 +1027,11 @@ impl Conversation {
                 reported(&mut r, s.revision, s.state, &s.text);
                 r.encrypted = s.encrypted.or(r.encrypted);
                 r.snapshots = s.snapshots.clone().unwrap_or(r.snapshots);
+                // A disk that came to another machine was not trimmed there yet.
+                let at = |t: &Option<Trimmed>| t.as_ref().map_or(0, |t| t.at);
+                if s.trim.is_some() && at(&s.trim) >= at(&r.trim) {
+                    r.trim = s.trim.clone();
+                }
                 if r != old {
                     if s.state == kermanich_proto::node::VolumeIs::Ready {
                         crate::builtin::ceph::moved(v, tx, &r);

@@ -19,6 +19,8 @@ pub struct Here {
     pub address: Option<SocketAddr>,
     pub name: String,
     token: Option<MemberToken>,
+    /// The key of the installation, which came with the token. Shows that this machine has what a member needs.
+    shows: Option<SecretKey>,
 }
 /// Nodes and people use the port before the one of the members.
 pub fn core_at(p: &Place) -> Option<CoreAt> {
@@ -39,7 +41,7 @@ impl Here {
         let key = data.join("member.key");
         let key =
             SecretKey::load_or_create(&key).map_err(|e| format!("cannot use {}: {e}", key.display()))?;
-        let mut here = Here { key, address: None, name: "local".into(), token: None };
+        let mut here = Here { key, address: None, name: "local".into(), token: None, shows: None };
         let p = etc.join("member.yaml");
         let text = match fs::read(&p) {
             Ok(t) => t,
@@ -59,6 +61,11 @@ impl Here {
         match fs::read_to_string(&p) {
             Ok(t) => {
                 here.token = Some(MemberToken::read(&t).ok_or(format!("{} holds no token", p.display()))?);
+                let p = data.join("state.key");
+                if p.try_exists().map_err(|e| format!("cannot look at {}: {e}", p.display()))? {
+                    let k = SecretKey::load_or_create(&p);
+                    here.shows = Some(k.map_err(|e| format!("cannot use {}: {e}", p.display()))?);
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
@@ -81,14 +88,18 @@ impl Here {
         let (Some(t), Some(address)) = (&self.token, self.address) else {
             return std::future::pending().await;
         };
-        let q = JoinMember {
+        let mut q = JoinMember {
             secret: t.secret.clone(),
             id: store.id(),
             name: self.name.clone(),
             address: address.to_string(),
             key: self.key.public(),
             program: Program::this(),
+            proof: vec![],
         };
+        if let Some(k) = &self.shows {
+            q.proof = k.sign(&q.statement(&t.installation));
+        }
         let mut last = String::new();
         while !store.members().iter().any(|m| m.id == store.id()) {
             for c in &t.cores {
@@ -134,7 +145,7 @@ fn expected(etc: &Path, data: &Path) -> Result<(), String> {
     }
     Err(format!(
         "there is no store in {0}. Is its disk mounted? If the data is lost, restore a backup, or with other \
-         members: `kermanich member retire` and `member add` there, and `kermanich setup --member` here. For a \
+         members: `kermanich member retire` and `member add` there, and `kermanich setup --join` here. For a \
          new installation `kermanich setup` allows an empty folder with {0}/{NEW}. Nothing was changed",
         data.display()
     ))

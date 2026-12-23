@@ -11,6 +11,7 @@ use kermanich_control::{
     api::Api,
     courier::{Courier, Socket},
     link::FIRST,
+    newcomers::{self, Stage},
     nodes, people,
     signin::COMPUTER,
 };
@@ -18,11 +19,13 @@ use kermanich_model::{Id, Value};
 use kermanich_proto::{
     Fault,
     client::{Input, Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
+    cluster::{
+        AskAnswer, AskingView, ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView, token_hash,
+    },
     join::JoinToken,
     node::{CoreAt, FromNode, ToNode},
     secrets, signin,
-    tls::{Accepted, Answerer, Dialer, PublicKey, Purpose},
+    tls::{Accepted, Answerer, Dialer, PublicKey, Purpose, SecretKey},
     wire::{self, Link},
 };
 use kermanich_store::{DiskStore, MemberError, Place, Store, net::Strangers};
@@ -121,7 +124,7 @@ impl Doors {
                         continue;
                     }
                     let me = self.clone();
-                    tokio::spawn(async move { me.node(Link::new(s), None).await });
+                    tokio::spawn(async move { me.node(Link::new(s), None, None).await });
                 }
             }
         }
@@ -153,7 +156,7 @@ impl Doors {
                 tokio::spawn(async move {
                     if let Ok((s, key, what)) = answerer.accept(tcp).await {
                         if !me.knows(&key, what) {
-                            me.guest(s, key, what, true).await;
+                            me.guest(s, key, what, Some(from.ip())).await;
                             drop(place);
                             return;
                         }
@@ -161,7 +164,7 @@ impl Doors {
                         drop(place);
                         let limit = if members::known(&me.store, &key) { MEMBER } else { EACH_KEY };
                         let Some(_line) = known.enter(key, limit) else { return };
-                        me.guest(s, key, what, false).await;
+                        me.guest(s, key, what, None).await;
                     }
                 });
             }
@@ -188,10 +191,12 @@ impl Doors {
             }
         }
     }
-    async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose, stranger: bool) {
+    /// `stranger`: where somebody comes from who has nothing to ask here yet.
+    async fn guest(&self, s: Accepted, key: PublicKey, what: Purpose, stranger: Option<std::net::IpAddr>) {
+        let (from, stranger) = (stranger, stranger.is_some());
         let limit = if stranger { wire::FIRST_FRAME } else { NODE_FRAME };
         match what {
-            Purpose::Node => self.node(Link::up_to(s, limit), Some(key)).await,
+            Purpose::Node => self.node(Link::up_to(s, limit), Some(key), from).await,
             Purpose::Person => {
                 let who =
                     if members::known(&self.store, &key) { Caller::Member } else { Caller::Stranger(key) };
@@ -252,7 +257,12 @@ impl Doors {
         }
     }
 
-    async fn node(&self, mut link: Link<ToNode, FromNode>, key: Option<PublicKey>) {
+    async fn node(
+        &self,
+        mut link: Link<ToNode, FromNode>,
+        key: Option<PublicKey>,
+        from: Option<std::net::IpAddr>,
+    ) {
         let mut crown = self.crown.clone();
         let now = crown.borrow_and_update().clone();
         let Some(c) = now else {
@@ -264,13 +274,13 @@ impl Doors {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 return;
             }
-            return Box::pin(self.node(link, key)).await;
+            return Box::pin(self.node(link, key, from)).await;
         };
         eprintln!("core: a node connected");
         let out = link.out.clone();
         let lost = async { crown.wait_for(|x| replaced(x, &c)).await.is_ok() };
         tokio::select! {
-            why = c.links.clone().serve(link, key) => eprintln!("core: the connection to a node ended: {why}"),
+            why = c.links.clone().serve(link, key, from) => eprintln!("core: the connection to a node ended: {why}"),
             _ = lost => {
                 // Its writes would be refused from now on. The node goes to whoever leads.
                 let _ = out.try_send(ToNode::NotLeader { leader: self.leader() });
@@ -314,7 +324,7 @@ impl Doors {
             Caller::Local(name) => on_behalf(name, q),
             Caller::Member => match q {
                 Request::As { person, request } => Ok((person, *request)),
-                q @ Request::Cluster(ClusterRequest::JoinMember(_)) => Ok(("a new member".into(), q)),
+                q if from_a_newcomer(&q) => Ok(("a new member".into(), q)),
                 _ => Err(Fault::new("BadRequest", "a member says for whom it asks")),
             },
             Caller::Stranger(key) => match q {
@@ -322,9 +332,18 @@ impl Doors {
                 Request::Cluster(ClusterRequest::JoinMember(ref j)) if j.key == key => {
                     Ok(("a new member".into(), q))
                 }
+                Request::Cluster(ClusterRequest::AskMember(ref a)) if a.is.key == key => {
+                    Ok(("a new member".into(), q))
+                }
+                Request::Cluster(ClusterRequest::StillMember { key: k }) if k == key => {
+                    Ok(("a member of before".into(), q))
+                }
                 // A computer that somebody allows at the console. TLS has proven its key.
                 Request::SignIn(
-                    signin::Request::Computer { key: k, .. } | signin::Request::Leave { key: k },
+                    signin::Request::Computer { key: k, .. }
+                    | signin::Request::Leave { key: k }
+                    | signin::Request::Machine { key: k, .. }
+                    | signin::Request::Job { key: k, .. },
                 ) if k == key => Ok((COMPUTER.into(), q)),
                 Request::As { .. } | Request::AsSignedIn { .. } | Request::SignIn(_) => {
                     Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
@@ -387,7 +406,7 @@ impl Doors {
                     _ = &mut gone => None,
                 };
                 if let Some(mut far) = far {
-                    let joins = matches!(q, Request::Cluster(ClusterRequest::JoinMember(_)));
+                    let joins = from_a_newcomer(&q);
                     let q = if joins { q } else { Request::As { person: name, request: Box::new(q) } };
                     if wire::send(&mut far, &q).await.is_ok() {
                         let gone = async {
@@ -404,6 +423,10 @@ impl Doors {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Old data may not know a machine that is there. Whoever takes it apart then would be wrong.
+        if matches!(q, Request::SignIn(signin::Request::Machine { .. })) {
+            return wire::refuse(s, Fault::new("NoLeader", "no core leads, so nobody can tell")).await;
         }
         match leader::reader(&self.store, &self.at) {
             Ok(api) => {
@@ -443,6 +466,18 @@ impl Doors {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             };
             let work = async {
+                let token = matches!(
+                    &q,
+                    Request::Cluster(
+                        ClusterRequest::AddMember { .. }
+                            | ClusterRequest::AddNode { .. }
+                            | ClusterRequest::ReplaceKey { .. }
+                    )
+                );
+                if token {
+                    people::check(&c.links.db.view(), &name, &q)?;
+                    self.can_be_found(c).await?;
+                }
                 match q {
                     Request::Cluster(q) if about_members(&q) => {
                         people::check(&c.links.db.view(), &name, &Request::Cluster(q.clone()))?;
@@ -461,6 +496,24 @@ impl Doors {
         .await;
     }
 
+    /// A token names the members. Right after `setup --address` the store may still have this one as `local`, and
+    /// a machine with a token that names nobody would take itself for the first one.
+    async fn can_be_found(&self, c: &Crown) -> Result<(), Fault> {
+        if self.here.address.is_none() {
+            return Err(Fault::new("NoAddress", "this machine has no address for other machines")
+                .fix("kermanich setup --address <an address that the others reach>"));
+        }
+        for _ in 0..32 {
+            let all = members::cores(&self.store.members());
+            if all.iter().any(|m| m.key == self.here.key.public()) {
+                c.links.nodes.set_cores(all);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(Fault::new("NoAddress", "the store does not have the address of this machine yet")
+            .fix("wait a moment, and do it again. kermanich member list shows the address"))
+    }
     async fn members(&self, c: &Crown, who: &str, q: ClusterRequest) -> Result<ClusterReply, Fault> {
         let find = |name: &str| {
             let found = self.store.members().into_iter().find(|m| m.place.name == name);
@@ -473,10 +526,6 @@ impl Doors {
         let db = &c.links.db;
         match q {
             ClusterRequest::AddMember { name } => {
-                if self.here.address.is_none() {
-                    let f = Fault::new("NoAddress", "this machine has no address for other members");
-                    return Err(f.fix("kermanich setup --address <an address that the others reach>"));
-                }
                 if find(&name).is_ok() {
                     return Err(Fault::new("NameTaken", format!("there is a member {name} already")));
                 }
@@ -501,18 +550,63 @@ impl Doors {
                     name,
                     secret: secret?,
                     node,
+                    asks: true,
+                    mode: db.mode.word().into(),
                 };
                 return t.write().map(ClusterReply::Token).map_err(|e| Fault::new("Bug", e.to_string()));
             }
-            ClusterRequest::JoinMember(j) => {
-                let JoinMember { secret, id, name, address, key, program } = *j;
-                let mut allowed = Ok(false);
-                let member = self.store.members().iter().any(|m| m.place.key == key);
+            ClusterRequest::AskMember(a) => {
+                let mut stage = Ok(Stage::Waits);
+                change(db, who, |v, tx| stage = newcomers::ask(v, tx, &a)).await?;
+                let (stage, token) = (stage?, token_hash(&a.secret));
+                let mut given = c.given.lock().unwrap();
+                return Ok(ClusterReply::Ask(match stage {
+                    Stage::Waits => AskAnswer::Waiting,
+                    // After a change of the leader they come again from where they were made.
+                    Stage::Accepted => match given.get(&token) {
+                        Some((_, keys)) => AskAnswer::Accepted(Some(keys.clone())),
+                        None if a.is.receiving.is_empty() => AskAnswer::Accepted(None),
+                        None => AskAnswer::Waiting,
+                    },
+                    Stage::Done => {
+                        given.remove(&token);
+                        AskAnswer::Accepted(None)
+                    }
+                }));
+            }
+            ClusterRequest::StillMember { key } => {
+                // Somebody deletes what they have after a no. So one that slept through an election says nothing.
+                self.store.confirmed().await.map_err(|_| Fault::new("NotLeader", "nobody leads now"))?;
+                return Ok(ClusterReply::StillMember(members::known(&self.store, &key)));
+            }
+            ClusterRequest::Asking => return Ok(self.asking(c)),
+            ClusterRequest::AcceptMember { name, code, keys } => {
+                let mut token = Ok(String::new());
+                let its = &self.at.installation;
                 change(db, who, |v, tx| {
-                    allowed = nodes::use_member_token(v, tx, &secret, &name, &key, member);
+                    token = newcomers::accept(v, tx, who, its, &name, &code, keys.is_some());
+                })
+                .await?;
+                let token = token?;
+                let done = self.asking_now(c).iter().any(|a| a.token == token && a.done);
+                if let Some(k) = keys.filter(|_| !done) {
+                    let mut given = c.given.lock().unwrap();
+                    given.retain(|_, (until, _)| *until > now());
+                    given.insert(token, (now() + newcomers::GIVEN_MS, k));
+                }
+                return Ok(self.asking(c));
+            }
+            ClusterRequest::JoinMember(j) => {
+                let mut allowed = Ok(());
+                let member = self.store.members().iter().any(|m| m.place.key == j.key);
+                let its = &self.at.installation;
+                let proven = self.proves(&j);
+                change(db, who, |v, tx| {
+                    allowed = newcomers::join(v, tx, &j, its, proven, member);
                 })
                 .await?;
                 allowed?;
+                let JoinMember { id, name, address, key, program, .. } = *j;
                 self.store.add_member(id, Place { name, address, key }, &program).await.map_err(no)?;
                 let members = self.store.members().iter().map(|m| m.place.key).collect();
                 return Ok(ClusterReply::Joined { installation: self.at.installation.clone(), members });
@@ -564,6 +658,21 @@ impl Doors {
         }
         Ok(ClusterReply::Members(self.known_members()))
     }
+    /// Has this machine the key that all members sign with? It got it with all the others.
+    fn proves(&self, j: &JoinMember) -> bool {
+        let at = self.at.data.join("state.key");
+        // Never makes one: a missing key proves nothing.
+        let own = at.is_file().then(|| SecretKey::load_or_create(&at).ok()).flatten();
+        own.is_some_and(|k| k.public().signed(&j.statement(&self.at.installation), &j.proof))
+    }
+    fn asking_now(&self, c: &Crown) -> Vec<AskingView> {
+        let given = c.given.lock().unwrap();
+        let is = |t: &str| given.get(t).is_some_and(|(until, _)| *until > now());
+        newcomers::asking(&c.links.db.view(), now(), &self.at.installation, &is)
+    }
+    fn asking(&self, c: &Crown) -> ClusterReply {
+        ClusterReply::Asking(self.asking_now(c))
+    }
     fn known_members(&self) -> Vec<MemberView> {
         let view = |m: kermanich_store::MemberState| MemberView {
             name: m.place.name,
@@ -611,8 +720,20 @@ fn own_question(q: &secrets::Request, me: &Id) -> bool {
     use secrets::Request::{Certificate, Envelope, NodeKey, Token};
     matches!(q, Envelope { node, .. } | Certificate { node, .. } | Token { node, .. } | NodeKey { node, .. } if node == me)
 }
+/// They show a token, which is checked where the list of members is, and TLS has proven their key.
+fn from_a_newcomer(q: &Request) -> bool {
+    matches!(
+        q,
+        Request::Cluster(
+            ClusterRequest::JoinMember(_) | ClusterRequest::AskMember(_) | ClusterRequest::StillMember { .. }
+        )
+    )
+}
 fn about_members(q: &ClusterRequest) -> bool {
-    use ClusterRequest::{AddMember, Format, HandOver, JoinMember, Members, RaiseFormat, RetireMember};
+    use ClusterRequest::{
+        AcceptMember, AddMember, AskMember, Asking, Format, HandOver, JoinMember, Members, RaiseFormat,
+        RetireMember, StillMember,
+    };
     matches!(
         q,
         Members
@@ -620,6 +741,10 @@ fn about_members(q: &ClusterRequest) -> bool {
             | RaiseFormat { .. }
             | AddMember { .. }
             | JoinMember(_)
+            | AskMember(_)
+            | StillMember { .. }
+            | Asking
+            | AcceptMember { .. }
             | RetireMember { .. }
             | HandOver
     )

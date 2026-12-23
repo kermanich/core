@@ -11,6 +11,12 @@ struct Sim {
     bao: BTreeMap<String, bool>,
     leads: String,
     broken: BTreeSet<String>,
+    /// They never got a copy of the store, because their old program refuses it.
+    stuck: BTreeSet<String>,
+    /// Those of them that have it now, also after the way back.
+    whole: BTreeSet<String>,
+    /// With the old program one that is alone in having it loses touch again.
+    forgets: bool,
     format: u32,
 }
 impl Sim {
@@ -21,8 +27,24 @@ impl Sim {
             bao: names[..3].iter().map(|n| (n.clone(), true)).collect(),
             leads: "b".into(),
             broken: BTreeSet::new(),
+            stuck: BTreeSet::new(),
+            whole: BTreeSet::new(),
+            forgets: false,
             format: release,
         }
+    }
+    /// The new program repairs them, and two that are repaired get their votes together.
+    fn empty(&self, n: &str) -> bool {
+        self.stuck.contains(n) && !self.whole.contains(n) && self.release[n].0 < 2
+    }
+    fn learns(&mut self, n: &str) {
+        self.whole.extend((self.stuck.contains(n) && !self.forgets).then(|| n.to_owned()));
+        if self.stuck.len() == 2 && !self.stuck.iter().any(|x| self.empty(x)) {
+            self.whole.clone_from(&self.stuck); // They vote now, and that stays.
+        }
+    }
+    fn votes(&self, n: &str) -> bool {
+        !self.stuck.contains(n) || self.stuck.len() == 2 && !self.stuck.iter().any(|x| self.empty(x))
     }
     fn look(&self) -> All {
         let members: Vec<MemberView> = ["a", "b", "c"]
@@ -33,8 +55,8 @@ impl Sim {
                 id: i as u64,
                 address: format!("10.0.0.{i}:14611"),
                 leads: self.leads == *n,
-                votes: true,
-                applied: Some((1000, if self.broken.contains(*n) { 9000 } else { 100 })),
+                votes: self.votes(n),
+                applied: (!self.empty(n)).then(|| (1000, if self.broken.contains(*n) { 9000 } else { 100 })),
                 program: None,
             })
             .collect();
@@ -71,6 +93,7 @@ impl Sim {
                 free_mib: 9999,
                 holders: BTreeMap::new(),
             };
+            let ok = ok && !self.empty(n);
             let core = member.then(|| if ok { Ok(core.clone()) } else { Err("away".into()) });
             (n.clone(), Ok(Seen { machine, core }))
         };
@@ -89,7 +112,7 @@ impl Sim {
                 }
                 Next::HandOver(n) => {
                     done.push(format!("over {n}"));
-                    self.leads = "a".into();
+                    self.leads = if n == "a" { "b" } else { "a" }.into();
                 }
                 Next::Do(s) => {
                     done.push(format!("{} {}", s.machine, s.part.name()));
@@ -118,16 +141,20 @@ fn id_of(g: &Goal) -> String {
     m["aarch64"].id()
 }
 
-#[test]
-fn cores_before_agents_and_the_leader_last() {
-    let mut s = Sim::new(1);
-    s.bao.values_mut().for_each(|b| *b = false);
-    let goal = forward(&s);
+/// The same as `run`, with the real ID in the answers.
+fn goes_forward(s: &mut Sim, first: &All) -> Vec<String> {
+    steps_forward(s, first, usize::MAX)
+}
+/// Breaks off after so many steps.
+fn steps_forward(s: &mut Sim, first: &All, most: usize) -> Vec<String> {
+    let goal = forward(s);
     let id = id_of(&goal);
-    // The same as `run`, with the real ID in the answers.
-    let start = Start::of(&s.look(), &[]).unwrap();
+    let start = Start::of(first, &[]).unwrap();
     let mut done = vec![];
     loop {
+        if done.len() == most {
+            return done;
+        }
         let mut all = s.look();
         for x in all.values_mut().flatten() {
             for i in [&mut x.machine.services, &mut x.machine.agent].into_iter().flatten() {
@@ -137,10 +164,10 @@ fn cores_before_agents_and_the_leader_last() {
             }
         }
         match next(&goal, &start, &all, None) {
-            Next::Done => break,
+            Next::Done => return done,
             Next::HandOver(n) => {
                 done.push(format!("over {n}"));
-                s.leads = "a".into();
+                s.leads = if n == "a" { "b" } else { "a" }.into();
             }
             Next::Do(x) => {
                 done.push(format!("{} {}", x.machine, x.part.name()));
@@ -150,11 +177,22 @@ fn cores_before_agents_and_the_leader_last() {
                     Part::Services => r.0 = 2,
                     Part::Agent => r.1 = 2,
                 }
+                s.learns(&x.machine);
             }
-            Next::Wait(w) => panic!("{w}"),
+            Next::Wait(w) => {
+                done.push(format!("wait {w}"));
+                return done;
+            }
         }
         assert!(done.len() < 30, "{done:?}");
     }
+}
+#[test]
+fn cores_before_agents_and_the_leader_last() {
+    let mut s = Sim::new(1);
+    s.bao.values_mut().for_each(|b| *b = false);
+    let first = s.look();
+    let done = goes_forward(&mut s, &first);
     let want = [
         "b secrets",
         "c secrets",
@@ -170,6 +208,89 @@ fn cores_before_agents_and_the_leader_last() {
     ];
     assert_eq!(done, want);
 }
+/// An installation of release 1 that began without an address: whoever joined has nothing, and no vote.
+fn stuck(who: &[&str]) -> Sim {
+    let mut s = Sim::new(1);
+    s.leads = "a".into();
+    s.stuck = who.iter().map(|n| (*n).to_owned()).collect();
+    s
+}
+#[test]
+fn members_that_never_got_the_store_come_first() {
+    let mut s = stuck(&["b", "c"]);
+    let first = s.look();
+    let plan = show_plan(&forward(&s), &first);
+    assert!(plan.contains("NOT A MEMBER YET: b, c.") && plan.contains("kermanich backup now"), "{plan}");
+    let at = |t: &str| plan.find(t).unwrap_or_else(|| panic!("{t} is not in\n{plan}"));
+    assert!(at("1. b: core") < at("2. c: core") && at("2. c: core") < at("3. a: core"));
+    let done = goes_forward(&mut s, &first);
+    let want =
+        ["b services", "c services", "over a", "a services", "a agent", "c agent", "n agent", "b agent"];
+    assert_eq!(done, want, "the only one with the store waits until the others have it");
+    assert!(!show_plan(&forward(&s), &Sim::new(1).look()).contains("NOT A MEMBER"));
+}
+/// Two become voters together, so one alone goes on listening. That is no fault, and it can hold nobody up.
+#[test]
+fn one_that_only_listens_holds_nobody_up() {
+    let mut s = stuck(&["b"]);
+    s.stuck.insert("c".into());
+    let away: Vec<String> = vec!["c".into()];
+    let goal = forward(&s);
+    let mut all = s.look();
+    all.remove("c");
+    assert_eq!(reasons(&goal, &all, &away), Vec::<String>::new(), "c has no vote, so no majority is lost");
+    let start = Start::of(&all, &away).unwrap();
+    let b = |part| Next::Do(Step { machine: "b".into(), part });
+    assert_eq!(next(&goal, &start, &all, None), b(Part::Services));
+    s.release.get_mut("b").unwrap().0 = 2;
+    let mut all = s.look();
+    all.remove("c");
+    all.get_mut("b").unwrap().as_mut().unwrap().machine.services.as_mut().unwrap().id = id_of(&goal);
+    let a = Next::Do(Step { machine: "a".into(), part: Part::Services });
+    assert_eq!(next(&goal, &start, &all, None), a, "nobody could take the lead over");
+}
+#[test]
+fn whoever_had_the_store_is_never_taken_for_one_that_never_had_it() {
+    // Both had it and are silent. The member that leads has started again, so it has not heard from them at all.
+    let mut s = Sim::new(1);
+    s.leads = "a".into();
+    let goal = forward(&s);
+    let silent = |all: &mut All, vote: bool| {
+        for m in all.values_mut().flatten().filter_map(|s| s.core.as_mut()?.as_mut().ok()) {
+            for m in m.members.iter_mut().filter(|m| m.name != "a") {
+                (m.applied, m.votes) = (None, vote);
+            }
+        }
+        for n in ["b", "c"] {
+            all.get_mut(n).unwrap().as_mut().unwrap().core = Some(Err("away".into()));
+        }
+    };
+    let mut all = s.look();
+    silent(&mut all, true);
+    let start = Start::of(&all, &[]).unwrap();
+    assert!(
+        matches!(next(&goal, &start, &all, None), Next::Wait(w) if w.contains("b: ") && w.contains("c: "))
+    );
+    assert!(!show_plan(&goal, &all).contains("NOT A MEMBER"));
+    // They had a vote when the command began, and lost it since.
+    let start = Start::of(&s.look(), &[]).unwrap();
+    let mut all = s.look();
+    silent(&mut all, false);
+    assert!(matches!(next(&goal, &start, &all, None), Next::Wait(_)));
+    // Two name different leaders, so nobody can tell who counts.
+    let mut two = stuck(&["b"]).look();
+    let start = Start::of(&two, &[]).unwrap();
+    let c = two.get_mut("c").unwrap().as_mut().unwrap().core.as_mut().unwrap().as_mut().unwrap();
+    c.members.iter_mut().for_each(|m| m.leads = m.name == "c");
+    assert!(!matches!(next(&goal, &start, &two, None), Next::HandOver(_)));
+    assert!(listeners(&start, &two).is_empty());
+    // One that counts is ill as well: the others are not touched meanwhile.
+    let mut s = stuck(&["b"]);
+    s.broken.insert("c".into());
+    let all = s.look();
+    let start = Start::of(&all, &[]).unwrap();
+    assert!(!matches!(next(&goal, &start, &all, None), Next::Do(Step { machine, .. }) if machine != "c"));
+}
 #[test]
 fn back_goes_the_other_way_round() {
     let mut s = Sim::new(2);
@@ -177,6 +298,32 @@ fn back_goes_the_other_way_round() {
     let want =
         ["a agent", "c agent", "n agent", "b agent", "a services", "c services", "over b", "b services"];
     assert_eq!(done, want);
+}
+/// Whatever was done when a person turns round, everything old comes back, and then the way forward is open again.
+#[test]
+fn from_every_step_the_way_back_is_open() {
+    for who in [&[][..], &["b"], &["b", "c"]] {
+        for forgets in [false, true] {
+            for steps in 0.. {
+                let new = || Sim { forgets, ..if who.is_empty() { Sim::new(1) } else { stuck(who) } };
+                let mut s = new();
+                let first = s.look();
+                let done = steps_forward(&mut s, &first, steps);
+                let at = format!("{who:?}, {forgets}, after {done:?}");
+                assert!(!done.iter().any(|d| d.starts_with("wait")), "{at}");
+                let back = s.run(&Goal::Back);
+                assert!(!back.iter().any(|d| d.starts_with("wait")), "{at}: {back:?}");
+                assert!(s.release.values().all(|r| *r == (1, 1)), "{at}: {back:?}");
+                let again = s.look();
+                let more = goes_forward(&mut s, &again);
+                assert!(!more.iter().any(|d| d.starts_with("wait")), "{at}, back, and then {more:?}");
+                assert!(s.release.iter().all(|(n, r)| r.1 == 2 && (r.0 == 2 || n == "n")), "{at}: {more:?}");
+                if done.len() < steps {
+                    break;
+                }
+            }
+        }
+    }
 }
 #[test]
 fn nothing_is_touched_while_something_else_is_ill() {
@@ -225,6 +372,11 @@ fn what_must_not_begin() {
     assert_eq!(said(&to, &s.look(), &[]), "");
     assert_eq!(said(&to, &Sim::new(2).look(), &[]), "");
     assert!(said(&to, &Sim::new(3).look(), &[]).contains("newer"));
+    // An older repair of the same release is a way back too.
+    let mut later = s.look();
+    let i = later.get_mut("a").unwrap().as_mut().unwrap().machine.services.as_mut().unwrap();
+    (i.program.release, i.program.name) = (2, "0.2.9".into());
+    assert!(said(&to, &later, &[]).contains("a: the services has release 0.2.9, which is newer"));
     assert!(said(&to, &Sim::new(0).look(), &[]).contains("Take every release between"));
     // After `finish` the way back is closed.
     assert!(said(&Goal::Back, &s.look(), &[]).is_empty());
@@ -263,4 +415,41 @@ fn finish_needs_everybody() {
     all.remove("n");
     let no = unfinished(&all, &["n".into()]).join("\n");
     assert!(no.contains("left out") && no.contains("said last"), "{no}");
+}
+/// Two builds of one release: the number says nothing, and only the sums show who is behind.
+#[test]
+fn finish_sees_an_upgrade_between_two_builds_that_broke_off() {
+    let s = Sim::new(2);
+    let behind = |all: &mut All, n: &str, p: Part| {
+        let m = &mut all.get_mut(n).unwrap().as_mut().unwrap().machine;
+        let i = if p == Part::Agent { &mut m.agent } else { &mut m.services };
+        let i = i.as_mut().unwrap();
+        (i.id, i.before) = ("older".into(), None);
+    };
+    // One machine is behind.
+    let mut all = s.look();
+    behind(&mut all, "n", Part::Agent);
+    let no = unfinished(&all, &[]);
+    assert!(no.len() == 1 && no[0].starts_with("n: the agent has other programs"), "{no:?}");
+    // It broke off after the first step, so most are behind. Those are named, and not the new one.
+    let mut all = s.look();
+    for n in ["a", "b", "c", "n"] {
+        behind(&mut all, n, Part::Agent);
+        if ["b", "c"].contains(&n) {
+            behind(&mut all, n, Part::Services);
+        }
+    }
+    let no = unfinished(&all, &[]);
+    assert_eq!(no.len(), 6, "{no:?}");
+    assert!(!no.iter().any(|t| t.starts_with("a: the services")), "{no:?}");
+    // Another processor has other sums by nature.
+    let mut all = s.look();
+    behind(&mut all, "n", Part::Agent);
+    all.get_mut("n").unwrap().as_mut().unwrap().machine.cpu = "x86_64".into();
+    assert_eq!(unfinished(&all, &[]), Vec::<String>::new());
+    // Cut off between the files and the restart.
+    let mut all = s.look();
+    all.get_mut("c").unwrap().as_mut().unwrap().machine.units[0].stale = true;
+    let no = unfinished(&all, &[]).join("\n");
+    assert!(no.contains("c: kermanich-node still runs the program from before"), "{no}");
 }

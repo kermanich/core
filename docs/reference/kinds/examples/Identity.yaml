@@ -1,0 +1,4 @@
+# Two jobs that act as one party for others.
+kind: Identity
+name: reports
+spec: {}

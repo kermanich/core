@@ -23,9 +23,29 @@ pub struct Site {
 fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
-fn own_name() -> Option<String> {
+/// Name and node ID of this machine.
+fn own() -> Option<(String, String)> {
     let docs = kermanich_file::parse("", &std::fs::read("/etc/kermanich/installation.yaml").ok()?).ok()?;
-    docs.first()?.value.get("node.name")?.as_text().map(str::to_owned)
+    let get = |k| docs.first()?.value.get(k)?.as_text().map(str::to_owned);
+    Some((get("node.name")?, get("node.id")?))
+}
+/// The name of this machine in the installation that answered, if it belongs to that one. A person may ask another
+/// installation from here, and that one may have a machine with the same name.
+fn here(own: (String, String), sockets: &Path, nodes: &[(&str, &str)]) -> Option<String> {
+    if sockets == Path::new("/run/kermanich") {
+        return Some(own.0);
+    }
+    nodes.iter().find(|(_, id)| *id == own.1).map(|(name, _)| (*name).to_owned())
+}
+/// A core that is alone and was never given an address calls itself `local`, and not by the name of its machine. `here`:
+/// the name of this machine, if a core of this installation runs on it. Then it can only be that one.
+fn placed(mut members: Vec<(String, Option<String>)>, here: Option<&str>) -> Vec<(String, Option<String>)> {
+    if let ([(name, host)], Some(here)) = (&mut members[..], here)
+        && host.as_ref().is_none_or(|h| h.is_empty())
+    {
+        *name = here.to_owned();
+    }
+    members
 }
 impl Site {
     /// All machines that the cluster knows.
@@ -37,14 +57,18 @@ impl Site {
             return Err(unexpected());
         };
         let host = |a: &str| Some(a.rsplit_once(':').map_or(a, |x| x.0).to_owned());
+        let ids: Vec<(&str, &str)> = nodes.iter().map(|n| (n.name.as_str(), n.id.as_str())).collect();
+        let here = own().and_then(|o| here(o, &crate::sockets(), &ids));
         let nodes = nodes.iter().filter(|n| n.state != "joining").map(|n| (n.name.clone(), host(&n.address)));
         let mut hosts: BTreeMap<String, Option<String>> = nodes.collect();
-        hosts.extend(members.iter().map(|m| (m.name.clone(), host(&m.address))));
+        let core_here = Path::new("/var/lib/kermanich/log").exists();
+        let members = members.iter().map(|m| (m.name.clone(), host(&m.address))).collect();
+        hosts.extend(placed(members, here.as_deref().filter(|_| core_here)));
         let unknown = |n: &str| usage(format!("there is no machine `{n}`"));
         for n in &how.without {
             hosts.remove(n).ok_or_else(|| unknown(n))?;
         }
-        if let Some(h) = own_name().and_then(|n| hosts.get_mut(&n)) {
+        if let Some(h) = here.and_then(|n| hosts.get_mut(&n)) {
             *h = None;
         }
         for a in &how.at {
@@ -149,5 +173,31 @@ impl Site {
             all.entry(n.clone()).or_insert_with(|| Err("the question ended".into()));
         }
         all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{here, placed};
+    use std::path::Path;
+
+    #[test]
+    fn a_core_without_an_address_is_the_one_on_this_machine() {
+        let m = |n: &str, h: &str| (n.to_owned(), Some(h.to_owned()));
+        assert_eq!(placed(vec![m("local", "")], Some("shop")), [m("shop", "")]);
+        // The core of another installation, so a person has to say where it is.
+        assert_eq!(placed(vec![m("local", "")], None), [m("local", "")]);
+        assert_eq!(placed(vec![m("a", "192.0.2.1")], Some("shop")), [m("a", "192.0.2.1")]);
+        let two = || vec![m("a", "192.0.2.1"), m("b", "")];
+        assert_eq!(placed(two(), Some("a")), two());
+    }
+    #[test]
+    fn a_machine_of_the_same_name_elsewhere_is_not_this_one() {
+        let own = || ("shop".to_owned(), "id-of-shop".to_owned());
+        let (core, key) = (Path::new("/run/kermanich"), Path::new("/home/a/.config/kermanich/run-7"));
+        assert_eq!(here(own(), core, &[]).as_deref(), Some("shop"));
+        assert_eq!(here(own(), key, &[("shop", "another"), ("web", "more")]), None);
+        // Its own installation, asked over a key.
+        assert_eq!(here(own(), key, &[("shop", "id-of-shop")]).as_deref(), Some("shop"));
     }
 }

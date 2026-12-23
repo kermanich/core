@@ -1,0 +1,9 @@
+kind: Service
+name: shop
+spec:
+  copys: 2
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        command: [sleep, "1000000"]

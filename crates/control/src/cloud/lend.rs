@@ -70,7 +70,8 @@ impl Lend {
         c.credential = Some(self.get(&c.place, role, reason).await?);
         Ok(())
     }
-    /// A refused credential is not used again.
+    /// For a person who asks whether it works now. After the stack of an account was made anew, a credential of the old
+    /// role is refused until it ends, which can take an hour.
     pub fn forget(&self, place: &Place) {
         self.0.known.lock().unwrap().retain(|k, _| k.0 != *place);
     }

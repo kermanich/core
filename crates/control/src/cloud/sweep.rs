@@ -6,7 +6,7 @@ use crate::{
     engines::Engines,
     world::sleep_ms,
 };
-use kermanich_model::{Object, Value};
+use kermanich_model::{Id, Object, Value};
 use kermanich_proto::{
     Fault,
     cloud::{InCloud, Look, Place, Role, Stray, Swept, Urgency},
@@ -97,7 +97,13 @@ async fn look(db: &Db, engines: &Engines, installation: &str, place: &Place) -> 
     let _ = db.commit(tx).await; // Without the note it only looks again sooner.
     r.is_ok()
 }
-async fn sweep(db: &Db, engines: &Engines, installation: &str, place: &Place) -> Result<(), Fault> {
+/// What carries our mark in this account.
+async fn marked(
+    engines: &Engines,
+    installation: &str,
+    place: &Place,
+    urgency: Urgency,
+) -> Result<Vec<Found>, Fault> {
     let b = engines
         .of_cloud(&place.cloud)
         .ok_or_else(|| Fault::new("NoEngine", format!("no engine for {} is installed", place.cloud)))?;
@@ -107,12 +113,41 @@ async fn sweep(db: &Db, engines: &Engines, installation: &str, place: &Place) ->
         manage: false,
         correct: false,
         credential: None,
-        urgency: Urgency::Sweep,
+        urgency,
     };
     engines.lend.fill(&mut cloud, Role::Reader, "sweep").await?;
     let look = Look { installation: installation.into(), cloud, kinds: vec![] };
+    b.engine.marked(&look).await
+}
+/// For a person who takes everything down: what is there right now, by the name of the cloud, with its object.
+/// Not everything can carry a mark, a record of a zone for example. What we manage and have made or taken over
+/// counts too, until its end is proven.
+pub async fn left(
+    v: &View,
+    engines: &Engines,
+    installation: &str,
+    place: Place,
+) -> Result<Vec<(String, Option<String>)>, Fault> {
+    let found = marked(engines, installation, &place, Urgency::PersonWaits).await?;
+    let object = |f: &Found| known(v, f).then(|| v.object(f.object.as_ref()?)).flatten().map(|o| o.label());
+    let mut all: Vec<_> = found.iter().map(|f| (f.summary.clone(), object(f))).collect();
+    let marked: BTreeSet<&Id> =
+        found.iter().filter(|f| known(v, f)).filter_map(|f| f.object.as_ref()).collect();
+    for o in v.objects().filter(|o| !marked.contains(&o.id)) {
+        if super::of(v, &o).is_some_and(|c| c.manage && c.place == place)
+            && let Some(handle) = v.work(&o.id).handle
+        {
+            let own = handle.splitn(3, '/').nth(2).unwrap_or(&handle);
+            all.push((format!("{} {own}", o.kind), Some(o.label())));
+        }
+    }
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+async fn sweep(db: &Db, engines: &Engines, installation: &str, place: &Place) -> Result<(), Fault> {
     // An error is no empty list: then everything that was known stays known.
-    let found = b.engine.marked(&look).await?;
+    let found = marked(engines, installation, place, Urgency::Sweep).await?;
     let (v, now) = (db.view(), db.world.now());
     let old: Vec<OutsideRow> = v.rows(&format!("{place}/"));
     let mut tx = db.tx("core");

@@ -23,6 +23,7 @@ pub const BALANCER: &str = "AWS::ElasticLoadBalancingV2::LoadBalancer";
 pub const TARGETS: &str = "AWS::ElasticLoadBalancingV2::TargetGroup";
 pub const LISTENER: &str = "AWS::ElasticLoadBalancingV2::Listener";
 pub const GROUP: &str = "AWS::EC2::SecurityGroup";
+pub const RULE: &str = "AWS::EC2::SecurityGroupIngress";
 /// Name of the part, port outside, field with the port on the machines, its default.
 const PORTS: [(&str, i64, &str, i64); 2] = [("http", 80, "httpPort", 80), ("https", 443, "httpsPort", 443)];
 
@@ -79,6 +80,10 @@ pub fn check(o: &Object) -> Vec<(String, String)> {
             let text = "is no range of IPv4 addresses such as 192.0.2.0/24";
             bad.push((format!("spec.aws.callers.{i}"), text.into()));
         }
+    }
+    let machines = list("aws.machines");
+    if machines.iter().map(Value::digest).collect::<BTreeSet<_>>().len() < machines.len() {
+        bad.push(("spec.aws.machines".into(), "names a group twice".into()));
     }
     if o.spec.get("aws.callers").is_some() && callers.is_empty() {
         bad.push(("spec.aws.callers".into(), "lets nobody in. Write 0.0.0.0/0 for everybody".into()));
@@ -159,8 +164,26 @@ pub fn parts(o: &Object, serve: &[Ipv4Addr]) -> Vec<Child> {
         ("LoadBalancerAttributes", pairs(&[("load_balancing.cross_zone.enabled", "true")])),
     ]);
     let mut out = vec![part(GROUP, &callers, group), part(BALANCER, name, balancer)];
+    let port = |field: &str, usual: i64| spec.get(field).and_then(Value::as_int).unwrap_or(usual);
+    let ports: BTreeSet<i64> = PORTS.iter().map(|(_, _, field, usual)| port(field, *usual)).collect();
+    for machines in spec.get("aws.machines").and_then(Value::as_list).into_iter().flatten() {
+        // A rule can never be changed, so another port or group is another rule. The caller's address is kept, and the
+        // group of the balancer counts all the same (user guide of network load balancers, "Security groups").
+        let hash = &machines.digest()[..8];
+        out.extend(ports.iter().map(|p| {
+            let rule = Value::map([
+                ("GroupId", machines.clone()),
+                ("SourceSecurityGroupId", link(GROUP, &callers, "")),
+                ("IpProtocol", "tcp".into()),
+                ("FromPort", (*p).into()),
+                ("ToPort", (*p).into()),
+                ("Description", Value::text(format!("callers of {}", o.label()))),
+            ]);
+            part(RULE, format!("{name}-in-{hash}-{p}"), rule)
+        }));
+    }
     for (short, outside, field, usual) in PORTS {
-        let port = spec.get(field).and_then(Value::as_int).unwrap_or(usual);
+        let port = port(field, usual);
         let serve: BTreeSet<&Ipv4Addr> = serve.iter().collect();
         let target = |a: &Ipv4Addr| Value::map([("Id", Value::text(a.to_string())), ("Port", port.into())]);
         let part_name = format!("{name}-{short}");
@@ -191,9 +214,28 @@ pub fn parts(o: &Object, serve: &[Ipv4Addr]) -> Vec<Child> {
     out
 }
 
+/// A balancer without a listener refuses every caller, and its address and the machines behind it look as always.
+fn silent(s: &Subject) -> Option<String> {
+    let real = |kind: &str, part: &str| child(s, kind, part)?.status.get("identifier").cloned();
+    real(BALANCER, &s.object.name)?;
+    let gone =
+        PORTS.iter().filter(|(short, ..)| real(LISTENER, &format!("{}-{short}", s.object.name)).is_none());
+    let gone: Vec<String> = gone.map(|(_, outside, ..)| outside.to_string()).collect();
+    match gone.len() {
+        0 => None,
+        n if n == PORTS.len() => Some("the balancer has no listener, so it passes nothing on".into()),
+        _ => {
+            Some(format!("the balancer has no listener for port {}, so it passes nothing on there", gone[0]))
+        }
+    }
+}
+
 pub fn decide(s: &Subject, all: &[Place]) -> Next {
+    let silent = silent(s);
     if retiring(s) {
-        return next(s, retire(s));
+        let mut n = next(s, retire(s));
+        set(&mut n.status, "warning", silent.map_or(Value::Null, Value::text));
+        return n;
     }
     let o = &s.object;
     let before: Memory = o.engine_state.parse().unwrap_or_default();
@@ -230,12 +272,13 @@ pub fn decide(s: &Subject, all: &[Place]) -> Next {
         }
     }
     if let Some(x) = real(GROUP, &format!("{}-callers", o.name), "identifier") {
-        // The machines have to let this group in. Whoever owns their groups writes that.
+        // The machines have to let this group in. `aws.machines` does it, or whoever owns their groups.
         set(&mut n.status, "securityGroup", x);
     }
     set(&mut n.status, "machines", Value::List(choice.serve.keys().map(|n| Value::text(name(n))).collect()));
     set(&mut n.status, "left", Value::Map(left));
-    set(&mut n.status, "warning", choice.warning.map_or(Value::Null, Value::text));
+    let warning = silent.or(choice.warning.map(Into::into));
+    set(&mut n.status, "warning", warning.map_or(Value::Null, Value::text));
     if keys.len() == 2 {
         n.connection = Some(one_role(keys));
     }

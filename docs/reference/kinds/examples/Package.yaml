@@ -1,0 +1,4 @@
+name: shop
+parameters:
+  domain: {type: host, about: The name under which people reach the shop.}
+  copies: {type: number, default: 2}

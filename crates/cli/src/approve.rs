@@ -26,7 +26,7 @@ pub struct Approve {
     key: Option<PathBuf>,
     /// Print what has to be signed, for `kermanich sign` on the machine with the key.
     #[arg(long, conflicts_with_all = ["key", "content"])]
-    print: bool,
+    pub print: bool,
     /// What was signed elsewhere, as `--print` gave it. The signature comes from standard input.
     #[arg(long)]
     content: Option<String>,
@@ -45,6 +45,7 @@ pub struct Sign {
 }
 #[derive(clap::Subcommand)]
 pub enum ApproverCommand {
+    /// Everybody who may approve losses, and where.
     List,
     /// Let somebody approve losses. The first one needs root, later ones need signatures.
     Add {
@@ -58,9 +59,8 @@ pub enum ApproverCommand {
         #[arg(long)]
         software: bool,
     },
-    Remove {
-        name: String,
-    },
+    /// They approve nothing any more. Needs signatures, like `add`.
+    Remove { name: String },
 }
 
 fn done(r: Reply) -> Result<String, Fault> {
@@ -160,7 +160,9 @@ fn confirm(all: &[&Content], yes: bool) -> Result<(), Fault> {
 /// `ssh-keygen` knows security keys, agents and passphrases.
 fn sign_with(content: &[u8], key: Option<&Path>) -> Result<String, Fault> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".ssh");
-    let key = key.map_or_else(|| home.join("id_ed25519_sk"), Path::to_owned);
+    // The VM of `kermanich dev` has a key of its own.
+    let own = || crate::remote::vm().and_then(|_| crate::dev::approver());
+    let key = key.map(Path::to_owned).or_else(own).unwrap_or_else(|| home.join("id_ed25519_sk"));
     let at = |e: io::Error| Fault::new("CannotSign", format!("ssh-keygen: {e}"));
     if !key.exists() {
         return Err(usage(format!("there is no key {}", key.display())).fix("--key <file>"));

@@ -123,7 +123,7 @@ impl Outward for Controllers {
             b.reads += 1;
             let off = match b.how {
                 How::Liar | How::Other => true,
-                How::Flips => b.reads % 2 == 0,
+                How::Flips => b.reads.is_multiple_of(2),
                 _ => b.node.see(|s| s.off),
             };
             let mut id = b.node.hello().hardware.clone();
@@ -168,11 +168,15 @@ fn control(n: usize, automatic: bool) -> PowerControl {
 }
 /// Every machine has a controller, and a set of numbered copies runs.
 async fn begin(seed: u64, count: u8, automatic: bool) -> World4 {
+    begin_with(seed, count, automatic, "").await
+}
+async fn begin_with(seed: u64, count: u8, automatic: bool, more: &str) -> World4 {
     let w = World4::new(seed, count).await;
     w.apply(
         &("---\nkind: Secret\nname: bmc\nspec: {source: {import: {keys: [username, password]}}}\n"
             .to_owned()
-            + &program("StatefulService", "set", "db", SET)),
+            + &program("StatefulService", "set", "db", SET)
+            + more),
     )
     .await;
     let word = |t: &str| Hidden::new(t.as_bytes().to_vec());
@@ -300,6 +304,92 @@ fn without_a_word_a_person_has_to_sign() {
         w.fine();
     });
 }
+/// An update of the system has just told machine `i` to start again.
+async fn update(w: &World4, i: usize) {
+    use crate::upkeep::{UpkeepRow, updates::*};
+    let (db, node) = (&w.core().db, &w.nodes[i].0.id);
+    let v = db.view();
+    let boot = v.row::<crate::db::NodeRow>(node.as_str()).unwrap().hello.boot;
+    let mut tx = db.tx("test");
+    let update = Update {
+        id: "u1".into(),
+        step: Step::Reboot,
+        since: tx.now,
+        packages: vec![],
+        reboot: vec!["linux-image".into()],
+        boot,
+        calm: None,
+    };
+    tx.put(UpkeepRow { update: Some(update), ..UpkeepRow::of(&v, node) });
+    db.commit(tx).await.unwrap();
+}
+const CARE: &str = "---\nkind: Upkeep\nname: machines\nspec:\n  updates:\n    watch: 2m\n";
+/// Its programs could not leave it, or came back: usually a machine is empty before it starts again.
+#[test]
+fn a_restart_for_an_update_gets_its_time() {
+    paused(async {
+        let mut w = begin_with(20, 7, true, CARE).await;
+        let on = w.on("StatefulService/set");
+        let (slow, lost) = (on[0], on[1]);
+        update(&w, slow).await;
+        w.unplug(slow);
+        w.until(90, "lost", || w.machine(slow).word() == "lost").await;
+        w.until(60, "a question", || w.question().is_some()).await;
+        let q = w.question().unwrap();
+        assert!(q.lost[0].what.contains("starts again for updates of the system"), "{q:?}");
+        assert_eq!(q.label, format!("Machine/n{}", slow + 1));
+
+        // Another one is lost meanwhile, without any update. It gets no more time than ever.
+        w.unplug(lost);
+        w.until(120, "the other one is off", || w.machine(lost).word() == "off").await;
+        assert_eq!(w.orders(lost), ["ForceOff"]);
+        w.plug(lost);
+
+        sleep_ms(8 * 60_000).await;
+        assert_eq!((w.orders(slow).len(), w.machine(slow).word()), (0, "lost"));
+        assert!(w.on("StatefulService/set").contains(&slow), "nothing goes on elsewhere without a proof");
+        w.power_on(slow);
+        w.until(60, "it is back", || w.machine(slow).word() == "ready").await;
+        w.until(60, "no question", || w.question().is_none()).await;
+        sleep_ms(20 * 60_000).await;
+        assert!(w.orders(slow).is_empty());
+        w.fine();
+    });
+}
+#[test]
+fn a_restart_that_never_ends() {
+    paused(async {
+        let mut w = begin_with(21, 5, true, CARE).await;
+        let i = w.on("StatefulService/set")[0];
+        let begun = w.m.world.now();
+        update(&w, i).await;
+        w.unplug(i);
+        w.until(1_200, "off", || w.machine(i).word() == "off").await;
+        let took = w.m.world.now() - begun;
+        assert!((15 * 60_000..17 * 60_000).contains(&took), "{took}");
+        assert_eq!(w.orders(i), ["ForceOff"]);
+        assert!(w.question().is_none(), "nobody has to sign any more");
+        w.until(60, "three again", || w.on("StatefulService/set").len() == 3).await;
+        w.fine();
+    });
+}
+#[test]
+fn a_person_need_not_wait_for_a_restart() {
+    paused(async {
+        let mut w = begin_with(22, 5, true, CARE).await;
+        w.approver().await;
+        let i = w.on("StatefulService/set")[0];
+        let begun = w.m.world.now();
+        update(&w, i).await;
+        w.unplug(i);
+        w.until(120, "a question", || w.question().is_some()).await;
+        w.sign(&w.question().unwrap().id).await.unwrap();
+        w.until(90, "off", || w.machine(i).word() == "off").await;
+        assert!(w.m.world.now() - begun < 6 * 60_000);
+        assert!(w.machine(i).why.contains("the signature of ann"), "{}", w.machine(i).why);
+        w.fine();
+    });
+}
 #[test]
 fn what_nobody_waits_for_is_left_alone() {
     paused(async {
@@ -318,20 +408,14 @@ fn what_nobody_waits_for_is_left_alone() {
         )
         .await;
         w.approver().await;
-        w.until(300, "the set is gone", || {
-            if let Some(op) = w
-                .core()
-                .db
-                .view()
-                .rows::<OpRow>("")
-                .into_iter()
-                .find(|o| o.kind == OpKind::Permit { at: None })
-            {
-                println!("{op:?}");
-            }
-            w.on("StatefulService/set").is_empty()
-        })
-        .await;
+        // One of two objects is much, so it runs until somebody signs.
+        sleep_ms(120_000).await;
+        assert!(!w.on("StatefulService/set").is_empty());
+        let ops = w.core().db.view().rows::<OpRow>("");
+        for op in ops.into_iter().filter(|o| o.kind == OpKind::Permit { at: None }) {
+            w.core().approve(&op.id).await.unwrap();
+        }
+        w.until(300, "the set is gone", || w.on("StatefulService/set").is_empty()).await;
         w.ready(200, "StatefulService/db").await;
         w.ready(200, "Service/web").await;
         let i = w.on("StatefulService/db")[0];

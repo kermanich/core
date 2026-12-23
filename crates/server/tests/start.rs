@@ -1,4 +1,5 @@
 //! The program itself with a disk, a Git repository and real sockets.
+mod child;
 use kermanich_model::Value;
 use kermanich_proto::{
     client::{Reply, Request},
@@ -27,12 +28,11 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(c.status().unwrap().success(), "{args:?}");
 }
 fn start(root: &Path) -> Program {
-    let c = Command::new(env!("CARGO_BIN_EXE_kermanich-core"))
-        .env("KERMANICH_RUN", root.join("run"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kermanich-core"));
+    c.env("KERMANICH_RUN", root.join("run"))
         .env("KERMANICH_DATA", root.join("data"))
-        .env("KERMANICH_ETC", root.join("etc"))
-        .spawn();
-    Program(c.unwrap())
+        .env("KERMANICH_ETC", root.join("etc"));
+    Program(child::ends_with_us(&mut c).spawn().unwrap())
 }
 async fn ask(root: &Path, r: Request) -> Result<Reply, kermanich_proto::Fault> {
     for _ in 0..100 {
@@ -106,6 +106,8 @@ async fn from_git_to_a_node_and_back_after_a_kill() {
         networks: vec![],
         macs: vec![],
         locked: String::new(),
+        mode: String::new(),
+        unknown: vec![],
     };
     let assigned = async || {
         let s = tokio::net::UnixStream::connect(root.join("run/node.sock")).await.unwrap();

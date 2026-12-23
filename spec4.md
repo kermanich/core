@@ -146,6 +146,8 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 - `Job` on a lost node: with `atLeastOnce` (the default) and without disks the next attempt starts elsewhere, and the old copy is stopped when its node comes back. With the other guarantees nothing starts until the node is back or confirmed dead. One minute after the deadline the run ends as `Unknown`, so that a schedule goes on: an agent ends its copies at their deadline by itself. If that agent is dead and the program still runs, two could run at once.
 - Claiming copies (`kermanich claim <object> scale`): at most `scale.max`, or 10,000 without one, and only as many as fit now and as the limits of the namespace allow (section 17).
 - When a machine has at least two copies of a `Service` more than another that would fit, one copy moves, the new one first. All copies have to be ready for 10 minutes, with no rollout going on and nothing frozen. Copies with disks stay. **One minute is enough while the `Service` runs on fewer machines than it could**: then the next loss hurts more than a move. The machine that takes the copy must have been there as long.
+- **Disks of a number that was given up** (`operate StatefulService/<name> replace`, or fewer copies) on a machine that a person has confirmed dead go the way of a deleted `Volume`: a signature, `keepAfterDelete`, a second signature, and then they are out of the books and `node remove` works. If the machine comes back before the second step, the disk is kept again. Nothing is destroyed on a machine that is only lost.
+- `node confirm-dead <name>` shows the last sign, the last boot, what would start elsewhere and which disks are on it, asks the neighbours at that moment, and wants the name typed. It warns if the machine was heard less than 5 minutes ago or a neighbour reaches it. `--boot` with `--why` is for scripts.
 - A node elsewhere reaches the courier through the leader, which lets only `Envelope`, `Certificate` and `NodeKey` through, with the node's own ID.
 - **No room for the extra copy of a change:** if `maxDown` allows one copy less, and one old copy whose end really makes room is found, that one ends first. Room that ending copies are about to free is waited for instead. Nothing ends when its end would not help. Without permission (`maxDown: 0`, the default with one copy) the rollout says what a copy needs, which machine comes closest and what it lacks, and that `maxDown: 1` helps. At its deadline it goes back; the version is not marked as rejected, because it was never tried.
 - **Copies on machines that do not answer** make the numbers of a step incomplete, and an incomplete answer never passes. Only when the machine counts as lost are its copies left out.
@@ -178,7 +180,7 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 | RFC 8628 (device flow) | the letters of the code, 10 minutes, the text that warns of codes from others | the core is the authorization server for computers, because Google offers its device flow only to another type of client |
 
 **Setup of a further machine**
-- `kermanich member add <name>` prints a token; `kermanich member kit <file>` writes the keys; `kermanich setup --address … --kit … --member …` on the new machine uses both; then a person compares the fingerprint: `kermanich node accept`.
+- Section 21.
 
 **Prior art read**
 
@@ -186,6 +188,7 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 |---|---|---|
 | openraft `949610b8` (0.10.2): `openraft/src/storage/v2`, its simulated tests | the order of flush and callback, membership as joint change | our own log file, because the format of build 1 stays; our own simulator with faults of the disk |
 | etcd-io/website `d9d123fa`: `content/en/docs/v3.5/learning/design-learner.md` | a new member learns first and does not count, so a wrong address or an overloaded leader costs nothing | two that learn become voters together, and by themselves. etcd leaves that to the operator |
+| etcd-io/etcd `f5d605a9` (v3.6.0): `server/etcdserver/server.go` (`PromoteMember`, `promoteMember`) | only the member that leads knows whether one that learns has everything, so it alone is asked | `kermanich upgrade` replaces the programs of members that learn first, if they have nothing. etcd leaves the order of an upgrade to the operator |
 | etcd-io/etcd `2288f747`: `Documentation/postmortems/v3.5-data-inconsistency.md` | the number of the last applied record is written in the same transaction as its effect; content is compared all the time, at the same record | compared by default every 10,000 records. etcd's check was an option that nobody switched on, and passed when the question failed |
 | (both etcd texts) | | read after the store was written, as a check. Nothing had to change |
 | Kubernetes `1218fe6f`: `pkg/controller/nodelifecycle/node_lifecycle_controller.go` | nothing moves when many are silent; clocks start again when the controller was blind | the neighbours are asked before a node counts as lost |
@@ -215,6 +218,8 @@ Size: 9,000–12,000 lines including tests *(estimate)*.
 5. At the end members with the same revision must have the same content.
 
 It keeps no state. Before each step it looks at all machines and takes the next step from what it sees, so it can be cut off anywhere and started again. While one machine is ill, only work on that machine goes on, because it may be what heals it. While two are, nothing does.
+
+**Members without a vote are the exception.** No majority needs them. If such a member has no whole store, its OpenBao and its core come first, one after the other, however many there are, and only while every member with a vote is well. The plan names them and says that a backup should be made first. Only the member that leads can tell who has a vote. One that had the store and lost touch still has its vote, so it is never taken for one of these. One of them alone that has everything holds up nothing: voters are added in pairs, so with two members the second one never votes. `upgrade back` does not wait for them, because they only get back what they had. `e2e/members/stuck.sh` shows all of this with the programs of release 1, whose members can stay without the store for ever.
 
 - `kermanich upgrade back` brings programs and units from `/usr/local/lib/kermanich/before` back, agents first. OpenBao stays: it gives no promise that an older one reads its files.
 - Copies go on under the `kermanich-hold` that started them. An upgrade restarts no program.
@@ -378,7 +383,7 @@ A node has three keys: who it is, the one for its envelopes, and the one of its 
 - **Updates and drains of other machines** do not begin meanwhile. An update after whose reboot the keys do not open is stopped, and the machine stays drained.
 - **An address that moves**, and the balancer of an `Entry` in AWS, use other machines. An address stays if there is no other machine.
 
-**Whether others still call its copies is decided by the callers.** The core does not take the copies out of the lists. Each agent asks each other one through the tunnel, and after 3 s without an answer it sends nothing new to the copies there, unless no copy answers at all. This is the better evidence:
+**Whether others still call its copies is decided by the callers.** The core does not take the copies out of the lists. Each agent asks each other one through the tunnel, and without an answer it sends nothing new to the copies there, unless no copy answers at all. It notices after 0.6 to 0.8 s that a kernel does not answer, and after 3 s in any other case ([`node/spec2.md`](../node/spec2.md), section 12). This is the better evidence:
 - If only the agent has started again, the kernel still has the tunnel, and calls get through. Taking the copies out would be a fault of our own.
 - After a reboot there is no tunnel, and all callers notice within 3 s, also without a core.
 
@@ -395,3 +400,235 @@ For that the others have to go on asking. They did not: an agent that cannot rea
 | `pkg/controller/daemon/util/daemonset_util.go:70-100` | | a DaemonSet with host network tolerates that taint, because it may be what brings the network. Our network is part of the agent, so a `NodeService` waits as well |
 
 Tests: `crates/control/src/tests/locked.rs`, and `joining.rs` in the agent.
+
+## 21. Adding a member: how it gets the keys
+
+A member needs what no machine can make for itself: the seal key of OpenBao, the courier's login, the key and certificate of the members, and the key that signs for the installation. Together they are the **kit**. Whoever has it and a disk of a member reads every secret.
+
+Until now a person carried the kit as a file. That is safe against the network, and in practice the file passes through a laptop, a chat or a shared folder and stays there. Its way was up to the person, and so was deleting it.
+
+**Decision: the keys go over the connection, after a person has compared a code.** One command goes from the first machine to the new one, and one code comes back. The kit as a file stays for those who do not want the keys on a network.
+
+```
+m1$ sudo kermanich member add m2
+    Run this on m2 within 15 minutes:
+      sudo kermanich setup --join kc1.…
+    Waiting for m2 …
+m2$ sudo kermanich setup --join kc1.…
+    …
+    The code of this machine: K7QM-2XWD-9R4T-HB3C
+    Type it on the machine where you ran `member add`
+m1  m2 asks to join as 192.0.2.12:14611.
+    Type the code that the screen of m2 shows: _
+```
+
+**How**
+1. The token names the installation, the addresses of its members and their public keys. The new machine speaks to nobody else, so nobody can pretend to be the installation. It is for one name, one machine and 15 minutes.
+2. The new machine makes its keys: as a member, as a node, and one only for receiving. It asks with the three public halves (`AskMember`), over TLS that proves the first.
+3. **The code** is 80 bits of a SHA-256 over the installation, the name, the token, the address and these three keys. The first machine never shows it. It only says that somebody asks, and which address they give for themselves. That address is part of the code.
+4. The person types the code. `kermanich`, running as root on the first machine, works the code out itself from the keys that it is about to encrypt for. Only if both are the same does it read the kit, encrypt it (HPKE, X25519) for the receiving key, and hand it to the core.
+5. The core passes the encrypted kit on to that machine. It is only in the memory of the leader, never in the store, its log or a backup. It is dropped once the new machine says that it has written everything, or when the time is over. Another leader does not have it, so the first machine gives it again.
+6. The node key was part of the code, so the machine is accepted as a node by the same act.
+7. The core lets a member into the store only if it proves that it has the keys: it signs its request with the key of the installation. The token alone is not enough any more.
+
+**Who could get the keys**
+
+| Who | What stops them |
+|---|---|
+| Somebody with a stolen token who asks first | they get a place in a queue and no key. Their code is not on the screen of the real machine. When the real one asks, two machines have used one token: it ends for both, the log says so, and nobody gets in |
+| Somebody with a stolen token who asks later | the same. At worst the person begins again |
+| Somebody with a stolen token, before this change | **was a member of the store at once**, without any person: they read everything except the values of secrets, and had a vote. Point 7 ends that |
+| Somebody in between | the new machine accepts only keys that the token names, the core sees the key of the new machine, and the code covers all of them. To replace a key they need another one with the same 80 bits, within 15 minutes, for a token that they have not seen before |
+| A person who accepts without looking | cannot: there is no yes. The code is on one screen only. A person who is sent a code by somebody else and types it does let that machine in. The question names the address that the machine gives |
+| Whoever controls the core's process on a member, but not root | sees only the encrypted kit. It can show wrong names, but the code is worked out by the program of root from the key that it encrypts for |
+| A member that was taken over (root) | has the kit already, from its own disk. `member retire` takes away its vote and its place, **not what it knows**. Replacing the keys of the installation is (planned). Until then every secret counts as known to them and has to be changed |
+| A repeated request | the same machine gets the same encrypted answer, which only the same receiving key opens. That key is deleted once the keys are written. After "I have them" nothing is given any more |
+| Somebody who records the connection and later gets a disk | the receiving key is in no file any more, and TLS has its own keys for each connection. The kit itself is on the disk of a member anyway: a TPM or an encrypted disk protects it there |
+| A new machine that is not what it says | nothing stops a person from adding a machine that somebody else controls. Its own proof (TPM) helps only against a changed boot, and is (planned) |
+
+**What is written down:** who made the token, which machine asked and the address it gave, who accepted it, that the keys were handed over and that they arrived, each with the fingerprint of the machine. A token that two machines used is its own entry.
+
+**A token always names a member.** Right after `setup --address` the store may still know the machine as `local`. `member add`, `node add` and `node replace-key` wait for the address, up to 8 seconds, and then refuse. `setup --address` is finished only when the store has it, and `setup --join` refuses a token without a member before it changes anything.
+
+**One machine that was alone.** Without an address it stands in its own store with a key of zeros. A new member copies the oldest records first, so it meets that entry before the one with the real key. It then lets in who sends the copy only by the keys that the token brought. Up to the first release it compared with the zeros and refused, so an installation that began without `--address` had only one copy of its store, and `kermanich member list` never showed the others as heard. The new program repairs such a member by itself once it runs there. Nobody can use the key of zeros to get in (it is one for which anybody can sign). Tests: `one_grows_to_three_and_one_leaves`, `a_member_that_got_nothing_gets_everything_with_this_release`.
+
+**Setup says "Ready"** for a new member only when the member that leads hears its store. A long copy may still go on after that.
+
+**Without a terminal:** `member add` ends after printing the command, and `sudo kermanich member accept m2 <code>` on any member does the rest. There is no option that takes every machine.
+
+**Without the keys on the network:** `sudo kermanich member kit <file>` and `setup --join … --kit <file>`, as before. The new machine then proves that it has the kit (point 7), and a person accepts it as a node.
+
+**Old and new releases.** A token says whether its installation knows this way. If not, setup asks for `--kit`. A new machine with a release from before has the kit and cannot prove it: the core holds its request and names the code, and `member accept` lets it in without giving keys. If a leader from before takes over in the middle of an upgrade, it does not know the question, and the new machine asks until one does.
+
+### One command for every new machine
+
+A machine that only runs programs comes the same way:
+
+```
+m1$ kermanich node add n4
+    Run this on n4 within 15 minutes:
+      sudo kermanich setup --join kj1.…
+```
+
+- **The token says what the machine becomes.** `kc1.…` from `member add`: a member of the store, which runs programs too. `kj1.…` from `node add`: a machine that only runs programs. `--member` is another name of `--join`.
+- Such a machine gets three programs (`kermanich`, the agent and its holder), the packages that the agent needs, and the units of the agent. No OpenBao, no core, no user of ours, no key of the installation.
+- **The code** stands for its name and its key. The core compares it, and not the program of the person: nothing is given away that a core which was taken over could not give away without this. `node accept` still takes the whole key (`SHA256:…`). `node list` no longer prints a line to copy that accepts a machine unseen.
+- The same command can be given again, also when the token is used up. It then only puts right what is missing.
+- `kermanich upgrade` treats it as before: it finds the machine through the cluster, replaces the agent, and now also `kermanich` itself there. With `upgrade back` that one program stays the newer one, until the next upgrade.
+- The programs come from `--from` or from the signed release. From a member, over the connection that the token already secures: (planned), in spec 12.
+
+**From one to the other, without a new installation**
+
+| | Command | What happens |
+|---|---|---|
+| Programs only → member | `member add n4` on a member, `setup --join` on n4, the code | the same node with the same ID, key, labels, disks and running programs. The core refuses if the machine that asks does not have the key that it knows for this name |
+| Member → programs only | `sudo kermanich member leave` on the machine | hands the lead over if it has it, is taken out of the store and of OpenBao, and then deletes its store, its secrets and every key of the installation. Its programs go on |
+
+`member leave` deletes **only after another member has said that this machine is out.** That member asks the others first whether it still leads. No answer, an older release or an answer that does not fit: nothing is deleted. The usual rule holds that 1, 3 or 5 voting members stay, so add another one first. It stops while `recovery.txt` is on the machine, because that may be the only copy. The old part of the audit log moves to `/var/lib/kermanich-old`. It can be cut off and run again.
+
+**A member that was retired, and comes back.** Its store disk died, or somebody retired it from another member: `member add` with the same name, and the printed command on the machine. Setup asks a member whether the old key of this machine is out. If so, it moves what is left of the old store and of OpenBao into `before-…` beside it, and begins anew as the same node. If the key is gone together with the store, the new token is enough: the members give none for a name that they still have.
+
+**The last one goes on alone.** `sudo kermanich member alone` on the member that is left repairs both majorities, that of the store and that of OpenBao. It refuses while any other member still takes a connection, because then two halves could go on. It wants the name of the machine to be typed, stops the services, copies both stores into `before-…` beside them, and only then runs `store recover` and gives OpenBao its `peers.json`. If the copy does not fit, nothing was changed. A member that is only cut off by the network looks like a lost one, so a person has to know that the others are off.
+
+What the machine knew, it knew: leaving takes the files away and not what somebody copied before.
+
+| Prior art | How it works | What we do differently, and why |
+|---|---|---|
+| kubeadm, kubernetes `082d04543b44`: `cmd/kubeadm/app/phases/copycerts/copycerts.go`, `app/discovery/token/token.go`, and its guide for high availability | a token, the hash of the CA key, and a key for the certificates. These lie encrypted in a Secret for 2 hours, and the three texts are in one command | the command carries everything that opens the keys, so whoever sees it has the cluster ("keep it secret!"). Here it opens nothing without the code. Nothing lies in the store. We take the pinned key |
+| k3s `cff990fc3923`: `pkg/cluster/storage.go`, `pkg/clientaccess/token.go`, and its page on tokens | one server token, without an end. It joins servers and is also the passphrase of all keys in the store, so whoever has it is an administrator | one token for one machine, once, for 15 minutes. It encrypts nothing |
+| Talos `f8e385e4d34a`: `pkg/machinery/config/generate/secrets/bundle.go`, `internal/app/trustd/internal/reg/reg.go`, `cmd/talosctl/cmd/talos/apply-config.go` | the file of a control plane machine has all keys, and a person sends it to the machine with `apply-config` | the same idea as our kit: as safe as the way that it takes |
+| kubeadm, the same commit: `cmd/kubeadm/app/cmd/phases/reset/removeetcdmember.go`, `cleanupnode.go` | `reset` takes the member out of etcd, warns if that fails, and deletes all the same | here a failure ends it, and nothing is deleted |
+| Consul, public documentation only ([certificates](https://developer.hashicorp.com/consul/docs/secure/encryption/tls/enable/new/builtin), [auto_config](https://developer.hashicorp.com/consul/docs/reference/agent/configuration-file/auto-config)) | servers get key and certificate by hand. Clients can show a signed token (JWT) and get certificate, gossip key and ACL token | the client's way shows that a proof can take the place of a person. We use one question for both, see below. For members a person stays |
+
+### Machines of a group that join by themselves
+
+Built: the messages (`sdk/crates/proto/src/proof.rs`), the core (`core/crates/control/src/proof.rs`), the engine (`aws/crates/engine/src/vouch.rs`), the agent (`node/crates/node/src/cloud.rs`) and `kermanich setup --join kg1.…`. The launch template with that command and the role of the machines are made by the group, see [spec7-aws.md](spec7-aws.md), section 6. All of it ran against the simulator only, and nothing in a real account.
+
+A machine that a `NodeGroup` of the class `aws` made has nobody who could type a code. It proves which instance it is. This is only for nodes, never for members.
+
+**One question for all.** A machine asks with its public keys, and something vouches for exactly these keys:
+
+| Proof | Who vouches | For |
+|---|---|---|
+| `code` | a person has typed the code of these keys | nodes and members |
+| `cloud` | AWS says which instance signed a text that contains the hash of these keys | nodes of a group |
+| `tpm` | a key in the chip that was listed before signed that hash | nodes (planned) |
+
+All three end in the same function, which takes in one machine with one key. Only what comes before it differs.
+
+**Which proof from AWS.** Two are possible:
+
+| | Identity document of the instance | A signed call of STS |
+|---|---|---|
+| What it is | a text signed by AWS: account, region, instance | the instance signs `GetCallerIdentity` with the credentials of its role, and the core sends it to STS |
+| Bound to our keys | **no.** It never changes. Whoever has read it once, from a log or a program on the machine, can show it | **yes.** The hash of our keys is a signed header |
+| Needs | a certificate of AWS per region in our program | a role on the instance, without any permission, and the core has to reach STS |
+
+**The signed call**, because a proof that can be copied proves little. The document stays out.
+
+1. The launch template carries the addresses and public keys of the members and the ID of the group, as text `kg1.…` for `kermanich setup --join`. **No secret**: every program on the machine can read this. Setup writes it down, starts the agent and ends. The agent asks, also after a restart.
+2. A group takes part when its file names the role of its machines: `aws.role`. The agent makes its keys and signs `GetCallerIdentity` with the header `x-kermanich-join`: the hash of the installation, the group and its public keys.
+3. The core checks that the header is among the signed ones, that its value fits the keys that TLS has proven, and that the time is at most 5 minutes from its own. It sends the call to the STS address of the group's region, which it knows itself. It never takes an address from the machine, follows no redirect, and reads only account and role session from the answer.
+4. The session name of an instance role is the ID of the instance. The core takes the machine in only if **all** of this holds: this group made that instance (the handle from our own create, not a tag or a name), it is the account and role of the group, `DescribeInstances` shows it running, the connection comes from one of its addresses, and no machine has joined for it before.
+5. It gets its name from its part of the group (`web-2`) and the labels `group`, `ec2-instance` and `zone` from the core, never from itself.
+
+If one of these cannot be read, nothing happens and it asks again. The group is not ready while one of its machines has not joined or is not heard, and says which and why (`status.notReady`). If the core knows no reason after 15 minutes, it points to the log of the machine.
+
+**The format**, the same for the agent, the core and the engine of AWS:
+
+- `JoinRequest` gets one more field, `proof: Option<CloudProof>`. With it `secret` and `name` are empty: a core from before finds no such token and refuses. The core chooses the name.
+- `CloudProof { cloud: "aws", installation, group, region, headers: Vec<(String, String)> }`. The core makes method, host, path and body itself: `POST https://sts.<region>.amazonaws.com/` with `Action=GetCallerIdentity&Version=2011-06-15`. `region` has to be that of the group.
+- `content-type` and the body are constants (`FORM`, `BODY`), and the engine adds them.
+- Exactly these headers, each once and in small letters: `authorization`, `x-amz-date`, `x-amz-security-token`, `x-kermanich-join`. Anything else, a second one, a line break in a value, or more than 8 KiB in all is refused before anything is sent. `content-type`, `host`, `x-amz-date`, `x-amz-security-token` and `x-kermanich-join` have to be the `SignedHeaders`, in this order, and the scope in `authorization` has to be this region and `sts`.
+- `x-kermanich-join` is the SHA-256, in hex, over our wire format of `("kermanich: a node of a group, 1", installation, group, node key, tunnel key)`. One function in the crate `proto` makes it for both sides. The core takes the node key from TLS and the tunnel key from the `Hello` of the same request. The key for envelopes is not in it: the node registers that one after it has joined, over the connection that its node key proves.
+- The engine answers `By(Instance { account, role, instance, running, zone, addresses })`, `Refused(why)` or `Unclear(why)`. It only reports; the core compares. `Unclear` becomes `Pending` for the agent, which asks again after 15 seconds with a fresh signature. After `Refused` it asks again after 5 minutes: a core of the release before, or one that has just been restored, says no as well, and a machine that nobody watches would stay outside for good.
+- **Whose clock.** That of the core that leads. Each `Pending` brings its time, and the next signature has that time, so a machine whose clock is wrong at its first start gets in with its second question. Its own clock is not changed. If the clock of the core is wrong by more than AWS allows, AWS refuses the signature as expired; that is `Unclear`, and the group shows no reason, but the log of the machine does.
+- The same key for the same instance once more is the same request and gets the same answer, because an answer can get lost. Another key for an instance that has joined is refused.
+
+| Who | What stops them |
+|---|---|
+| A program on the instance that reads the credentials of the role | the instance joins only once, and before any copy runs there. Copies reach neither 169.254.169.254 nor fd00:ec2::254, whatever the policies say: the test `copies_do_not_reach_the_metadata_of_a_cloud` reaches both without our rules and neither with them. Programs in the network of the machine do not exist: `host-network` is refused by the schema and by the agent. Whoever is root on the machine can speak for it, before it joins |
+| Somebody with other machines in the account | the instance has to be one that this group made |
+| Somebody who has a recorded call | it is good for one set of keys, and TLS proves them |
+| A machine that lost its keys | is refused, because nobody can tell it from a thief. It counts as not heard, so the group is not ready and says why. See below |
+| Many strangers | at most four questions go to AWS at a time, the others are told to wait. Nothing is written about a machine before AWS has said that the group made it |
+
+**A machine that lost its keys.** Nothing is deleted by itself. A person has two ways:
+- `kermanich node replace-key web-2`, and `kermanich-node new-keys <token>` on the machine. It stays the same node with its disks.
+- `node confirm-dead` and `node remove`. The core remembers that this instance has joined, so it never comes back, and the group makes another one under the same name once the old one is deleted. **That delete always needs a signature.** The exception for a smaller group does not apply, as nobody has seen the machine empty.
+
+**What only a real account can show**, and no test here does:
+- that the session of an instance role has the name of the instance, and that AWS takes our signature with exactly these headers (the simulation checks it with our own code, which is tested against botocore);
+- the address of the connection. If the machine reaches the core through a NAT gateway or a load balancer, the core sees that address, which is none of the instance, and the machine does not get in. The group says so. The core then has to be reachable from the subnet itself, by a private address or a VPN;
+- how long `DescribeInstances` lags behind, and the words with which STS refuses a signature that is too old.
+
+| Prior art | Taken | Different, and why |
+|---|---|---|
+| kops `acf03d0bc1c6`: `pkg/bootstrap/awsbootstrap/verifier.go`, `authenticator.go` | the signed call with a hash of the request in a signed header, the check of host and path, the look at the instance | kops accepts every instance with a role of the nodes and reads the group from a tag. We know what we made. It calls the machine back on its private address; we compare the address of the connection, which needs no open port |
+| spire `245f1ace`: `pkg/server/plugin/nodeattestor/awsiid/iid.go` | one joining for each instance, and `DescribeInstances` | it uses the document |
+
+Tests: `aws/crates/trial/tests/joining.rs` (core, engine and simulated account), `proof.rs` in `proto`, `cloud.rs` in the agent, `traffic.rs` for the metadata address.
+
+## 22. Who may attach a `Route` to an `Entry`, and who has a host
+
+```yaml
+kind: Entry
+name: public
+spec:
+  allow: [/shop, /pay]      # these namespaces and everything below them
+---
+kind: Route
+name: web
+spec:
+  hosts: [shop.example.com]
+  share: [/pay]             # may serve more paths of these hosts
+  to: Service/web
+```
+
+**`allow`**
+
+| Question | Answer |
+|---|---|
+| No `allow` | every namespace, as before |
+| `allow: []` | nobody. An empty list is an answer, a missing one is not |
+| `/shop` | `/shop` and `/shop/eu`, not `/shopping`. `/` means all. What is no path (`shop`, `/shop/`) refuses the file. A namespace that does not exist yet is a note in the plan |
+| A new `Route`, or a changed one, from another namespace | its plan is refused and names the `Entry` |
+| A `Route` that was there before the list | goes on until the plan of the `Entry` is applied. That plan has a note with each `Route` that stops then, its hosts, and why. Nothing is deleted: the `Route` stays, does not serve, and says why. It serves again when the list has its namespace, also if a younger `Route` has got its host meanwhile. The plan names that one too |
+| A list that an older release stored | does not count yet, because that release never read it. An upgrade, or a backup from then, cuts nobody off. See below |
+| Other changes in the files of that team | go on. An unchanged `Route` never refuses a plan |
+
+**When a list counts.** Applying a plan with the `Entry` writes the list a second time, into its private state, and only that one counts for Routes that are there. So the core does not compare versions. An installation that has stored `allow` for longer than it is read has no such mark, whether it was upgraded or restored:
+
+- All Routes that are served go on, and their teams can change them. A new `Route` from a namespace that is not on the list is refused at once, because nobody loses anything by that.
+- The status of the `Entry` says: "`allow` is not in force yet. It would take 2 out: Route/web in /old, … Apply Entry/public to put it in force".
+- The next plan of these files has a line for it, also if no file has changed, and names each `Route` that stops. With a repository that is the next commit for this target, whatever it changes.
+
+**A list that takes many out waits for a person.** The gate counts each `Route` that would stop like a delete. If that is too many ([`spec1.md`](spec1.md), section 6), the plan says which ones, the new list is stored, and the one before it counts until somebody runs `kermanich approve`. The question does not run out. New Routes have to fit both lists meanwhile. `kermanich cancel` leaves the old list in force. Taking a namespace out of `share` has no such brake yet.
+
+**Who has a host**
+
+- A host belongs to the namespace of the oldest `Route` that names it, until that one gives it up or is deleted.
+- **In the same namespace** any number of Routes may name a host, each with paths of its own. An exact path wins over a prefix, and a longer prefix over a shorter one, whoever wrote it.
+- **From another namespace** a `Route` may do that only if a `Route` of the owner names it in `share`. Otherwise the plan refuses it and names the owner. So nobody takes `/login` of a host from another team.
+- The same host with the same path twice is refused in the plan, with the name of the other `Route`.
+- A name below a wildcard of another namespace (`shop.example.com` below `*.example.com`) takes callers away from it, so it needs `share` as well. Names that were there before the wildcard stay.
+- A host has one answer to plain HTTP. A `Route` that joins with another `http` is refused. When the owner changes it later, the answer of the owner counts.
+- If two have the same host and path all the same (two plans at the same moment, or files from before this rule), the older one serves, then the one with the lower ID. The other one says who has it.
+
+**Where it is checked:** in the plan, in the list that the core sends to the proxies (`control/src/routes.rs` for both), and by the agent, which gets `allow` and the namespace of each rule and leaves out what does not fit. An agent from before gets the same list as ever: Routes that share a host arrive as one entry with the rules of all.
+
+**One mistake costs one `Route`.** The agent leaves out what it cannot serve, and brings everything else into force. What the `Route` served before goes on, except for hosts that somebody else has now. If only Envoy finds the mistake, the agent finds out by halves which entry it is (at most 40 attempts; what is still open then is left out). The agent tells the core which entries it left out and why, and the `Route` shows it.
+
+**Before this section** the field `allow` was accepted and did nothing. The plan also let two Routes share a host with different paths, and the agent then refused the whole list, so one team could stop the changes of all.
+
+**Limits:** `share` does not say which paths. An agent from before still refuses a whole list, but the core no longer sends one with such a mistake.
+
+**Prior art**
+
+| Source | There | Here |
+|---|---|---|
+| Gateway API, 18b906402d68, `apis/v1/gateway_types.go` (`AllowedRoutes`) | `from: Same` by default, or all, a selector of labels, or none | all by default, because there is one `Entry` for the installation and it works that way today. Paths and not labels: whoever may write labels could let themselves in |
+| the same, `httproute_types.go` | Routes with the same host are merged: exact path, longest prefix, then method, headers and query, then the older Route, then the name. Also across namespaces, if the Gateway lets both in | the same order, as far as we have the fields. Not across namespaces without a word of the owner, because the more specific path is how one team takes `/login` from another. The same path twice is refused before it is there |
+| OpenShift router, a1847159ae4f, `pkg/router/controller/unique_host.go` | the namespace with the oldest route owns the host; the others are not served and get `HostAlreadyClaimed` | the same rule, and already the plan refuses it |
+| Gateway API, `ReferenceGrant` | the owner of a Service lets a Route of another namespace lead to it | the same idea for hosts: the owner says who else. For services it is not needed: a `Route` leads only to services of its own namespace |
+| Gateway API, `apis/v1/shared_types.go`, `RouteConditionPartiallyInvalid` | an implementation may drop the rules that are wrong, or go on with the last good state, and has to say so | the last good state of that `Route`, and it says so |

@@ -1,0 +1,7 @@
+kind: Route
+name: shop
+spec:
+  hosts: [shop.example.com]
+  rules:
+    - {match: {path: /api/}, to: Service/api}
+    - {to: Service/shop}

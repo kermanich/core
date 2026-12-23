@@ -1,0 +1,32 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: good
+        uses: ./
+        with:
+          targets: test/good
+      - id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          targets: test/bad
+      - run: '[ "$GOOD $BAD" = "checked failure" ]'
+        env:
+          GOOD: ${{ steps.good.outputs.result }}
+          BAD: ${{ steps.bad.outcome }}

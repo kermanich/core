@@ -1,6 +1,6 @@
 //! From `pod` and `uses` to what a node gets. The same input always gives the same version.
 use crate::{courier, db::View, refs};
-use kermanich_model::{Id, Object, State, Value, units};
+use kermanich_model::{Answer, Condition, Id, Object, State, Value, units};
 use kermanich_proto::{
     engine::Connection,
     node::{self, Assignment, EnvValue, FileContent, Mount, Probe, Restart},
@@ -118,12 +118,63 @@ fn secret_keys(o: &Object) -> BTreeMap<String, Value> {
         .map(|key| (key.clone(), Value::Secret { secret: o.id.clone(), version, key }))
         .collect()
 }
-/// Whether `access` of a used object lets this workload in as `role`.
+/// Whether `access` of a used object lets this workload in as `role`. Whoever stands in the list gets what
+/// stands there and no more. Several entries add up. Whoever does not stand there gets what is [`open`].
 pub fn may(used: &Object, who: &str, role: &str) -> bool {
     // Who may read a login may also pull with it, but not the other way round.
     let enough = |r: &str| r == role || role == "pull" && r == "read";
-    let listed = refs::access(&used.spec).any(|(to, r)| to == who && enough(r));
-    listed || (used.kind != "Secret" && role != "owner")
+    let mut mine = refs::access(&used.spec).filter(|(to, _)| *to == who).peekable();
+    match mine.peek() {
+        Some(_) => mine.any(|(_, r)| enough(r)),
+        None => open(used, role),
+    }
+}
+/// What everybody in the namespace may without standing in the list. Whoever may change tables, or read the
+/// backups of another object, is always named.
+fn open(used: &Object, role: &str) -> bool {
+    used.kind != "Secret" && !["owner", "restore"].contains(&role)
+}
+/// The same for a program that runs already. Until 0.2 an entry took nothing away, so one for `reader` may
+/// stand beside a program that uses `app`. An upgrade alone must not stop it, or its next `Job`: `plan` and
+/// `apply` refuse such files, and so it ends with the next change of them.
+fn still(used: &Object, who: &str, role: &str) -> bool {
+    may(used, who, role) || open(used, role)
+}
+/// Programs that go on with a role only because they had it before the rule: until the next applied plan.
+/// It is worked out when somebody asks, so nothing has to be cleaned up later.
+pub fn until_the_next_plan(v: &View, used: &Object, now: u64) -> Vec<Condition> {
+    if used.kind == "Secret" || used.state != State::Wanted {
+        return vec![];
+    }
+    let label = used.label();
+    let named: BTreeSet<&str> = refs::access(&used.spec).map(|(to, _)| to).collect();
+    let mut out: BTreeMap<String, Condition> = BTreeMap::new();
+    for who in named {
+        let Some(o) = v.named(&used.namespace, who) else { continue };
+        for (path, _) in refs::uses(&o.kind, &o.spec).into_iter().filter(|(_, to)| *to == label) {
+            let (role, _) = crate::plan::role_at(&o, &path, &used.kind);
+            if may(used, who, role) || !still(used, who, role) {
+                continue;
+            }
+            let name = format!("OldRight {who} {role}");
+            out.insert(
+                name.clone(),
+                Condition {
+                    name,
+                    answer: Answer::Yes,
+                    reason: "NotInAccess".into(),
+                    text: format!(
+                        "{who} uses `{role}`, and `access` does not give it. It goes on until the next applied plan"
+                    ),
+                    fix: format!(
+                        "add `{{to: {who}, role: {role}}}` to `access` of {label}, or write another role in its `uses`"
+                    ),
+                    since: now,
+                },
+            );
+        }
+    }
+    out.into_values().collect()
 }
 fn connection_of<'a>(
     c: &'a Connection,
@@ -132,7 +183,7 @@ fn connection_of<'a>(
     role: Option<&str>,
 ) -> Result<&'a BTreeMap<String, Value>, Blocked> {
     let role = role.unwrap_or(&c.default_role);
-    if !may(used, who, role) {
+    if !still(used, who, role) {
         return wrong(format!(
             "{} does not give {who} access as `{role}`. Add it to its `access`",
             used.label()

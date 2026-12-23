@@ -8,6 +8,7 @@ use crate::{
     db::{ApproverRow, DoneRow, OpKind, OpRow, RolloutRow, Tx, UsedRow, View},
     driver::{ask_gate, loses, lost},
     gate::Verdict,
+    leave,
     loads::Need,
     rollout::Stage,
     runs::{self, WorkflowRow},
@@ -315,6 +316,20 @@ impl Api {
                 return runs::cancel(v, tx, id, who);
             }
             let op = v.row::<OpRow>(id).ok_or_else(|| not_found(id))?;
+            if let Some(o) = v.object(&op.object) {
+                let mut w = v.work(&o.id);
+                if leave::is_delete(&op, &w) {
+                    leave::stay(tx, v, &o);
+                    finish(tx, op, Phase::Cancelled, &format!("{who} said no, so it stays"));
+                    return Ok(());
+                }
+                if leave::is_list(&op, &w) {
+                    leave::end_list(tx, v, &o, &mut w);
+                    tx.put(w);
+                    finish(tx, op, Phase::Cancelled, &format!("{who} said no, so the list before counts"));
+                    return Ok(());
+                }
+            }
             let began = op.phase == Phase::Running && !matches!(op.kind, OpKind::Claim { .. });
             let mine = op.operation || matches!(op.kind, OpKind::Claim { .. });
             if began || !mine {
@@ -569,7 +584,7 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
         return no("this was signed for another installation".into());
     }
     let Some(mut op) = v.row::<OpRow>(&c.operation) else {
-        return no(format!("there is no operation {} any more", c.operation));
+        return no(format!("there is no operation {} any more, so nothing was done", c.operation));
     };
     if !matches!(op.kind, OpKind::Permit { at: None }) {
         return no(format!("{} does not wait for a signature", op.id));
@@ -577,7 +592,10 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
     let o = v.object(&op.object);
     let is_current = op.object == nobody()
         || op.plan.starts_with("stray ")
-        || o.as_ref().is_some_and(|o| v.work(&o.id).plan == op.plan);
+        || o.as_ref().is_some_and(|o| {
+            let w = v.work(&o.id);
+            w.plan == op.plan || leave::is_open(&op, &w)
+        });
     if c.plan_hash != op.plan || !is_current {
         return no("the plan has changed since this was signed".into());
     }
@@ -600,6 +618,19 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
         }
     }
 
+    // The permit and what it is for belong together: if the object changes at this moment, this is looked at again.
+    if let Some(o) = &o {
+        tx.expect_object(o);
+        if !leave::is_asked(v, o, &op) {
+            let text = format!(
+                "nothing was done: `{}` of {} is not needed any more. If that changes, you are asked again",
+                op.step, op.label
+            );
+            tx.audit(Some(o), "a permit came too late", Value::map([("by", by.name.as_str().into())]));
+            tx.drop_row(op);
+            return Ok(text);
+        }
+    }
     tx.put(UsedRow { rev: 0, key: used, at: tx.now, operation: op.id.clone(), by: by.name.clone() });
     let how = if key.is_hardware() { "" } else { " (with a software key)" };
     op.signed_by.push(format!("{}{how}", by.name));

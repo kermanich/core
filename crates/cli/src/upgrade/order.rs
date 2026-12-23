@@ -52,6 +52,8 @@ pub enum Next {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Start {
     members: usize,
+    /// Members with a vote.
+    voters: BTreeSet<String>,
     without: Vec<String>,
     ready: BTreeSet<String>,
     settled: bool,
@@ -60,11 +62,24 @@ pub struct Start {
 pub fn cores(all: &All) -> impl Iterator<Item = (&String, &Core)> {
     all.iter().filter_map(|(n, s)| Some((n, s.as_ref().ok()?.core.as_ref()?.as_ref().ok()?)))
 }
-/// `None` also while two members answer differently.
+fn leads(c: &Core) -> impl Iterator<Item = &String> {
+    c.members.iter().filter(|m| m.leads).map(|m| &m.name)
+}
+/// What the member says that leads. Any other one may know an old list.
+fn chief(all: &All) -> Option<&Core> {
+    let own = cores(all).find(|(n, c)| leads(c).any(|l| l == *n));
+    own.or_else(|| cores(all).find(|(_, c)| leads(c).next().is_some())).map(|x| x.1)
+}
+/// `None` also while two members answer differently. One without a vote is not asked: its list can be from before it
+/// was taken in.
 fn leader(all: &All) -> Option<String> {
-    let leads = |c: &Core| c.members.iter().filter(|m| m.leads).map(|m| m.name.clone()).collect::<Vec<_>>();
-    let said: BTreeSet<String> = cores(all).flat_map(|(_, c)| leads(c)).collect();
-    if said.len() == 1 { said.into_iter().next() } else { None }
+    let silent = |n: &String| {
+        let own = cores(all).filter(|(l, c)| *l != n && leads(c).any(|x| x == *l));
+        own.flat_map(|(_, c)| &c.members).any(|m| m.name == *n && !m.votes)
+    };
+    let said: BTreeSet<&String> =
+        cores(all).filter(|(n, _)| !silent(n)).flat_map(|(_, c)| leads(c)).collect();
+    if said.len() == 1 { said.into_iter().next().cloned() } else { None }
 }
 pub fn restarts_of(all: &All) -> BTreeMap<(String, String), u32> {
     let units =
@@ -73,10 +88,11 @@ pub fn restarts_of(all: &All) -> BTreeMap<(String, String), u32> {
 }
 impl Start {
     pub fn of(all: &All, without: &[String]) -> Option<Start> {
-        let (_, c) = cores(all).next()?;
+        let c = chief(all).or_else(|| cores(all).next().map(|x| x.1))?;
         let ready = c.nodes.iter().filter(|n| n.state == "ready" && !without.contains(&n.name));
         Some(Start {
             members: c.members.len(),
+            voters: c.members.iter().filter(|m| m.votes).map(|m| m.name.clone()).collect(),
             without: without.to_vec(),
             ready: ready.map(|n| n.name.clone()).collect(),
             settled: cores(all).all(|(_, c)| c.settled),
@@ -133,9 +149,31 @@ pub fn left(goal: &Goal, all: &All) -> Vec<Step> {
     steps
 }
 
-/// What is wrong, and on which machine if that is known.
-pub fn ill(start: &Start, all: &All) -> Vec<(Option<String>, String)> {
-    let mut bad = vec![];
+/// Members that only listen: they have no vote now, and had none at the start. No majority needs them, so their
+/// programs can be replaced whatever their stores say. A member that counts and has lost touch still has its vote, so
+/// it is never one of these. Only the member that leads can tell, and only while nobody with a vote names another one.
+fn listeners(start: &Start, all: &All) -> BTreeSet<String> {
+    let Some(l) = leader(all) else { return BTreeSet::new() };
+    let Some((_, c)) = cores(all).find(|(n, _)| **n == l) else { return BTreeSet::new() };
+    let only = c.members.iter().filter(|m| !m.votes && !start.voters.contains(&m.name));
+    only.map(|m| m.name.clone()).collect()
+}
+
+#[derive(Default)]
+struct Ills {
+    /// What is wrong, and on which machine if that is known.
+    bad: Vec<(Option<String>, String)>,
+    /// Listeners whose store does not work or is not whole, and why. Nothing is in danger by that.
+    empty: Vec<(String, String)>,
+}
+impl Ills {
+    fn all(self) -> impl Iterator<Item = (Option<String>, String)> {
+        self.bad.into_iter().chain(self.empty.into_iter().map(|(n, t)| (Some(n), t)))
+    }
+}
+fn ill(start: &Start, all: &All) -> Ills {
+    let (mut bad, mut empty) = (vec![], vec![]);
+    let listen = listeners(start, all);
     for (n, s) in all {
         let mut no = |t: String| bad.push((Some(n.clone()), t));
         let s = match s {
@@ -153,25 +191,41 @@ pub fn ill(start: &Start, all: &All) -> Vec<(Option<String>, String)> {
             no(format!("the courier: {e}"));
         }
         if let Some(Err(e)) = &s.core {
-            no(format!("the core: {e}"));
+            match listen.contains(n) {
+                true => empty.push((n.clone(), format!("the core: {e}"))),
+                false => no(format!("the core: {e}")),
+            }
         }
     }
-    let Some((_, c)) = cores(all).find(|(_, c)| c.members.iter().any(|m| m.leads)) else {
+    let Some(c) = chief(all) else {
         bad.push((None, "no member of the store leads".into()));
-        return bad;
+        return Ills { bad, empty };
     };
     if c.members.len() != start.members {
         bad.push((None, format!("the store has {} members, and had {}", c.members.len(), start.members)));
     }
     let newest = c.members.iter().filter_map(|m| m.applied).map(|a| a.0).max().unwrap_or_default();
-    for m in c.members.iter().filter(|m| !start.without.contains(&m.name)) {
-        let mut no = |t: String| bad.push((Some(m.name.clone()), t));
-        match m.applied {
-            _ if !m.votes => no("it does not vote in the store yet".into()),
-            None => no("the store has not heard from it".into()),
-            Some((_, ago)) if ago > 5_000 => no(format!("silent in the store for {} s", ago / 1000)),
-            Some((at, _)) if at + 100 < newest => no(format!("{} records behind", newest - at)),
-            _ => {}
+    let behind = |m: &MemberView| match m.applied {
+        None => Some("the store has not heard from it".to_owned()),
+        Some((_, ago)) if ago > 5_000 => Some(format!("silent in the store for {} s", ago / 1000)),
+        Some((at, _)) if at + 100 < newest => Some(format!("{} records behind", newest - at)),
+        _ => None,
+    };
+    let there = || c.members.iter().filter(|m| !start.without.contains(&m.name));
+    // One or three members with a vote take two more once both have everything. One alone goes on listening.
+    let whole = there().filter(|m| listen.contains(&m.name) && behind(m).is_none()).count();
+    let grows = whole >= 2 && [1, 3].contains(&c.members.iter().filter(|m| m.votes).count());
+    for m in there() {
+        let vote = || Some("it does not vote in the store yet".to_owned());
+        match listen.contains(&m.name) {
+            true => {
+                let why = behind(m).or_else(|| grows.then(vote).flatten());
+                empty.extend(why.map(|t| (m.name.clone(), t)));
+            }
+            false => {
+                let why = if m.votes { behind(m) } else { vote() };
+                bad.extend(why.map(|t| (Some(m.name.clone()), t)));
+            }
         }
     }
     for name in &start.ready {
@@ -184,15 +238,31 @@ pub fn ill(start: &Start, all: &All) -> Vec<(Option<String>, String)> {
     if start.settled && !c.settled {
         bad.push((None, "not everything is ready any more (`kermanich status` names it)".into()));
     }
-    bad
+    Ills { bad, empty }
+}
+/// The steps that may give listeners a whole store: their OpenBao and their core. Their agents have time.
+fn heals<'a>(left: &'a [Step], ills: &'a Ills) -> impl Iterator<Item = &'a Step> {
+    let of = |s: &&Step| s.part != Part::Agent && ills.empty.iter().any(|(n, _)| *n == s.machine);
+    left.iter().filter(of)
 }
 
 /// `again`: machine and service that systemd had to start once more since the last look.
 pub fn next(goal: &Goal, start: &Start, all: &All, again: Option<&(String, String)>) -> Next {
-    let (mut bad, left) = (ill(start, all), left(goal, all));
+    let (mut ills, left) = (ill(start, all), left(goal, all));
     if let Some((m, u)) = again {
-        bad.push((Some(m.clone()), format!("{u} ended, and systemd started it again")));
+        ills.bad.push((Some(m.clone()), format!("{u} ended, and systemd started it again")));
     }
+    if *goal == Goal::Back {
+        // They get back what they had. The programs of before may be the reason why they have nothing.
+        ills.empty.clear();
+    }
+    if ills.bad.is_empty() {
+        // However many there are, all members that count are well, and nothing of these is touched before.
+        if let Some(s) = heals(&left, &ills).next() {
+            return Next::Do(s.clone());
+        }
+    }
+    let bad: Vec<_> = ills.all().collect();
     if !bad.is_empty() {
         // While one machine is ill only the work on this one goes on: it may be what heals it. With two, a
         // wrong step could take the majority.
@@ -211,9 +281,13 @@ pub fn next(goal: &Goal, start: &Start, all: &All, again: Option<&(String, Strin
     }
     let Some(s) = left.first() else { return Next::Done };
     if s.part == Part::Services && start.members > 1 {
+        let votes = |c: &Core| c.members.iter().filter(|m| m.votes).count();
         match leader(all) {
             None => return Next::Wait("two members name different leaders".into()),
-            Some(l) if l == s.machine => return Next::HandOver(l),
+            // Nobody else can lead while it is the only one with a vote.
+            Some(l) if l == s.machine && chief(all).is_some_and(|c| votes(c) > 1) => {
+                return Next::HandOver(l);
+            }
             Some(_) => {}
         }
     }
@@ -261,10 +335,11 @@ pub fn reasons(goal: &Goal, all: &All, without: &[String]) -> Vec<String> {
             "no core says which format the store has, so nobody knows whether the way back is open".into(),
         );
     }
-    if let Some((_, c)) = cores(all).next() {
-        let away = c.members.iter().filter(|m| without.contains(&m.name)).count();
+    if let Some(c) = chief(all).or_else(|| cores(all).next().map(|x| x.1)) {
+        let votes = c.members.iter().filter(|m| m.votes).count();
+        let away = c.members.iter().filter(|m| m.votes && without.contains(&m.name)).count();
         // One more is away while it is replaced.
-        if away > 0 && c.members.len() - away - 1 < c.members.len() / 2 + 1 {
+        if away > 0 && votes < away + 1 + votes / 2 + 1 {
             no.insert("without this member there would be no majority while another one restarts".into());
         }
     }
@@ -284,9 +359,9 @@ fn forward(
         return;
     };
     let (p, t, is) = (p.name(), &t.program, &i.program);
-    if is.release > t.release {
+    if is.newer_than(t) {
         no.insert(format!(
-            "{n}: the {p} has release {}, which is newer than {}. `kermanich upgrade back` leads back",
+            "{n}: the {p} has release {}, which is newer than {}. Only `kermanich upgrade back` leads back",
             is.name, t.name
         ));
     } else if !is.works_with(t) {
@@ -304,6 +379,38 @@ fn forward(
         no.insert(format!("the upgrade to {} is not finished: `kermanich upgrade finish`", is.name));
     }
 }
+/// Parts whose programs are not those of the others, although the release may have the same number: an upgrade
+/// from one build to another broke off. Only machines with the same kind of processor can be compared.
+fn others(all: &All) -> Vec<String> {
+    let mut by_cpu: BTreeMap<&str, Vec<(&String, Part, &Installed)>> = BTreeMap::new();
+    for (n, s) in all {
+        let Ok(s) = s else { continue };
+        let parts = [Part::Services, Part::Agent].into_iter();
+        let parts = parts.filter_map(|p| Some((n, p, part_of(&s.machine, p)?)));
+        by_cpu.entry(&s.machine.cpu).or_default().extend(parts);
+    }
+    let mut no = vec![];
+    for parts in by_cpu.values() {
+        // What was replaced is newer than what was not, also when most machines are still behind.
+        let weight = |id: &str| {
+            let same = parts.iter().filter(|(_, _, i)| i.id == id);
+            (same.clone().filter(|(_, _, i)| i.before.is_some()).count(), same.count())
+        };
+        let Some((_, _, newest)) = parts.iter().max_by_key(|(_, _, i)| weight(&i.id)) else { continue };
+        for (n, p, i) in parts.iter().filter(|(_, _, i)| i.id != newest.id) {
+            no.push(format!(
+                "{n}: the {} has other programs than the rest ({} {}, and not {} {}). The same `kermanich \
+                 upgrade` again replaces what is behind",
+                p.name(),
+                i.program.name,
+                i.id,
+                newest.program.name,
+                newest.id
+            ));
+        }
+    }
+    no
+}
 /// Why the new format may not be allowed yet.
 pub fn unfinished(all: &All, without: &[String]) -> Vec<String> {
     let this = Program::this();
@@ -315,15 +422,22 @@ pub fn unfinished(all: &All, without: &[String]) -> Vec<String> {
                 no.insert(format!("{n}: the {} has release {}", p.name(), i.program.name));
             }
         }
+        for u in s.machine.units.iter().filter(|u| u.stale) {
+            no.insert(format!(
+                "{n}: {} still runs the program from before. The same `kermanich upgrade` again restarts it",
+                u.name
+            ));
+        }
     }
     for n in cores(all).next().into_iter().flat_map(|(_, c)| &c.nodes) {
         if n.program.release != this.release && n.state != "joining" {
             no.insert(format!("{}: its agent said last that it has release {}", n.name, n.program.name));
         }
     }
+    no.extend(others(all));
     no.extend(without.iter().map(|n| format!("{n} was left out: upgrade it, or remove it")));
     let start = Start::of(all, without).unwrap_or_default();
-    no.extend(ill(&start, all).into_iter().map(|(n, t)| n.map_or(t.clone(), |n| format!("{n}: {t}"))));
+    no.extend(ill(&start, all).all().map(|(n, t)| n.map_or(t.clone(), |n| format!("{n}: {t}"))));
     no.into_iter().collect()
 }
 
@@ -346,9 +460,23 @@ pub fn show_plan(goal: &Goal, all: &All) -> String {
         rows.push(vec![n.clone(), role.into(), name(&m.services), name(&m.agent), bao]);
     }
     let mut t = crate::show::table(&rows);
-    let steps = left(goal, all);
+    let mut steps = left(goal, all);
     if steps.is_empty() {
         return t + "\nNothing is left to do.\n";
+    }
+    let ills = Start::of(all, &[]).map(|s| ill(&s, all)).unwrap_or_default();
+    let first: Vec<Step> = heals(&steps, &ills).cloned().collect();
+    if matches!(goal, Goal::Forward(_)) && !first.is_empty() {
+        steps.retain(|s| !first.contains(s));
+        steps.splice(0..0, first);
+        let who: BTreeSet<&str> = ills.empty.iter().map(|x| x.0.as_str()).collect();
+        t += &format!(
+            "\nNOT A MEMBER YET: {}. It was taken in, and never got the whole store, so it has no vote and nothing \
+             depends on it.\nThe new release repairs that. So its core comes first, and the members that have the \
+             store stay up until it has everything.\nUntil then the store has fewer copies than it seems. Make a \
+             backup before you begin: kermanich backup now\n",
+            who.into_iter().collect::<Vec<_>>().join(", ")
+        );
     }
     t += "\nIn this order, each one only when everything is well after the one before:\n";
     let one = all.values().flatten().filter(|s| s.machine.member).count() == 1;
@@ -374,7 +502,7 @@ pub fn show_plan(goal: &Goal, all: &All) -> String {
         };
         t += &format!("{:3}. {}: {what} to {to}{note}\n", i + 1, s.machine);
     }
-    t += "\nWell means: all services run and stay up, OpenBao is open, every member votes and is up to date, \
+    t += "\nWell means: all services run and stay up, OpenBao is open, every member is up to date and votes, \
           every node that is ready now is ready, and what is settled now is settled. If not, it stops.\n";
     if matches!(goal, Goal::Forward(_)) {
         t += "`kermanich upgrade back` leads back until `kermanich upgrade finish`.\n";

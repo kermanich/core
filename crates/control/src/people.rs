@@ -1,5 +1,6 @@
 //! Who may do what. A grant gives a person a role in a namespace and everything below it. Grants add up.
 use crate::{
+    ci::BY_JOB,
     db::{Db, OpRow, Row, View},
     signin::BY_PROVIDER,
 };
@@ -61,6 +62,7 @@ pub fn by_key(v: &View, key: &PublicKey, now: u64) -> Option<String> {
     v.row::<KeyRow>(&key.fingerprint())
         .map(|k| k.person + BY_KEY)
         .or_else(|| crate::signin::by_key(v, key, now))
+        .or_else(|| crate::ci::by_key(v, key, now))
 }
 /// For emergencies: may do everything, without any role. Whoever uses it is seen by all.
 const ADMINISTRATOR: &str = "administrator";
@@ -122,6 +124,9 @@ impl Rights {
         if is_administrator(who) {
             return Rights(None);
         }
+        if let Some(rule) = who.strip_suffix(BY_JOB) {
+            return Rights(Some(crate::ci::rights(v, rule)));
+        }
         // Only what an owner or a group gives. That there are no roles yet opens nothing.
         if let Some(name) = who.strip_suffix(BY_PROVIDER) {
             let groups = crate::signin::groups(v, name);
@@ -159,6 +164,17 @@ impl Rights {
             Some(l) => l.iter().any(|g| g.role >= role && covers(&g.namespace, namespace)),
         }
     }
+    /// A key that may only plan, or somebody who may change what is there anyway.
+    pub fn need_plan(&self, namespace: &str) -> Result<(), Fault> {
+        let mut own = self.0.iter().flatten();
+        match own.any(|g| g.role == Role::Planner && covers(&g.namespace, namespace)) {
+            true => Ok(()),
+            false => self.need(Role::Developer, namespace).map_err(|mut f| {
+                f.text = format!("this needs the role `planner` or `developer` in {namespace}");
+                f
+            }),
+        }
+    }
     pub fn need(&self, role: Role, namespace: &str) -> Result<(), Fault> {
         match self.may(role, namespace) {
             true => Ok(()),
@@ -172,7 +188,10 @@ impl Rights {
 
 /// Whether somebody may send files. The console asks for others, who are checked afterwards.
 pub fn sends_files(v: &View, who: &str) -> bool {
-    who == "kermanich-ui" || Rights::of(v, who).0.is_none_or(|l| l.iter().any(|g| g.role >= Role::Developer))
+    who == "kermanich-ui"
+        || Rights::of(v, who)
+            .0
+            .is_none_or(|l| l.iter().any(|g| g.role >= Role::Developer || g.role == Role::Planner))
 }
 
 /// What a request needs. `None`: whoever answers it looks itself, because the place is inside the files,
@@ -189,6 +208,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         Request::Explain { .. }
         | Request::List { .. }
         | Request::Plan { .. }
+        | Request::Cloud(CloudRequest::Price { .. })
         | Request::Apply { .. }
         | Request::Sync { .. } => {
             return None;
@@ -202,6 +222,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         | Request::Runs { namespace, .. } => (Viewer, namespace.clone()),
         // Several places, so `check` looks at them.
         Request::Look(Question::MayDeploy { .. }) => return None,
+        // The target says which places count.
+        Request::Env(_) => return None,
         Request::Look(Question::Rollouts { of }) => (Viewer, of.as_ref().map_or_else(root, |o| o.0.clone())),
         Request::Look(Question::Network { namespace, .. }) => (Viewer, namespace.clone()),
         Request::Look(Question::Versions | Question::Pulls | Question::Machine { .. }) => (Viewer, root()),
@@ -230,6 +252,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         Request::Approve { .. } => (Viewer, root()),
         Request::Cloud(CloudRequest::Status) => (Viewer, root()),
         Request::Cloud(_) => (Operator, root()),
+        // Past every NetworkPolicy, but the program still asks for its password.
+        Request::Connect { namespace, .. } => (Operator, namespace.clone()),
         // Whoever runs commands in a copy reads its secrets.
         Request::Exec { namespace, .. } => (Owner, namespace.clone()),
         Request::AcceptHistory { .. }
@@ -246,7 +270,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         }
         Request::Cluster(q) => match q {
             // It shows a token, and no person asks.
-            ClusterRequest::JoinMember(_) => return None,
+            ClusterRequest::JoinMember(_)
+            | ClusterRequest::AskMember(_)
+            | ClusterRequest::StillMember { .. } => return None,
             ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => unreachable!("above"),
             ClusterRequest::Nodes
             | ClusterRequest::Alerts
@@ -256,6 +282,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Ceph
             | ClusterRequest::Issuer
             | ClusterRequest::Members
+            | ClusterRequest::Asking
+            | ClusterRequest::AboutNode { .. }
             | ClusterRequest::Content
             | ClusterRequest::Format
             | ClusterRequest::Grants
@@ -281,6 +309,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::SetPower { .. }
             | ClusterRequest::SetCeph { .. }
             | ClusterRequest::AddMember { .. }
+            | ClusterRequest::AcceptMember { .. }
             | ClusterRequest::RetireMember { .. }
             | ClusterRequest::RaiseFormat { .. }
             | ClusterRequest::Grant { .. }
@@ -296,6 +325,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::DropIssuerKeys { .. }
             | ClusterRequest::BackedUp(_)
             | ClusterRequest::People
+            | ClusterRequest::CiRules
+            | ClusterRequest::CiAllow(_)
+            | ClusterRequest::CiForget { .. }
             | ClusterRequest::SetProvider(_)
             | ClusterRequest::ChangePerson { .. }
             | ClusterRequest::Release { .. } => (Owner, root()),
@@ -381,6 +413,13 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
                         "the first grant ends the rule that everybody may do everything",
                     );
                     return Err(f.fix("do it as root"));
+                }
+                if *role == Role::Planner && v.format() < 2 {
+                    return Err(Fault::new(
+                        "UpgradeNotFinished",
+                        "older cores do not know the role `planner`",
+                    )
+                    .fix("kermanich upgrade finish"));
                 }
                 let mut g = GrantRow {
                     rev: 0,

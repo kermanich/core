@@ -6,13 +6,14 @@ use crate::{
     limits::{self, Amounts},
     loads::{Need, Spread, Survives},
     nodes::MachineRow,
+    why::room,
 };
 use kermanich_model::{Id, Loss, Object, Value, units};
 use kermanich_proto::{
     BoxFuture,
     cluster::Counted,
     engine::{Effect, Next, Outcome, Perform, Reading, Step, Subject},
-    node::{ENCRYPTS, LUKS_BYTES, SNAPSHOTS, SnapshotRule, SnapshotSource, VolumeIs, VolumeWant},
+    node::{ENCRYPTS, LUKS_BYTES, SNAPSHOTS, SnapshotRule, SnapshotSource, Trimmed, VolumeIs, VolumeWant},
     secrets::{Recipe, Reply, Request, VersionRef},
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ pub struct Seen {
     encrypted: Option<bool>,
     #[serde(default)]
     snapshots: Vec<u64>,
+    #[serde(default)]
+    trim: Option<Trimmed>,
     /// `every` and `keep` as the node has them.
     #[serde(default)]
     rule: Option<(u64, u64)>,
@@ -132,10 +135,17 @@ pub fn wrong_mode(spec: &Value) -> Vec<(&'static str, String)> {
     out
 }
 /// In seconds.
-fn rule(o: &Object) -> Option<SnapshotRule> {
+pub fn rule(o: &Object) -> Option<SnapshotRule> {
     let s = o.spec.get("snapshots").filter(|s| **s != Value::Null)?;
     let seconds = |f: &str| s.get(f).and_then(Value::as_text).and_then(units::duration).map(|ms| ms / 1000);
     Some(SnapshotRule { every: seconds("every")?, keep: seconds("keep")? })
+}
+/// Gives the machine the rule that is declared. To keep less than before loses snapshots.
+pub fn set_rule(o: &Object, before: Option<(u64, u64)>, some: bool) -> Step {
+    let keep = |r: Option<u64>| r.unwrap_or(KEPT_BY_HAND);
+    let less = keep(rule(o).map(|r| r.keep)) < keep(before.map(|r| r.1));
+    let loss = if less && some { Loss::Named("older snapshots".into()) } else { Loss::Nothing };
+    call("set-snapshots", Effect::Change, loss, Value::Null)
 }
 /// What is wrong with `snapshots`. The node looks every 10 s, and each snapshot makes every write a bit slower.
 pub fn wrong_rule(spec: &Value) -> Option<(&'static str, String)> {
@@ -164,7 +174,21 @@ pub fn source(spec: &Value) -> Option<Result<(String, u64), String>> {
     };
     Some(read().ok_or_else(|| "is not like Volume/uploads@2026-12-21T10:00:00Z".into()))
 }
-fn time(at: u64) -> String {
+/// When the room of deleted files went back to the pool, for a person.
+pub fn trimmed(t: &Trimmed) -> String {
+    let mut out = match t.at {
+        0 => "not yet. Its machine does it once a week".to_owned(),
+        at => format!("{}: {} came back", time(at), room(t.back)),
+    };
+    if t.at > 0 && t.held > 0 {
+        out += &format!(", {} are held by snapshots until they go", room(t.held));
+    }
+    if !t.text.is_empty() {
+        out += &format!(". The last try did not end: {}", t.text);
+    }
+    out
+}
+pub fn time(at: u64) -> String {
     super::cron::rfc3339(at * 1000)
 }
 /// The row of the volume that `from` names, if that snapshot is there.
@@ -262,6 +286,7 @@ impl Controller for Volumes {
                 key_missing,
                 encrypted: r.encrypted,
                 snapshots: r.snapshots,
+                trim: r.trim,
                 rule: match r.want {
                     VolumeWant::Exists { snapshots, .. } => snapshots.map(|s| (s.every, s.keep)),
                     _ => None,
@@ -346,7 +371,9 @@ impl Controller for Volumes {
                 _ if seen.dead && !seen.numbered => Step::Ask {
                     code: "DataMissing".into(),
                     question: format!(
-                        "the disk of {} was on a machine that is confirmed dead. Create a new, empty one elsewhere?",
+                        "the disk of {} was on a machine that is confirmed dead. Create a new, empty one elsewhere? \
+                         Until you answer nothing is lost. After `create-empty` the old disk is not used again, \
+                         even if its machine comes back",
                         o.label()
                     ),
                     answers: vec!["look-again".into(), "create-empty".into()],
@@ -354,7 +381,8 @@ impl Controller for Volumes {
                 (_, Some("Missing")) => Step::Ask {
                     code: "DataMissing".into(),
                     question: format!(
-                        "the disk of {} cannot be found on its node. Create a new, empty one?",
+                        "the disk of {} cannot be found on its node. Create a new, empty one? Until you answer nothing is \
+                         lost. After `create-empty` the old disk is not used again, even if it is found",
                         o.label()
                     ),
                     answers: vec!["look-again".into(), "create-empty".into()],
@@ -370,13 +398,7 @@ impl Controller for Volumes {
                 },
                 _ if bytes(o) > seen.bytes => change("grow", Value::Null),
                 _ if rule(o).map(|r| (r.every, r.keep)) != seen.rule => {
-                    let keep = |r: Option<u64>| r.unwrap_or(KEPT_BY_HAND);
-                    let less = keep(rule(o).map(|r| r.keep)) < keep(seen.rule.map(|r| r.1));
-                    let loss = match less && !seen.snapshots.is_empty() {
-                        true => Loss::Named("older snapshots".into()),
-                        false => Loss::Nothing,
-                    };
-                    call("set-snapshots", Effect::Change, loss, Value::Null)
+                    set_rule(o, seen.rule, !seen.snapshots.is_empty())
                 }
                 _ if s.operation.as_deref() == Some("snapshot") => {
                     change("snapshot", Value::map([("at", ((s.now / 1000) as i64).into())]))
@@ -406,6 +428,9 @@ impl Controller for Volumes {
             let all: Vec<Value> = seen.snapshots.iter().rev().map(|t| time(*t).into()).collect();
             if !all.is_empty() || n.status.get("snapshots").is_some() {
                 set(&mut n.status, "snapshots", Value::List(all));
+            }
+            if let Some(t) = &seen.trim {
+                set(&mut n.status, "trim", trimmed(t).into());
             }
             let note = match said {
                 _ if seen.no_snapshots && rule(o).is_some() => {
@@ -497,6 +522,7 @@ impl Controller for Volumes {
                         key: key.clone(),
                         encrypted: None,
                         snapshots: vec![],
+                        trim: None,
                         cloud: None,
                     });
                     Ok(())
@@ -674,9 +700,18 @@ struct Near {
     /// `Survives` is left out: a disk that lies badly is better than none.
     spread: Spread,
 }
-impl Near {
-    fn of(v: &View, o: &Object) -> Result<Near, Outcome> {
-        let numbered = |o: &Object| o.name.rsplit_once('-').and_then(|(_, n)| n.parse::<u32>().ok());
+fn numbered(o: &Object) -> Option<u32> {
+    o.name.rsplit_once('-').and_then(|(_, n)| n.parse().ok())
+}
+/// The program that uses a disk, the disks that have to be where this one is (with this one), and those of the
+/// other numbers of the same set.
+pub struct Company {
+    pub user: Option<Object>,
+    pub together: Vec<Object>,
+    pub others: Vec<Object>,
+}
+impl Company {
+    pub fn of(v: &View, o: &Object) -> Company {
         let set = v.owners(o).into_iter().filter_map(|i| v.object(&i)).find(|s| s.kind == "StatefulService");
         let (user, together, others): (Option<Object>, Vec<Object>, Vec<Object>) = match set {
             Some(s) => {
@@ -692,11 +727,22 @@ impl Near {
                 (user, all, vec![])
             }
         };
+        Company { user, together, others }
+    }
+    /// One of a lower number that has no place yet. It comes first, so that they do not all go to one machine.
+    pub fn before<'a>(&'a self, v: &View, o: &Object) -> Option<&'a Object> {
+        let new = |x: &&Object| v.row::<VolumeRow>(x.id.as_str()).is_none();
+        self.others.iter().filter(new).find(|x| numbered(x) < numbered(o))
+    }
+}
+impl Near {
+    fn of(v: &View, o: &Object) -> Result<Near, Outcome> {
+        let all = Company::of(v, o);
         let row = |x: &Object| v.row::<VolumeRow>(x.id.as_str());
         let mut node = None;
         // Files on a server are on no node.
         let disks = |x: &&Object| x.id != o.id && x.state == o.state && shared(&x.spec).is_none();
-        for x in together.iter().filter(disks) {
+        for x in all.together.iter().filter(disks) {
             match row(x) {
                 // A disk on a dead machine holds nothing in place.
                 Some(r) if is_dead(v, &r.node) => {}
@@ -709,10 +755,11 @@ impl Near {
             }
         }
         if node.is_none()
-            && let Some(x) = others.iter().find(|x| row(x).is_none() && numbered(x) < numbered(o))
+            && let Some(x) = all.before(v, o)
         {
             return Err(refused("Waits", format!("{} is placed first", x.label())));
         }
+        let (user, others) = (all.user, all.others);
         let (cpu_milli, memory) = user.as_ref().map_or((0, 0), |u| size(&u.spec));
         Ok(Near {
             node,
@@ -744,4 +791,21 @@ pub fn reported(r: &mut VolumeRow, order: u64, state: VolumeIs, text: &str) {
         *first = false;
     }
     (r.state, r.text) = (Some((order, state)), text.into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_person_reads_what_a_trim_gave() {
+        let t = |at, back, held, text: &str| trimmed(&Trimmed { at, back, held, text: text.into() });
+        assert_eq!(t(0, 0, 0, ""), "not yet. Its machine does it once a week");
+        assert_eq!(t(1_766_383_800, 12 << 30, 0, ""), "2025-12-22T06:10:00Z: 12 GiB came back");
+        assert_eq!(
+            t(1_766_383_800, 5 << 20, 3 << 29, "it hangs"),
+            "2025-12-22T06:10:00Z: 5 MiB came back, 1.5 GiB are held by snapshots until they go. The last try did \
+             not end: it hangs"
+        );
+    }
 }

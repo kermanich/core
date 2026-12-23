@@ -34,6 +34,7 @@ All of these have to hold, and they are looked at again just before the order:
 | one machine at a time, and without a signature one in ten minutes | an error of ours must stay small |
 | the machine is no member of the core, and not the one the leader runs on | losing a member can stop the core. A member needs a signature; its own machine the leader never takes |
 | `--fence automatic`, or a signature that is less than an hour old | as `stop-machine` on AWS |
+| `automatic` does nothing for 15 minutes after an update of the system has told the machine to start again. A person is asked meanwhile, and may sign at once | a machine that starts slowly is not lost. After that time the row above holds again |
 
 ## 4. What counts as a proof
 
@@ -142,7 +143,7 @@ They cannot read or change what goes over TLS, because they have no certificate,
 
 ### Limits
 
-- One machine carries everything for an address. More needs more addresses, or BGP.
+- One machine carries everything for an address. More needs more addresses, or BGP (below).
 - After a start of everything the addresses can be shared out unevenly, if the machines or their proxies need different times, and nothing moves back. `preempt: true` evens it out, and so does a drain.
 - **The numbers** (`firstNumber` and following, 200 by default) must not be used by another VRRP router in the network, or both may step back. We do not look for that.
 - If the machines cannot hear each other, for example because their own firewall drops protocol 112, each takes the addresses. The alert says so. A closed machine opens the way by itself.
@@ -175,6 +176,89 @@ They cannot read or change what goes over TLS, because they have no certificate,
 
 **Measured** on 2026-12-22 with `address.sh`, on five virtual machines (KVM) on one host, the longest silence for a caller: power cut 3.4 s, power cut without a core 2.9 s, hanging agent 0.1 s, new agent 0.4 s, dead proxy 0.7 s, drain 0.4 s. In the same run a machine whose VRRP was blocked cost 2.0 s; the cause is repaired (first table), and not measured again there yet.
 
-### After that: BGP
+### With routers: BGP
 
-All edges announce the same address to the routers, so all of them work, and a lost one is out in about 1 s with BFD. `route.md` names GoBGP (Apache-2.0) as a separate program. That stays the plan.
+**Goal:** all edges work at the same time, and a lost one costs about a second. For networks whose routers speak BGP.
+
+```yaml
+kind: Entry
+spec:
+  addresses: [203.0.113.10]
+  announce:
+    bgp:
+      asn: 64512
+      peers: [{address: 10.0.0.254, asn: 64601}]
+```
+
+Every machine that `nodes` permits has every address, and announces it to those of the routers that are in one of its networks. The routers spread the callers. On the router each machine has to be a neighbour, with BFD and several paths switched on there. `kermanich` configures no router.
+
+| Rule | Why |
+|---|---|
+| Either `l2` or `bgp`. An address needs a router with an address of its own kind. A router cannot be one of the machines | the plan says so, not the callers |
+| An agent that does not know BGP gets an empty list that says that this is meant, and is not in the list of the others | it would settle the address with VRRP |
+| The address is on `lo`, for 3 s at a time, and goes there before the route goes out | nobody is sent to a machine that does not take it |
+| `arp_ignore=1` and `arp_announce=2` on the card towards the router | the machines must not answer for the address in their network |
+| A route goes out only while the proxy serves, the machine is not drained and the agent has looked within 3 s. The end goes the other way round: first the route, then the address, by itself | what is on its way still arrives |
+| If a route cannot be taken back, GoBGP is ended | the router takes the end of the connection for the end of the route |
+| **A guard** (`kermanich-node guard`, a small process of its own) stands between the agent and GoBGP. It ends GoBGP when the agent ends or says nothing for 3 s. If the guard is killed, the kernel kills GoBGP | an agent that hangs cannot take anything back |
+| Another router or BFD setting: GoBGP reads its file again, and unchanged sessions stay. Another number of our own: it starts again | a change costs only what it touches |
+| It takes no route from a router, listens on no TCP port, and runs as a user of its own (61179) that may do nothing. When memory runs out it goes first | a router can send the whole internet |
+| Hold time 9 s, a message every 3 s, BFD 3 × 300 ms | without BFD a loss is noticed after 9 s, and `why` says so |
+
+A closed machine lets BFD (UDP 3784) in from the routers of the list only, and only with a TTL of 255, so that nobody can send it through a router. BGP itself needs nothing: we call the router.
+
+`Entry.status.addresses` names all machines that announce an address. Several are normal here. There is an alert when none does, and when one has lost a router (`address:<a>/router`).
+
+#### Where GoBGP comes from
+
+GoBGP is the unmodified program of the release, Apache-2.0, as a process of its own. No code of it is in ours.
+
+| | |
+|---|---|
+| Version | 4.12.0, commit `04c27f1fa3e4` |
+| Source | `https://github.com/osrg/gobgp/releases/download/v4.12.0/` |
+| `gobgp_4.12.0_linux_arm64.tar.gz` | SHA-256 `f9709506edff175f91afada711b680fafb24cb44717b5fd384ff905c5eddaa81` |
+| `gobgp_4.12.0_linux_amd64.tar.gz` | SHA-256 `d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c` |
+
+Both are the same in the release's own list of checksums. The checksums of the archives and of the programs in them are in `node/crates/node/src/bgp.rs`.
+
+**Not `kermanich setup` but the agent gets it**, the first time that the list names its machine with `bgp`, as it gets the image of Envoy. So machines without a core get it the same way, and where nobody uses BGP nothing is downloaded. It lies in `/var/lib/kermanich-node/gobgp-4.12.0/`. Nothing runs whose checksum is not the expected one. A machine without a way out gets the archive by hand into that folder. While GoBGP is missing, status and an alert say so, and the other machines go on.
+
+#### Limits
+
+- **Connections break when the number of machines changes**, also on machines that work: routers spread the callers anew. Resilient hashing on the router makes it less (`route.md` section 6).
+- When an agent is replaced or restarted, its machine announces nothing for some seconds. With one machine only, callers notice.
+- No password for sessions (TCP MD5 or TCP-AO), and no routers further away than the next network.
+- Nothing puts `arp_ignore` back when `bgp` is taken out.
+- To change between `l2` and `bgp` interrupts callers: about 8 s until VRRP has the address, because it looks for a stranger first.
+- After an update to another version of GoBGP the folder of the one before stays.
+
+#### Prior art read
+
+| Source | What it does | What we do differently, and why |
+|---|---|---|
+| [metallb/metallb](https://github.com/metallb/metallb), Apache-2.0, `speaker/bgp_controller.go` and `internal/bgp/native` `61ca59c00e7f` | each speaker announces what has a ready endpoint, withdraws when the node has no network, and keeps sessions whose settings did not change | the same. There a speaker that hangs goes on announcing until its own check kills it. Here the guard ends it after 3 s |
+| [osrg/gobgp](https://github.com/osrg/gobgp), Apache-2.0, v4.12.0 `e78a9d035be1`, `pkg/server/fsm.go`, `peer.go`, `bfd_server.go`, `bfd_peer.go`, `internal/pkg/table/policy.go` | after a reset it waits 30 s by default. An import policy also concerns our own routes | 2 s, and the policy names the routers |
+| RFC 4271 (BGP), 5880 and 5881 (BFD), 7607, 6793 and 7300 (reserved numbers) | sessions, times, TTL 255 | nothing |
+
+#### How it is tested
+
+- `control/src/tests/moving.rs`, in the simulator: who gets which list, the old agent, status and alerts.
+- `bgp.rs`, with small programs that stand for GoBGP: the proxy fails, GoBGP dies, hangs just when a route has to go, the agent hangs or dies. And what is downloaded: a wrong archive, a wrong program, no server.
+- `moving.rs`, `a_real_router_hears_of_the_machines`: the real GoBGP on two machines and as the router, in network namespaces, IPv4 and IPv6. It runs only if `KERM_GOBGP` names the folder with the programs, and says so if not.
+- `e2e/metal/bgp.sh`, on five virtual machines: calls through a router, and how many fail. With `CUTS=10` it only cuts the power of a machine and prints where the time went.
+
+**Measured** on 2026-12-22 with that test, on arm64, from the fault until the router no longer had the route: cable cut 0.8 s (BFD), proxy fails 0.6 s, agent ends 0.04 s, GoBGP killed 0.02 s. An agent that hangs: 3.0 s, with the program that stands for GoBGP. That is what the router knows, not what callers notice.
+
+**What callers notice**, on 2026-12-22 on five virtual machines with amd64, 20 calls a second through the router, first to last call that failed: nothing for a drain, for all cores stopped, for an agent that hangs or starts again, and for GoBGP killed; 0.6 s when the proxy dies; 1.7 s and 2.8 s for two power cuts. For a power cut 0.9 s are expected from BFD (3 × 300 ms) and up to 0.2 s from the test's router.
+
+**Where the time of a power cut goes**, 9 cuts in namespaces with GoBGP 4.12.0 for arm64, counted from the last BFD packet: BFD 0.90 s (up to 1.02 s with 12 programs that only burn CPU beside it), GoBGP under 2 ms, the test's router 0.08 to 0.17 s. No call failed that began more than 50 ms after the kernel had the new way. So the settings give about 1 s.
+
+**The rest was our own proxy.** On five virtual machines with amd64, ten cuts: the router had the new way after 0.90 to 0.99 s, with a core and without one. But the last call that failed began 0.7 to 2.4 s after the cut. All calls that failed after the change had passed the router by then, so they were on a living machine, and its proxy still sent to copies on the dead one. What changed for that is in [`node/spec2.md`](../node/spec2.md), section 12. With `CUTS`, `bgp.sh` now also writes down on the living machines to which copy the proxy sent each of these calls (`hops.py`). 
+
+**Measured again with that change**, on 2026-12-22, the same machines and ten more cuts, five with a core on the lost machine and five without: **no call failed that began after the router had the new way** (before, 4, 2 and 3 in three cuts). The router had it after 0.91 to 1.01 s. What still failed were 3 to 8 calls in each cut, 53 in all, all from the second before, the last one 0.99 s after the cut. That second is BFD (3 × 300 ms) and the router. Shorter times for BFD would make it shorter, and a machine that is only busy would then be taken out sooner.
+
+What this does not show: these were virtual machines on one host, GoBGP on Linux as the router, and short `GET` calls. `POST` and gRPC calls that the machine had already received fail: [`node/spec2.md`](../node/spec2.md), section 11.
+
+**Not tested:** a router of another make.
+

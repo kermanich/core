@@ -5,26 +5,36 @@ mod archive;
 mod before;
 mod ceph;
 mod changes;
+mod ci;
 mod cloud;
 mod cluster;
 mod console;
 mod contract;
+mod entry;
 mod jobs;
 mod limits;
 mod live;
-mod look;
 mod locked;
+mod look;
+mod mode;
 mod moving;
+mod newcomers;
 mod node;
+mod patch;
 mod people;
 pub mod power;
 mod promotion;
+mod saved;
 mod scale;
+mod serves;
 mod shop;
 pub mod signin;
+mod starter;
 mod tokens;
 mod updates;
 mod upkeep;
+mod ups;
+mod waits;
 mod zones;
 
 use crate::{
@@ -49,6 +59,7 @@ use kermanich_proto::{
     client::{Plan, Reply, Request},
     engine::Engine,
     exchange::Exchange,
+    mode::Says,
     secrets,
 };
 use kermanich_store::{Batch, Commit, MemoryStore, Snapshot, Store, TooOld};
@@ -118,6 +129,8 @@ pub struct FakeCourier {
     pub values: Mutex<Vec<Vec<u8>>>,
     /// What `Use` answers, by secret.
     pub used: Mutex<BTreeMap<Id, Vec<(String, secrets::Hidden)>>>,
+    /// What OpenBao says about tests. `None`: it does not answer.
+    pub mode: Mutex<Option<Says>>,
 }
 impl Default for FakeCourier {
     fn default() -> FakeCourier {
@@ -128,6 +141,7 @@ impl Default for FakeCourier {
             used: Mutex::default(),
             keys,
             now: AtomicU64::new(0),
+            mode: Mutex::new(Some(Says::Production)),
         }
     }
 }
@@ -188,6 +202,10 @@ impl Courier for FakeCourier {
                     self.keys.lock().unwrap().retain(|k| k.0 >= before);
                     self.keys()
                 }
+                secrets::Request::Mode => match self.mode.lock().unwrap().clone() {
+                    Some(s) => secrets::Reply::Mode(s),
+                    None => return Err(Fault::new("Unreachable", "OpenBao does not answer")),
+                },
                 _ => return Err(Fault::new("Forbidden", "not for the core")),
             })
         })
@@ -226,11 +244,14 @@ pub struct Machine {
     pub commits: Arc<AtomicU64>,
     /// Instead of `store`, for measurements.
     pub disk: Option<Arc<dyn Store>>,
+    /// What `installation.yaml` and the machines say about tests.
+    pub says: Says,
 }
 /// One life of the program.
 pub struct Core {
     pub api: Arc<Api>,
     pub db: Db,
+    pub driver: Arc<Driver>,
     pub planner: Arc<Planner>,
     pub links: Links,
     pub fuse: Arc<Fuse>,
@@ -263,7 +284,22 @@ impl Machine {
             off: vec![],
             commits: Arc::default(),
             disk: None,
+            says: Says::Production,
         }
+    }
+    /// An installation for tests, as `kermanich setup --test` makes one.
+    pub async fn for_tests(seed: u64) -> Machine {
+        let m = Machine { says: Says::Test, ..Machine::new(seed) };
+        *m.courier.mode.lock().unwrap() = Some(Says::Test);
+        m.identity("test-01-02").await;
+        m
+    }
+    pub async fn identity(&self, i: &str) {
+        let db = Db::new(Arc::new(self.store.clone()), self.world.clone());
+        db.upgrade().await.unwrap();
+        let mut tx = db.tx("core");
+        tx.identity(i);
+        db.commit(tx).await.unwrap();
     }
     /// Starts the program. It dies at write number `fuse`.
     pub fn start(&self, fuse: i64, after: bool) -> Core {
@@ -274,7 +310,7 @@ impl Machine {
             blown: AtomicBool::new(false),
             commits: self.commits.clone(),
         });
-        let db = Db::new(fuse.clone(), self.world.clone());
+        let db = Db::new(fuse.clone(), self.world.clone()).with_mode(self.says.clone());
         let (nodes, wakes) = Nodes::new();
         let c = Context {
             db: db.clone(),
@@ -295,11 +331,14 @@ impl Machine {
         let (exchange, pins, sources) =
             self.others.clone().unwrap_or_else(|| (Arc::new(own), Arc::new(NoPins), self.sources.clone()));
         let syncer = Arc::new(Syncer::new(db.clone(), planner.clone(), sources));
-        let mut driver = Driver::new(db.clone(), engines, &self.installation, placements.clone());
+        let mut driver = Driver::new(db.clone(), engines.clone(), &self.installation, placements.clone());
         driver.off = self.off.clone();
         let mut tasks = JoinSet::new();
-        tasks.spawn(async move { drop(Arc::new(driver).run(wakes).await) });
+        let driver = Arc::new(driver);
+        let d = driver.clone();
+        tasks.spawn(async move { drop(d.run(wakes).await) });
         tasks.spawn(crate::clock::run(c.clone()));
+        tasks.spawn(crate::patch::run(planner.clone()));
         let alone = self.others.is_none();
         let promoter = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
         tasks.spawn(crate::clock::run_workflows(c.clone(), Some(promoter.clone())));
@@ -317,11 +356,13 @@ impl Machine {
         let links = Links {
             db: db.clone(),
             nodes,
+            engines,
             placements,
             installation: self.installation.clone(),
             history: String::new(),
         };
         Core {
+            driver,
             api: Arc::new(Api {
                 c: c.clone(),
                 planner: planner.clone(),

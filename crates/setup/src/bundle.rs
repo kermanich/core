@@ -2,7 +2,7 @@
 //!
 //! The checksums find a copy that is broken or mixed. They do not prove who made the programs: whoever can
 //! write the folder can write the sums too.
-use crate::{PROGRAMS, fault, files::*};
+use crate::{AWS, IMAGES, PROGRAMS, fault, files::*, is_plain_file};
 use kermanich_proto::{Fault, version::Program};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -31,6 +31,10 @@ impl Manifest {
         let (mut sums, mut cpu) = (BTreeMap::new(), None);
         for n in names {
             let Some(b) = read_if_there(&folder.join(n))? else { continue };
+            if is_plain_file(n) {
+                sums.insert((*n).to_owned(), sha256(&b));
+                continue;
+            }
             let is = cpu_of(&b).ok_or_else(|| fault(format!("{n} is no program for Linux")))?;
             if cpu.is_some_and(|c| c != is) {
                 return Err(fault(format!("{n} is for {is}, and others are not")));
@@ -43,7 +47,16 @@ impl Manifest {
     }
     /// For whoever makes a release: describes the programs of this release in this folder.
     pub fn pack(folder: &Path) -> Result<Manifest, Fault> {
-        let m = Manifest::of(folder, Program::this(), &PROGRAMS)?;
+        let m = Manifest::of(folder, Program::this(), &[&PROGRAMS[..], &AWS, &[IMAGES]].concat())?;
+        // One without the others would be on and could not work.
+        let some = AWS.iter().any(|n| m.sums.contains_key(*n));
+        if let Some(n) = AWS.iter().find(|n| some && !m.sums.contains_key(**n)) {
+            return Err(fault(format!(
+                "{} is missing in {}, and other parts for AWS are there",
+                n,
+                folder.display()
+            )));
+        }
         if let Some(n) = PROGRAMS.iter().find(|n| !m.sums.contains_key(**n)) {
             return Err(fault(format!("{} is missing in {}", n, folder.display())));
         }
@@ -101,9 +114,22 @@ mod tests {
         for p in PROGRAMS {
             fs::write(d.join(p), elf(183, p)).unwrap();
         }
+        // The parts for AWS may be missing, but only all of them.
+        assert_eq!(Manifest::pack(&d).unwrap().sums.len(), PROGRAMS.len());
+        fs::write(d.join(AWS[0]), elf(183, "")).unwrap();
+        assert!(Manifest::pack(&d).unwrap_err().text.contains(AWS[1]));
+        fs::write(d.join(AWS[1]), elf(183, "")).unwrap();
+        fs::write(d.join(AWS[2]), "no program").unwrap();
         let m = Manifest::pack(&d).unwrap();
+        assert_eq!(m.sums.len(), PROGRAMS.len() + AWS.len());
         assert_eq!(Manifest::read(&d).unwrap().unwrap(), m);
         assert_eq!(m.programs(&d, &PROGRAMS).unwrap().len(), PROGRAMS.len());
+        // The images are no program, and count like one.
+        fs::write(d.join(IMAGES), "images").unwrap();
+        let m = Manifest::pack(&d).unwrap();
+        assert_eq!(m.programs(&d, &[IMAGES]).unwrap().len(), 1);
+        fs::write(d.join(IMAGES), "others").unwrap();
+        assert!(m.programs(&d, &[IMAGES]).unwrap_err().text.contains("checksum"));
         // One byte differs.
         fs::write(d.join(PROGRAMS[1]), elf(183, "other")).unwrap();
         let e = m.programs(&d, &PROGRAMS).unwrap_err();

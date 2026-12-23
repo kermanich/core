@@ -130,7 +130,8 @@ fn counts(lines: &[PlanLine]) -> BTreeMap<String, u32> {
     }
     all.into_iter().map(|(k, v)| (k, v.len() as u32)).collect()
 }
-fn planned(folder: &str, hash: &str, lines: &[PlanLine]) -> PlannedTarget {
+/// What a comment says about the plan of one target.
+pub fn planned(folder: &str, hash: &str, lines: &[PlanLine]) -> PlannedTarget {
     let real: Vec<&PlanLine> = lines.iter().filter(|l| l.action != Action::None).collect();
     PlannedTarget {
         folder: folder.into(),
@@ -143,7 +144,7 @@ fn planned(folder: &str, hash: &str, lines: &[PlanLine]) -> PlannedTarget {
         happened: vec![],
     }
 }
-fn broken(folder: &str, why: Vec<String>) -> PlannedTarget {
+pub fn broken(folder: &str, why: Vec<String>) -> PlannedTarget {
     PlannedTarget {
         folder: folder.into(),
         hash: String::new(),

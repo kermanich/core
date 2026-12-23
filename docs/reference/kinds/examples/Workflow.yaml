@@ -1,0 +1,15 @@
+kind: Workflow
+name: new-login
+spec:
+  steps:
+    - id: ask
+      deadline: 1d
+      ask: Rotate the login of the database now?
+    - id: rotate
+      after: [ask]
+      deadline: 10m
+      operation: {on: Postgres/orders, name: rotate}
+    - id: healthy
+      after: [rotate]
+      deadline: 30m
+      check: {health: Service/shop, for: 5m}

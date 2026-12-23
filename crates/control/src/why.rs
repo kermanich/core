@@ -1,6 +1,6 @@
 //! The command we judge ourselves by: every condition that is not good has a cause and a next step.
 use crate::{
-    db::{CopyRow, DetachedRow, View},
+    db::{CopyRow, DetachedRow, OpKind, View},
     driver::BY_ITSELF,
     refs,
 };
@@ -40,8 +40,19 @@ fn explain(v: &View, o: &Object, now: u64, out: &mut Vec<WhyLine>, seen: &mut BT
             "bring the folder back, or write `retire: true` in its target.yaml",
         );
     }
+    let work = v.work(&o.id);
+    for op in v.operations(&o.id).into_iter().filter(|op| op.kind == OpKind::Permit { at: None }) {
+        if crate::leave::is_delete(&op, &work) {
+            say(
+                o.label(),
+                "it is to be deleted, and somebody has to permit that. Until then it works as before".into(),
+                &format!("kermanich approve {0}, or kermanich cancel {0} to keep it", op.id),
+            );
+        }
+    }
     let mut good = o.state == State::Wanted;
-    for c in &o.conditions {
+    let late = crate::compile::until_the_next_plan(v, o, now);
+    for c in o.conditions.iter().chain(&late) {
         let bad = if c.name == "Ready" { c.answer != Answer::Yes } else { c.answer == Answer::Yes };
         if bad && o.state != State::Detached {
             let since = duration(now.saturating_sub(c.since));
@@ -87,6 +98,14 @@ fn explain(v: &View, o: &Object, now: u64, out: &mut Vec<WhyLine>, seen: &mut BT
         if o.state == State::Retiring { v.users(o) } else { used.chain(v.children(&o.id)).collect() };
     for u in near.iter().filter(|u| !u.is_ready()) {
         explain(v, u, now, out, seen);
+    }
+}
+/// Room on a disk, for a person.
+pub fn room(bytes: u64) -> String {
+    match bytes >> 30 {
+        0 => format!("{} MiB", bytes >> 20),
+        1..=9 => format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64),
+        n => format!("{n} GiB"),
     }
 }
 pub fn duration(ms: u64) -> String {

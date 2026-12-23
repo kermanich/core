@@ -1,0 +1,279 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Network and first machines of a kermanich installation. Debian 13, and nothing of kermanich on them yet.
+# The same file for everybody. What differs is in the parameters. A person applies it with their own login.
+# CloudFormation stays the owner of these machines: kermanich never deletes them.
+Parameters:
+  Installation:
+    Type: String
+    AllowedPattern: "[a-z][a-z0-9-]{0,39}"
+    Description: Its name, such as prod.
+  Members:
+    Type: Number
+    AllowedValues: [1, 3]
+    Default: 3
+    Description: Three survive the loss of a zone. One can become three later, with this file.
+  Processor:
+    Type: String
+    AllowedValues: [arm64, amd64]
+    Default: arm64
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: Has to fit the processor.
+  SystemDisk:
+    Type: Number
+    Default: 30
+    MinValue: 10
+    Description: GiB, for Debian, programs and images.
+  StoreDisk:
+    Type: Number
+    Default: 10
+    MinValue: 5
+    Description: GiB, for the store of the core alone. The setup formats it.
+  SshKey:
+    Type: String
+    AllowedPattern: "(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+( .*)?"
+    Description: Your public key.
+  SshFrom:
+    Type: String
+    AllowedPattern: "[0-9.]+/[0-9]+"
+    Description: Addresses that may use SSH, such as 192.0.2.7/32.
+  Range:
+    Type: String
+    Default: 10.80.0.0/16
+    AllowedPattern: "[0-9.]+/(1[6-9]|20)"
+    Description: Addresses of the network. No other network that it shall reach may have them.
+  Trial:
+    Type: String
+    AllowedValues: ["no", "yes"]
+    Default: "no"
+    Description: Cheap spot machines that AWS can stop at any time, and no protection against deleting them.
+Conditions:
+  Three: {"Fn::Equals": [{Ref: Members}, 3]}
+  Trial: {"Fn::Equals": [{Ref: Trial}, "yes"]}
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: {Ref: Range}
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  Attached:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: {Ref: Network}, InternetGatewayId: {Ref: Gateway}}
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: {Ref: Network}
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  # Machines have public addresses and reach the internet by themselves. A NAT gateway would cost more than they do.
+  # Nothing gets in but SSH from your addresses.
+  Out:
+    Type: AWS::EC2::Route
+    DependsOn: Attached
+    Properties: {RouteTableId: {Ref: Routes}, DestinationCidrBlock: 0.0.0.0/0, GatewayId: {Ref: Gateway}}
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: {Ref: Network}
+      AvailabilityZone: {"Fn::Select": [0, {"Fn::GetAZs": {Ref: "AWS::Region"}}]}
+      CidrBlock: {"Fn::Select": [0, {"Fn::Cidr": [{Ref: Range}, 4, 12]}]}
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}-a"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  SubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: {Ref: SubnetA}, RouteTableId: {Ref: Routes}}
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: {Ref: Network}
+      AvailabilityZone: {"Fn::Select": [1, {"Fn::GetAZs": {Ref: "AWS::Region"}}]}
+      CidrBlock: {"Fn::Select": [1, {"Fn::Cidr": [{Ref: Range}, 4, 12]}]}
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}-b"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  SubnetBRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: {Ref: SubnetB}, RouteTableId: {Ref: Routes}}
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: {Ref: Network}
+      AvailabilityZone: {"Fn::Select": [2, {"Fn::GetAZs": {Ref: "AWS::Region"}}]}
+      CidrBlock: {"Fn::Select": [2, {"Fn::Cidr": [{Ref: Range}, 4, 12]}]}
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}-c"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  SubnetCRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: {Ref: SubnetC}, RouteTableId: {Ref: Routes}}
+  Machines:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Machines of kermanich, see docs/reference/ports.md
+      VpcId: {Ref: Network}
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: {Ref: SshFrom}, Description: SSH for people}
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  BetweenTunnel:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Ref: Machines}
+      SourceSecurityGroupId: {Ref: Machines}
+      IpProtocol: udp
+      FromPort: 14600
+      ToPort: 14600
+      Description: The tunnel
+  BetweenCore:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Ref: Machines}
+      SourceSecurityGroupId: {Ref: Machines}
+      IpProtocol: tcp
+      FromPort: 14610
+      ToPort: 14611
+      Description: The core and the store
+  BetweenSecrets:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Ref: Machines}
+      SourceSecurityGroupId: {Ref: Machines}
+      IpProtocol: tcp
+      FromPort: 8201
+      ToPort: 8201
+      Description: OpenBao
+  BetweenSsh:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Ref: Machines}
+      SourceSecurityGroupId: {Ref: Machines}
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      Description: A member sets up and updates the others over SSH
+  BetweenIcmp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: {Ref: Machines}
+      SourceSecurityGroupId: {Ref: Machines}
+      IpProtocol: icmp
+      FromPort: -1
+      ToPort: -1
+      Description: Without it large packets can get lost
+  Key:
+    Type: AWS::EC2::KeyPair
+    Properties:
+      KeyName: {"Fn::Sub": "kermanich-${Installation}"}
+      PublicKeyMaterial: {Ref: SshKey}
+  # It may take on the two roles of `kermanich cloud connect aws`, and nothing else.
+  Member:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: {"Fn::Sub": "kermanich-${Installation}-machine"}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}
+      Policies:
+        - PolicyName: take-on-roles
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: "sts:AssumeRole"
+                Resource:
+                  - {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/kermanich-${Installation}-reader"}
+                  - {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/kermanich-${Installation}-writer"}
+      Tags:
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  MemberProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: {"Fn::Sub": "kermanich-${Installation}-machine"}
+      Roles: [{Ref: Member}]
+  Machine:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: {"Fn::Sub": "kermanich-${Installation}-member"}
+      LaunchTemplateData:
+        # AWS looks up the newest image of Debian when it starts a machine, not when this file is applied again.
+        ImageId: {"Fn::Sub": "resolve:ssm:/aws/service/debian/release/13/latest/${Processor}"}
+        InstanceType: {Ref: InstanceType}
+        KeyName: {Ref: Key}
+        SecurityGroupIds: [{Ref: Machines}]
+        IamInstanceProfile: {Arn: {"Fn::GetAtt": [MemberProfile, Arn]}}
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: {Ref: SystemDisk}, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+          - DeviceName: /dev/xvdb
+            Ebs: {VolumeSize: {Ref: StoreDisk}, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        InstanceMarketOptions:
+          "Fn::If":
+            - Trial
+            - {MarketType: spot, SpotOptions: {SpotInstanceType: persistent, InstanceInterruptionBehavior: stop}}
+            - {Ref: "AWS::NoValue"}
+        TagSpecifications:
+          - ResourceType: volume
+            Tags:
+              - {Key: Name, Value: {"Fn::Sub": "kermanich-${Installation}"}}
+              - {Key: "kermanich:start", Value: {Ref: Installation}}
+  Member1:
+    Type: AWS::EC2::Instance
+    DependsOn: [Out, SubnetARoutes]
+    Properties:
+      # Always the first version. A newer one would make CloudFormation replace the machine, with everything on it.
+      LaunchTemplate: {LaunchTemplateId: {Ref: Machine}, Version: "1"}
+      SubnetId: {Ref: SubnetA}
+      DisableApiTermination: {"Fn::If": [Trial, false, true]}
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "${Installation}-1"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  Member2:
+    Type: AWS::EC2::Instance
+    Condition: Three
+    DependsOn: [Out, SubnetBRoutes]
+    Properties:
+      # Always the first version. A newer one would make CloudFormation replace the machine, with everything on it.
+      LaunchTemplate: {LaunchTemplateId: {Ref: Machine}, Version: "1"}
+      SubnetId: {Ref: SubnetB}
+      DisableApiTermination: {"Fn::If": [Trial, false, true]}
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "${Installation}-2"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+  Member3:
+    Type: AWS::EC2::Instance
+    Condition: Three
+    DependsOn: [Out, SubnetCRoutes]
+    Properties:
+      # Always the first version. A newer one would make CloudFormation replace the machine, with everything on it.
+      LaunchTemplate: {LaunchTemplateId: {Ref: Machine}, Version: "1"}
+      SubnetId: {Ref: SubnetC}
+      DisableApiTermination: {"Fn::If": [Trial, false, true]}
+      Tags:
+        - {Key: Name, Value: {"Fn::Sub": "${Installation}-3"}}
+        - {Key: "kermanich:start", Value: {Ref: Installation}}
+Outputs:
+  Network: {Value: {Ref: Network}, Description: For entries.}
+  Member1: {Value: {"Fn::Sub": "${Member1.PrivateIp} ${Member1.PublicIp}"}, Description: Address in the network and public address.}
+  Member2: {Condition: Three, Value: {"Fn::Sub": "${Member2.PrivateIp} ${Member2.PublicIp}"}}
+  Member3: {Condition: Three, Value: {"Fn::Sub": "${Member3.PrivateIp} ${Member3.PublicIp}"}}
+  Subnets: {Value: {"Fn::Sub": "${SubnetA} ${SubnetB} ${SubnetC}"}, Description: For machine groups and entries.}
+  SecurityGroup: {Value: {Ref: Machines}, Description: "For machine groups, and as `machines` of an entry."}

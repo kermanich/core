@@ -76,6 +76,29 @@ fn a_version_with_errors_goes_back() {
     });
 }
 
+/// `onFailure: pause`: the bad version keeps its share and gets no more, until a person decides.
+#[test]
+fn a_rollout_that_may_not_go_back_pauses() {
+    paused(async {
+        let mut s = running().await;
+        edit(&mut s.files, SHOP, "firstCopyFor: 5s,", "onFailure: pause, firstCopyFor: 5s,");
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        edit(&mut s.files, SHOP, "args: [serve]", "args: [errors]");
+        s.commit().await.unwrap();
+        s.until(600, "it stops", async || row(&s).run.is_some_and(|r| r.stuck.is_some())).await;
+        sleep_ms(3_600_000).await;
+        let r = row(&s);
+        assert!(r.rejected.is_empty(), "it does not go back by itself");
+        let new = r.run.expect("still open").to.version;
+        let share: Vec<_> = r.split.iter().filter(|p| p.version == new).map(|p| p.weight).collect();
+        assert_eq!(share, [Some(10)], "and it goes no further");
+        order(&s, RolloutOrder::Back).await.unwrap();
+        s.until(300, "back by hand", async || row(&s).run.is_none()).await;
+        s.fine();
+    });
+}
+
 #[test]
 fn a_good_version_by_steps_and_back_by_hand() {
     paused(async {
@@ -255,7 +278,7 @@ fn operations_run_one_after_the_other() {
         }
         // The core dies in between. Nothing is lost and nothing is done twice.
         s.start(i64::MAX, false);
-        sleep_ms(60_000).await;
+        sleep_ms(180_000).await;
         let Ok(Reply::Operations(all)) = s.core().ask(Request::Operations { all: true }).await else {
             panic!()
         };

@@ -1,5 +1,7 @@
 //! Real programs on this machine that form one store.
 #![allow(dead_code, reason = "each test uses a part")]
+#[path = "../child/mod.rs"]
+pub mod child;
 pub mod register;
 
 use kermanich_model::Id;
@@ -27,6 +29,8 @@ pub struct Core {
     pub child: Option<Child>,
     /// Another program than the one that was just built.
     pub program: Option<PathBuf>,
+    /// More variables for it.
+    pub env: Vec<(String, String)>,
 }
 impl Core {
     pub fn new(root: &str, i: u16) -> Core {
@@ -45,11 +49,11 @@ impl Core {
         let name = format!("m{i}");
         let text = format!("name: {name}\naddress: 127.0.0.1:{port}\n");
         fs::write(dir.join("etc/member.yaml"), text).unwrap();
-        Core { name, dir, child: None, program: None }
+        Core { name, dir, child: None, program: None, env: vec![] }
     }
     /// Asks the same member, and does not own it.
     pub fn door(&self) -> Core {
-        Core { name: self.name.clone(), dir: self.dir.clone(), child: None, program: None }
+        Core { name: self.name.clone(), dir: self.dir.clone(), child: None, program: None, env: vec![] }
     }
     pub fn start(&mut self) {
         let log = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("log")).unwrap();
@@ -58,7 +62,8 @@ impl Core {
         for (k, d) in [("KERMANICH_RUN", "run"), ("KERMANICH_DATA", "data"), ("KERMANICH_ETC", "etc")] {
             c.env(k, self.dir.join(d));
         }
-        self.child = Some(c.stderr(log).stdout(Stdio::null()).spawn().unwrap());
+        c.envs(self.env.iter().cloned());
+        self.child = Some(child::ends_with_us(&mut c).stderr(log).stdout(Stdio::null()).spawn().unwrap());
     }
     pub fn signal(&self, s: &str) {
         let pid = self.child.as_ref().unwrap().id().to_string();
@@ -150,6 +155,8 @@ pub fn hello(name: &str, number: u8, key: Option<PublicKey>) -> Hello {
         networks: vec![],
         macs: vec![],
         locked: String::new(),
+        mode: String::new(),
+        unknown: vec![],
     }
 }
 pub async fn welcome(link: &mut Link<FromNode, ToNode>) -> u64 {
@@ -192,6 +199,12 @@ pub async fn grow_of(a: &Core, i: u16, root: &str, program: Option<&PathBuf>) ->
         panic!()
     };
     fs::write(b.dir.join("etc/join"), t).unwrap();
+    // What the kit brings, besides the keys of the secret store.
+    let key = |c: &Core| c.dir.join("data/state.key");
+    if key(a).exists() {
+        fs::create_dir_all(b.dir.join("data")).unwrap();
+        fs::copy(key(a), key(&b)).unwrap();
+    }
     b.start();
     b
 }

@@ -38,6 +38,8 @@ const WORK: &str = "/var/lib/kermanich-backup";
 const LAST: &str = "/var/lib/kermanich-backup.last";
 /// Owner, group and mode of each file in `etc/`.
 pub(crate) const MODES: &str = "etc.modes";
+/// Only in backups of an installation for tests: a file with that word.
+pub(crate) const MODE: &str = "mode";
 const CORE: &str = "/run/kermanich/client.sock";
 /// Also without any change, so that somebody who looks at the age sees that it works.
 const DAILY_MS: u64 = 24 * 3_600_000;
@@ -232,7 +234,7 @@ async fn make(
         member: name.clone(),
         revision,
         time,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: kermanich_proto::version::NAME.into(),
         key: c.key.to.text(),
     };
     let file = work.join("new");
@@ -264,6 +266,11 @@ async fn make(
     let list = work.join(MODES);
     fs::write(&list, serde_json::to_vec(&modes).map_err(|e| fault(e.to_string()))?).map_err(at(&list))?;
     add(MODES, &list)?;
+    if member::mode()?.is_test() {
+        let word = work.join(MODE);
+        fs::write(&word, kermanich_proto::mode::TEST).map_err(at(&word))?;
+        add(MODE, &word)?;
+    }
     let sum = w.end()?.1.finish();
     out.sync_all().map_err(at(&file))?;
 

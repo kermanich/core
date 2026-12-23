@@ -15,6 +15,7 @@ use kermanich_control::{
     pulls::{KeptRow, Pulls, Repository},
     sync::Syncer,
 };
+use kermanich_file::known;
 use kermanich_github::{
     Client, Kept, Options, RealClock, Signer, jwt,
     webhook::{Door, Knock, MAX_BODY},
@@ -59,24 +60,17 @@ struct Settings {
 type Hook = (String, Door);
 fn settings(name: &str, text: &[u8]) -> Result<Option<Settings>, String> {
     let docs = kermanich_file::parse(name, text).map_err(|e| e.to_string())?;
+    // A word that is written wrong here would switch the review off without telling anybody.
+    docs.first().map_or(Ok(()), |d| known::refuse(name, d, known::STATE))?;
     let Some(g) = docs.first().and_then(|d| d.value.get("github")) else { return Ok(None) };
     let bad = |w: &str| format!("{name}: github: {w}");
-    let known = ["app", "key", "repositories", "webhook", "testAddress"];
-    let m = g.as_map().ok_or_else(|| bad("must be a map"))?;
-    if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
-        return Err(bad(&format!("`{k}` is not known here")));
-    }
+    g.as_map().ok_or_else(|| bad("must be a map"))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_text).map(str::to_owned);
     let need = |v: &Value, k: &str| text(v, k).ok_or_else(|| bad(&format!("`{k}` is missing or not text")));
     let mut repositories = vec![];
-    // A word that is written wrong here would switch the review off without telling anybody.
     let all = g.get("repositories").and_then(Value::as_list).filter(|l| !l.is_empty());
     for r in all.ok_or_else(|| bad("`repositories` is a list with at least one repository"))? {
-        let known = ["name", "repository", "branch", "showNames"];
-        let keys = r.as_map().ok_or_else(|| bad("a repository is written as {name: …, repository: …}"))?;
-        if let Some(k) = keys.keys().find(|k| !known.contains(&k.as_str())) {
-            return Err(bad(&format!("`{k}` is not known in a repository")));
-        }
+        r.as_map().ok_or_else(|| bad("a repository is written as {name: …, repository: …}"))?;
         if r.get("showNames").is_some_and(|v| v.as_bool().is_none()) {
             return Err(bad("`showNames` is true or false"));
         }
@@ -306,6 +300,18 @@ mod tests {
         ] {
             assert!(matches(&s.repositories, &sources(other)).unwrap_err().contains("same way"));
         }
+    }
+    #[test]
+    fn docs_show_files_that_can_be_read() {
+        let of = |f: &str| kermanich_docs::example("reference/settings.md", &format!("/etc/kermanich/{f}"));
+        let s = settings("state.yaml", of("state.yaml").as_bytes()).unwrap().unwrap();
+        assert!(s.repositories.len() == 1 && s.webhook.is_some());
+        let at = std::env::temp_dir().join(format!("kerm-docs-audit-{}", std::process::id()));
+        fs::write(&at, of("audit.yaml")).unwrap();
+        let limits = kermanich_control::archive::Archive::read_limits(&at);
+        fs::remove_file(&at).unwrap();
+        // The page says that they are the defaults.
+        assert_eq!(limits.unwrap(), Default::default());
     }
     /// What is answered, and whether we look.
     async fn send(door: &mut Door, raw: Vec<u8>) -> (String, Option<bool>) {

@@ -34,14 +34,22 @@ impl Part {
                 "kermanich-courier",
                 "kermanich-engine-postgres",
                 "kermanich-ui",
+                AWS[0],
+                AWS[1],
+                AWS[2],
             ],
-            Part::Agent => &["kermanich-node", "kermanich-hold"],
+            Part::Agent => &["kermanich-node", "kermanich-hold", IMAGES],
         }
+    }
+    /// Those that a bundle has: the parts for AWS and the images were not in older ones.
+    pub fn programs_in(self, m: &Manifest) -> Vec<&'static str> {
+        let has = |p: &&str| !may_lack(p) || m.sums.contains_key(*p);
+        self.programs().iter().copied().filter(has).collect()
     }
     fn units(self) -> Vec<&'static str> {
         let mine = |u: &units::Unit| match self {
             Part::Secrets => u.name == "openbao",
-            p => p.programs().contains(&u.program),
+            p => p.programs().contains(&u.program) && u.is_installed(),
         };
         units::all().iter().filter(|u| mine(u)).map(|u| u.name).collect()
     }
@@ -90,7 +98,7 @@ pub struct Machine {
     pub holders: BTreeMap<u32, u64>,
 }
 
-fn agent_folder() -> &'static Path {
+pub(crate) fn agent_folder() -> &'static Path {
     let lib = Path::new(LIB);
     // A machine that only is a node has its two programs here.
     if lib.join("kermanich-node").exists() { lib } else { Path::new("/usr/local/bin") }
@@ -102,19 +110,61 @@ fn folder_of(p: Part) -> &'static Path {
 fn installed(p: Part) -> Result<Option<Manifest>, Fault> {
     match Manifest::read_file(&p.installed())? {
         Some(m) => Ok(Some(m)),
-        None if folder_of(p).join(p.programs()[0]).exists() => {
+        // `kermanich` itself is on every machine, also on one that only runs programs.
+        None if folder_of(p).join(p.programs()[usize::from(p == Part::Services)]).exists() => {
             Manifest::of(folder_of(p), Program::default(), p.programs()).map(Some)
         }
         None => Ok(None),
     }
 }
 /// Of what is installed here, if anything.
-pub(crate) fn release() -> Result<Option<u32>, Fault> {
-    Ok(installed(Part::Services)?.map(|m| m.program.release))
+pub(crate) fn program() -> Result<Option<Program>, Fault> {
+    let services =
+        if Path::new(LIB).join("kermanich-core").exists() { installed(Part::Services)? } else { None };
+    Ok(match services {
+        Some(m) => Some(m),
+        // One of before setup knew such machines has its agent elsewhere, and no version to compare.
+        None if Path::new(LIB).join("kermanich-node").exists() => installed(Part::Agent)?,
+        None => None,
+    }
+    .map(|m| m.program))
+}
+const ORIGIN: &str = "origin";
+pub(crate) fn write_origin(text: &str) -> Done {
+    write(&Path::new(LIB).join(ORIGIN), text.as_bytes(), "root", "root", 0o644).map(drop)
+}
+/// Who vouched for the programs of this machine when they were installed. `None`: they are older than this question.
+pub fn origin() -> Option<String> {
+    fs::read_to_string(Path::new(LIB).join(ORIGIN)).ok()
+}
+/// A machine that `kermanich setup --join` has made, and that has no core.
+fn is_plain() -> bool {
+    let lib = Path::new(LIB);
+    lib.join("kermanich").exists()
+        && lib.join("kermanich-node").exists()
+        && !lib.join("kermanich-core").exists()
+}
+/// The programs and notes of a member go, those of the agent stay.
+pub(crate) fn only_agent() -> Done {
+    let at = |p: PathBuf| move |e: std::io::Error| fault(format!("{}: {e}", p.display()));
+    let services = Part::Services.programs().iter().filter(|p| **p != "kermanich");
+    let mut all: Vec<PathBuf> = services.map(|p| Path::new(LIB).join(p)).collect();
+    all.push(Part::Services.installed());
+    for p in all {
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(p)(e)),
+            _ => {}
+        }
+    }
+    let before = Part::Services.before();
+    match before.exists() {
+        true => fs::remove_dir_all(&before).map_err(at(before)),
+        false => Ok(()),
+    }
 }
 /// Setup has put all programs of this bundle into place.
-pub(crate) fn installs(m: &Manifest) -> Done {
-    for p in [Part::Services, Part::Agent] {
+pub(crate) fn installs(m: &Manifest, parts: &[Part]) -> Done {
+    for p in parts {
         write(&p.installed(), m.text().as_bytes(), "root", "root", 0o644)?;
     }
     Ok(())
@@ -152,7 +202,8 @@ pub async fn look() -> Result<Machine, Fault> {
         let before = Manifest::read(&p.before())?.filter(|b| b.id() != m.id()).map(|b| b.program);
         Ok(Some(Installed { id: m.id(), program: m.program, before }))
     };
-    let names = units::all().into_iter().map(|u| u.name).filter(|u| member || *u == "kermanich-node");
+    let names = units::all().into_iter().filter(units::Unit::is_wanted).map(|u| u.name);
+    let names = names.filter(|u| member || *u == "kermanich-node");
     let units = names.map(|u| UnitState {
         name: u.into(),
         active: is_active(u),
@@ -200,7 +251,7 @@ fn keep(p: Part, old: &Manifest) -> Done {
     let tmp = to.with_extension("new");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("units")).map_err(at(&tmp))?;
-    for (name, b) in old.programs(folder_of(p), p.programs())? {
+    for (name, b) in old.programs(folder_of(p), &p.programs_in(old))? {
         write(&tmp.join(&name), &b, "root", "root", 0o755)?;
     }
     for u in p.units() {
@@ -219,8 +270,37 @@ fn keep(p: Part, old: &Manifest) -> Done {
     Ok(())
 }
 
+/// Which GoBGP this archive for `cpu` is, such as `4.12.0`.
+fn gobgp_version<'a>(name: &'a str, cpu: &str) -> Option<&'a str> {
+    let (v, is) = name.strip_prefix("gobgp_")?.strip_suffix(".tar.gz")?.split_once("_linux_")?;
+    let cpu = if cpu == "x86_64" { "amd64" } else { "arm64" };
+    let good = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') && !v.contains("..");
+    (good && is == cpu).then_some(v)
+}
+/// Archives with GoBGP in this folder, for that processor.
+pub fn gobgp_archives(folder: &Path, cpu: &str) -> Vec<PathBuf> {
+    let all = fs::read_dir(folder).into_iter().flatten().flatten();
+    all.filter(|e| gobgp_version(&e.file_name().to_string_lossy(), cpu).is_some()).map(|e| e.path()).collect()
+}
+/// Lays the archive where the agent looks for it before it downloads one, which it does only if this machine
+/// announces addresses. The agent checks what is in it.
+pub(crate) fn gobgp(from: &Path) -> Done {
+    for p in gobgp_archives(from, std::env::consts::ARCH) {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(v) = gobgp_version(&name, std::env::consts::ARCH) else { continue };
+        let dir = Path::new("/var/lib/kermanich-node").join(format!("gobgp-{v}"));
+        let to = dir.join(&name);
+        if !to.exists() {
+            make_folder(&dir, "root", "root", 0o755)?;
+            let b = fs::read(&p).map_err(at(&p))?;
+            write(&to, &b, "root", "root", 0o644)?;
+        }
+    }
+    Ok(())
+}
+
 /// Puts one part of the bundle in `from` into place, and waits until it runs.
-pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send)) -> Done {
+pub async fn replace(p: Part, from: &Path, origin: &str, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let o = Options { from: Some(from.to_owned()), ..Options::default() };
     let mut s = Setup { o, say, restart: vec![], here: member::Here::read()?, restored: None };
     s.machine()?;
@@ -239,7 +319,7 @@ pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send))
     if new.cpu != std::env::consts::ARCH {
         return Err(fault(format!("these programs are for {}, and this machine is not", new.cpu)));
     }
-    let programs = new.programs(from, p.programs())?;
+    let programs = new.programs(from, &p.programs_in(&new))?;
     let Some(old) = installed(p)? else {
         return Err(fault(format!("there is no {} here to replace", p.name())));
     };
@@ -247,6 +327,9 @@ pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send))
         return Err(fault(format!("{} cannot follow {} directly", new.program.name, old.program.name)));
     }
     let member = Path::new(LIB).join("kermanich-core").exists();
+    if p == Part::Services && Path::new(units::ACCOUNTS).exists() && !new.sums.contains_key(AWS[0]) {
+        return Err(fault("an account of AWS is connected, and these programs have no part for AWS"));
+    }
     if p == Part::Services {
         s.packages()?;
         s.users()?;
@@ -256,12 +339,24 @@ pub async fn replace(p: Part, from: &Path, say: &mut (dyn FnMut(String) + Send))
     if old.id() != new.id() {
         keep(p, &old)?;
     }
+    if p == Part::Agent {
+        gobgp(from)?;
+    }
     let changes = s.put(folder_of(p), programs)?;
+    if p == Part::Agent && is_plain() {
+        // It has no services that would bring this program. The new one runs now: `kermanich upgrade` sent it.
+        let me =
+            std::env::current_exe().and_then(fs::read).map_err(|e| fault(format!("this program: {e}")))?;
+        s.put(Path::new(LIB), vec![("kermanich".into(), me)])?;
+        s.agent_units()?;
+    }
     if member {
+        s.without_aws(p, &new)?;
         s.units(&p.units())?;
         mark_store()?;
     }
     write(&p.installed(), new.text().as_bytes(), "root", "root", 0o644)?;
+    write_origin(origin)?;
     s.begin(p, member, changes).await
 }
 
@@ -273,8 +368,9 @@ pub async fn back(p: Part, say: &mut (dyn FnMut(String) + Send)) -> Done {
     let _lock = alone()?;
     let from = p.before();
     let old = Manifest::read(&from)?.ok_or_else(|| fault(format!("{} is not there", from.display())))?;
-    let programs = old.programs(&from, p.programs())?;
+    let programs = old.programs(&from, &p.programs_in(&old))?;
     let changes = s.put(folder_of(p), programs)?;
+    s.without_aws(p, &old)?;
     let mut reload = false;
     for e in fs::read_dir(from.join("units")).map_err(at(&from))?.flatten() {
         let b = fs::read(e.path()).map_err(at(&e.path()))?;
@@ -299,11 +395,36 @@ pub fn tidy() -> Done {
 }
 
 impl Setup<'_> {
+    /// Takes the parts for AWS away that this bundle does not have. Nothing in an account changes: without the
+    /// engine nobody looks after it, and the core says so.
+    fn without_aws(&mut self, p: Part, m: &Manifest) -> Done {
+        if p != Part::Services {
+            return Ok(());
+        }
+        for name in AWS.iter().filter(|n| !m.sums.contains_key(**n)) {
+            let file = Path::new(LIB).join(name);
+            if !file.exists() {
+                continue;
+            }
+            if let Some(u) = units::all().iter().find(|u| u.program == *name) {
+                let unit = Path::new(UNITS).join(format!("{}.service", u.name));
+                if unit.exists() {
+                    command(Command::new("systemctl").args(["disable", "--now", "--quiet", u.name]))?;
+                    fs::remove_file(&unit).map_err(at(&unit))?;
+                    command(Command::new("systemctl").arg("daemon-reload"))?;
+                }
+            }
+            fs::remove_file(&file).map_err(at(&file))?;
+            self.changed(format!("{} is gone: this release does not have it", file.display()));
+        }
+        Ok(())
+    }
     /// Returns whether a file changed.
     pub(crate) fn put(&mut self, to: &Path, programs: Vec<(String, Vec<u8>)>) -> Result<bool, Fault> {
         let mut any = false;
         for (name, b) in programs {
-            if write(&to.join(&name), &b, "root", "root", 0o755)? {
+            let mode = if is_plain_file(&name) { 0o644 } else { 0o755 };
+            if write(&to.join(&name), &b, "root", "root", mode)? {
                 any = true;
                 self.changed(to.join(name).display());
             }
@@ -325,6 +446,23 @@ impl Setup<'_> {
         match is_active("kermanich-node") {
             true => Ok(()),
             false => Err(fault("kermanich-node does not stay up").fix("journalctl -u kermanich-node -n 50")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gobgp_version;
+
+    #[test]
+    fn only_an_archive_for_this_processor_counts() {
+        assert_eq!(gobgp_version("gobgp_4.12.0_linux_amd64.tar.gz", "x86_64"), Some("4.12.0"));
+        assert_eq!(gobgp_version("gobgp_4.12.0_linux_amd64.tar.gz", "aarch64"), None);
+        // The version becomes the name of a folder.
+        for odd in
+            ["gobgp_.._linux_arm64.tar.gz", "gobgp_4/1_linux_arm64.tar.gz", "gobgp__linux_arm64.tar.gz"]
+        {
+            assert_eq!(gobgp_version(odd, "aarch64"), None, "{odd}");
         }
     }
 }

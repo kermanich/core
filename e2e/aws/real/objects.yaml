@@ -1,0 +1,62 @@
+kind: AWS::SQS::Queue
+name: orders
+spec: {VisibilityTimeout: 60}
+---
+kind: AWS::Logs::LogGroup
+name: shop
+spec: {LogGroupName: /@RUN@/shop, RetentionInDays: 7}
+---
+kind: Bucket
+name: media
+spec: {class: aws}
+---
+kind: AWS::IAM::Role
+name: app
+spec:
+  AssumeRolePolicyDocument:
+    Version: "2012-10-17"
+    Statement:
+      - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}
+---
+kind: AWS::EC2::VPC
+name: other
+spec: {CidrBlock: 10.90.0.0/16}
+---
+kind: AWS::EC2::Subnet
+name: a
+spec: {VpcId: {from: AWS::EC2::VPC/other}, CidrBlock: 10.90.0.0/24}
+---
+kind: AWS::EC2::InternetGateway
+name: other
+spec: {}
+---
+kind: AWS::EC2::VPCGatewayAttachment
+name: other
+spec: {VpcId: {from: AWS::EC2::VPC/other}, InternetGatewayId: {from: AWS::EC2::InternetGateway/other}}
+---
+kind: AWS::EC2::RouteTable
+name: other
+spec: {VpcId: {from: AWS::EC2::VPC/other}}
+---
+kind: AWS::EC2::Route
+name: out
+spec:
+  RouteTableId: {from: AWS::EC2::RouteTable/other}
+  DestinationCidrBlock: 0.0.0.0/0
+  GatewayId: {from: AWS::EC2::InternetGateway/other}
+---
+kind: AWS::EC2::SubnetRouteTableAssociation
+name: a
+spec: {SubnetId: {from: AWS::EC2::Subnet/a}, RouteTableId: {from: AWS::EC2::RouteTable/other}}
+---
+kind: AWS::EC2::SecurityGroup
+name: web
+spec:
+  GroupDescription: web
+  VpcId: {from: AWS::EC2::VPC/other}
+  SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 192.0.2.0/24}]
+---
+# 1 GiB for less than an hour. It holds data, so it goes only with a signature.
+kind: AWS::EC2::Volume
+name: data
+spec: {AvailabilityZone: "@REGION@a", Size: 1, VolumeType: gp3, Encrypted: true}

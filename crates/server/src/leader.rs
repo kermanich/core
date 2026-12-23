@@ -24,9 +24,14 @@ use kermanich_control::{
     world::World,
 };
 use kermanich_gitsync::GitSources;
-use kermanich_proto::BoxFuture;
+use kermanich_proto::{BoxFuture, secrets::Sealed};
 use kermanich_store::DiskStore;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -35,6 +40,8 @@ pub struct Places {
     pub data: PathBuf,
     pub etc: PathBuf,
     pub installation: String,
+    /// What the file of the installation says about tests.
+    pub mode: kermanich_proto::mode::Says,
     /// Of this member.
     pub name: String,
     /// What the courier of this machine decides from. One for the whole program, so that an older picture
@@ -46,9 +53,11 @@ pub struct Places {
 }
 /// What the doors need of the one who leads.
 pub struct Crown {
-    pub term: u64,
     pub api: Arc<Api>,
     pub links: Links,
+    /// Keys on their way to new members, by the hash of the token, and until when. Only here: they are encrypted
+    /// for one machine, and must not be found in a backup later all the same.
+    pub given: Mutex<BTreeMap<String, (u64, Box<Sealed>)>>,
 }
 struct Parts {
     crown: Arc<Crown>,
@@ -71,7 +80,7 @@ pub fn outside(at: &Places, db: &Db) -> Result<(Option<github::GitHub>, others::
 }
 fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, String> {
     let world = World::real();
-    let db = Db::new(Arc::new(store.clone()), world.clone());
+    let db = Db::new(Arc::new(store.clone()), world.clone()).with_mode(at.mode.clone());
     let db = term.map_or(db.clone(), |t| db.at_term(t));
     let (nodes, wakes) = Nodes::new();
     let c = Context {
@@ -127,8 +136,15 @@ fn build(store: &DiskStore, at: &Places, term: Option<u64>) -> Result<Parts, Str
     });
     let driver = Arc::new(Driver::new(db.clone(), engines.clone(), &at.installation, placements.clone()));
     let history = store.history().map_or_else(String::new, |h| h.to_string());
-    let links = Links { db, nodes, placements, installation: at.installation.clone(), history };
-    let crown = Arc::new(Crown { term: term.unwrap_or_default(), api, links });
+    let links = Links {
+        db,
+        nodes,
+        engines: engines.clone(),
+        placements,
+        installation: at.installation.clone(),
+        history,
+    };
+    let crown = Arc::new(Crown { api, links, given: Mutex::default() });
     Ok(Parts { crown, driver, engines, syncer, context, promoter, github: hub_work, files, wakes })
 }
 /// Everybody outside. With the store it also knows which members are silent, seen from this moment on.
@@ -312,6 +328,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                 () = p.crown.api.upkeep.run() => {}
                 () = p.crown.api.power.run() => {}
                 () = clock::run(p.context.clone()) => {}
+                () = kermanich_control::patch::run(p.crown.api.planner.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}
                 () = async { match p.promoter.clone() { Some(x) => clock::promote(x).await, None => std::future::pending().await } } => {}
                 _ = strays => {}

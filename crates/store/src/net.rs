@@ -26,6 +26,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+/// The key of a member that is alone and has no address. Nobody may show it: it is a weak one that anybody can sign
+/// for.
+pub(crate) const NOBODY: PublicKey = PublicKey([0; 32]);
 /// Part of a snapshot in one message.
 const CHUNK: usize = 1 << 20;
 /// A learner that is this close to the leader may become a voter.
@@ -287,10 +290,13 @@ impl Inner {
     /// May whoever has this key talk to this member as `from`?
     fn belongs(&self, key: &PublicKey, from: u64) -> bool {
         let m = self.raft.metrics().borrow_watched().membership_config.clone();
-        if let Some(p) = m.get_node(&from) {
-            return p.key == *key;
+        match m.get_node(&from) {
+            // It was alone when that was written, and had no key to show. A new member copies the oldest records
+            // first, so it meets this list too, and the one that sends them has its real key by now.
+            Some(p) if p.key == NOBODY => self.knows(key),
+            Some(p) => p.key == *key,
+            None => self.knows(key),
         }
-        self.knows(key)
     }
     /// A member, or somebody who may be one for all that we know.
     fn knows(&self, key: &PublicKey) -> bool {
@@ -306,7 +312,7 @@ impl Inner {
         if e.to != self.shared.id {
             return Err(format!("this is member {}, not {}", self.shared.id, e.to));
         }
-        if !self.belongs(key, e.from) {
+        if *key == NOBODY || !self.belongs(key, e.from) {
             return Err("you are no member".into());
         }
         if let (Some(a), Some(b)) = (self.shared.history(), e.history)

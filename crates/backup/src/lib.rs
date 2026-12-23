@@ -1,9 +1,10 @@
 //! Where backups of an installation lie, which of them stay, and what one looks like.
 pub mod file;
 mod s3;
-use kermanich_model::Value;
+use kermanich_model::{Id, Value};
 use kermanich_proto::Fault;
-use s3::S3;
+pub use s3::Direct as Repository;
+use s3::{Direct, S3};
 use std::{
     fs,
     io::{self, Write},
@@ -103,6 +104,16 @@ impl Config {
             return Err(bad(format!("`{to}`: write s3://<bucket>/<prefix>, or a folder that begins with /")));
         }
         Ok(Place { to: To::Folder(p.join(installation)), mark: self.mark.clone(), at: String::new() })
+    }
+    /// The repository of restic number `number` of one volume. The number changes when its history begins anew.
+    pub fn volume(&self, installation: &str, volume: &Id, number: u32) -> Result<Direct, Fault> {
+        match self.place(installation)? {
+            Place { to: To::S3(s3), at, .. } => {
+                Ok(Direct { s3, at: format!("{at}volumes/{volume}/{number}/") })
+            }
+            _ => Err(bad("backups of volumes need a bucket. A folder is not enough")
+                .fix("kermanich backup setup --to s3://…")),
+        }
     }
     /// Reads the mark of a folder, or makes one. Nothing for a bucket.
     pub fn marked(mut self) -> Result<Config, Fault> {

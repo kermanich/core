@@ -1,6 +1,7 @@
 //! Objects that live in somebody's account: which account, who lends the rights, how many calls.
 //! Nothing here knows a particular cloud.
 pub mod budget;
+pub mod cost;
 pub mod drift;
 pub mod import;
 pub mod lend;

@@ -1,0 +1,13 @@
+# A disk on the machine of the program that uses it.
+kind: Volume
+name: uploads
+spec:
+  size: 20Gi
+  snapshots: {every: 1h, keep: 2d}
+---
+# A folder on your own NFS server, for many copies at once.
+kind: Volume
+name: photos
+spec:
+  mode: shared
+  nfs: {server: files.example.com, path: /srv/photos}

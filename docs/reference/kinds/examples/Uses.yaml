@@ -1,0 +1,14 @@
+kind: Service
+name: shop
+spec:
+  ports: [{port: 80, to: http, protocol: http}]
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:…
+        ports: {http: 8080}
+  uses:
+    - {ref: Postgres/orders, as: DB}
+    - {ref: Secret/session-key, as: SESSION}
+    - {ref: Config/shop, at: /etc/shop}
+    - {ref: Volume/uploads, at: /data}

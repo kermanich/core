@@ -1,0 +1,5 @@
+kind: NetworkPolicy
+name: payments
+spec:
+  allow:
+    - {from: Service/shop, to: outside, port: 443, why: the payment provider}

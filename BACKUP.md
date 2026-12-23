@@ -6,7 +6,7 @@ What is in a backup: the store (every object, its history and the audit log), ev
 
 1. Choose a place that does not go down with your machines: a bucket in another account or region, or a folder on a disk of another machine.
 2. On the member that leads: `sudo kermanich backup setup --to s3://<bucket>/<prefix> --region <region>`. Without `--credentials <file>` the role of the machine in AWS counts. It needs `s3:PutObject`, `s3:GetObject` and `s3:ListBucket`. Without `s3:DeleteObject` old backups stay, which protects them from a thief.
-3. It shows the **recovery key** once. Write it down and keep it away from the machines. Whoever has it and a backup can read every secret. Whoever loses it has no backups.
+3. It shows the **recovery key** once. Write it down and keep it away from the machines, **together with the address of the backups and a login for them.** You need all three when every machine is gone. Whoever has it and a backup can read every secret. Whoever loses it has no backups.
 4. On the other members: the same command with `--same-key`, which asks for the recovery key. Members that join later get everything with `kermanich member kit`.
 
 A folder gets a file `.kermanich-backups`. When the disk is not mounted, this file is missing and the backup fails, instead of filling the disk of the machine. `kermanich doctor` shows how the last try ended.

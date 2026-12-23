@@ -3,10 +3,11 @@ use crate::{
     compile::domain,
     db::{CopyRow, View},
     rollout::RolloutRow,
+    routes,
 };
 use kermanich_model::{Id, Object, State, Value, units};
 use kermanich_proto::node::{
-    Edge, EdgeHost, EdgeRule, HttpMode, Part, Role, Service, ServicePort, Services, Target, Tracing,
+    Edge, EdgeHost, EdgeRule, Part, Role, Service, ServicePort, Services, Target, Tracing,
 };
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
@@ -139,37 +140,22 @@ pub fn rules(v: &View, o: &Object) -> Result<Vec<EdgeRule>, String> {
             service: s.id,
             port: port.1,
             timeout_ms: time.min(u32::MAX.into()) as u32,
+            namespace: None,
         });
     }
     Ok(out)
 }
-pub fn edge_host(v: &View, o: &Object) -> Result<EdgeHost, String> {
-    let hosts = o.spec.get("hosts").and_then(Value::as_list).unwrap_or_default();
-    let hosts: Vec<String> = hosts.iter().filter_map(|h| h.as_text().map(str::to_owned)).collect();
-    Ok(EdgeHost {
-        route: o.id.to_string(),
-        certificates: crate::builtin::aws::certificate::of_route(v, o, &hosts),
-        hosts,
-        http: match o.spec.get("http").and_then(Value::as_text) {
-            Some("serve") => HttpMode::Serve,
-            Some("off") => HttpMode::Off,
-            _ => HttpMode::Redirect,
-        },
-        rules: rules(v, o)?,
-    })
-}
 pub fn edge(v: &View) -> Edge {
-    let entry = v.of_kind("Entry").into_iter().find(|e| e.state != State::Retiring);
+    let entry = routes::entry(v);
     let port = |k: &str, d| {
         entry.as_ref().and_then(|e| e.spec.get(k)?.as_int()).and_then(|p| p.try_into().ok()).unwrap_or(d)
     };
-    let routes = v.of_kind("Route").into_iter().filter(|r| r.state != State::Retiring);
     Edge {
         revision: v.revision(),
         http_port: port("httpPort", 80),
         https_port: port("httpsPort", 443),
-        // A route whose service is not there yet joins as soon as it is.
-        hosts: routes.filter_map(|r| edge_host(v, &r).ok()).collect(),
+        hosts: routes::edge_hosts(v, None),
+        allow: entry.as_ref().and_then(routes::in_force),
         tracing: v
             .of_kind("Telemetry")
             .iter()
@@ -195,8 +181,17 @@ pub fn digest(h: &EdgeHost) -> String {
     Value::from_typed(h).expect("plain data").digest()
 }
 pub type Routes = BTreeMap<String, String>;
-pub fn digests(e: &Edge) -> Routes {
-    e.hosts.iter().map(|h| (h.route.clone(), digest(h))).collect()
+/// For each route the hash of all in which it has a part.
+pub fn digests(hosts: &[EdgeHost]) -> Routes {
+    let mut all: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for h in hosts {
+        h.route.split(',').for_each(|id| all.entry(id).or_default().push(digest(h)));
+    }
+    let one = |l: Vec<String>| match l.as_slice() {
+        [d] => d.clone(),
+        more => Value::from(more.join(" ")).digest(),
+    };
+    all.into_iter().map(|(id, l)| (id.to_owned(), one(l))).collect()
 }
 pub fn volume_orders(v: &View, node: &Id) -> Vec<crate::db::VolumeRow> {
     v.rows::<crate::db::VolumeRow>("").into_iter().filter(|r| r.node == *node).collect()

@@ -15,7 +15,7 @@ use kermanich_proto::{
     change::{Asked, ClaimKind},
     client::AuditEntry,
     engine::{Call, Connection, DoneStep},
-    node::{Assignment, Hello, Mount, Phase, VolumeIs, VolumeWant},
+    node::{Assignment, Hello, Mount, Phase, Trimmed, VolumeIs, VolumeWant},
     secrets::VersionRef,
     wire,
 };
@@ -106,6 +106,26 @@ pub struct Work {
     /// The last version of the spec that was reached.
     #[serde(default)]
     pub settled: u64,
+    /// A delete that somebody has to permit first. Until then the object is `Wanted`, and everything goes on as if
+    /// nobody had ordered it: see `leave.rs`.
+    #[serde(default)]
+    pub waits: Option<Leave>,
+    /// Only for an `Entry`: its `allow` would take many Routes out, so somebody has to permit that first.
+    #[serde(default)]
+    pub list: Option<Leave>,
+    /// The plan that ordered the delete had too many, so a person has to permit this one, however long that takes. The
+    /// gate counts only one hour, and time is no permit. Empty: it was not too many.
+    #[serde(default)]
+    pub over: String,
+    /// Its delete began after the gate had let it. Releases before `leave.rs` began first and asked then.
+    #[serde(default)]
+    pub begun: bool,
+}
+/// An order that has not begun.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Leave {
+    pub plan: String,
+    pub surprise: bool,
 }
 row!(Work, "work", self => self.object.to_string());
 impl Work {
@@ -124,6 +144,10 @@ impl Work {
             expected: vec![],
             failed: None,
             settled: 0,
+            waits: None,
+            list: None,
+            over: String::new(),
+            begun: false,
         }
     }
     /// A new spec or a delete starts a new operation.
@@ -318,6 +342,16 @@ pub struct SourceRow {
     pub detached: bool,
     pub accept: Option<String>,
     pub at: u64,
+    /// Numbers of the patches that lie over it. As long as there is one, no commit is applied: also if nobody can
+    /// read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<u32>,
+    /// Its files have to be applied once more, although the commit is the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub again: bool,
+}
+fn is_false(b: &bool) -> bool {
+    !b
 }
 row!(SourceRow, "sources", self => self.target.to_string());
 
@@ -454,6 +488,9 @@ pub struct VolumeRow {
     /// When the snapshots on its node were made, in seconds, the oldest first. As the node said last.
     #[serde(default)]
     pub snapshots: Vec<u64>,
+    /// When its node gave back the room of deleted files, and how much that was.
+    #[serde(default)]
+    pub trim: Option<Trimmed>,
     /// Only for a disk of the cloud or an image of Ceph. It can be on another machine later.
     #[serde(default)]
     pub cloud: Option<CloudDisk>,
@@ -567,6 +604,19 @@ impl Snapshot for Nothing {
         vec![]
     }
 }
+/// An installation of this release without anything in it.
+struct Empty;
+impl Snapshot for Empty {
+    fn revision(&self) -> u64 {
+        0
+    }
+    fn get(&self, table: Table, key: &str) -> Option<kermanich_store::Entry> {
+        kermanich_store::newest_format(table, key)
+    }
+    fn scan(&self, _: Table, _: &str, _: Option<&str>, _: usize) -> Vec<(String, kermanich_store::Entry)> {
+        vec![]
+    }
+}
 /// Whether the network of this installation is closed where no policy says anything. Absent: open, as in every
 /// installation from before this row.
 const NETWORK: (Table, &str) = ("meta", "network");
@@ -579,6 +629,10 @@ impl View {
     /// would otherwise be kept twice, for each one that waits.
     pub(crate) fn nothing() -> View {
         View(Arc::new(Nothing))
+    }
+    /// For somebody who has files and no installation: every word of this release may be used.
+    pub(crate) fn empty() -> View {
+        View(Arc::new(Empty))
     }
     pub fn of(s: Arc<dyn Snapshot>) -> View {
         View(s)
@@ -759,9 +813,15 @@ impl View {
         };
         self.operations(object).into_iter().filter_map(claim).collect()
     }
+    /// The deletes of the last hour, and every one that still waits for a permit, however old it is. So nobody gets
+    /// past a question by adding a little to it every hour.
     pub fn delete_counts(&self, target: &str, now: u64) -> DeleteCounts {
+        self.delete_counts_without(target, now, &BTreeSet::new())
+    }
+    /// `back`: what the same plan takes back.
+    pub fn delete_counts_without(&self, target: &str, now: u64, back: &BTreeSet<Id>) -> DeleteCounts {
         let rows: Vec<DeleteRow> = self.rows(&format!("{target}/"));
-        let recent = rows.iter().filter(|r| r.at + PERMIT_MS > now);
+        let recent = rows.iter().filter(|r| self.counts(r, now) && !back.contains(&r.object));
         let (mut deletes, mut gone) = (0, 0);
         for r in recent {
             deletes += 1;
@@ -769,6 +829,9 @@ impl View {
         }
         let left = self.0.scan(BY_TARGET, &format!("{target}/"), None, ALL).len() as u64;
         DeleteCounts { deletes, objects: left + gone }
+    }
+    fn counts(&self, r: &DeleteRow, now: u64) -> bool {
+        r.at + PERMIT_MS > now || self.work(&r.object).waits.is_some()
     }
     /// The key of the oldest entry that is still here.
     pub fn first_audit(&self) -> Option<String> {
@@ -842,6 +905,8 @@ pub struct Db {
     loads: Arc<Mutex<Loads>>,
     /// More at once would only fight for the same nodes.
     pub placing: Arc<tokio::sync::Semaphore>,
+    /// What `installation.yaml` of this core says about tests.
+    pub mode: kermanich_proto::mode::Says,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteError {
@@ -892,7 +957,11 @@ impl Db {
             term: None,
             loads: Arc::default(),
             placing: Arc::new(tokio::sync::Semaphore::new(16)),
+            mode: Default::default(),
         }
+    }
+    pub fn with_mode(self, mode: kermanich_proto::mode::Says) -> Db {
+        Db { mode, ..self }
     }
     /// The same for whoever works as the leader of this term. Its writes fail once another one leads.
     pub fn at_term(&self, term: u64) -> Db {
@@ -940,7 +1009,9 @@ impl Db {
             tx.require(FORMAT.0, FORMAT.1, v.0.get(FORMAT.0, FORMAT.1).map_or(0, |e| e.revision));
             tx.write(FORMAT.0, FORMAT.1, &FORMAT.2);
             let (a, b) = (self.world.id(), self.world.id());
-            tx.write("meta", "identity", &format!("{a}-{b}"));
+            // For ever: every signature names it, so none of a test installation counts in production.
+            let test = if self.mode.is_test() { kermanich_proto::mode::IDENTITY } else { "" };
+            tx.write("meta", "identity", &format!("{test}{a}-{b}"));
             for k in v.tails(BY_OWNER, "") {
                 if let Some((owner, child)) = k.split_once('/') {
                     tx.write(OWNED_BY, &format!("{child}/{owner}"), &());
@@ -1034,6 +1105,10 @@ impl Tx {
         }
     }
     /// As in an installation that is older than `begin_closed`.
+    #[cfg(test)]
+    pub fn identity(&mut self, i: &str) {
+        self.write("meta", "identity", &i);
+    }
     #[cfg(test)]
     pub fn begin_open(&mut self) {
         self.write(NETWORK.0, NETWORK.1, &"open");
@@ -1212,7 +1287,7 @@ impl Tx {
     pub fn count_delete(&mut self, view: &View, o: &Object) {
         let target = target_key(o);
         for old in view.rows::<DeleteRow>(&format!("{target}/")) {
-            if old.at + PERMIT_MS <= self.now {
+            if !view.counts(&old, self.now) {
                 self.erase(DeleteRow::TABLE, &old.key());
             }
         }
@@ -1253,10 +1328,24 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
                 // What it uses may be waiting for it to go.
                 let used = refs::uses(&o.kind, &o.spec);
                 out.extend(used.iter().filter_map(|(_, r)| view.named(&o.namespace, r)).map(|u| u.id));
+                // Who may attach, and who has a host.
+                if matches!(o.kind.as_str(), "Entry" | "Route") {
+                    let mine = crate::routes::hosts(&o);
+                    let near = |r: &Object| crate::routes::hosts(r).iter().any(|h| mine.contains(h));
+                    let all = view.of_kind("Route").into_iter().filter(|r| r.id != o.id);
+                    out.extend(all.filter(|r| o.kind == "Entry" || near(r)).map(|r| r.id));
+                    // It counts who would go.
+                    let waits = |e: &Object| crate::routes::allowed(e) != crate::routes::in_force(e);
+                    out.extend(crate::routes::entry(view).filter(waits).map(|e| e.id));
+                }
             }
             out
         }
         // An order to manage an account, or to leave it alone, is news for everything in it.
+        "joined_instances" => {
+            let row = view.row::<crate::proof::InstanceRow>(&k.key);
+            row.map(|r| r.group).into_iter().collect()
+        }
         "accounts" => first().iter().flat_map(|t| view.of_target(t)).map(|o| o.id).collect(),
         // An object has gone: whatever it used may go now.
         USED_BY if t.deleted => {

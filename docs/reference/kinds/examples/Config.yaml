@@ -1,0 +1,7 @@
+kind: Config
+name: shop
+spec:
+  values: {LOG_LEVEL: info}
+  files:
+    prices.yaml:
+      data: {currency: EUR, tax: 19}

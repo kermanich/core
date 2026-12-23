@@ -21,5 +21,11 @@ libc = "0.2"
 [lints]
 workspace = true
 [dev-dependencies]
+kermanich-docs.workspace = true
+kermanich-github = { workspace = true, features = ["sim"] }
+rcgen.workspace = true
 ring.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+tokio-rustls.workspace = true
 fastrand = "2"

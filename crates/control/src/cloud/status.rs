@@ -10,7 +10,8 @@ use kermanich_proto::client::Reply;
 use kermanich_proto::{
     Fault,
     cloud::{
-        AccountUse, CloudReply, CloudRequest, CloudStatus, InCloud, Look, Place, Role, RoleCheck, Urgency,
+        AccountUse, CloudReply, CloudRequest, CloudStatus, InCloud, Left, Look, Place, Role, RoleCheck,
+        Urgency,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,10 +19,15 @@ use tokio::sync::mpsc;
 
 impl Api {
     /// `early` takes the parts of an answer that does not fit into one message.
-    pub async fn cloud(&self, r: CloudRequest, early: &mpsc::Sender<Reply>) -> Result<CloudReply, Fault> {
+    pub async fn cloud(
+        &self,
+        who: &str,
+        r: CloudRequest,
+        early: &mpsc::Sender<Reply>,
+    ) -> Result<CloudReply, Fault> {
         match r {
-            CloudRequest::Import { place, folder, kinds } => {
-                let mut all = self.import(place, &folder, kinds).await?.pieces(16 << 20);
+            CloudRequest::Import { place, folder, kinds, only } => {
+                let mut all = self.import(place, &folder, kinds, only).await?.pieces(16 << 20);
                 let last = all.pop().unwrap_or_default();
                 for p in all {
                     let p = Reply::Cloud(CloudReply::Import(Box::new(p)));
@@ -31,6 +37,16 @@ impl Api {
             }
             CloudRequest::Status => Ok(CloudReply::Status(self.cloud_status())),
             CloudRequest::Doctor { place } => Ok(CloudReply::Doctor(self.cloud_doctor(place).await?)),
+            CloudRequest::Price { files, target } => {
+                let (l, _) = self.load(files, &target, who, crate::people::Rights::need_plan)?;
+                Ok(CloudReply::Price(Box::new(self.planner.price(&l).await?)))
+            }
+            CloudRequest::Left { place } => {
+                let i = &self.c.installation;
+                let all = super::sweep::left(&self.c.db.view(), &self.planner.engines, i, place).await?;
+                Ok(CloudReply::Left(Left { installation: i.clone(), all }))
+            }
+            CloudRequest::Costs { days } => Ok(CloudReply::Costs(self.cloud_costs(days).await?)),
         }
     }
     fn cloud_status(&self) -> CloudStatus {
@@ -46,6 +62,7 @@ impl Api {
                 correct: a.on_drift == kermanich_proto::cloud::OnDrift::Correct,
                 objects: mine.len() as u32,
                 oldest_look: mine.iter().map(|o| looks.get(&o.id).copied().unwrap_or(0)).min().unwrap_or(0),
+                kinds: mine.iter().map(|o| o.kind.clone()).collect(),
             }
         });
         CloudStatus {
@@ -91,6 +108,7 @@ impl Api {
                 let b = engines.of_cloud(&place.cloud).ok_or_else(|| {
                     Fault::new("NoEngine", format!("no engine for {} is installed", place.cloud))
                 })?;
+                engines.lend.forget(&place);
                 let missing = async {
                     engines.lend.fill(&mut c, role, "doctor").await?;
                     b.engine

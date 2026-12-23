@@ -12,7 +12,7 @@ fn all(k: &[Json]) -> Keys {
     keys(json!({ "keys": k }).to_string().as_bytes()).unwrap()
 }
 fn test(token: &str, k: &Keys) -> Result<Claims, No> {
-    check(token, k, &Expected { issuer: ISSUER, client: "us", nonce: "n", now: NOW })
+    check(token, k, &Expected { issuer: ISSUER, client: "us", nonce: Some("n"), now: NOW })
 }
 fn why(token: &str, k: &Keys) -> String {
     match test(token, k) {
@@ -125,10 +125,10 @@ fn every_claim_counts() {
     // Only Google may leave out `https://`.
     let google = "https://accounts.google.com";
     let t = with(json!({"iss": "accounts.google.com"}));
-    let want = |issuer| Expected { issuer, client: "us", nonce: "n", now: NOW };
+    let want = |issuer| Expected { issuer, client: "us", nonce: Some("n"), now: NOW };
     assert!(check(&t, &listed, &want(google)).is_ok());
     assert!(check(&t, &listed, &want("https://accounts.google.com.example.com")).is_err());
-    assert!(check(&t, &listed, &Expected { nonce: "", ..want(google) }).is_err());
+    assert!(check(&t, &listed, &Expected { nonce: Some(""), ..want(google) }).is_err());
 }
 
 #[test]

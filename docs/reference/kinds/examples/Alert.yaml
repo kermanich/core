@@ -1,0 +1,7 @@
+kind: Alert
+name: shop-errors
+spec:
+  about: Service/shop
+  check: {errorRate: {max: 1%}}
+  for: 5m
+  next: "Look at the last rollout: kermanich history Service/shop"

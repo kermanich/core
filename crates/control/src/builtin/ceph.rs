@@ -10,14 +10,14 @@
 //!   that its machine is off.
 //! - The old copy counts as over when the new machine says that it has the image.
 use super::{
-    Context, aws, call, change, done, is_workload, next, one_role, refused, retiring, service, set,
-    volume as local, wait, write,
+    Context, aws, call, change, done, next, one_role, refused, retiring, service, set, volume as local, wait,
+    write,
 };
 use crate::{
     compile::size,
     db::{CloudDisk, CopyRow, Tx, View, VolumeRow},
     limits::{self, Amounts},
-    loads::{Need, Spread},
+    loads::{Need, Spread, Survives},
     nodes::{self, MachineRow, NodeState},
     storage,
 };
@@ -25,7 +25,7 @@ use kermanich_model::{Id, Loss, Object, Value};
 use kermanich_proto::{
     cluster::Counted,
     engine::{Effect, Next, Outcome, Perform, Step, Subject},
-    node::{CEPH, ENCRYPTS, TakeOver, VolumeIs, VolumeWant},
+    node::{CEPH, ENCRYPTS, SnapshotSource, TakeOver, VolumeIs, VolumeWant},
     secrets::{Recipe, Request, VersionRef},
 };
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,12 @@ pub struct Seen {
     changed: bool,
     /// Why the cluster cannot be used.
     broken: Option<String>,
+    /// When its snapshots were made, as the machine said last.
+    #[serde(default)]
+    snapshots: Vec<u64>,
+    /// `every` and `keep` as the machine has them.
+    #[serde(default)]
+    rule: Option<(u64, u64)>,
 }
 
 pub fn is_class(o: &Object) -> bool {
@@ -161,7 +167,20 @@ pub fn moved(v: &View, tx: &mut Tx, r: &VolumeRow) {
 
 // ---- where it goes ----
 
-fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<MachineRow, Outcome> {
+/// Where the snapshot is that a new volume begins with: the machine copies it from one image into the other, so it
+/// has to have both. `None`: it has its content already, or begins empty. `Err`: nobody has the snapshot now.
+fn begins(v: &View, r: &VolumeRow) -> Result<Option<Id>, String> {
+    let VolumeWant::Image { first: true, from: Some(f), .. } = &r.want else { return Ok(None) };
+    match v.row::<VolumeRow>(f.volume.as_str()) {
+        None => Err("the volume of the snapshot that it begins with is gone".into()),
+        Some(of) if of.cloud.as_ref().is_some_and(|c| c.released) => {
+            Err("the volume of the snapshot that it begins with is on its way to another machine".into())
+        }
+        Some(of) => Ok(Some(of.node)),
+    }
+}
+/// `begin`: the only machine that can have it.
+fn place(c: &Context, v: &View, o: &Object, now: u64, begin: Option<Id>) -> Result<MachineRow, Outcome> {
     let (mut able, mut why) = (vec![], BTreeSet::new());
     let all = nodes::machines(v);
     for m in &all {
@@ -188,7 +207,19 @@ fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<MachineRow, Outc
         };
         return Err(refused("NoNode", why));
     }
+    if let Some(n) = begin.as_ref().filter(|n| !able.contains(n)) {
+        let m = v.row::<MachineRow>(n.as_str()).map_or("its machine".into(), |m| m.name);
+        return Err(refused(
+            "NoNode",
+            format!("the snapshot is on {m}, which cannot have another volume now"),
+        ));
+    }
     let beside = match aws::volume::beside(v, o) {
+        Some((n, true)) if begin.as_ref().is_some_and(|b| *b != n) => {
+            let why = "the snapshot is on another machine than a local disk of the program that uses it";
+            return Err(refused("DisksApart", why));
+        }
+        _ if begin.is_some() => begin,
         Some((n, _)) if able.contains(&n) => Some(n),
         Some((_, true)) => {
             let why = "a local disk of the same program is on a machine that cannot have this one";
@@ -198,12 +229,20 @@ fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<MachineRow, Outc
         _ => None,
     };
     let full: Vec<Id> = all.into_iter().map(|m| m.node).filter(|n| !able.contains(n)).collect();
-    let user = v.users(o).into_iter().find(|u| is_workload(&u.kind));
-    let (cpu_milli, memory) = user.as_ref().map_or((0, 0), |u| size(&u.spec));
+    let all = local::Company::of(v, o);
+    let row = |x: &Object| v.row::<VolumeRow>(x.id.as_str());
+    if let Some(x) = all.before(v, o).filter(|_| beside.is_none() && row(o).is_none()) {
+        return Err(refused("Waits", format!("{} is placed first", x.label())));
+    }
+    let avoid: Vec<Id> = all.others.iter().filter_map(row).map(|r| r.node).collect();
+    let (cpu_milli, memory) = all.user.as_ref().map_or((0, 0), |u| size(&u.spec));
+    // `survives` is left out, as for local disks: one that lies badly is better than none.
+    let spread = all.user.as_ref().map(|u| Spread { survives: Survives::Process, ..Spread::of(u) });
     let need = Need {
         node: beside.as_ref(),
         full: &full,
-        spread: Spread::default(),
+        avoid: &avoid,
+        spread: spread.unwrap_or_default(),
         ..Need::new(cpu_milli, memory)
     };
     let node = c.db.loads().choose(&need, &[], 0, now).map_err(|why| refused("NoNode", why))?;
@@ -212,7 +251,8 @@ fn place(c: &Context, v: &View, o: &Object, now: u64) -> Result<MachineRow, Outc
 /// Is there another machine for it and its program?
 pub fn can_move(c: &Context, v: &View, id: &Id, now: u64) -> bool {
     let (Some(r), Some(o)) = (v.row::<VolumeRow>(id.as_str()), v.object(id)) else { return false };
-    has(&r) && place(c, v, &o, now).is_ok_and(|m| m.node != r.node)
+    let Ok(begin) = begins(v, &r) else { return false };
+    has(&r) && place(c, v, &o, now, begin).is_ok_and(|m| m.node != r.node)
 }
 
 // ---- the controller ----
@@ -234,11 +274,16 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
         let able = m.free(now).is_ok() && nodes::knows(&v, &n, CEPH) && nodes::knows(&v, &n, ENCRYPTS);
         able.then(|| "another disk of its program is on another machine".to_owned())
     };
-    let unfit = unfit.or_else(|| holder.is_none().then(apart).flatten());
+    // While nobody has the snapshot it stays where it is, and waits.
+    let from = begins(&v, &r).ok().flatten().filter(|n| *n != r.node);
+    let from = from.map(|_| "the snapshot that it begins with is on another machine".to_owned());
+    let unfit = unfit.or_else(|| holder.is_none().then(|| from.or_else(apart)).flatten());
     let lost = lost(m.as_ref(), now);
-    let (bytes, before) = match &r.want {
-        VolumeWant::Image { bytes, is, .. } => (*bytes, Some(is)),
-        _ => (0, None),
+    let (bytes, before, rule) = match &r.want {
+        VolumeWant::Image { bytes, is, snapshots, .. } => {
+            (*bytes, Some(is), snapshots.as_ref().map(|s| (s.every, s.keep)))
+        }
+        _ => (0, None, None),
     };
     Seen {
         known: true,
@@ -256,6 +301,8 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
         changed: is.as_ref().is_ok_and(|is| before.is_some_and(|b| b != is)),
         text: r.text,
         broken,
+        snapshots: r.snapshots,
+        rule,
     }
 }
 pub fn decide(s: &Subject, seen: &Seen) -> Next {
@@ -274,6 +321,10 @@ pub fn decide(s: &Subject, seen: &Seen) -> Next {
         set(&mut n.status, "state", state.into());
         if state == "Ready" {
             set(&mut n.status, "encrypted", true.into());
+        }
+        let all: Vec<Value> = seen.snapshots.iter().rev().map(|t| local::time(*t).into()).collect();
+        if !all.is_empty() || n.status.get("snapshots").is_some() {
+            set(&mut n.status, "snapshots", Value::List(all));
         }
         let note = if ready { seen.text.as_str() } else { "" };
         if !note.is_empty() || n.status.get("note").is_some() {
@@ -329,6 +380,12 @@ fn live(s: &Subject, seen: &Seen) -> Step {
     match said {
         // Until the first answer nobody knows whether the image was ever complete.
         Some(_) if local::bytes(o) > seen.bytes || seen.changed => change("use", Value::Null),
+        Some(_) if local::rule(o).map(|r| (r.every, r.keep)) != seen.rule => {
+            local::set_rule(o, seen.rule, !seen.snapshots.is_empty())
+        }
+        Some("Ready") if s.operation.as_deref() == Some("snapshot") => {
+            change("snapshot", Value::map([("at", ((s.now / 1000) as i64).into())]))
+        }
         Some("Ready") => Step::Settled { recheck_seconds: 300 },
         Some("Missing") => ask(
             "DataMissing",
@@ -410,6 +467,13 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
     }
     write(c, |v, tx| {
         let is = storage::image(v, cluster(o)).map_err(|why| refused("NoStorage", why))?;
+        let before = v.row::<VolumeRow>(o.id.as_str()).map(|r| r.want);
+        // What it begins with is not forgotten before it is there. Else it would begin empty. To keep fewer
+        // snapshots may need a person, and no other step does it along the way.
+        let (rule, taken, begin) = match before {
+            Some(VolumeWant::Image { snapshots, take, from, .. }) => (snapshots, take, from),
+            _ => (local::rule(o), 0, None),
+        };
         let want = |first, over| VolumeWant::Image {
             is: is.clone(),
             bytes: local::bytes(o),
@@ -417,9 +481,9 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
             first,
             key: key_of(o),
             over,
-            snapshots: None,
-            take: 0,
-            from: None,
+            snapshots: rule.clone(),
+            take: taken,
+            from: begin.clone().filter(|_| first),
         };
         let Some(old) = v.row::<VolumeRow>(o.id.as_str()) else {
             return if step == "create" { create(c, v, tx, o, want(true, TakeOver::No)) } else { Ok(()) };
@@ -468,7 +532,8 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
                 if let Some(why) = keeps(v, &old) {
                     return Err(refused("MayRunTwice", why));
                 }
-                let to = place(c, v, o, tx.now)?;
+                let begin = begins(v, &old).map_err(|why| refused("SnapshotMissing", why))?;
+                let to = place(c, v, o, tx.now, begin)?;
                 // From now on they never serve again, also if their machine comes back before the other one has it.
                 for x in using(v, &old).into_iter().filter(|x| x.stop.is_none()) {
                     let stop = Some(format!("its disk goes to {}", to.name));
@@ -476,6 +541,24 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
                 }
                 let how = if free { TakeOver::No } else { over(m.as_ref()) };
                 (r.node, r.want, cloud.released) = (to.node, want(first, how), false);
+                if let VolumeWant::Image { take, .. } = &mut r.want {
+                    // The machine before was asked, and the next one would do it a second time.
+                    *take = 0;
+                }
+            }
+            "set-snapshots" | "snapshot" => {
+                if released || old.trashed_at > 0 {
+                    return Ok(());
+                }
+                let VolumeWant::Image { snapshots, take, .. } = &mut r.want else { return Ok(()) };
+                if step == "snapshot" {
+                    *take = (*take).max(p.call.request.get("at").and_then(Value::as_int).unwrap_or(0) as u64);
+                } else {
+                    *snapshots = local::rule(o);
+                }
+                if r.want == old.want {
+                    return Ok(());
+                }
             }
             "use" | "look-again" | "create-empty" | "take-it" => {
                 if released || old.trashed_at > 0 {
@@ -492,6 +575,12 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
                     _ => before,
                 };
                 r.want = want(first || step == "create-empty", how);
+                if step == "create-empty" {
+                    if let VolumeWant::Image { from, .. } = &mut r.want {
+                        *from = None;
+                    }
+                    r.snapshots.clear();
+                }
                 r.order += if step == "take-it" { FAR } else { 0 };
             }
             "destroy" | "go-on" => {
@@ -507,7 +596,7 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
                     _ => over(m.as_ref()),
                 };
                 if m.is_none_or(|m| m.open(tx.now).is_err()) {
-                    r.node = place(c, v, o, tx.now)?.node;
+                    r.node = place(c, v, o, tx.now, None)?.node;
                 }
                 (r.want, cloud.released) = (VolumeWant::ImageGone { is, over }, false);
             }
@@ -520,8 +609,26 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
     })
     .await
 }
-fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, want: VolumeWant) -> Result<(), Outcome> {
-    let m = place(c, v, o, tx.now)?;
+fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, mut want: VolumeWant) -> Result<(), Outcome> {
+    let begin = match local::source(&o.spec) {
+        None => None,
+        Some(Err(why)) => return Err(refused("SnapshotMissing", format!("`from` {why}"))),
+        Some(Ok((label, at))) => {
+            let r = local::find_snapshot(v, &o.namespace, &label, at)
+                .map_err(|why| refused("SnapshotMissing", why))?;
+            if !has(&r) {
+                return Err(refused("SnapshotMissing", format!("{label} is not of the class ceph")));
+            }
+            if r.cloud.as_ref().is_some_and(|c| c.released) {
+                return Err(refused("SnapshotMissing", format!("{label} is on its way to another machine")));
+            }
+            if let VolumeWant::Image { from, .. } = &mut want {
+                *from = Some(SnapshotSource { volume: r.volume, at, key: None });
+            }
+            Some(r.node)
+        }
+    };
+    let m = place(c, v, o, tx.now, begin)?;
     limits::take(v, tx, &o.namespace, &Amounts::from([(Counted::Disk, local::bytes(o))]), 1)?;
     let ceph = Some(cluster(o).to_owned());
     tx.put(VolumeRow {
@@ -537,6 +644,7 @@ fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, want: VolumeWant) -> R
         key: Some(key_of(o)),
         encrypted: None,
         snapshots: vec![],
+        trim: None,
         cloud: Some(CloudDisk { zone: String::new(), released: false, ceph }),
     });
     Ok(())
@@ -576,21 +684,6 @@ pub fn check(v: &View, old: Option<&Object>, o: &Object) -> Vec<(String, String)
     }
     if let Err(why) = storage::image(v, cluster(o)) {
         say("spec.ceph.cluster", format!("cannot be used: {why}"));
-    }
-    if o.owner.is_some() {
-        say("spec.class", "is not for the disks of a StatefulService yet".into());
-    }
-    if has("snapshots") {
-        say(
-            "spec.snapshots",
-            "are not made for the class ceph yet. Make them in Ceph, or leave this out".into(),
-        );
-    }
-    if has("from") {
-        say(
-            "spec.from",
-            "names snapshots of local disks, and the class ceph cannot begin with one yet".into(),
-        );
     }
     if o.spec.get("mode").and_then(Value::as_text) == Some("shared") {
         let why = "an image is for one machine at a time. Use the class ceph without `mode: shared`";

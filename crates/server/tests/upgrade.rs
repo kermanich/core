@@ -264,6 +264,17 @@ async fn there_and_back_and_there_for_good() {
     assert_eq!(Program::this().format, FORMAT);
 }
 
+/// The program from before does not show that it has the keys, so a person lets it in with its code.
+async fn let_in(a: &Core, name: &str) {
+    until("it asks", 20, async || {
+        let ClusterReply::Asking(l) = a.cluster(ClusterRequest::Asking).await.unwrap() else { panic!() };
+        let Some(q) = l.iter().find(|q| q.is.name == name) else { return false };
+        let code = q.is.code(&q.installation, &q.token);
+        a.cluster(ClusterRequest::AcceptMember { name: name.into(), code, keys: None }).await.is_ok()
+    })
+    .await;
+}
+
 /// A member that joins with the program from before, while both are allowed, and is refused later.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs KERM_OLD"]
@@ -271,6 +282,7 @@ async fn an_old_member_joins_only_before_the_new_format() {
     let old = old();
     let mut all = vec![one("kjo").await];
     all.push(grow_of(&all[0], 2, "kjo", Some(&old)).await);
+    let_in(&all[0], "m2").await;
     all.push(grow_of(&all[0], 3, "kjo", None).await);
     until("three voters", 90, async || all[0].members().await.iter().filter(|m| m.votes).count() == 3).await;
     let f = all[0].cluster(ClusterRequest::RaiseFormat { to: FORMAT }).await.unwrap_err();
@@ -279,10 +291,48 @@ async fn an_old_member_joins_only_before_the_new_format() {
     let raise = async || all[0].cluster(ClusterRequest::RaiseFormat { to: FORMAT }).await.is_ok();
     until("the new format", 20, raise).await;
     let d = grow_of(&all[0], 4, "kjo", Some(&old)).await;
+    let_in(&all[0], "m4").await;
     sleep(Duration::from_secs(5)).await;
     let m = all[0].members().await;
     assert!(m.iter().all(|m| m.name != "m4"), "{m:?}");
     eprintln!("the old one said: {}", d.log().lines().last().unwrap_or_default());
+}
+
+/// An installation that began on one machine without an address. With the program from before, the second member
+/// never got a copy of the store. The new program repairs that, also for one that is stuck.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs KERM_OLD"]
+async fn a_member_that_got_nothing_gets_everything_with_this_release() {
+    let old = old();
+    let mut a = Core::new("kst", 1);
+    a.program = Some(old.clone());
+    let yaml = a.dir.join("etc/member.yaml");
+    let text = fs::read(&yaml).unwrap();
+    fs::remove_file(&yaml).unwrap();
+    a.start();
+    until("a leader", 20, async || a.members().await.iter().any(|m| m.leads)).await;
+    a.kill();
+    fs::write(&yaml, text).unwrap();
+    a.start();
+    until("its place", 20, async || a.members().await.iter().any(|m| m.name == "m1" && m.leads)).await;
+    let b = grow_of(&a, 2, "kst", Some(&old)).await;
+    let mut all = vec![a, b];
+    sleep(Duration::from_secs(10)).await;
+    let heard = async |all: &[Core]| {
+        let m = all[0].members().await;
+        m.iter().any(|m| m.name == "m2" && m.applied.is_some_and(|a| a.1 < 3000))
+    };
+    assert!(!heard(&all).await, "the program from before does not have this fault");
+    // Only the program of the one that is stuck.
+    all[1].kill();
+    all[1].program = None;
+    all[1].start();
+    until("m2 is heard", 30, async || heard(&all).await).await;
+    until("the same content", 30, async || {
+        let c = contents(&all).await;
+        c.len() == 2 && c[0] == c[1]
+    })
+    .await;
 }
 
 /// Makes the files for `files_of_release_1`.

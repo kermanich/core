@@ -53,11 +53,29 @@ pub fn print(v: &Value, p: &Paint) -> String {
         Some(false) => p.warn("working"),
         None => p.warn("not known"),
     };
-    o.push(format!("{}: {word}, revision {}", clean(text(v, "installation")), number(v, "revision")));
+    let test = if text(v, "mode") == kermanich_proto::mode::TEST { "Test installation " } else { "" };
+    o.push(format!("{test}{}: {word}, revision {}", clean(text(v, "installation")), number(v, "revision")));
     if let Some(n) = v.get("node") {
         let up = n.get("connected").and_then(Value::as_bool) == Some(true);
         let up = if up { "connected".into() } else { p.bad("not connected") };
         o.push(format!("node {}: {up}", clean(text(n, "name"))));
+    }
+    // Before anything else: whoever looks for a fault has to know that it is not what Git says.
+    for s in list(v, "patched") {
+        let (at, by) = (clean(text(s, "namespace")), clean(text(s, "by")));
+        let problem = clean(text(s, "problem"));
+        o.push(p.warn(&match by.is_empty() {
+            true => format!("PATCHED {at}: {problem}"),
+            false => {
+                let n = number(s, "changes");
+                let until = super::show::time(number(s, "until") as u64);
+                format!("PATCHED {at}: {n} change{} by {by} until {until}", if n == 1 { "" } else { "s" })
+            }
+        }));
+        if !by.is_empty() && !problem.is_empty() {
+            o.push(format!("  it should have ended, and cannot: {problem}"));
+        }
+        o.push("  kermanich patch list".into());
     }
     let (total, ready, detached) =
         (number(v, "objects.total"), number(v, "objects.ready"), number(v, "objects.detached"));

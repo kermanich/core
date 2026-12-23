@@ -4,7 +4,7 @@
 # One VM, a clone of `kerm-base`, with a second disk of 5 GiB that is deleted at the end.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd) OUT=$1 OLD=$2 VM=${VM:-kerm-protect-1} FAILED=0 DISK=$VM-store
-vm() { limactl shell --workdir / "$VM" -- sudo bash -c "$*" 2> >(grep -v 'level=' >&2); }
+vm() { limactl shell --workdir / "$VM" -- sudo bash -c "$*" 2> >(grep --line-buffered -v 'level=' >&2); }
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 check() { local what=$1; shift; if "$@"; then say "PASS  $what"; else say "FAIL  $what"; FAILED=$((FAILED + 1)); fi; }
 until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 2; done; }

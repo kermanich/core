@@ -99,7 +99,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             start: Start::Alone,
-            place: Place { name: "local".into(), address: String::new(), key: PublicKey([0; 32]) },
+            place: Place { name: "local".into(), address: String::new(), key: crate::net::NOBODY },
             wires: None,
             commit_wait: Duration::from_secs(5),
             file_bytes: 64 << 20,
@@ -678,6 +678,11 @@ pub(crate) fn applied(v: &dyn View) -> Result<(Option<LogId>, StoredMembers), St
     }
     let m = MembersAt::read(&k.members).ok_or("the state file has an unreadable list of members")?;
     Ok((id, m))
+}
+/// The row that `format_of` reads, in a store that has only ever had programs of this release.
+pub fn newest_format(table: Table, key: &str) -> Option<crate::Entry> {
+    let value = version::FORMAT.to_le_bytes().to_vec();
+    (table == OWN && key == FORMAT).then(|| crate::Entry { value: value.into(), revision: 0 })
 }
 /// The newest format that may be written, as of this revision.
 pub fn format_of(v: &dyn Snapshot) -> u32 {

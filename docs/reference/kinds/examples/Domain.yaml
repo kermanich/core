@@ -1,0 +1,6 @@
+# Programs inside the installation find the shop under this name.
+kind: Domain
+name: shop
+spec:
+  dnsName: shop.internal.example
+  to: Service/shop

@@ -22,6 +22,7 @@ jiff.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 [dev-dependencies]
+kermanich-docs.workspace = true
 libc = "0.2"
 kermanich-proto = { workspace = true, features = ["sample"] }
 kermanich-github = { workspace = true, features = ["sim"] }

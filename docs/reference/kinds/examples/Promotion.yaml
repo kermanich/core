@@ -1,0 +1,5 @@
+kind: Promotion
+name: shop
+spec:
+  targets: TargetSet/shop
+  watch: 30m

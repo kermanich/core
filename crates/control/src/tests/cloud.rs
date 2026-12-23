@@ -103,7 +103,7 @@ async fn person(c: &Core, cloud: &Cloud, replaced: &Mutex<BTreeSet<Id>>) {
                     || o.state == State::Wanted && replaced.lock().unwrap().contains(&o.id)
                 {
                     cloud.order_delete_of(handle);
-                } else if o.state != State::Retiring {
+                } else if o.state != State::Retiring && v.work(&o.id).waits.is_none() {
                     continue;
                 }
                 cloud.permit_loss(&o.id);
@@ -156,6 +156,7 @@ async fn people(
     apply(&core, &cloud, &w).await;
     let mut times: Vec<u64> = (0..n * 2).map(|_| dice.u64(0..CHANGES_UNTIL)).collect();
     times.sort_unstable();
+    let mut sizes = BTreeMap::new();
     for at in times {
         sleep_ms(at.saturating_sub(cloud.now())).await;
         let i = dice.usize(..n);
@@ -167,7 +168,9 @@ async fn people(
         });
         let what = dice.u64(..100);
         let Some((kind, fields)) = w.get_mut(&name) else {
-            w.insert(name, (KINDS[i % 3], BTreeMap::new())); // Wanted again, maybe before it is gone.
+            // Wanted again, maybe before it is gone. Then it is still the same one, and may not be smaller.
+            let fields = sizes.get(&name).map(|s: &String| BTreeMap::from([("size", s.clone())]));
+            w.insert(name, (KINDS[i % 3], fields.unwrap_or_default()));
             apply(&core, &cloud, &w).await;
             continue;
         };
@@ -186,7 +189,10 @@ async fn people(
                 }
             }
             ("Database", _) => {
-                fields.insert("size", format!("{}", 11 + at % 1000));
+                // Later is larger: the plan refuses a smaller one.
+                let size = format!("{}", 11 + at / 1000);
+                fields.insert("size", size.clone());
+                sizes.insert(name.clone(), size);
                 fields.insert("password", "not-a-real-one".into());
             }
             ("Shelf", x) => drop(fields.insert("public", (x < 70).to_string())),
@@ -229,6 +235,8 @@ fn world(off: &[Protection], faults: Faults, seed: u64, n: usize, crash: bool) -
             drop(c);
             sleep_ms(dice.u64(1..5_000)).await;
         }
+        // People who fell over change nothing any more, and then this world shows little.
+        assert!(tasks.try_join_next().expect("people still wait").is_ok(), "people failed in world {seed}");
         let c = m.run();
         let v = c.db.view();
         if std::env::var("SEED").is_ok() {

@@ -12,6 +12,7 @@ kermanich-proto.workspace = true
 kermanich-sign.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+rustix.workspace = true
 tokio.workspace = true
 sha2.workspace = true
 [dev-dependencies]

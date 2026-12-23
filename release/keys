@@ -1,0 +1,3 @@
+# Keys that may sign a release: `main <public line>` and `spare <public line>`, as in a `.pub` file.
+# `spare` lies offline and may end `main`. See spec12-release.md, section 4.
+# There are none yet, so no release can be made and this program takes none.

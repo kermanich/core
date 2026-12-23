@@ -8,7 +8,7 @@ OUT=$1 NAME=${NAME:-kerm-closed} BMC=${BMC:?} FAILED=0
 D=$(mktemp -d); chmod 700 "$D"; server=''; watcher=''
 trap 'kill $server $watcher 2>/dev/null; rm -rf "$D"' EXIT
 vm() { echo "$NAME-$1"; }
-on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep -v 'level=' >&2); }
+on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep --line-buffered -v 'level=' >&2); }
 say() { printf '%s  %s\n' "$(date +%T)" "$*"; }
 check() { local what=$1; shift; if "$@"; then say "PASS  $what"; else say "FAIL  $what"; FAILED=$((FAILED + 1)); fi; }
 until_ok() { local end=$((SECONDS + $1)); shift; until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 2; done; }

@@ -23,6 +23,9 @@ The agent offers less than the machine has. The core places by what is offered, 
 ## 2. The disk
 
 - **Scratch space** of all copies lies in one file system inside a file, `scratch.img`, whose blocks are taken when it is made: a quarter of what is free, 512 MiB to 200 GiB. Each copy has a quota: what it declares and 1 GiB more. `scratch: 40Gi` in `node.yaml` sets the size, `scratch: 0` goes back to no limit. Copies made earlier keep their old folder until their next version.
+- **A program that writes a lot with a small memory limit** used to be killed. What it writes stays in its memory until it is on the disk. If the disk pauses, the whole limit can be on its way there, and then the kernel does not wait but kills. Two things together repair it; each alone does not:
+  - The file that serves as the disk for volumes (without `volumeGroup`) is opened with direct access. Otherwise its data is in memory a second time and counts against the program. One that exists already is switched when the agent starts, while volumes are in use. Where the file system below cannot do it, the volumes work as before, the agent says so in its log, and **the fault stays there**.
+  - Each container gets `memory.high` below its limit: a sixteenth, at least 4 MiB, at most half. 16 MiB has 12, 64 has 60, 256 has 240, 1 GiB has 960. Above it the kernel makes the writer wait. The agent looks every half second. It takes it away when the program needs the memory for itself, and gives it back when it does not (`node/crates/node/src/soft.rs`).
 - **Images** are not pulled with less than 12 % of the disk free. The store refuses new objects below 10 %, so it is the last to suffer.
 - **A disk for the store alone:** `kermanich setup --store-disk /dev/…` puts the store, OpenBao and its audit files there. It refuses a device with partitions, a known signature, a user, or any byte that is not 0 in its first and last 4 MiB. What exists is copied, and one flag file switches all three folders at once. `doctor` says when store and programs share a disk.
 
@@ -99,12 +102,16 @@ Bytes for each cloud object (a log group that is adopted, 20,000 of them). The s
 | the same: `pkg/kubelet/eviction/defaults_linux.go` (10 % of the disk, 15 % for images, 5 % of the inodes) | a threshold for the disk before it is full, and images stop earlier | nothing is evicted; scratch space has a hard quota |
 | the same: `pkg/controller/daemon/util/daemonset_util.go`, and the taint effect `NoSchedule` | new copies do not go there, old ones stay; a per-node workload has to say that it wants to | one mark, not a language of taints |
 | the same, below `staging/src/k8s.io/apiserver`: `plugin/pkg/audit/log/backend.go`, `pkg/server/options/audit.go` (`--audit-log-maxage`, `-maxsize`) | files with limits for age and size | every member has all entries, and the recent ones stay in the store |
+| Kubernetes, KEP-2570 `keps/sig-node/2570-memory-qos/README.md` at `a6a23fabd279`, and `pkg/kubelet/kuberuntime/kuberuntime_container_linux.go` in v1.37.0 | `memory.high` below the limit | there it is set once and stays. An early version (factor 0.8) slowed down programs that always use most of their memory, such as Java, and since 1.37 the factor is empty by default, so that existing programs do not change. Here it goes away when a program needs the memory for itself |
+| `senpai` of Meta at `c51e8e21de5c`, `README.md` | changes `memory.high` while a program runs | there to find out how much memory a program needs |
 | systemd: `systemd.resource-control(5)`; kernel: `cgroup-v2.rst` | protection has to be named in every group from the top | |
 
 ## 7. What is missing
 
 | Part | State |
 |---|---|
+| Small writers on a file system without direct access | still killed: 2 of 5 writes finished |
+| An agent that hangs | cannot take `memory.high` away. Programs that hold 58 to 62 of 64 MiB took 2.7 to 5.0 s instead of 1.4 to 2.5 s. With a fixed `memory.high` and nobody to take it away, an earlier test outside the product took up to 30 s instead of 0.1 s. A program that reads many files at the same time was not measured. An agent that dies is started again after 0.2 s |
 | A limit for each client at the edge | only one for each port (`edgeConnections`, 4,000) and 60 s without traffic. Behind a NAT or a load balancer all clients have one address, so a limit for an address needs to be chosen by somebody |
 | A start that hangs in the kernel | holds up the other work of the same holder for at most 60 s, and no other copy |
 | Logs of containers | 64 MiB for each container, on the disk of the machine. Very many containers can still use much of it |
@@ -112,6 +119,29 @@ Bytes for each cloud object (a log group that is adopted, 20,000 of them). The s
 | Removing a closed machine's copies by itself | on purpose: `kermanich node drain` |
 | Sending the audit files to another place | not built. They are ordinary files, and the backup can take them |
 | The audit files of a member that is replaced | gone with its disk. The other members have their own |
+
+## Proof: small programs that write a lot, 22 December
+
+Two VMs (2 CPUs, 3 GiB) with a core each. One has a second disk as `volumeGroup`, the other a file. A program writes a file of 0.6 to 1.6 GB again and again. "Pauses": the disk below the volume stands still for 0.3, 1 or 3 s, every 0.7 s.
+
+| | before | with both parts |
+|---|---|---|
+| 64 MiB, a file as the disk, no pauses | 1 of 25 writes finished; 47 of 61 with direct access alone | 16 of 16 |
+| 64 MiB, a second disk, no pauses | 65 of 65 | 24 of 24 |
+| 64 MiB, pauses, both kinds of disk | 0 of 28 | 45 of 45 |
+| 16, 32, 256 MiB, 1 GiB, and two containers of 64 MiB, pauses, a second disk | some killed | 155 finished, none killed |
+| Jobs that hold 40 to 61 of 64 MiB | 0.3 to 0.7 s | 0.4 to 0.9 s |
+| the same, 62 MiB | 0.6 s | 2.4 s |
+| Postgres with 512 MiB, `pgbench`, 8 clients | 324 and 383 transactions a second | 388 and 376 |
+| Postgres with 256 MiB | 373 and 320 | 290 and 436 |
+| flushes of the store beside four endless writers with 256 MiB, 99 of 100, mean of 8 and 7 rounds | 66 ms (49 to 96) | 69 ms (47 to 117) |
+| the slowest flush of a round, mean | 174 ms | 118 ms |
+| what the four writers wrote in these rounds, and how many were killed | 265 MiB/s, 16 | 569 MiB/s, 0 |
+
+- Postgres, 6 restarts of the agent under load and then a kill: 3,548 and 3,360 confirmed rows, none gone.
+- Direct access switched on 15 times while a program wrote: it was never interrupted, and the 59 files that were left had the right checksum when read from the disk.
+- **The softer limit has a price for the store.** Compared with direct access alone (not published in that form), 99 of 100 flushes took about 10 ms longer: 72 ms in 7 rounds and 62 in 8 with mirrored order, 66 and 56 in 5 rounds each before that. Two shorter series came out the other way, 80 against 151 ms (2 rounds each) and 84 against 154 (3 and 4 rounds, cut short), because of single bad rounds without it. Rounds differ by more than that. It was accepted on purpose, because programs that are killed are worse. Why it is so is open.
+- `io.cost` is not the reason for the kills: with it off, the numbers were about the same.
 
 ## Proof on a VM (3 GiB, 4 CPUs), 21 December 02:03–02:11
 

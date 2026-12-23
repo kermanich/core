@@ -10,6 +10,9 @@ impl Paint {
     fn code(&self, n: u8, s: &str) -> String {
         if self.0 { format!("\x1b[{n}m{s}\x1b[0m") } else { s.to_owned() }
     }
+    pub fn bold(&self, s: &str) -> String {
+        self.code(1, s)
+    }
     pub fn good(&self, s: &str) -> String {
         self.code(32, s)
     }
@@ -38,7 +41,7 @@ pub fn json_of(v: &Value) -> Json {
     }
 }
 /// A value in one line.
-fn short(v: &Value) -> String {
+pub fn short(v: &Value) -> String {
     let t = match v {
         Value::Null => "nothing".into(),
         Value::Text(t) | Value::Decimal(t) => t.clone(),
@@ -214,7 +217,7 @@ pub fn is_question(o: &Operation) -> bool {
 fn permit(o: &Operation) -> String {
     format!("kermanich {} {}", if is_question(o) { "answer" } else { "approve" }, clean(&o.id))
 }
-pub fn plan(x: &Plan, p: &Paint) -> String {
+pub fn plan(x: &Plan, applied: bool, p: &Paint) -> String {
     let mut rows: Vec<(String, String, String)> = Vec::new();
     let mut waits: Vec<_> = x.waits_for.iter().collect();
     let real: Vec<&PlanLine> = x.lines.iter().filter(|l| l.action != Action::None).collect();
@@ -299,13 +302,25 @@ pub fn plan(x: &Plan, p: &Paint) -> String {
     let mut seen: Vec<&str> = real.iter().map(|l| l.object.as_str()).collect();
     seen.sort();
     seen.dedup();
+    let waiting: std::collections::BTreeSet<&str> = x.waits_for.iter().map(|w| w.object.as_str()).collect();
+    if applied && !waiting.is_empty() {
+        // "Applied" would sound as if it had happened.
+        let some = if waiting.len() == 1 { "1 waits".into() } else { format!("{} wait", waiting.len()) };
+        return t + &match seen.len() {
+            0 | 1 => "1 change is ordered, and waits for a signature.\n".into(),
+            n if n <= waiting.len() => format!("{n} changes are ordered, and all wait for a signature.\n"),
+            n => format!("{n} changes are ordered. {some} for a signature.\n"),
+        };
+    }
     t += &match (seen.len(), x.waits_for.len()) {
-        (0, 0) => "No changes.".to_owned(),
+        (0, 0) => return t + "No changes.\n",
+        (1, 0) => "1 change.".to_owned(),
         (c, 0) => format!("{c} changes."),
+        (1, 1) => "1 change, and it needs a person.".to_owned(),
         (c, 1) => format!("{c} changes, 1 needs a person."),
         (c, w) => format!("{c} changes, {w} need a person."),
     };
-    t + " Nothing was changed.\n"
+    t + if applied { " Applied.\n" } else { " Nothing was changed yet.\n" }
 }
 pub fn plan_code(x: &Plan) -> u8 {
     match (x.waits_for.is_empty(), x.lines.iter().any(|l| l.action != Action::None)) {
@@ -368,10 +383,7 @@ mod tests {
     fn plan_reads_like_the_spec() {
         let mut x =
             Plan { hash: "h".into(), target: "t".into(), lines: vec![], waits_for: vec![], notes: vec![] };
-        assert_eq!(
-            (plan(&x, &Paint(false)).as_str(), plan_code(&x)),
-            ("No changes. Nothing was changed.\n", 0)
-        );
+        assert_eq!((plan(&x, false, &Paint(false)).as_str(), plan_code(&x)), ("No changes.\n", 0));
         x.lines = vec![
             line("Postgres/orders", Action::Create, "", "new, class dev"),
             line("Config/switches", Action::Change, "", "packages/shop/config.yaml:7"),
@@ -398,7 +410,7 @@ mod tests {
             details: Default::default(),
         }];
         assert_eq!(plan_code(&x), 3);
-        let t = plan(&x, &Paint(false));
+        let t = plan(&x, false, &Paint(false));
         println!("{t}");
         for want in [
             "+ Postgres/orders ",
@@ -406,11 +418,16 @@ mod tests {
             "false -> true",
             "LOSES DATA, can be undone",
             "    waits for: kermanich approve op-7f3a\n",
-            "3 changes, 1 needs a person. Nothing was changed.\n",
+            "3 changes, 1 needs a person. Nothing was changed yet.\n",
         ] {
             assert!(t.contains(want), "{want} not in\n{t}");
         }
+        let t = plan(&x, true, &Paint(false));
+        assert!(t.ends_with("\n3 changes are ordered. 1 waits for a signature.\n"), "{t}");
         assert_eq!(json_plan(&x)["lines"][3]["loses"], "data");
+        x.lines.retain(|l| l.object == "Volume/old-cache");
+        let t = plan(&x, true, &Paint(false));
+        assert!(t.ends_with("\n1 change is ordered, and waits for a signature.\n"), "{t}");
     }
     #[test]
     fn dates() {

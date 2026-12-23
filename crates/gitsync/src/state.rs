@@ -21,6 +21,7 @@ use crate::{
 use ed25519_dalek::SigningKey;
 use kermanich_control::exchange::{Pin, Pins, Raise, Raised};
 use kermanich_file::edit::set_pin;
+use kermanich_file::known;
 use kermanich_model::Value;
 use kermanich_proto::{
     BoxFuture, Fault,
@@ -60,11 +61,8 @@ pub struct Config {
 pub fn read_config(name: &str, text: &[u8]) -> Result<Config, String> {
     let docs = kermanich_file::parse(name, text).map_err(|e| e.to_string())?;
     let [doc] = &docs[..] else { return Err(format!("{name}: needs exactly one document")) };
-    let known = ["repository", "credentials", "key", "installations", "commits", "github"];
+    known::refuse(name, doc, known::STATE)?;
     let Some(m) = doc.value.as_map() else { return Err(format!("{name}: must be a map")) };
-    if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
-        return Err(format!("{name}: `{k}` is not known here"));
-    }
     let source = |v: &Value| -> Result<Source, String> {
         let text = |k: &str| v.get(k).and_then(Value::as_text).map(str::to_owned);
         let repository = text("repository").ok_or_else(|| format!("{name}: `repository` is missing"))?;
@@ -101,10 +99,8 @@ pub fn read_config(name: &str, text: &[u8]) -> Result<Config, String> {
         return Err(format!("{name}: `commits` is a list"));
     }
     for s in m.get("commits").and_then(Value::as_list).unwrap_or_default() {
-        let known = ["repository", "branch", "credentials", "key", "pullRequest"];
-        let keys = s.as_map().ok_or_else(|| format!("{name}: `commits` is a list of {{repository: …}}"))?;
-        if let Some(k) = keys.keys().find(|k| !known.contains(&k.as_str())) {
-            return Err(format!("{name}: `{k}` is not known under `commits`"));
+        if s.as_map().is_none() {
+            return Err(format!("{name}: `commits` is a list of {{repository: …}}"));
         }
         let one = source(s)?;
         match s.get("pullRequest").map(Value::as_bool) {
@@ -133,6 +129,9 @@ pub fn own_key(file: &Path) -> Result<SigningKey, String> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&new)
+                .map_err(|e| bad(e.to_string()))?;
+            // The folder may give its files another group. A new member gets this file with the group of the user.
+            std::os::unix::fs::fchown(&f, None, Some(rustix::process::getegid().as_raw()))
                 .map_err(|e| bad(e.to_string()))?;
             f.write_all(&seed).and_then(|()| f.sync_all()).map_err(|e| bad(e.to_string()))?;
             std::fs::rename(&new, file).map_err(|e| bad(e.to_string()))?;

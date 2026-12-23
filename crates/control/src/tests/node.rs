@@ -29,6 +29,14 @@ pub struct FakeCeph {
     pub images: BTreeMap<Id, (Option<Id>, u64)>,
     /// Machines that were shut out of an image, and how.
     pub cut: Vec<(Id, Id, TakeOver)>,
+    /// They lie in the image and go where it goes.
+    pub snapshots: BTreeMap<Id, Vec<u64>>,
+    /// The last rule that a machine heard for a volume: `every` and `keep`.
+    pub rules: BTreeMap<Id, Option<(u64, u64)>>,
+    /// The last wish for a snapshot that each machine dealt with. Another machine knows nothing of it.
+    taken: BTreeMap<(Id, Id), u64>,
+    /// New volumes with the snapshot that they began with.
+    pub begun: Vec<(Id, Id, u64)>,
 }
 impl FakeCeph {
     fn hear(&mut self, me: &Id, volume: &Id, turn: u64, want: &VolumeWant) -> (VolumeIs, String) {
@@ -38,7 +46,16 @@ impl FakeCeph {
                 (VolumeIs::Missing, "the image is not there".into())
             }
             (VolumeWant::Image { .. }, Some((_, last))) if last > turn => (VolumeIs::Released, String::new()),
-            (VolumeWant::Image { over, .. }, known) => {
+            (VolumeWant::Image { first: true, from: Some(f), .. }, None)
+                if self.images.get(&f.volume).is_none_or(|i| i.0.as_ref() != Some(me))
+                    || !self.snapshots.get(&f.volume).is_some_and(|l| l.contains(&f.at)) =>
+            {
+                (VolumeIs::Failed, "the volume of the snapshot is not open on this machine".into())
+            }
+            (VolumeWant::Image { over, snapshots, take, from, .. }, known) => {
+                if let Some(f) = from.as_ref().filter(|_| known.is_none()) {
+                    self.begun.push((volume.clone(), f.volume.clone(), f.at));
+                }
                 if let Some((Some(other), _)) = known.filter(|k| k.0.as_ref() != Some(me)) {
                     if *over == TakeOver::No {
                         return (VolumeIs::Failed, "another client still has it open".into());
@@ -46,10 +63,17 @@ impl FakeCeph {
                     self.cut.push((volume.clone(), other, *over));
                 }
                 self.images.insert(volume.clone(), (Some(me.clone()), turn));
+                self.rules.insert(volume.clone(), snapshots.as_ref().map(|s| (s.every, s.keep)));
+                let taken = self.taken.entry((me.clone(), volume.clone())).or_default();
+                if *take > *taken {
+                    *taken = *take;
+                    self.snapshots.entry(volume.clone()).or_default().push(*take);
+                }
                 (VolumeIs::Ready, String::new())
             }
             (VolumeWant::ImageGone { .. }, _) => {
                 self.images.remove(volume);
+                self.snapshots.remove(volume);
                 (VolumeIs::Destroyed, String::new())
             }
             (_, Some((Some(who), last))) if who == *me => {
@@ -71,6 +95,8 @@ pub struct State {
     pub moving: Option<Moving>,
     /// Its keys do not open, and why.
     pub locked: String,
+    /// Names in its settings that nobody knows.
+    pub unknown: Vec<String>,
     /// What it says about addresses that move.
     pub has: Vec<MovingHere>,
     /// Everything that must never happen.
@@ -108,6 +134,8 @@ pub struct State {
     /// `fetch` and `install`: what goes wrong.
     pub cannot: Vec<&'static str>,
     pub told_to_reboot: bool,
+    /// The steps of its end, and when each was ordered.
+    pub downs: Vec<(DownStep, u64)>,
     pub snapshots: BTreeMap<Id, Vec<u64>>,
     /// It cannot get the key of any volume.
     pub no_keys: bool,
@@ -117,6 +145,10 @@ pub struct State {
     pub boots: u32,
     /// While no copy of this workload is ready, all requests to others fail. It takes so long to start.
     pub behind: Option<(String, u64)>,
+    /// How long it needs until a new list of services is in force.
+    pub late: u64,
+    /// That list, and when it will be.
+    next_services: Option<(u64, Services)>,
 }
 /// A command that somebody runs.
 pub struct Talk {
@@ -153,6 +185,12 @@ impl State {
             (c.ready, c.since, c.restarts) = (false, now, c.restarts + 1);
             self.tell(id, now);
         }
+    }
+    /// Somebody kills this copy, and nothing of it is left.
+    pub fn is_killed(&mut self, id: &Id, now: u64) {
+        self.copies.get_mut(id).unwrap().phase = Phase::Gone;
+        self.tell(id, now);
+        self.copies.remove(id);
     }
     fn tell(&mut self, id: &Id, now: u64) {
         let c = &self.copies[id];
@@ -271,7 +309,9 @@ impl State {
                     };
                     self.volumes.insert(o.volume.clone(), (o.revision, state));
                     let (volume, revision, encrypted) = (o.volume, o.revision, Some(true));
-                    let s = VolumeState { volume, revision, state, text, encrypted, snapshots: None };
+                    let l = self.ceph.lock().unwrap().snapshots.get(&volume).cloned().unwrap_or_default();
+                    let snapshots = (state == VolumeIs::Ready).then_some(l);
+                    let s = VolumeState { volume, revision, state, text, encrypted, snapshots, trim: None };
                     return self.out.push(FromNode::Volume(s));
                 }
                 let is = match (&o.want, old.map(|x| x.1)) {
@@ -294,6 +334,7 @@ impl State {
                         text: "its key is not on this machine".into(),
                         encrypted: Some(true),
                         snapshots: None,
+                        trim: None,
                     }));
                     return;
                 }
@@ -326,11 +367,16 @@ impl State {
                         _ => None,
                     },
                     snapshots,
+                    trim: None,
                 }));
             }
             ToNode::Services(s) => {
                 if s.services.is_empty() && !s.on_purpose_empty {
                     self.wrong.push("an empty list of services without a reason".into());
+                }
+                if self.late > 0 {
+                    self.next_services = Some((now + self.late, s));
+                    return;
                 }
                 self.services = Some(s);
                 self.applied();
@@ -353,6 +399,11 @@ impl State {
                         };
                         let t = Talk { deaf: command[0] == "deaf", lines, room: WINDOW, input: 0 };
                         self.talks.insert(session.clone(), t);
+                    }
+                    SessionOrder::Connect { port, .. } => {
+                        self.talks
+                            .insert(session.clone(), Talk { deaf: false, lines: 0, room: WINDOW, input: 0 });
+                        self.out.push(event(out(&format!("port {port}\n"))));
                     }
                     SessionOrder::Input(bytes) => {
                         let t = self.talks.get_mut(&session).unwrap();
@@ -406,27 +457,37 @@ impl State {
             }
             ToNode::ServicesChange(c) => {
                 self.changes += 1;
-                match self.services.as_ref().and_then(|s| s.changed(&c)) {
+                let last = self.next_services.as_ref().map(|n| &n.1).or(self.services.as_ref());
+                match last.and_then(|s| s.changed(&c)) {
                     Some(s) => self.hear(ToNode::Services(s), now, links),
                     None => self.out.push(FromNode::SendWhole(List::Services)),
                 }
             }
             ToNode::Refused { why } => self.wrong.push(why),
-            ToNode::Care(o) => self.look_after(o),
+            ToNode::Care(o) => self.look_after(o, now),
             _ => {}
         }
     }
     /// The part of `updates.rs` of the agent that the core can see.
-    fn look_after(&mut self, o: CareOrder) {
-        let fails = |what: &str| match self.cannot.iter().any(|c| *c == what) {
+    fn look_after(&mut self, o: CareOrder, now: u64) {
+        let fails = |what: &str| match self.cannot.contains(&what) {
             true => WorkState::Failed("404".into()),
             false => WorkState::Done,
         };
+        if let CareOrder::Down { step } = o {
+            let power = self.care.as_mut().and_then(|c| c.power.as_mut()).expect("it has a UPS");
+            power.down = Some((step, !self.cannot.contains(&"end")));
+            if self.downs.last().is_none_or(|d| d.0 != step) {
+                self.downs.push((step, now));
+            }
+            return;
+        }
         let (id, state) = match &o {
             CareOrder::Look { id } => (id, WorkState::Done),
             CareOrder::Fetch { id, .. } => (id, fails("fetch")),
             CareOrder::Install { id, .. } => (id, fails("install")),
             CareOrder::Reboot { id, .. } => (id, WorkState::Done),
+            CareOrder::Down { .. } => unreachable!("above"),
         };
         let Some(care) = self.care.as_mut().filter(|c| c.work.as_ref().is_none_or(|w| w.id != *id)) else {
             return;
@@ -449,6 +510,12 @@ impl State {
         }
         self.orders.push(o);
     }
+    fn in_force(&mut self, now: u64) {
+        if let Some((_, s)) = self.next_services.take_if(|n| n.0 <= now) {
+            self.services = Some(s);
+            self.applied();
+        }
+    }
     fn applied(&mut self) {
         let services = self.services.as_ref().map_or(0, |s| s.revision);
         let edge = self.edge.as_ref().map_or(0, |e| e.revision);
@@ -456,6 +523,7 @@ impl State {
             services,
             edge,
             network: self.network.as_ref().map_or(0, |n| n.revision),
+            left_out: Default::default(),
         });
     }
     /// Every 5 s, 100 requests arrive for each service that speaks http, and the node reports.
@@ -625,7 +693,9 @@ impl FakeNode {
                 "shared-files".into(),
                 CEPH.into(),
                 MOVES.into(),
+                SPEAKS_BGP.into(),
                 LOOKED_AFTER.into(),
+                CONNECTS.into(),
             ],
             tunnel_key: if n == 0 { String::new() } else { format!("{n:0>43}=") },
             endpoint: None,
@@ -636,6 +706,8 @@ impl FakeNode {
             networks: vec![(Ipv4Addr::new(10, 0, 0, n + 1).into(), 24)],
             macs: vec![[2, 0, 0, 0, 0, n]],
             locked: String::new(),
+            mode: m.says.word().into(),
+            unknown: vec![],
             hardware: format!("4c4c4544-0051-3510-8052-b4c04f5644{n:02x}"),
         };
         let base = u32::from(hello.address);
@@ -649,6 +721,7 @@ impl FakeNode {
                 sleep_ms(100).await;
                 let mut s = me.state.lock().unwrap();
                 if !s.off {
+                    s.in_force(me.world.now());
                     s.live(me.world.now(), me.broken);
                     s.traffic(me.world.now());
                 }
@@ -683,7 +756,7 @@ impl FakeNode {
                     continue;
                 }
                 let (a, b) = tokio::io::duplex(1 << 20);
-                let core = links.clone().serve(Link::new(a), None);
+                let core = links.clone().serve(Link::new(a), None, None);
                 tokio::select! {
                     why = core => drop(why),
                     () = me.talk(Link::new(b), &links) => {}
@@ -696,6 +769,7 @@ impl FakeNode {
     async fn talk(&self, mut l: Link<FromNode, ToNode>, links: &Links) {
         let mut hello = self.hello.clone();
         hello.locked = self.see(|s| s.locked.clone());
+        hello.unknown = self.see(|s| s.unknown.clone());
         if !hello.locked.is_empty() {
             (hello.tunnel_key, hello.key) = (String::new(), None);
         }

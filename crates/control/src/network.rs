@@ -12,6 +12,7 @@ use kermanich_proto::{
     network::{Allow, CopyAt, End, NameEntry, NetworkState, Peer},
     node::{Hello, Role},
 };
+pub use kermanich_types::policy::{below, day};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a rule was written, for people.
@@ -189,21 +190,6 @@ fn ends(v: &View, policy: &Object, end: &Value) -> Vec<End> {
     }
     let list = end.get("addresses").and_then(Value::as_list).unwrap_or_default();
     list.iter().filter_map(|a| Some(End::Addresses(a.as_text()?.into()))).collect()
-}
-/// Milliseconds since 1970 of the end of a day such as `2027-03-31`.
-pub fn day(s: &str) -> Option<u64> {
-    let mut p = s.split('-').map(|x| x.parse::<i64>().ok());
-    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
-    if p.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
-        return None;
-    }
-    // Days from civil, with the year starting in March.
-    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
-    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
-    Some((days as u64 + 1) * 86_400_000)
-}
-pub(crate) fn below(above: &str, path: &str) -> bool {
-    path == above || path.starts_with(&format!("{}/", above.trim_end_matches('/')))
 }
 /// Where connections without a permission are refused.
 pub struct Closed {

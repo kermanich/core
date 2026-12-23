@@ -1,0 +1,21 @@
+kind: Service
+name: shop
+spec:
+  ports: [{port: 80, to: http, protocol: http}]
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:…
+        env:
+          LOG_LEVEL: info
+          MACHINE: {self: node}
+        files:
+          /etc/shop/settings.yaml: {data: {currency: EUR}}
+        ports: {http: 8080}
+        scratch:
+          /var/cache/shop: {size: 1Gi}
+        resources: {cpu: 250m, memory: 256Mi}
+        checks:
+          started: {http: /ready, within: 1m}
+          ready: {http: /ready}
+        stop: {grace: 20s}

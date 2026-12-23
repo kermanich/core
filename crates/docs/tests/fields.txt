@@ -1,0 +1,302 @@
+# Where each field of a kind has its effect. Read by `docs_know_who_reads_every_field` in reference.rs.
+#
+#   <kind>.<field> | <file, from the folder with all repositories> | <text in it that reads the field> | <test that shows the effect>
+#
+# Without a test the last column is empty. That is refused for whatever promises protection or a limit.
+# In place of file and text: `people` is only for whoever reads it, `one value` allows only what happens anyway,
+# `no effect` stands in NO_EFFECT of sdk/crates/types.
+Alert.about | core/crates/control/src/alerts.rs | "about" | core/crates/control/src/tests/alerts.rs::an_own_rule_in_the_files
+Alert.check.errorRate.max | core/crates/control/src/alerts.rs | "check.errorRate.max" | core/crates/control/src/tests/alerts.rs::an_own_rule_in_the_files
+Alert.check.time.max | core/crates/control/src/alerts.rs | "check.time.max" |
+Alert.for | core/crates/control/src/alerts.rs | time("for") | core/crates/control/src/tests/alerts.rs::an_own_rule_in_the_files
+Alert.minRequests | core/crates/control/src/alerts.rs | "minRequests" |
+Alert.next | core/crates/control/src/alerts.rs | spec.get("next") | core/crates/control/src/tests/alerts.rs::an_own_rule_in_the_files
+Alert.urgent | core/crates/control/src/alerts.rs | "urgent" |
+Alert.window | core/crates/control/src/alerts.rs | time("window") |
+Bucket.abortUploadsAfter | core/crates/control/src/builtin/aws/bucket.rs | days("abortUploadsAfter") |
+Bucket.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
+Bucket.versions.keep | core/crates/control/src/builtin/aws/bucket.rs | days("versions.keep") | aws/crates/trial/tests/bucket.rs::never_public_always_with_versions_and_never_emptied
+Check.every | core/crates/control/src/compile.rs | &k.every |
+Check.exec | core/crates/control/src/compile.rs | &k.exec |
+Check.failures | core/crates/control/src/compile.rs | k.failures |
+Check.http | core/crates/control/src/compile.rs | &k.http | node/crates/node/src/copy_tests.rs::checks_change_readiness_and_only_stuck_restarts
+Check.port | core/crates/control/src/compile.rs | match &k.port |
+Check.tcp | core/crates/control/src/compile.rs | _ => Probe::Tcp { port } |
+Check.timeout | core/crates/control/src/compile.rs | &k.timeout |
+Check.within | core/crates/control/src/compile.rs | &k.within |
+Config.empty | core/crates/control/src/builtin/config.rs | "empty" |
+Config.files.*.bytes | core/crates/control/src/compile.rs | f.get("bytes") |
+Config.files.*.data | core/crates/control/src/builtin/config.rs | f.get("data") |
+Config.files.*.text | core/crates/control/src/compile.rs | f.get("text") |
+Config.values | core/crates/control/src/builtin/config.rs | "values" | core/crates/control/src/tests/shop.rs::the_shop_from_a_commit
+Domain.aws.zone | core/crates/control/src/builtin/aws/domain.rs | "aws.zone" |
+Domain.certificate.agreeToTerms | core/crates/control/src/builtin/aws/domain.rs | "certificate.agreeToTerms" |
+Domain.certificate.authority | core/crates/control/src/builtin/aws/certificate.rs | "certificate.authority" |
+Domain.certificate.from | core/crates/control/src/builtin/aws/certificate.rs | "certificate.from" |
+Domain.class | core/crates/control/src/builtin/aws/domain.rs | spec.class |
+Domain.dnsName | core/crates/control/src/builtin/domain.rs | "dnsName" | aws/crates/trial/tests/domain.rs::from_an_empty_account_to_a_shop_and_back
+Domain.to | core/crates/control/src/builtin/domain.rs | "to" |
+Domain.visibility | core/crates/control/src/builtin/aws/domain.rs | "visibility" | aws/crates/trial/tests/domain.rs::mistakes_are_found_in_the_plan
+Entry.allow | core/crates/control/src/routes.rs | texts(entry, "allow") |
+Entry.addresses | core/crates/control/src/builtin/moving.rs | "addresses" | core/crates/control/src/tests/moving.rs::every_machine_gets_the_same_list
+Entry.announce.bgp.asn | core/crates/control/src/builtin/moving.rs | "asn" | core/crates/control/src/tests/moving.rs::routers_hear_of_every_machine
+Entry.announce.bgp.bfd | core/crates/control/src/builtin/moving.rs | "bfd" | core/crates/control/src/tests/moving.rs::routers_hear_of_every_machine
+Entry.announce.bgp.peers[].address | core/crates/control/src/builtin/moving.rs | "address" | core/crates/control/src/tests/moving.rs::routers_hear_of_every_machine
+Entry.announce.bgp.peers[].asn | core/crates/control/src/builtin/moving.rs | asn: asn(r)? | core/crates/control/src/tests/moving.rs::routers_hear_of_every_machine
+Entry.announce.l2.firstNumber | core/crates/control/src/builtin/moving.rs | "announce.l2.firstNumber" | core/crates/control/src/tests/moving.rs::what_cannot_work_is_refused
+Entry.announce.l2.preempt | core/crates/control/src/builtin/moving.rs | "announce.l2.preempt" | core/crates/control/src/tests/moving.rs::every_machine_gets_the_same_list
+Entry.aws.callers | core/crates/control/src/builtin/aws/entry.rs | "aws.callers" | aws/crates/trial/tests/entry.rs::other_ports_other_callers_and_the_end
+Entry.aws.internal | core/crates/control/src/builtin/aws/entry.rs | "aws.internal" | aws/crates/trial/tests/entry.rs::an_internal_balancer_is_not_public
+Entry.aws.machines | core/crates/control/src/builtin/aws/entry.rs | "aws.machines" | aws/crates/trial/tests/entry.rs::the_machines_let_in_the_balancer_and_nobody_else
+Entry.aws.subnets | core/crates/control/src/builtin/aws/entry.rs | "aws.subnets" |
+Entry.aws.vpc | core/crates/control/src/builtin/aws/entry.rs | "aws.vpc" |
+Entry.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
+Entry.httpPort | core/crates/control/src/traffic.rs | port("httpPort" | aws/crates/trial/tests/entry.rs::other_ports_other_callers_and_the_end
+Entry.httpsPort | core/crates/control/src/traffic.rs | port("httpsPort" | aws/crates/trial/tests/entry.rs::other_ports_other_callers_and_the_end
+Entry.nodes.labels | core/crates/control/src/builtin/moving.rs | "nodes.labels" | core/crates/control/src/tests/moving.rs::every_machine_gets_the_same_list
+Job.attempts | core/crates/control/src/builtin/job.rs | "attempts" | core/crates/control/src/tests/jobs.rs::attempts_and_overlap
+Job.deadline | core/crates/control/src/builtin/job.rs | "deadline" |
+Job.guarantee | core/crates/control/src/builtin/job.rs | "guarantee" | core/crates/control/src/tests/cluster.rs::a_job_on_a_lost_machine_goes_on_elsewhere
+Job.keepRuns | core/crates/control/src/builtin/job.rs | "keepRuns" |
+Job.noRetryOn | core/crates/control/src/builtin/job.rs | "noRetryOn" | core/crates/control/src/tests/jobs.rs::attempts_and_overlap
+Job.overlap | core/crates/control/src/builtin/job.rs | "overlap" | core/crates/control/src/tests/jobs.rs::attempts_and_overlap
+Job.parameters | core/crates/control/src/builtin/job.rs | "parameters" |
+Job.pod | sdk/crates/types/src/pod.rs | "pod" |
+Job.runOnce | core/crates/control/src/builtin/job.rs | "runOnce" | core/crates/control/src/tests/jobs.rs::attempts_and_overlap
+Job.schedule.cron | core/crates/control/src/builtin/job.rs | "schedule.cron" | core/crates/control/src/tests/jobs.rs::missed_starts
+Job.schedule.startWithin | core/crates/control/src/builtin/job.rs | "schedule.startWithin" | core/crates/control/src/tests/jobs.rs::missed_starts
+Job.schedule.timeZone | core/crates/control/src/builtin/job.rs | "schedule.timeZone" |
+Job.uses | sdk/crates/types/src/pod.rs | "uses" |
+Namespace.id | sdk/crates/file/src/load.rs | "id" |
+Namespace.kind | sdk/crates/file/src/load.rs | "kind" |
+Namespace.name | sdk/crates/file/src/load.rs | "name" |
+NetworkPolicy.allow[].from | core/crates/control/src/network.rs | end("from") | core/crates/control/src/tests/cluster.rs::who_may_talk_to_whom
+NetworkPolicy.allow[].port | core/crates/control/src/network.rs | "port" | core/crates/control/src/tests/cluster.rs::who_may_talk_to_whom
+NetworkPolicy.allow[].protocol | core/crates/control/src/network.rs | "protocol" | core/crates/control/src/tests/cluster.rs::who_may_talk_to_whom
+NetworkPolicy.allow[].to | core/crates/control/src/network.rs | end("to") | core/crates/control/src/tests/cluster.rs::who_may_talk_to_whom
+NetworkPolicy.allow[].until | core/crates/control/src/network.rs | "until" | core/crates/control/src/tests/cluster.rs::who_may_talk_to_whom
+NetworkPolicy.allow[].why | people
+NetworkPolicy.mode | core/crates/control/src/network.rs | "mode" | core/crates/control/src/tests/cluster.rs::a_new_installation_begins_closed
+NodeGroup.aws.disk | core/crates/control/src/builtin/aws/group.rs | "aws.disk" |
+NodeGroup.aws.image | core/crates/control/src/builtin/aws/group.rs | aws(o, "image") |
+NodeGroup.aws.role | core/crates/control/src/builtin/aws/group.rs | aws(o, "role") | aws/crates/trial/tests/joining.rs::who_does_not_get_in
+NodeGroup.aws.securityGroups | core/crates/control/src/builtin/aws/group.rs | aws(o, "securityGroups") |
+NodeGroup.aws.spot | core/crates/control/src/builtin/aws/group.rs | aws(o, "spot") |
+NodeGroup.aws.subnet | core/crates/control/src/builtin/aws/group.rs | aws(o, "subnet") |
+NodeGroup.aws.type | core/crates/control/src/builtin/aws/group.rs | aws(o, "type") |
+NodeGroup.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
+NodeGroup.machines | core/crates/control/src/builtin/aws/group.rs | "machines" |
+NodeService.atOnce | core/crates/control/src/builtin/per_node.rs | "atOnce" | core/crates/control/src/tests/cluster.rs::a_version_that_fails_changes_one_node_only
+NodeService.firstCopyFor | core/crates/control/src/builtin/per_node.rs | "firstCopyFor" |
+NodeService.nodes.alsoClosed | core/crates/control/src/builtin/per_node.rs | "nodes.alsoClosed" | core/crates/control/src/tests/cluster.rs::a_closed_machine_gets_no_new_copies
+NodeService.nodes.labels | core/crates/control/src/builtin/per_node.rs | "nodes.labels" | core/crates/control/src/tests/cluster.rs::a_node_is_emptied_without_a_gap
+NodeService.pod | sdk/crates/types/src/pod.rs | "pod" |
+NodeService.ports[].name | core/crates/control/src/traffic.rs | text(p, "name") |
+NodeService.ports[].port | core/crates/control/src/traffic.rs | p.get("port") |
+NodeService.ports[].protocol | core/crates/control/src/traffic.rs | text(p, "protocol") |
+NodeService.ports[].to | core/crates/control/src/traffic.rs | text(p, "to") |
+NodeService.update | core/crates/control/src/builtin/per_node.rs | "update" |
+NodeService.uses | sdk/crates/types/src/pod.rs | "uses" |
+Package.name | sdk/crates/file/src/load.rs | "name" |
+Package.parameters.*.about | people
+Package.parameters.*.default | sdk/crates/file/src/parameters.rs | "default" |
+Package.parameters.*.type | sdk/crates/file/src/parameters.rs | "type" |
+Pod.containers.*.after | node/crates/node/src/bundle.rs | c.after.clone() |
+Pod.containers.*.args | core/crates/control/src/compile.rs | c.args.clone() |
+Pod.containers.*.checks.ready | core/crates/control/src/compile.rs | &c.checks.ready | node/crates/node/src/copy_tests.rs::checks_change_readiness_and_only_stuck_restarts
+Pod.containers.*.checks.started | core/crates/control/src/compile.rs | &c.checks.started |
+Pod.containers.*.checks.stuck | node/crates/node/src/checks.rs | &c.stuck | node/crates/node/src/copy_tests.rs::checks_change_readiness_and_only_stuck_restarts
+Pod.containers.*.command | core/crates/control/src/compile.rs | c.command.clone() |
+Pod.containers.*.env | core/crates/control/src/compile.rs | &c.env |
+Pod.containers.*.files.*.data | core/crates/control/src/compile.rs | &f.data |
+Pod.containers.*.files.*.text | core/crates/control/src/compile.rs | &f.text |
+Pod.containers.*.image | core/crates/control/src/compile.rs | c.image.clone() |
+Pod.containers.*.ports | core/crates/control/src/compile.rs | let ports: Vec<node::Port> = c |
+Pod.containers.*.relax[].allow | node/crates/node/src/bundle.rs | c.relax.iter() | node/crates/node/src/bundle.rs::safe_unless_relaxed
+Pod.containers.*.relax[].reason | people
+Pod.containers.*.resources.cpu | core/crates/control/src/compile.rs | r.cpu.cpu_milli() | core/crates/control/src/tests/limits.rs::nothing_gets_past_a_limit_where_copies_are_placed
+Pod.containers.*.resources.cpuMax | node/crates/node/src/bundle.rs | c.cpu_max_milli | node/crates/node/src/bundle.rs::safe_unless_relaxed
+Pod.containers.*.resources.memory | node/crates/node/src/bundle.rs | c.memory_bytes | node/crates/test-core/src/simple.rs::failures
+Pod.containers.*.resources.processes | node/crates/node/src/bundle.rs | c.processes | node/crates/node/src/bundle.rs::safe_unless_relaxed
+Pod.containers.*.role | core/crates/control/src/compile.rs | match c.role |
+Pod.containers.*.scratch.*.memory | core/crates/control/src/compile.rs | memory: s.memory |
+Pod.containers.*.scratch.*.name | core/crates/control/src/compile.rs | s.name.clone() |
+Pod.containers.*.scratch.*.size | core/crates/control/src/compile.rs | s.size.as_deref() | node/crates/test-core/src/hard.rs::full_scratch
+Pod.containers.*.stop.grace | core/crates/control/src/compile.rs | c.stop.grace | node/crates/hold/src/supervise.rs::stops_main_then_sidecars_in_reverse
+Pod.containers.*.stop.signal | node/crates/node/src/bundle.rs | c.stop_signal | node/crates/node/src/bundle.rs::command_line
+Pod.containers.*.user | node/crates/node/src/bundle.rs | c.user | node/crates/node/src/bundle.rs::users_by_name_and_no_root
+Pod.containers.*.workdir | node/crates/node/src/bundle.rs | c.workdir.clone() |
+Pod.identity.as | core/crates/control/src/compile.rs | want("as") | core/crates/control/src/tests/cluster.rs::certificates_carry_one_name
+Pod.identity.certificate | core/crates/control/src/compile.rs | pod.identity.certificate | core/crates/control/src/tests/cluster.rs::certificates_carry_one_name
+Pod.identity.tokens[].audience | core/crates/control/src/compile.rs | t.audience.clone() | core/crates/control/src/tests/tokens.rs::a_copy_gets_tokens_only_for_the_audiences_of_its_files
+Pod.identity.tokens[].file | core/crates/control/src/compile.rs | t.file.clone() |
+Pod.logins | core/crates/control/src/compile.rs | pod.logins | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Postgres.access[].role | core/crates/control/src/refs.rs | a.get("role") | core/crates/control/src/tests/shop.rs::a_program_gets_the_roles_of_its_entries
+Postgres.access[].to | core/crates/control/src/refs.rs | a.get("to") | core/crates/control/src/tests/contract.rs::shared_children_and_their_secrets
+Postgres.class | postgres/src/names.rs | "class" |
+Postgres.extensions | postgres/src/decide.rs | "extensions" |
+Postgres.external.adminSecret | postgres/src/names.rs | text("adminSecret") | postgres/tests/postgres.rs::an_external_server
+Postgres.external.create | postgres/src/server.rs | "external.create" | postgres/tests/postgres.rs::an_external_server
+Postgres.external.database | postgres/src/names.rs | "external.database" | postgres/tests/postgres.rs::an_external_server
+Postgres.external.host | postgres/src/names.rs | text("host") | postgres/tests/postgres.rs::an_external_server
+Postgres.external.port | postgres/src/names.rs | "external.port" | postgres/tests/postgres.rs::an_external_server
+Postgres.external.tls | postgres/src/names.rs | text("tls") | postgres/tests/postgres.rs::an_external_server
+Postgres.version | postgres/src/names.rs | "version" |
+Promotion.deadline | core/crates/control/src/promote.rs | time("deadline" |
+Promotion.follow | core/crates/control/src/promote.rs | "follow" |
+Promotion.targets | core/crates/control/src/promote.rs | "targets" | core/crates/control/src/tests/promotion.rs::a_good_version_goes_round_and_a_broken_one_stops
+Promotion.watch | core/crates/control/src/promote.rs | time("watch" | core/crates/control/src/tests/promotion.rs::a_good_version_goes_round_and_a_broken_one_stops
+Route.hosts | core/crates/control/src/routes.rs | texts(route, "hosts") |
+Route.http | core/crates/control/src/routes.rs | spec.get("http") |
+Route.rules[].match.path | core/crates/control/src/traffic.rs | "match.path" |
+Route.rules[].port | core/crates/control/src/traffic.rs | r.get("port") |
+Route.rules[].timeout | core/crates/control/src/traffic.rs | r.get("timeout") |
+Route.rules[].to | core/crates/control/src/traffic.rs | r.get("to") |
+Route.share | core/crates/control/src/routes.rs | texts(route, "share") |
+Route.to | core/crates/control/src/traffic.rs | "to" |
+Secret.access[].role | core/crates/control/src/refs.rs | a.get("role") | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Secret.access[].to | core/crates/control/src/refs.rs | a.get("to") | core/crates/courier/tests/openbao.rs::versions_never_change_and_go_only_where_they_may
+Secret.keepFor | core/crates/control/src/builtin/secret.rs | "keepFor" | postgres/src/names.rs::the_administrators_password_stays_as_long_as_the_disk
+Secret.keepVersions | no effect
+Secret.loginAt | core/crates/control/src/compile.rs | "loginAt" | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Secret.onLoss | core/crates/control/src/builtin/secret.rs | "onLoss" | core/crates/control/src/tests/contract.rs::only_secrets_that_cannot_come_back_need_a_person
+Secret.registry | core/crates/control/src/compile.rs | "registry" | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Secret.source.generate.keys.*.base64 | core/crates/control/src/builtin/secret.rs | "base64" |
+Secret.source.generate.keys.*.bytes | core/crates/control/src/builtin/secret.rs | "bytes" |
+Secret.source.generate.keys.*.password | core/crates/control/src/builtin/secret.rs | "password" |
+Secret.source.import.keys | core/crates/control/src/builtin/secret.rs | "source.import.keys" |
+Service.copies | core/crates/control/src/builtin/service.rs | fn wanted_copies |
+Service.maxDown | core/crates/control/src/builtin/service.rs | "maxDown" | core/crates/control/src/tests/limits.rs::nothing_gets_past_a_limit_where_copies_are_placed
+Service.maxExtra | core/crates/control/src/builtin/service.rs | "maxExtra" | core/crates/control/src/tests/rollouts.rs::a_thousand_rollouts_and_none_ends_on_a_bad_version
+Service.oneVersionOnly | core/crates/control/src/builtin/service.rs | "oneVersionOnly" | core/crates/control/src/tests/cluster.rs::one_version_only_is_replaced_and_a_job_says_what_it_needs
+Service.pod | sdk/crates/types/src/pod.rs | "pod" |
+Service.ports[].name | core/crates/control/src/traffic.rs | text(p, "name") |
+Service.ports[].port | core/crates/control/src/traffic.rs | p.get("port") |
+Service.ports[].protocol | core/crates/control/src/traffic.rs | text(p, "protocol") |
+Service.ports[].to | core/crates/control/src/traffic.rs | text(p, "to") |
+Service.requires.survives | core/crates/control/src/loads.rs | "requires.survives" | core/crates/control/src/tests/zones.rs::what_must_survive_a_zone_does_not_give_way
+Service.rollout.after[].run | core/crates/control/src/builtin/service.rs | stage_jobs("after" |
+Service.rollout.before[].run | core/crates/control/src/builtin/service.rs | stage_jobs("before" | core/crates/control/src/tests/jobs.rs::services_that_share_a_job_take_turns
+Service.rollout.checks[].errorRate.max | core/crates/control/src/builtin/service.rs | "errorRate.max" | core/crates/control/src/tests/changes.rs::a_version_with_errors_goes_back
+Service.rollout.checks[].time.max | core/crates/control/src/builtin/service.rs | "time.max" | core/crates/control/src/tests/changes.rs::a_version_with_errors_goes_back
+Service.rollout.deadline | core/crates/control/src/builtin/service.rs | "rollout.deadline" | core/crates/control/src/tests/changes.rs::a_good_version_by_steps_and_back_by_hand
+Service.rollout.firstCopyFor | core/crates/control/src/builtin/service.rs | "rollout.firstCopyFor" | core/crates/control/src/tests/changes.rs::a_good_version_by_steps_and_back_by_hand
+Service.rollout.hold | core/crates/control/src/builtin/service.rs | "rollout.hold" | core/crates/control/src/tests/changes.rs::a_good_version_by_steps_and_back_by_hand
+Service.rollout.onFailure | core/crates/control/src/builtin/service.rs | "rollout.onFailure" | core/crates/control/src/tests/changes.rs::a_rollout_that_may_not_go_back_pauses
+Service.rollout.steps | core/crates/control/src/builtin/service.rs | "rollout.steps" | core/crates/control/src/tests/changes.rs::a_good_version_by_steps_and_back_by_hand
+Service.rollout.watch | core/crates/control/src/builtin/service.rs | "rollout.watch" | core/crates/control/src/tests/changes.rs::a_good_version_by_steps_and_back_by_hand
+Service.scale.max | core/crates/control/src/builtin/service.rs | "scale.max" |
+Service.scale.min | core/crates/control/src/builtin/service.rs | "scale.min" |
+Service.scale.on[].cpu | core/crates/control/src/scale.rs | s.get("cpu") |
+Service.scale.on[].fallback | core/crates/control/src/scale.rs | "fallback" |
+Service.scale.on[].inFlight | core/crates/control/src/scale.rs | s.get("inFlight") |
+Service.spread | core/crates/control/src/loads.rs | "spread" | core/crates/control/src/tests/zones.rs::copies_go_to_different_zones_first
+Service.uses | sdk/crates/types/src/pod.rs | "uses" |
+StatefulService.copies | core/crates/control/src/builtin/service.rs | "copies" |
+StatefulService.maxDown | core/crates/control/src/builtin/stateful.rs | "maxDown" | core/crates/control/src/tests/cluster.rs::numbered_copies_change_one_after_the_other
+StatefulService.pod | sdk/crates/types/src/pod.rs | "pod" |
+StatefulService.ports[].name | core/crates/control/src/traffic.rs | text(p, "name") |
+StatefulService.ports[].port | core/crates/control/src/traffic.rs | p.get("port") |
+StatefulService.ports[].protocol | core/crates/control/src/traffic.rs | text(p, "protocol") |
+StatefulService.ports[].to | core/crates/control/src/traffic.rs | text(p, "to") |
+StatefulService.spread | core/crates/control/src/loads.rs | "spread" | core/crates/control/src/tests/zones.rs::copies_go_to_different_zones_first
+StatefulService.start | core/crates/control/src/builtin/stateful.rs | "start" | core/crates/control/src/tests/cluster.rs::numbered_copies_change_one_after_the_other
+StatefulService.uses | sdk/crates/types/src/pod.rs | "uses" |
+StatefulService.volumes.*.ceph.cluster | core/crates/control/src/builtin/stateful.rs | "ceph" |
+StatefulService.volumes.*.class | core/crates/control/src/builtin/stateful.rs | "class" |
+StatefulService.volumes.*.container | core/crates/control/src/builtin/stateful.rs | text("container") |
+StatefulService.volumes.*.filesystem | core/crates/control/src/builtin/stateful.rs | "filesystem" |
+StatefulService.volumes.*.keepAfterDelete | core/crates/control/src/builtin/stateful.rs | "keepAfterDelete" | core/crates/control/src/tests/cluster.rs::a_dead_machine_can_be_forgotten
+StatefulService.volumes.*.mount | core/crates/control/src/builtin/stateful.rs | text("mount") |
+StatefulService.volumes.*.size | core/crates/control/src/builtin/stateful.rs | "size" |
+StatefulService.volumes.*.snapshots.every | core/crates/control/src/builtin/stateful.rs | "snapshots" | core/crates/control/src/tests/ceph.rs::snapshots_go_where_the_image_goes
+StatefulService.volumes.*.snapshots.keep | core/crates/control/src/builtin/stateful.rs | "snapshots" | core/crates/control/src/tests/ceph.rs::snapshots_go_where_the_image_goes
+Step.after | sdk/crates/types/src/workflow.rs | after.extend |
+Step.ask | sdk/crates/types/src/workflow.rs | &w.ask |
+Step.call.inputs | sdk/crates/types/src/workflow.rs | c.inputs |
+Step.call.workflow | sdk/crates/types/src/workflow.rs | &c.workflow |
+Step.check.at | sdk/crates/types/src/workflow.rs | &c.at |
+Step.check.for | sdk/crates/types/src/workflow.rs | &c.time |
+Step.check.health | sdk/crates/types/src/workflow.rs | c.health.clone() |
+Step.check.targets | sdk/crates/types/src/workflow.rs | &c.targets |
+Step.deadline | sdk/crates/types/src/workflow.rs | deadline_ms |
+Step.forEach.atOnce | sdk/crates/types/src/workflow.rs | f.at_once |
+Step.forEach.groups | sdk/crates/types/src/workflow.rs | &f.groups |
+Step.forEach.items | sdk/crates/types/src/workflow.rs | &f.items |
+Step.id | sdk/crates/types/src/workflow.rs | w.id |
+Step.onFailure | sdk/crates/types/src/workflow.rs | w.on_failure |
+Step.operation.name | sdk/crates/types/src/workflow.rs | &o.name |
+Step.operation.on | sdk/crates/types/src/workflow.rs | &o.on |
+Step.raisePin.group | sdk/crates/types/src/workflow.rs | r.group.clone() |
+Step.raisePin.targets | sdk/crates/types/src/workflow.rs | &r.targets |
+Step.raisePin.to | sdk/crates/types/src/workflow.rs | &r.to |
+Step.run.job | sdk/crates/types/src/workflow.rs | &r.job |
+Step.run.parameters | sdk/crates/types/src/workflow.rs | r.parameters |
+Step.wait | sdk/crates/types/src/workflow.rs | &w.wait |
+Target.aws.account | sdk/crates/file/src/load.rs | text("account") |
+Target.aws.drift | sdk/crates/file/src/load.rs | m.get("drift") | aws/crates/trial/tests/rules.rs::drift_is_put_right_until_somebody_fights_back
+Target.aws.manage | sdk/crates/file/src/load.rs | m.get("manage") | aws/crates/trial/tests/rules.rs::an_observed_account_is_never_written_to
+Target.aws.region | sdk/crates/file/src/load.rs | text("region") |
+Target.installation | core/crates/gitsync/src/lib.rs | of("installation") |
+Target.namespace | sdk/crates/file/src/load.rs | "namespace" |
+Target.packages[].commit | sdk/crates/file/src/load.rs | p.get("commit") |
+Target.packages[].from | sdk/crates/file/src/load.rs | "from" |
+Target.packages[].parameters | sdk/crates/file/src/load.rs | p.get("parameters") |
+Target.retire | sdk/crates/file/src/load.rs | doc.value.get("retire") | sdk/crates/file/src/load.rs::nothing_never_means_delete
+Target.target | sdk/crates/file/src/load.rs | h.id("target") |
+TargetSet.groups[].name | core/crates/control/src/promote.rs | text(g, "name") |
+TargetSet.groups[].policy | core/crates/control/src/promote.rs | text(g, "policy") | core/crates/control/src/tests/promotion.rs::a_good_version_goes_round_and_a_broken_one_stops
+TargetSet.groups[].targets | core/crates/control/src/promote.rs | g.get("targets") |
+TargetSet.package | core/crates/control/src/promote.rs | "package" |
+TargetSet.repository | core/crates/control/src/promote.rs | "repository" |
+Telemetry.alerts.alive.address | core/crates/control/src/alerts.rs | text(l, "address") |
+Telemetry.alerts.alive.every | core/crates/control/src/alerts.rs | time(l, "every") |
+Telemetry.alerts.off | core/crates/control/src/alerts.rs | a.get("off") | core/crates/control/src/tests/alerts.rs::an_alert_that_is_off_is_not_told
+Telemetry.alerts.quiet.from | core/crates/control/src/alerts.rs | at("from") | core/crates/control/src/tests/alerts.rs::a_time_to_be_quiet
+Telemetry.alerts.quiet.until | core/crates/control/src/alerts.rs | at("until") | core/crates/control/src/tests/alerts.rs::a_time_to_be_quiet
+Telemetry.alerts.quiet.zone | core/crates/control/src/alerts.rs | text(q, "zone") | core/crates/control/src/tests/alerts.rs::a_time_to_be_quiet
+Telemetry.alerts.repeat | core/crates/control/src/alerts.rs | time(a, "repeat") | core/crates/control/src/tests/alerts.rs::a_lost_machine_is_one_message_and_its_end_another
+Telemetry.alerts.to[].mail.from | core/crates/control/src/alerts.rs | text(m, "from") |
+Telemetry.alerts.to[].mail.login | core/crates/control/src/alerts.rs | text(m, "login") |
+Telemetry.alerts.to[].mail.server | core/crates/control/src/alerts.rs | text(m, "server") |
+Telemetry.alerts.to[].mail.to | core/crates/control/src/alerts.rs | .get("to") |
+Telemetry.alerts.to[].name | core/crates/control/src/alerts.rs | text(r, "name") |
+Telemetry.alerts.to[].webhook.address | core/crates/control/src/alerts.rs | text(w, "address") |
+Telemetry.alerts.to[].webhook.format | core/crates/control/src/alerts.rs | text(w, "format") |
+Telemetry.alsoSend[].protocol | core/crates/control/src/traffic.rs | p.get("protocol") |
+Telemetry.alsoSend[].signals | one value
+Telemetry.alsoSend[].to | core/crates/control/src/traffic.rs | p.get("to") |
+Telemetry.traces.sample | core/crates/control/src/traffic.rs | "traces.sample" |
+Upkeep.health.close | core/crates/control/src/upkeep/mod.rs | h.get("close") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
+Upkeep.health.drain.correctedErrors | core/crates/control/src/upkeep/mod.rs | d.get("correctedErrors") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
+Upkeep.health.drain.disk | core/crates/control/src/upkeep/mod.rs | d.get("disk") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
+Upkeep.updates.except | core/crates/control/src/upkeep/updates.rs | list(u, "except") | core/crates/control/src/tests/updates.rs::what_is_passed_over_and_what_never_begins
+Upkeep.updates.watch | core/crates/control/src/upkeep/updates.rs | u.get("watch") | core/crates/control/src/tests/updates.rs::one_that_does_not_come_back_stops_all
+Upkeep.updates.window.days | core/crates/control/src/upkeep/updates.rs | list(w, "days") | core/crates/control/src/tests/updates.rs::a_window_of_time
+Upkeep.updates.window.from | core/crates/control/src/upkeep/updates.rs | at("from") | core/crates/control/src/tests/updates.rs::a_window_of_time
+Upkeep.updates.window.until | core/crates/control/src/upkeep/updates.rs | at("until") | core/crates/control/src/tests/updates.rs::a_window_of_time
+Upkeep.updates.window.zone | core/crates/control/src/upkeep/updates.rs | text(w, "zone") | core/crates/control/src/tests/updates.rs::a_window_of_time
+Uses.access | core/crates/control/src/compile.rs | u.access | core/crates/control/src/tests/contract.rs::shared_children_and_their_secrets
+Uses.as | core/crates/control/src/compile.rs | u.prefix |
+Uses.at | core/crates/control/src/compile.rs | u.at |
+Uses.container | core/crates/control/src/compile.rs | u.container | core/crates/control/src/tests/cluster.rs::a_program_gets_no_more_than_its_uses_say
+Uses.only | core/crates/control/src/compile.rs | u.only | core/crates/control/src/tests/cluster.rs::a_program_gets_no_more_than_its_uses_say
+Uses.readOnly | core/crates/control/src/compile.rs | u.read_only | core/crates/control/src/tests/cluster.rs::a_program_gets_no_more_than_its_uses_say
+Uses.ref | core/crates/control/src/compile.rs | u.to |
+Volume.aws.iops | core/crates/control/src/builtin/aws/volume.rs | aws("iops") |
+Volume.aws.throughput | core/crates/control/src/builtin/aws/volume.rs | aws("throughput") |
+Volume.aws.type | core/crates/control/src/builtin/aws/volume.rs | aws("type") |
+Volume.ceph.cluster | core/crates/control/src/builtin/ceph.rs | "ceph.cluster" |
+Volume.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
+Volume.filesystem | core/crates/control/src/builtin/volume.rs | "filesystem" |
+Volume.from | core/crates/control/src/builtin/volume.rs | spec.get("from") | core/crates/control/src/tests/contract.rs::snapshots_and_a_volume_from_one
+Volume.keepAfterDelete | core/crates/control/src/builtin/volume.rs | "keepAfterDelete" | core/crates/control/src/tests/cluster.rs::a_dead_machine_can_be_forgotten
+Volume.mode | core/crates/control/src/builtin/volume.rs | text("mode") | core/crates/control/src/tests/contract.rs::files_on_a_server
+Volume.nfs.path | core/crates/control/src/builtin/volume.rs | text("nfs.path") | core/crates/control/src/tests/contract.rs::files_on_a_server
+Volume.nfs.server | core/crates/control/src/builtin/volume.rs | text("nfs.server") | core/crates/control/src/tests/contract.rs::files_on_a_server
+Volume.size | core/crates/control/src/builtin/volume.rs | "size" |
+Volume.snapshots.every | core/crates/control/src/builtin/volume.rs | seconds("every") | core/crates/control/src/tests/contract.rs::snapshots_and_a_volume_from_one
+Volume.snapshots.keep | core/crates/control/src/builtin/volume.rs | seconds("keep") | core/crates/control/src/tests/contract.rs::snapshots_and_a_volume_from_one
+Workflow.inputs.*.default | sdk/crates/types/src/workflow.rs | w.get("default") |
+Workflow.inputs.*.type | sdk/crates/types/src/workflow.rs | w.get("type") |
+Workflow.steps | sdk/crates/types/src/workflow.rs | "steps" |

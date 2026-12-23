@@ -55,10 +55,14 @@ impl Row for HoldRow {
 pub fn held(v: &View) -> Option<HoldRow> {
     v.row("hold")
 }
-/// The last backup, and whether anything was written after it. Noting a backup is a write too.
+/// The last backup, and whether anything was written that is not in it. Noting a backup is a write too, and the
+/// only one that does not count: others can come while the backup is still being made.
 pub fn last(v: &View) -> (Option<BackupView>, bool) {
     match v.row::<BackupRow>("last") {
-        Some(b) => (Some(b.last), v.revision() > b.rev),
+        Some(b) => {
+            let changed = v.revision() > b.rev || b.rev > b.last.revision + 1;
+            (Some(b.last), changed)
+        }
         None => (None, true),
     }
 }

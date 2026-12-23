@@ -178,9 +178,7 @@ fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String>
 /// Where another disk of the same program is that this one goes to, and whether that one is a local disk.
 /// Local disks come first, and then the oldest: so two that were placed at the same moment find together.
 pub fn beside(v: &View, o: &Object) -> Option<(Id, bool)> {
-    let user = v.users(o).into_iter().find(|u| is_workload(&u.kind))?;
-    let disks = crate::refs::uses(&user.kind, &user.spec).into_iter().filter(|u| u.1.starts_with("Volume/"));
-    let others = disks.filter_map(|u| v.named(&o.namespace, &u.1)).filter(|x| x.id != o.id);
+    let others = crate::builtin::volume::Company::of(v, o).together.into_iter().filter(|x| x.id != o.id);
     let rows = others.filter_map(|x| v.row::<VolumeRow>(x.id.as_str()));
     let first = rows
         .filter(|r| r.cloud.is_none() || r.volume < o.id)
@@ -534,6 +532,7 @@ fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, want: VolumeWant) -> R
         key: Some(key_of(o)),
         encrypted: None,
         snapshots: vec![],
+        trim: None,
         cloud: Some(CloudDisk { zone: zone(&m).into(), released: true, ceph: None }),
     });
     Ok(())

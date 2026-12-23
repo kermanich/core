@@ -6,7 +6,9 @@ use kermanich_model::Id;
 use kermanich_proto::{
     Fault,
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView},
+    cluster::{
+        AskAnswer, AskMember, ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView, Newcomer,
+    },
     node::{FromNode, Hello, Pulse, ToNode},
     secrets,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
@@ -243,6 +245,7 @@ async fn two_of_three_gone() {
         address: "127.0.0.1:1".into(),
         key: key_of(&all[1]),
         program: Default::default(),
+        proof: vec![],
     };
     let f = all[0].cluster(ClusterRequest::JoinMember(Box::new(old))).await.unwrap_err();
     assert_eq!(f.code, "BadToken", "{f:?}");
@@ -254,17 +257,190 @@ async fn two_of_three_gone() {
     assert_eq!(names(d.members().await), ["m1", "m3", "m4"]);
 }
 
+/// The keys for a new member pass through the core: only to that machine, only after its code, and never into
+/// the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_member_gets_its_keys_through_a_leader_that_changes() {
+    let mut all = three("kch").await;
+    let ClusterReply::Token(t) =
+        all[1].cluster(ClusterRequest::AddMember { name: "m4".into() }).await.unwrap()
+    else {
+        panic!()
+    };
+    let t = MemberToken::read(&t).unwrap();
+    assert!(t.asks && t.cores.len() == 3);
+    let machine = |key: &SecretKey| Newcomer {
+        name: "m4".into(),
+        address: "127.0.0.1:19999".into(),
+        key: key.public(),
+        node: Some(SecretKey::fresh().public()),
+        receiving: vec![7; 32],
+        program: Default::default(),
+    };
+    let key = SecretKey::fresh();
+    let is = machine(&key);
+    let ask = async |key: &SecretKey, is: &Newcomer, done: bool| -> Result<AskAnswer, Fault> {
+        let q = AskMember { secret: t.secret.clone(), is: is.clone(), done };
+        let q = Request::Cluster(ClusterRequest::AskMember(Box::new(q)));
+        let mut last = Fault::new("Unreachable", "nobody answers");
+        for at in &t.cores {
+            let dial = Dialer::new(key).unwrap();
+            let Ok(s) = dial.dial(&at.address.to_string(), &[at.key], Purpose::Person).await else {
+                continue;
+            };
+            match wire::call_over::<_, Reply>(s, &q).await {
+                Ok(Reply::Cluster(ClusterReply::Ask(a))) => return Ok(a),
+                Ok(r) => panic!("{r:?}"),
+                Err(f) if f.code == "BadToken" || f.code == "NotAllowed" => return Err(f),
+                Err(f) => last = f,
+            }
+        }
+        Err(last)
+    };
+    assert_eq!(ask(&key, &is, false).await.unwrap(), AskAnswer::Waiting);
+    // Whoever connects has to be the one who asks.
+    assert_eq!(ask(&SecretKey::fresh(), &is, false).await.unwrap_err().code, "NotAllowed");
+    let asking = async |c: &cores::Core| match c.cluster(ClusterRequest::Asking).await.unwrap() {
+        ClusterReply::Asking(l) => l,
+        r => panic!("{r:?}"),
+    };
+    let view = asking(&all[2]).await.remove(0);
+    assert!(view.is == is && !view.accepted && !view.given);
+    let sealed = kermanich_proto::secrets::Sealed {
+        encapsulated: vec![1; 32],
+        ciphertext: b"a text that is found nowhere on a disk".to_vec(),
+        bound_to: vec![],
+    };
+    let accept = |code: String| ClusterRequest::AcceptMember {
+        name: "m4".into(),
+        code,
+        keys: Some(Box::new(sealed.clone())),
+    };
+    let wrong = all[0].cluster(accept("0000-0000-0000-0000".into())).await.unwrap_err();
+    assert_eq!(wrong.code, "WrongCode");
+    assert_eq!(ask(&key, &is, false).await.unwrap(), AskAnswer::Waiting);
+    let code = is.code(&view.installation, &view.token);
+    all[0].cluster(accept(code.clone())).await.unwrap();
+    let keys = AskAnswer::Accepted(Some(Box::new(sealed.clone())));
+    assert_eq!(ask(&key, &is, false).await.unwrap(), keys);
+    // Its answer was lost, so it asks again.
+    assert_eq!(ask(&key, &is, false).await.unwrap(), keys);
+
+    // The next leader does not have them, says so, and gets them again.
+    let lead = all[0].members().await.into_iter().find(|m| m.leads).unwrap().name;
+    let i = all.iter().position(|c| c.name == lead).unwrap();
+    all[i].kill();
+    let other = all[(i + 1) % 3].door();
+    until("another leader", 20, async || {
+        matches!(other.cluster(ClusterRequest::Asking).await, Ok(ClusterReply::Asking(l))
+            if l.len() == 1 && l[0].accepted && !l[0].given)
+    })
+    .await;
+    assert_eq!(ask(&key, &is, false).await.unwrap(), AskAnswer::Waiting);
+    other.cluster(accept(code.clone())).await.unwrap();
+    assert_eq!(ask(&key, &is, false).await.unwrap(), keys);
+
+    assert_eq!(ask(&key, &is, true).await.unwrap(), AskAnswer::Accepted(None));
+    assert!(asking(&other).await[0].done);
+    assert_eq!(ask(&key, &is, false).await.unwrap_err().code, "BadToken");
+    other.cluster(accept(code)).await.unwrap();
+    assert!(!asking(&other).await[0].given, "nothing is kept for a machine that has it");
+    // Neither the log nor a snapshot of any member has seen them.
+    for c in &all {
+        let mut dirs = vec![c.dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(d).unwrap().flatten() {
+                match e.file_type().unwrap() {
+                    t if t.is_dir() => dirs.push(e.path()),
+                    t if t.is_file() => {
+                        let b = fs::read(e.path()).unwrap();
+                        let has = b.windows(sealed.ciphertext.len()).any(|w| w == sealed.ciphertext);
+                        assert!(!has, "{}", e.path().display());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// A token without the keys: the machine is not let in, unless a person accepts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_alone_makes_no_member() {
+    let a = one("kct").await;
+    // Its own key instead of the one of the installation.
+    let b = {
+        let mut b = cores::Core::new("kct", 2);
+        let q = ClusterRequest::AddMember { name: "m2".into() };
+        let ClusterReply::Token(t) = a.cluster(q).await.unwrap() else { panic!() };
+        fs::write(b.dir.join("etc/join"), t).unwrap();
+        SecretKey::load_or_create(&b.dir.join("data/state.key")).unwrap();
+        b.start();
+        b
+    };
+    until("it is told why", 20, async || b.log().contains("a person has to accept it")).await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(a.members().await.len(), 1);
+    let ClusterReply::Asking(l) = a.cluster(ClusterRequest::Asking).await.unwrap() else { panic!() };
+    let code = l[0].is.code(&l[0].installation, &l[0].token);
+    a.cluster(ClusterRequest::AcceptMember { name: "m2".into(), code, keys: None }).await.unwrap();
+    until("it is in", 20, async || a.members().await.len() == 2).await;
+}
+
+/// A machine deletes what it has as a member after this answer, so a wrong no would cost data.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_leader_says_that_somebody_is_out() {
+    let mut all = three("kcl").await;
+    let keys: Vec<SecretKey> =
+        all.iter().map(|c| SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap()).collect();
+    let q = ClusterRequest::AddNode { name: "n2".into(), labels: BTreeMap::new() };
+    let ClusterReply::Token(t) = all[0].cluster(q).await.unwrap() else { panic!() };
+    let cores = kermanich_proto::node::JoinToken::read(&t).unwrap().cores;
+    // `who` asks the member `of` about `about`.
+    let ask = async |who: &SecretKey, of: usize, about: PublicKey| -> Result<bool, String> {
+        let at = cores.iter().find(|c| c.key == keys[of].public()).unwrap();
+        let q = Request::Cluster(ClusterRequest::StillMember { key: about });
+        let work = async {
+            let dial = Dialer::new(who).unwrap();
+            let s = dial.dial(&at.address.to_string(), &[at.key], Purpose::Person).await;
+            wire::call_over::<_, Reply>(s.map_err(|e| e.to_string())?, &q).await.map_err(|f| f.code)
+        };
+        match timeout(Duration::from_secs(30), work).await.map_err(|_| "no answer".to_owned())?? {
+            Reply::Cluster(ClusterReply::StillMember(is)) => Ok(is),
+            r => Err(format!("{r:?}")),
+        }
+    };
+    for of in 0..3 {
+        assert_eq!(ask(&keys[2], of, keys[2].public()).await, Ok(true), "member {of}");
+    }
+    // A stranger learns about nobody but itself.
+    let stranger = SecretKey::fresh();
+    assert_eq!(ask(&stranger, 0, keys[1].public()).await, Err("NotAllowed".into()));
+    assert_eq!(ask(&stranger, 0, stranger.public()).await, Ok(false));
+    // One alone cannot know. It must not say no.
+    all[1].kill();
+    all[2].kill();
+    let r = ask(&keys[2], 0, keys[2].public()).await;
+    assert!(!matches!(r, Ok(false)), "{r:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_joins_over_the_network_and_follows_the_leader() {
     let all = three("kcc").await;
     let key = SecretKey::fresh();
-    let ClusterReply::Token(t) =
-        all[1].cluster(ClusterRequest::AddNode { name: "n2".into(), labels: BTreeMap::new() }).await.unwrap()
-    else {
-        panic!()
+    // The leader hears of a new member, and a moment later its links do.
+    let mut tries = 0;
+    let t = loop {
+        let q = ClusterRequest::AddNode { name: "n2".into(), labels: BTreeMap::new() };
+        let ClusterReply::Token(t) = all[1].cluster(q).await.unwrap() else { panic!() };
+        let t = kermanich_proto::node::JoinToken::read(&t).unwrap();
+        if t.cores.len() == 3 {
+            break t;
+        }
+        tries += 1;
+        assert!(tries < 40, "{} of 3 addresses", t.cores.len());
+        sleep(Duration::from_millis(250)).await;
     };
-    let t = kermanich_proto::node::JoinToken::read(&t).unwrap();
-    assert_eq!(t.cores.len(), 3);
     let dial = Dialer::new(&key).unwrap();
     let connect = async |at: &kermanich_proto::node::CoreAt| -> Link<FromNode, ToNode> {
         let s = dial.dial(&at.address.to_string(), &[at.key], Purpose::Node).await.unwrap();
@@ -285,11 +461,12 @@ async fn a_machine_joins_over_the_network_and_follows_the_leader() {
         name: "n2".into(),
         facts: hello("n2", 9, Some(key.public())),
         routes: vec!["0.0.0.0/0".into(), "10.0.0.0/8".into()],
+        proof: None,
     };
     link.out.send(FromNode::Join(Box::new(q))).await.unwrap();
     use kermanich_proto::node::JoinAnswer::{Accepted, Pending};
     let got = link.inn.recv().await;
-    let Some(ToNode::Joining(Pending { fingerprint })) = got else { panic!("{got:?}") };
+    let Some(ToNode::Joining(Pending { fingerprint, .. })) = got else { panic!("{got:?}") };
     assert_eq!(fingerprint, key.public().fingerprint());
     let wrong = ClusterRequest::AcceptNode { name: "n2".into(), fingerprint: "SHA256:00".into() };
     assert_eq!(all[2].cluster(wrong).await.unwrap_err().code, "WrongKey");
@@ -508,4 +685,109 @@ async fn a_panic_in_redb_does_not_keep_the_core_down() {
     c.kill();
     c.start();
     until("it leads again", 20, async || c.members().await.iter().any(|m| m.leads)).await;
+}
+
+/// `setup --address` on a machine that was alone, and at once `member add`: the store still has the old place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_names_a_member_from_the_first_moment() {
+    let mut a = cores::Core::new("kfm", 1);
+    let yaml = a.dir.join("etc/member.yaml");
+    let text = fs::read(&yaml).unwrap();
+    fs::remove_file(&yaml).unwrap();
+    a.start();
+    until("a leader", 20, async || !a.members().await.is_empty()).await;
+    let add = |name: &str| ClusterRequest::AddMember { name: name.into() };
+    let node = |name: &str| ClusterRequest::AddNode { name: name.into(), labels: BTreeMap::new() };
+    for q in [add("m2"), node("n2")] {
+        assert_eq!(a.cluster(q).await.unwrap_err().code, "NoAddress");
+    }
+    a.kill();
+    fs::write(&yaml, text).unwrap();
+    a.start();
+    let mut got = None;
+    until("a token", 20, async || {
+        got = a.cluster(add("m2")).await.ok();
+        got.is_some()
+    })
+    .await;
+    let Some(ClusterReply::Token(t)) = got else { panic!() };
+    assert_eq!(kermanich_proto::cluster::MemberToken::read(&t).unwrap().cores.len(), 1);
+    let ClusterReply::Token(t) = a.cluster(node("n2")).await.unwrap() else { panic!() };
+    assert_eq!(kermanich_proto::node::JoinToken::read(&t).unwrap().cores.len(), 1);
+}
+
+/// As a person does it: one machine alone, then with an address, then a second and a third one, each only when the
+/// one before it works. All three vote, and one of them can go again.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_grows_to_three_and_one_leaves() {
+    let mut a = cores::Core::new("kgr", 1);
+    let yaml = a.dir.join("etc/member.yaml");
+    let text = fs::read(&yaml).unwrap();
+    fs::remove_file(&yaml).unwrap();
+    a.start();
+    until("a leader", 20, async || a.members().await.iter().any(|m| m.leads)).await;
+    a.signal("-TERM");
+    a.child.take().unwrap().wait().unwrap();
+    fs::write(&yaml, text).unwrap();
+    a.start();
+    let near = async |a: &Core, name: &str| {
+        let all = a.members().await;
+        all.iter().any(|m| m.name == name && m.applied.is_some_and(|x| x.1 < 3000))
+    };
+    until("its place", 20, async || a.members().await.iter().any(|m| m.name == "m1" && m.leads)).await;
+    let b = grow(&a, 2, "kgr").await;
+    until("m2 is heard", 40, async || near(&a, "m2").await).await;
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(a.members().await.iter().filter(|m| m.votes).count(), 1, "two that vote are worse than one");
+    let c = grow(&a, 3, "kgr").await;
+    let votes = async || a.members().await.iter().filter(|m| m.votes).count();
+    until("all three vote", 40, async || votes().await == 3).await;
+    // Two would remain, so somebody else has to come first.
+    let retire = async || a.cluster(ClusterRequest::RetireMember { name: "m3".into() }).await;
+    let f = retire().await.unwrap_err();
+    assert!(f.text.contains("2 voting members would remain"), "{f:?}");
+    let d = grow(&a, 4, "kgr").await;
+    until("m3 is out", 60, async || retire().await.is_ok() || !near(&a, "m3").await).await;
+    until("all three vote again", 40, async || votes().await == 3 && !near(&a, "m3").await).await;
+    drop((b, c, d));
+}
+
+/// Somebody stops the tests, and nothing is dropped. Once three cores went on for 90 minutes like this, with the lock
+/// for builds in their hands.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn no_core_outlives_a_test_that_is_killed() {
+    const INNER: &str = "KERMANICH_TEST_INNER";
+    if let Some(file) = std::env::var_os(INNER) {
+        let mut c = Core::new("kci", 1);
+        c.start();
+        fs::write(file, c.child.as_ref().unwrap().id().to_string()).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let file = std::env::temp_dir().join(format!("kci-pid{}", std::process::id()));
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no_core_outlives_a_test_that_is_killed"])
+        .env(INNER, &file)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let pid = || fs::read_to_string(&file).ok().and_then(|t| t.parse::<u32>().ok());
+    wait("no core has started", &|| pid().is_some());
+    // The third field is the state. Z: it has ended, and nobody has asked for the result yet.
+    let stat = format!("/proc/{}/stat", pid().unwrap());
+    let runs = || fs::read_to_string(&stat).is_ok_and(|t| !t.contains(") Z "));
+    assert!(runs());
+    // SIGKILL, so nothing in the test can clean up.
+    test.kill().unwrap();
+    test.wait().unwrap();
+    wait("the core goes on without its test", &|| !runs());
+    let _ = fs::remove_file(file);
 }

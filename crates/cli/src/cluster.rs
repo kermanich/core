@@ -52,7 +52,11 @@ pub enum NodeCommand {
     /// may have. It stays the same node, with its disks and copies.
     ReplaceKey { name: String },
     /// Take in a machine that asks, after comparing its key with its screen.
-    Accept { name: String, fingerprint: String },
+    Accept {
+        name: String,
+        /// From the screen of the new machine. Or the whole key, `SHA256:…`.
+        code: String,
+    },
     /// Change labels, such as zone=a. KEY- removes one.
     Label { name: String, labels: Vec<String> },
     /// Move everything away, and give it nothing new.
@@ -70,13 +74,15 @@ pub enum NodeCommand {
     /// End a drain. Also lets a blocked node in again.
     Undrain { name: String },
     /// State that a machine is off. Its volumes may then be used elsewhere, so a wrong word can damage data.
+    /// Shows the machine and what follows, and asks for its name to be typed.
     ConfirmDead {
         name: String,
-        /// ID of its last boot, from `kermanich node list --json`.
+        /// For scripts, instead of the question: ID of its last boot, from `kermanich node list --json`.
+        #[arg(long, requires = "why")]
+        boot: Option<String>,
+        /// How you know it.
         #[arg(long)]
-        boot: String,
-        #[arg(long)]
-        why: String,
+        why: Option<String>,
     },
     /// Switch machines off and on through their management controllers (BMC, Redfish).
     #[command(subcommand)]
@@ -163,22 +169,42 @@ pub enum PowerCommand {
 /// Machines that keep the store.
 #[derive(Subcommand)]
 pub enum MemberCommand {
+    /// All of them, who leads, and how far each one is.
     List,
-    /// Print a token for one more member. Two that have caught up become voters together.
+    /// Bring in one more member. Prints a command for the new machine, waits for it, and asks for the code that it
+    /// shows. Two members that have caught up become voters together.
     Add {
         name: String,
         /// It only keeps the store and runs no programs.
         #[arg(long)]
         no_programs: bool,
     },
-    /// Write a file with the keys that a new member needs. Whoever has it and a disk reads every secret.
-    Kit {
-        file: std::path::PathBuf,
-    },
-    /// Take a member out for good.
-    Retire {
+    /// Let a machine in that ran the command of `member add`, and give it the keys. For when nothing waits any
+    /// more, and for scripts.
+    Accept {
         name: String,
+        /// From the screen of the new machine.
+        code: String,
     },
+    /// Run on a member, as root: it leaves the store, and goes on as a machine that only runs programs. The way
+    /// back is `member add`.
+    Leave {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run on the last member, as root, after the majority is lost FOR GOOD: it goes on alone, with its secrets.
+    /// What only the others had is lost.
+    Alone {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Write the keys that a new member needs into a file, if they are not to go over the network. Whoever has it
+    /// and a disk reads every secret.
+    Kit { file: std::path::PathBuf },
+    /// Take a member out for good.
+    Retire { name: String },
     /// Read everything that the member on this machine has, and print its revision and one hash of it.
     Check,
     /// Let another member lead, before work on this machine.
@@ -187,16 +213,18 @@ pub enum MemberCommand {
 /// A person is a login on the machines of the core. Root may do everything.
 #[derive(Subcommand)]
 pub enum RoleCommand {
+    /// Who has which role, and where.
     List,
     /// Give a role in a namespace and everything below it. The first one ends the rule that every member
     /// of the group `kermanich` may do everything.
     Grant {
         person: String,
-        /// viewer, developer (changes what runs), operator (permits, drains) or owner (roles, exec)
+        /// planner (plans files and sees nothing else, for CI), viewer, developer (changes what runs), operator (permits, drains) or owner (roles, exec)
         role: String,
         #[arg(short, long, default_value = "/")]
         namespace: String,
     },
+    /// Take the role away that somebody has in this namespace.
     Revoke {
         person: String,
         #[arg(short, long, default_value = "/")]
@@ -208,7 +236,8 @@ pub async fn roles(c: RoleCommand, json: bool) -> Out {
         RoleCommand::List => ClusterRequest::Grants,
         RoleCommand::Grant { person, role, namespace } => {
             let role = Role::ALL.iter().find(|r| r.0 == role).map(|r| r.1);
-            let role = role.ok_or_else(|| usage("a role is viewer, developer, operator or owner"))?;
+            let role =
+                role.ok_or_else(|| usage("a role is planner, viewer, developer, operator or owner"))?;
             ClusterRequest::Grant { person, namespace: crate::path(&namespace), role }
         }
         RoleCommand::Revoke { person, namespace } => {
@@ -232,6 +261,7 @@ pub async fn roles(c: RoleCommand, json: bool) -> Out {
 /// What lies outside of the namespaces, and who may use it. Until there is a role or a share, everybody may.
 #[derive(Subcommand)]
 pub enum ShareCommand {
+    /// What is shared, and with which namespace.
     List,
     /// `Domain` objects of this namespace may have names in this zone, such as corp.example.
     Zone {
@@ -284,9 +314,7 @@ pub async fn shares(c: ShareCommand, json: bool) -> Out {
 #[derive(Subcommand)]
 pub enum LimitCommand {
     /// Limits of this namespace, above it and below it, with what is taken.
-    List {
-        namespace: Option<String>,
-    },
+    List { namespace: Option<String> },
     /// Changes only what is named. `none` lifts that part.
     Set {
         namespace: String,
@@ -302,9 +330,8 @@ pub enum LimitCommand {
         #[arg(long)]
         copies: Option<String>,
     },
-    Remove {
-        namespace: String,
-    },
+    /// Lift all limits of this namespace. Those above it stay.
+    Remove { namespace: String },
 }
 pub async fn limits(c: LimitCommand, json: bool) -> Out {
     let q = match c {
@@ -404,6 +431,9 @@ fn show_alerts(a: &AlertsView) -> String {
             clean(&x.name),
             age(x.since)
         );
+        if !x.docs.is_empty() {
+            o += &format!("        docs: {}\n", clean(&x.docs));
+        }
         if x.ended == 0 && x.away > 0 {
             o += &format!(
                 "        not seen any more for {}. It is over when that lasts 5 minutes\n",
@@ -548,6 +578,8 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
         | ClusterRequest::CheckPower { .. }
         | ClusterRequest::SwitchOn { .. } => Some("switch machines"),
         ClusterRequest::Ceph | ClusterRequest::SetCeph { .. } => Some("use Ceph"),
+        ClusterRequest::AboutNode { .. } => Some("tell what is known about a machine. Use --boot and --why"),
+        ClusterRequest::Asking | ClusterRequest::AcceptMember { .. } => Some("give keys to a new member"),
         ClusterRequest::Alerts | ClusterRequest::QuietAlerts { .. } | ClusterRequest::TestAlerts => {
             Some("tell people of alerts")
         }
@@ -591,16 +623,11 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
                 return Err(unexpected());
             };
             if no_programs {
-                without_programs(name).await?;
+                without_programs(name.clone()).await?;
             }
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
-                false => (
-                    format!(
-                        "Run this on the machine within 15 minutes:\n\n  kermanich-node join {t}\n\nThen compare its key and accept it: kermanich node list\n"
-                    ),
-                    0,
-                ),
+                false => crate::newcomer::add_node(&name, &t).await?,
             });
         }
         NodeCommand::ReplaceKey { name } => {
@@ -617,7 +644,7 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
                 ),
             });
         }
-        NodeCommand::Accept { name, fingerprint } => ClusterRequest::AcceptNode { name, fingerprint },
+        NodeCommand::Accept { name, code } => ClusterRequest::AcceptNode { name, fingerprint: code },
         NodeCommand::Label { name, labels: l } => {
             let (remove, set): (Vec<String>, Vec<String>) =
                 l.into_iter().partition(|x| x.ends_with('-') && !x.contains('='));
@@ -633,9 +660,7 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
         NodeCommand::Close { name, why } => ClusterRequest::CloseNode { name, reason: why },
         NodeCommand::Open { name } => ClusterRequest::OpenNode { name },
         NodeCommand::Undrain { name } => ClusterRequest::Undrain { name },
-        NodeCommand::ConfirmDead { name, boot, why } => {
-            ClusterRequest::ConfirmDead { name, boot, reason: why }
-        }
+        NodeCommand::ConfirmDead { name, boot, why } => crate::dead::confirm(name, boot, why).await?,
         NodeCommand::Power(c) => return power(c, json).await,
         NodeCommand::Remove { name } => ClusterRequest::RemoveNode { name },
     };
@@ -791,16 +816,12 @@ pub async fn members(c: MemberCommand, json: bool) -> Out {
             }
             return Ok(match json {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
-                false => (
-                    format!(
-                        "Write the keys with `sudo kermanich member kit <file>` and carry the file over. Then run \
-                         this on the machine within 15 minutes:\n\n  kermanich setup --address <its address> \
-                         --kit <file> --member {t}\n"
-                    ),
-                    0,
-                ),
+                false => crate::newcomer::add(&t).await?,
             });
         }
+        MemberCommand::Alone { yes } => return crate::alone::alone(yes).await,
+        MemberCommand::Leave { yes } => return crate::leave::leave(yes).await,
+        MemberCommand::Accept { name, code } => return crate::newcomer::accept(&name, &code).await,
         MemberCommand::Kit { file } => {
             kermanich_setup::member::write_kit(&file)?;
             return Ok((format!("{}: delete it once the machine has joined\n", file.display()), 0));
@@ -811,8 +832,18 @@ pub async fn members(c: MemberCommand, json: bool) -> Out {
     };
     match cluster(q).await? {
         ClusterReply::Content { member, revision, hash } => Ok((format!("{member} {revision} {hash}\n"), 0)),
-        ClusterReply::Members(all) if json => Ok((format!("{:#}\n", serde_json::json!(all)), 0)),
-        ClusterReply::Members(all) => Ok((show_members(&all), 0)),
+        ClusterReply::Members(mut all) => {
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            if json {
+                return Ok((format!("{:#}\n", serde_json::json!(all)), 0));
+            }
+            // Only a hint, so a core from before is no reason to show nothing.
+            let asking = match cluster(ClusterRequest::Asking).await {
+                Ok(ClusterReply::Asking(l)) => l,
+                _ => vec![],
+            };
+            Ok((show_members(&all) + &crate::newcomer::hints(&asking), 0))
+        }
         _ => Err(unexpected()),
     }
 }
@@ -835,8 +866,10 @@ fn show_nodes(all: &[NodeView]) -> String {
             labels.join(" "),
         ]);
         if n.state == "joining" {
-            notes +=
-                &format!("{}: compare, then `kermanich node accept {} {}`\n", n.name, n.name, n.fingerprint);
+            notes += &format!(
+                "{0}: asks to join: kermanich node accept {0} <the code that its screen shows>\n",
+                n.name
+            );
         } else if !n.why.is_empty() {
             notes += &format!("{}: {}\n", n.name, clean(&n.why));
         }

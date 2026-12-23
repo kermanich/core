@@ -9,7 +9,10 @@ use crate::{
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
     Fault,
-    cluster::{ClusterReply, ClusterRequest, NodeView},
+    cluster::{
+        AboutNode, ClusterReply, ClusterRequest, Newcomer, NodeView, node_code, same_code, token_hash,
+    },
+    mode::Says,
     network::is_tunnel_key,
     node::{Accepted, CoreAt, Hello, JoinAnswer, JoinRequest, JoinToken},
     tls::PublicKey,
@@ -21,7 +24,7 @@ use std::{
 };
 
 /// How long a token is good.
-const TOKEN_MS: u64 = 15 * 60_000;
+pub(crate) const TOKEN_MS: u64 = 15 * 60_000;
 const LONGEST_DRAIN_MS: u64 = 30 * 86_400_000;
 /// Label that says which nodes fail together.
 
@@ -92,6 +95,9 @@ pub struct MachineRow {
     pub over: Vec<Id>,
     #[serde(default)]
     pub closed: Option<Closed>,
+    /// There is no mains, and it takes nothing new. In words, for whoever asks.
+    #[serde(default)]
+    pub battery: Option<String>,
     /// Its last hello says so. A hello of an agent whose keys open ends it.
     #[serde(default)]
     pub locked: Option<Locked>,
@@ -118,7 +124,10 @@ impl MachineRow {
             _ if self.barred() => Err("came back in a boot that counts as over, so start it again".into()),
             (Some(d), _) if d.until > now => Err(format!("is drained: {}", d.reason)),
             _ if self.state != NodeState::Ready => Err(format!("is {}", self.word())),
-            _ => self.locked.as_ref().map_or(Ok(()), |l| Err(format!("cannot open its keys: {}", l.why))),
+            _ => match &self.locked {
+                Some(l) => Err(format!("cannot open its keys: {}", l.why)),
+                None => self.battery.clone().map_or(Ok(()), Err),
+            },
         }
     }
     pub fn draining(&self, now: u64) -> bool {
@@ -169,6 +178,21 @@ pub struct TokenRow {
     /// The machine is this node already and only gets a new key.
     #[serde(default)]
     pub replace: Option<Id>,
+    /// For a member: the machine that asks for the keys, or that came with them from an older release.
+    #[serde(default)]
+    pub is: Option<Box<Newcomer>>,
+    /// Its code was typed by this person.
+    #[serde(default)]
+    pub accepted: Option<String>,
+    /// It has written down the keys that it got.
+    #[serde(default)]
+    pub done: bool,
+    /// For a node: this key was part of the code of a member, so its machine is accepted already.
+    #[serde(default)]
+    pub expects: Option<PublicKey>,
+    /// Another machine came with this token after the right one was known. It is written down once.
+    #[serde(default)]
+    pub rival: bool,
 }
 impl Row for TokenRow {
     const TABLE: &'static str = "join_tokens";
@@ -178,9 +202,6 @@ impl Row for TokenRow {
     fn rev(&mut self) -> &mut u64 {
         &mut self.rev
     }
-}
-fn hash(secret: &str) -> String {
-    Value::text(secret).digest()
 }
 fn secret() -> String {
     // 256 bits from the system.
@@ -300,6 +321,7 @@ pub fn admit(v: &View, tx: &mut Tx, h: &Hello, key: Option<&PublicKey>) -> Resul
                 since: tx.now,
                 why: String::new(),
                 drain: None,
+                battery: None,
                 dead: None,
                 blocked: None,
                 over: vec![],
@@ -330,7 +352,7 @@ fn by_its_settings(at: u64) -> Closed {
     Closed { reason: "set up without programs".into(), by: "setup".into(), at }
 }
 /// Why this machine cannot take part, apart from who it is.
-fn unfit(q: &JoinRequest) -> Option<String> {
+pub(crate) fn unfit(q: &JoinRequest) -> Option<String> {
     let overlaps = |r: &&String| {
         let mut p = r.split('/');
         let (Some(Ok(a)), bits) = (p.next().map(str::parse::<Ipv4Addr>), p.next()) else { return false };
@@ -343,6 +365,20 @@ fn unfit(q: &JoinRequest) -> Option<String> {
         format!("the machine has a route to {r}, and 100.64.0.0/10 is used for the addresses of copies")
     })
 }
+/// What a machine is told that has been taken in.
+pub(crate) fn known(v: &View, key: &PublicKey, installation: &str, cores: &[CoreAt]) -> Option<JoinAnswer> {
+    let m = by_key(v, key)?;
+    Some(JoinAnswer::Accepted(Box::new(Accepted {
+        node: m.node.clone(),
+        name: m.name.clone(),
+        installation: installation.into(),
+        cores: cores.to_vec(),
+        address: m.address,
+        packet_size: 0,
+        // What the store says for ever. The machine writes it down, and says it from then on.
+        mode: Says::of_identity(v.identity().as_deref()).word().into(),
+    })))
+}
 /// One question of a machine that is no node yet. Asking again gives the same answer.
 pub fn join(
     v: &View,
@@ -353,17 +389,11 @@ pub fn join(
     cores: &[CoreAt],
 ) -> JoinAnswer {
     let no = |why: &str| JoinAnswer::Refused { why: why.into() };
-    if let Some(m) = by_key(v, key) {
-        return JoinAnswer::Accepted(Box::new(Accepted {
-            node: m.node.clone(),
-            name: m.name.clone(),
-            installation: installation.into(),
-            cores: cores.to_vec(),
-            address: m.address,
-            packet_size: 0,
-        }));
+    let waits = || JoinAnswer::Pending { fingerprint: key.fingerprint(), why: String::new(), now: 0 };
+    if let Some(a) = known(v, key, installation, cores) {
+        return a;
     }
-    let Some(t) = v.row::<TokenRow>(&hash(&q.secret)).filter(|t| !t.member) else {
+    let Some(t) = v.row::<TokenRow>(&token_hash(&q.secret)).filter(|t| !t.member) else {
         return no("this token is not known here");
     };
     if let Some(why) = &t.refused {
@@ -373,8 +403,12 @@ pub fn join(
         let again = if t.replace.is_some() { "replace-key" } else { "add" };
         return no(&format!("this token is too old. Make a new one with `kermanich node {again}`"));
     }
+    if t.expects.is_some_and(|k| k != *key) {
+        // The machine whose code was typed is known, so its token still counts for it.
+        return no("another machine was accepted under this name");
+    }
     match &t.used {
-        Some(k) if k == key => return JoinAnswer::Pending { fingerprint: key.fingerprint() },
+        Some(k) if k == key => return waits(),
         Some(_) => {
             // One of the two is false, and nobody can tell which.
             let why = "two machines have used this token. Make a new one, and find out who the other was";
@@ -389,13 +423,20 @@ pub fn join(
     {
         return no(&why);
     }
+    if t.expects.is_some() {
+        if let Err(f) = take_in(v, tx, t, *key, q) {
+            return no(&f.text);
+        }
+        // It is known once this is written, and asks again.
+        return waits();
+    }
     tx.audit(
         None,
         "a machine asks to join",
         Value::map([("name", t.name.as_str().into()), ("key", key.fingerprint().into())]),
     );
     tx.put(TokenRow { used: Some(*key), asks: Some(Box::new(q.clone())), ..t });
-    JoinAnswer::Pending { fingerprint: key.fingerprint() }
+    waits()
 }
 
 fn unknown(name: &str) -> Fault {
@@ -426,7 +467,7 @@ pub fn token(
     let secret = secret();
     tx.put(TokenRow {
         rev: 0,
-        hash: hash(&secret),
+        hash: token_hash(&secret),
         name: name.into(),
         member,
         labels,
@@ -436,6 +477,11 @@ pub fn token(
         refused: None,
         closed: None,
         replace: replace.clone(),
+        is: None,
+        accepted: None,
+        done: false,
+        expects: None,
+        rival: false,
     });
     let what = match (member, replace) {
         (true, _) => "token for a member of the store",
@@ -445,52 +491,40 @@ pub fn token(
     tx.audit(None, what, Value::map([("name", name.into())]));
     Ok(secret)
 }
-/// Checks the token of a machine that wants to be a member. `true` the first time.
-pub fn use_member_token(
-    v: &View,
-    tx: &mut Tx,
-    secret: &str,
-    name: &str,
-    key: &PublicKey,
-    member: bool,
-) -> Result<bool, Fault> {
-    let no = |why: &str| Fault::new("BadToken", why);
-    let t = v.row::<TokenRow>(&hash(secret)).filter(|t| t.member && t.name == name);
-    let t = t.ok_or_else(|| no("this token is not known here, or belongs to another name"))?;
-    match &t.used {
-        // Its answer may have been lost. Later only a member may ask again.
-        Some(k) if k == key && (member || t.until > tx.now) => Ok(false),
-        Some(k) if k == key => Err(no("this token is too old. Make a new one with `kermanich member add`")),
-        Some(_) => Err(no("another machine has used this token")),
-        None if t.until <= tx.now => {
-            Err(no("this token is too old. Make a new one with `kermanich member add`"))
-        }
-        None => {
-            tx.audit(None, "a member joins", Value::map([("name", name.into())]));
-            tx.put(TokenRow { used: Some(*key), ..t });
-            Ok(true)
-        }
-    }
-}
 /// What once let this machine in must not let it in again.
 pub fn forget_member_tokens(v: &View, tx: &mut Tx, name: &str, key: &PublicKey) {
     let its = |t: &TokenRow| t.member && (t.name == name || t.used == Some(*key));
     v.rows::<TokenRow>("").into_iter().filter(its).for_each(|t| tx.drop_row(t));
     tx.audit(None, "a member is taken out", Value::map([("name", name.into())]));
 }
+/// What a person has typed: the code from the screen of the machine, or the whole fingerprint of its key.
+fn vouches(name: &str, key: &PublicKey, typed: &str) -> bool {
+    typed == key.fingerprint() || same_code(typed, &node_code(name, key))
+}
 fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fault> {
     let waiting = v.rows::<TokenRow>("").into_iter().filter(|t| !t.member && t.name == name);
     let Some(t) = waiting.into_iter().find(|t| t.used.is_some() && t.refused.is_none()) else {
         return match named(v, name) {
-            Ok(m) if m.key.is_some_and(|k| k.fingerprint() == fingerprint) => Ok(()),
+            Ok(m) if m.key.is_some_and(|k| vouches(name, &k, fingerprint)) => Ok(()),
             _ => Err(Fault::new("NotFound", format!("no machine asks to join as {name}"))),
         };
     };
     let (key, q) = (t.used.expect("just checked"), t.asks.clone().expect("written together"));
-    if key.fingerprint() != fingerprint {
+    if !vouches(name, &key, fingerprint) {
+        if !fingerprint.starts_with("SHA256:") {
+            return Err(Fault::new("WrongCode", "this is not the code of the machine that asks").fix(
+                "read it from the screen of the new machine. If it is the same there, somebody else is asking",
+            ));
+        }
         let text = format!("the machine that asks has the key {key}. Compare it with the machine's screen");
         return Err(Fault::new("WrongKey", text));
     }
+    take_in(v, tx, t, key, &q)
+}
+/// Somebody has vouched for this machine and this key: a person who compared it, or a proof.
+fn take_in(v: &View, tx: &mut Tx, t: TokenRow, key: PublicKey, q: &JoinRequest) -> Result<(), Fault> {
+    let name = t.name.clone();
+    let name = name.as_str();
     // Another one may have come with the same key since it asked.
     tunnel_key_is_free(v, &q.facts.tunnel_key, t.replace.as_ref())
         .map_err(|why| Fault::new("BadTunnelKey", why))?;
@@ -504,6 +538,21 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
         return Ok(());
     }
     // An older core may have lost the mark that this is a new key and no new machine.
+    enroll(v, tx, name, t.labels.clone(), t.closed.clone(), key, q)?;
+    tx.drop_row(t);
+    Ok(())
+}
+/// The one way in for a new node, whoever has vouched for it.
+pub(crate) fn enroll(
+    v: &View,
+    tx: &mut Tx,
+    name: &str,
+    labels: BTreeMap<String, String>,
+    closed: Option<Closed>,
+    key: PublicKey,
+    q: &JoinRequest,
+) -> Result<Id, Fault> {
+    tunnel_key_is_free(v, &q.facts.tunnel_key, None).map_err(|why| Fault::new("BadTunnelKey", why))?;
     if named(v, name).is_ok() {
         return Err(Fault::new("NameTaken", format!("there is a node {name} already")));
     }
@@ -518,24 +567,24 @@ fn accept(v: &View, tx: &mut Tx, name: &str, fingerprint: &str) -> Result<(), Fa
     tx.put(NodeRow { rev: 0, hello, booted: 0 });
     tx.put(MachineRow {
         rev: 0,
-        node,
+        node: node.clone(),
         name: name.into(),
         key: Some(key),
         address,
-        labels: t.labels.clone(),
+        labels,
         state: NodeState::Silent,
         since: tx.now,
         why: "it has not connected yet".into(),
         drain: None,
+        battery: None,
         dead: None,
         blocked: None,
         over: vec![],
-        closed: t.closed.clone().or_else(|| q.facts.closed.then(|| by_its_settings(tx.now))),
+        closed: closed.or_else(|| q.facts.closed.then(|| by_its_settings(tx.now))),
         locked: None,
     });
     tx.audit(None, "node accepted", Value::map([("name", name.into()), ("key", key.fingerprint().into())]));
-    tx.drop_row(t);
-    Ok(())
+    Ok(node)
 }
 
 /// Everything that is still on a node and not over.
@@ -692,6 +741,18 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
                 _ => (m.word().to_owned(), m.why.clone()),
             },
         };
+        let why = match &m.battery {
+            Some(b) if why.is_empty() => format!("takes nothing new, because it {b}"),
+            Some(b) => format!("{why}. It {b}"),
+            None => why,
+        };
+        // Its settings are not what somebody meant. Nothing follows from that here.
+        let unknown = hello.as_ref().map(|h| h.unknown.join(". ")).unwrap_or_default();
+        let why = match (why.is_empty(), unknown.is_empty()) {
+            (_, true) => why,
+            (true, false) => unknown,
+            (false, false) => format!("{why}. {unknown}"),
+        };
         let (cpu, memory) = hello.as_ref().map_or((0, 0), |h| (h.cpu_milli, h.memory_bytes));
         let program = hello.as_ref().map(|h| h.program.clone()).unwrap_or_default();
         out.push(NodeView {
@@ -743,9 +804,36 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
     out
 }
 
+/// What a person should know before they say that a machine is off.
+async fn about(v: &View, live: &Nodes, name: &str, now: u64) -> Result<AboutNode, Fault> {
+    let m = named(v, name)?;
+    let node = list(v, live, now).into_iter().find(|n| n.id == m.node.as_str());
+    let node = node.ok_or_else(|| unknown(name))?;
+    let zone = |m: &MachineRow| m.labels.get("zone").cloned().unwrap_or_default();
+    let others = machines(v).into_iter().filter(|o| o.node != m.node);
+    let near = others.filter(|o| live.last_pulse(&o.node).is_some_and(|l| l + crate::loss::SILENT_MS > now));
+    let near: Vec<(Id, String)> = near.map(|o| (o.node.clone(), zone(&o))).collect();
+    let (seen, _) = live.ask_neighbours(&near, &m.node, &zone(&m), now).await;
+    let names = |ids: &mut dyn Iterator<Item = Id>| {
+        let all: BTreeSet<String> = ids.map(|i| label(v, &i)).collect();
+        all.into_iter().collect::<Vec<_>>()
+    };
+    Ok(AboutNode {
+        node,
+        heard: live.last_pulse(&m.node),
+        now,
+        seen,
+        copies: names(&mut on(v, &m.node).into_iter().map(|c| c.workload)),
+        disks: names(&mut volumes_on(v, &m.node).into_iter()),
+    })
+}
+
 /// What people ask about nodes. Members of the store are the server's business.
 pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Result<ClusterReply, Fault> {
     let now = db.world.now();
+    if let ClusterRequest::AboutNode { name } = &q {
+        return about(&db.view(), nodes, name, now).await.map(|a| ClusterReply::About(Box::new(a)));
+    }
     let change = |f: &mut (dyn FnMut(&View, &mut Tx) -> Result<(), Fault> + Send)| {
         // A closure per request would need a type for each; one loop is enough.
         let mut tx = db.tx(who);
@@ -812,6 +900,7 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
                 confirm_dead(v, tx, name, boot, reason, who)
             }
             ClusterRequest::RemoveNode { name } => remove(v, tx, name),
+            ClusterRequest::AboutNode { .. } => unreachable!("above"),
             _ => Err(Fault::new("NotHere", "this core is not a member of a replicated store")),
         }
     };

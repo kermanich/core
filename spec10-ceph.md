@@ -2,7 +2,7 @@
 
 `Volume` with `class: ceph`: an image in a Ceph cluster that somebody else runs. The disk is not in a machine, so when the machine is lost, the program goes on elsewhere with its data. kermanich does not install Ceph yet.
 
-**State:** built. Tested against a cluster made of code, and with [`e2e/ceph`](e2e/ceph) against a small real one (Ceph 18.2.7, Linux 6.12, five virtual machines with arm64). Deleting an image, a take-over with the proof that the machine is off (`Off`), and a lost monitor or OSD have not been tried there. What is missing stands at the end.
+**State:** built. Tested against a cluster made of code, and with [`e2e/ceph`](e2e/ceph) against a small real one (Ceph 18.2.7, Linux 6.12, five virtual machines with arm64). Deleting an image, a take-over with the proof that the machine is off (`Off`), and a lost monitor or OSD have not been tried there. Snapshots, `from` and the pool in the image (section 5) have not been tried with a real cluster at all. What is missing stands at the end of section 6.
 
 ## 1. The one rule
 
@@ -27,6 +27,7 @@ spec:
   class: ceph
   size: 20Gi
   ceph: {cluster: main}      # may be left out: `main`
+  snapshots: {every: 6h, keep: 3d}   # may be left out
 ```
 
 The cluster belongs to the installation and not to a project, like the power controllers. An `Owner` sets it:
@@ -62,7 +63,7 @@ The second row is a limit of Ceph: `profile rbd` cannot be made narrower than th
 
 `rbd`, `rados` and `ceph` are run as programs, without the settings of the machine (`-c /dev/null`), with the login in memory (`--keyfile` on a memfd) and with an end to every wait. Nothing is linked: Ceph is LGPL, and we ship none of it.
 
-The image is `vol-<ID>`, mapped with `exclusive` and `noshare`. `noshare` gives each image a client of its own, so the owner of a lock is exactly one mapping. Reads and writes have no time limit: a program that hangs is better than one that believes its data is safe. On top lies LUKS, as for every disk of ours; Ceph sees only ciphertext. It stays mapped as long as the volume belongs to the machine, not only while a copy runs, so the lock says where the volume is.
+The image is `vol-<ID>`, mapped with `exclusive` and `noshare`. `noshare` gives each image a client of its own, so the owner of a lock is exactly one mapping. Reads and writes have no time limit: a program that hangs is better than one that believes its data is safe. On top lies LUKS, as for every disk of ours; Ceph sees only ciphertext. In LUKS lies a pool of LVM with the volume and its snapshots (section 5). It stays mapped as long as the volume belongs to the machine, not only while a copy runs, so the lock says where the volume is.
 
 In the storage, beside the image:
 
@@ -90,7 +91,7 @@ Taking an image, by the order with the number *n*:
 
 **A client from an earlier boot of the same machine** gets an hour: its kernel is gone.
 
-**Giving back:** unmount, close LUKS, unmap, and only then empty the note.
+**Giving back:** unmount, switch off the volume and the pool, close LUKS, unmap, and only then empty the note. Each step looks at what is left, so it goes on after a stop between any two. The pool is taken out of the kernel with `dmsetup` and not with LVM, which would have to read the image first: one that belongs to another machine by now cannot be read any more.
 
 **A machine that was cut off and is back** hears that the order is over, stops its copy, unmounts, unmaps, and only then says that the volume is gone. Its mapping is dead and its filesystem shows errors meanwhile. That is not a broken disk: `rbd` devices are not among the disks that `node/spec9-care.md` watches, and the volume says that it was taken away. After that the machine can map again, without a restart: a new mapping is a new client.
 
@@ -107,26 +108,69 @@ Taking an image, by the order with the number *n*:
 | The image has a higher number than the core knows | a question to a person: `take-it` or `look-again` |
 
 - An old copy counts as over only when **all** its disks have moved like this. One with a local disk waits.
+- **Copies with a number** (`StatefulService`, `volumes.<name>.class: ceph`): the disks of one number stay together, and those of different numbers go to different machines while there are some. A drain takes copy and disks along, at most `maxDown` at a time. From a lost machine they go only with the proof that it is off, and then the number goes on with its disks: `replace`, which gives up a number with its content, is not needed and leaves such a number alone.
+- A disk that no copy uses leaves a lost machine without that proof, because nobody can still be writing.
 - Power (`power.rs`) is taken only for what the storage cannot settle by itself.
 - A larger `size` is given when the program starts the next time, because the lock keeps `rbd resize` out.
 - Delete: as for local disks. The image is kept for `keepAfterDelete`, and `rbd rm` needs a signature.
 
-## 5. Limits
+## 5. Snapshots, and what is in an image
+
+```
+image (mapped exclusive) → LUKS2 → volume group kermanich-vol-<ID> → thin pool → volume, snapshots → ext4
+```
+
+**Why the snapshots are not Ceph's.** `rbd snap create` needs the lock of the image (`src/librbd/Operations.cc`, `C_InvokeAsyncRequest`), and a mapping with `exclusive` gives it to nobody. Without `exclusive` the kernel would lend the lock to whoever asks, and the first of the three things in section 1 would be gone. So the snapshots lie in the image, and it is the same code as for local volumes: pool, rule, names, what goes first when it fills up (`node/spec7.md`, section 3).
+
+- `snapshots`, `kermanich operate Volume/x snapshot` and `from` work as for local volumes. To keep fewer, a person has to sign.
+- **They go where the image goes**, also to the machine that takes it over from a lost one. A wish for one by hand is carried out once: the next machine does not make it again.
+- **They are no backup.** They are lost with the image.
+- **Every image has this layout.** One without it is refused with the reason, and nothing in it is changed.
+
+**Room.** The pool has twice the size of the volume. Without snapshots it can never be full. An image is therefore a little more than twice as large as its volume, and Ceph takes only what is written. With snapshots a volume can take up to about twice its size, times the copies that Ceph keeps. If the pool fills up, the rule for local volumes holds: no new snapshots from 70 %, and from 80 % the oldest goes, then the next. The volume never goes.
+
+**Only the agent opens such a group.** LVM on a machine switches on what it finds. Here nothing may, before the machine has the image:
+
+| What | Against what |
+|---|---|
+| LUKS lies below LVM | nothing on the machine sees a volume group in an image before the agent has the claim and the lock, and opens it |
+| the system ID `kermanich-volume` in the group; the agent gives it with each command | `vgchange -ay`, `lvremove` and `lvchange` of the machine, at its start or by hand. Tried with LVM 2.03.31. While a volume is in use, `vgs` and `lvs` list its group. LVM wants that (`include_active_foreign_vgs` in `tools/reporter.c`, `vgchange.c` and `lvchange.c`), so that root can switch such a group off: `vgchange -an` by hand works on what nobody uses, and `lvchange -ay -K` on one snapshot by its name. Nothing can be changed or deleted |
+| `--setautoactivation n` | the same again, for LVM's own automatic start |
+| a udev rule in `/run/udev/rules.d` for the names `kermanich-vol-*` | udev still ran LVM for each opened image. It could do nothing, and left a failed unit of systemd each time |
+| `--devices` with exactly one device, and a lock folder for each group | an image that does not answer holds no command for another one or for local volumes. Commands for local volumes do not see our images, by a filter that leaves the settings of a person in force (`node/spec7.md`, "A volume that a killed command has stopped") |
+
+Debian 13 uses neither a devices file nor a system ID, and nothing in `/etc/lvm` is changed. No filter by name: LVM accepts a disk if any of its names fits.
+
+**Two images never look like one group.** Each group has the ID of its volume in its name, and is made new for each image, also with `from`: the content is copied into it, and the group is not.
+
+**`from`** copies on the machine that has the volume of the snapshot open, so the new volume is made there, and follows if that one moves meanwhile. It is copied from inside one LUKS into the other, which has a key of its own. Meanwhile that volume can be used and cannot leave the machine. If its pool gets to 80 %, the copy is given up, because then the snapshot may have to go. If the snapshot is not there, nothing is made. The new image is marked as complete only at the end; before that the next try begins again. The new volume has to be at least as large. A snapshot of another class cannot be the source.
+
+**After a cut or a take-over** the new machine opens a pool that was cut off in the middle. It does the same as for local volumes (`node/spec7.md`, "After a power cut"): blocks that belong to nobody are given back, a snapshot that was not finished is dropped, and real damage is left to a person with nothing changed. In an image devices with low numbers that LVM does not know are looked at too, because nobody else can own them, and they would keep their room.
+
+**Growing:** image, then LUKS and the label of LVM, the map of the pool, the pool, the volume, and the file system. Each step only if something is smaller than it should be, so it goes on after a stop between any two.
+
+## 6. Limits
 
 - A lost machine costs about a minute, and then the time to map, to open and to check the filesystem: 76 s in the test, with an almost empty volume of 1 GiB.
 - Entries on the blocklist are never taken off by us, and end after five years. One is left for each time that an image was taken from somebody. An empty claim is left for each order.
 - One order at a time and image. Nothing here is fast with hundreds of volumes on one lost machine; that was not measured.
 
-**Not for this class yet, and refused in the plan:** `snapshots`, `from`, `mode: shared` (CephFS) and the disks of a StatefulService. Backup is not made either. The orders have the places for snapshots and `from` already (`VolumeWant::Image`), so that no stored row has to change.
+- A write goes through one more layer, the thin pool. How much slower that is was not measured.
+- A take-over needs the time to check the map of the pool as well. Not measured with a large volume.
+- For the length of a snapshot the volume stops writing for a moment.
 
-## 6. Tests
+**Not for this class yet:** `mode: shared` (CephFS) is refused in the plan. Backup is not made either.
+
+## 7. Tests
 
 | What | Where |
 |---|---|
 | Four machines in a random order of commands, deaths, restarts and kernels that act late: never two that can write, and afterwards one gets the image | `rbd.rs`, 20,000 seeds once, few in each run (`SEEDS`) |
 | The lock that the kernel breaks by itself; a take-over that dies between two steps; two with one number; a client that is no single one; a machine that maps again with and without a restart | `rbd.rs` |
 | The way through LUKS and mounts, and a copy that still holds the old one | `ebs.rs` |
-| Drain, loss, return, nowhere to go, what waits for the proof, delete, a core from a backup | `crates/control/src/tests/ceph.rs`, against machines made of code |
+| Snapshots by hand and by the rule, a pool that fills up, `from` with everything that can be missing, giving back while a snapshot is read | `ebs.rs`, with a pool made of code |
+| Only we open a pool; `from` shares no name or ID; growth that stops between any two steps; cuts while snapshots come and go; full speed into a nearly full pool; an image that is taken away, does not answer or is damaged | `ebs.rs`, `real_disks`, with LVM and LUKS as they are (`node/tests/real-disks.sh`) |
+| Drain, loss, return, nowhere to go, what waits for the proof, delete, a core from a backup, copies with a number, snapshots that go along, `from` on the right machine and when that one is lost | `crates/control/src/tests/ceph.rs`, against machines made of code |
 | A machine that is cut off while it writes, and is back; the volume goes back to it without a restart; a machine that is reset; growing; what the login may do | [`e2e/ceph`](e2e/ceph), with a real cluster and real kernels |
 
 The real cluster found what the one made of code could not: with the lock held by the kernel, nobody can write the metadata of an image. The notes stood there at first.
@@ -135,7 +179,8 @@ The real cluster found what the one made of code could not: with the lock held b
 
 - **Ceph**, documentation (tentacle) on exclusive locks, `rbd`, snapshots, the blocklist and capabilities. Source `82423b2a6acc` and v18.2.7, which Debian 13 has: `src/mon/MonCap.cc` (what `profile rbd` may do), `src/mon/OSDMonitor.cc` (a new entry replaces the old one, one hour by default), `src/osd/OSDCap.cc`, `src/cls/lock/cls_lock.cc` (the claim), `src/librbd/Operations.cc`, `src/tools/rbd/action/`, `src/tools/rados/rados.cc`. LGPL, read only.
 - **Linux** `c912c0c963de`: `drivers/block/rbd.c`, `net/ceph/mon_client.c`: `exclusive`, and when the kernel breaks a lock by itself. GPL, read only.
-- **ceph-csi** `a58ba3233042` (Apache-2.0): `internal/rbd/rbd_attach.go`, `internal/util/cephcmds.go`, `internal/csi-addons/networkfence/fencing.go`, `docs/`. It fences whole addresses, on the word of a person or an operator. We shut out the one client that has the image. Its issue 4966: a recursive delete of a folder in which the volume was still mounted destroyed the data. We only ever remove empty folders.
+- **LVM** 2.03.31 `3a6e221c569e`: `man lvmsystemid`, `lvmthin`, `lvmdevices`, `udev/69-dm-lvm.rules.in`. **thin-provisioning-tools** v1.1.0 `b745ab35057b`: `src/thin/check.rs`, `src/pdata/space_map/checker.rs`. **Linux** `Documentation/admin-guide/device-mapper/thin-provisioning.rst`. GPL, read only, and run as programs.
+- **ceph-csi** `a58ba3233042` (Apache-2.0): `internal/rbd/rbd_attach.go`, `internal/util/cephcmds.go`, `internal/csi-addons/networkfence/fencing.go`, `docs/`. It fences whole addresses, on the word of a person or an operator. We shut out the one client that has the image. Its issue 4966: a recursive delete of a folder in which the volume was still mounted destroyed the data. We only ever remove empty folders. Its snapshots are Ceph's (`internal/rbd/snapshot.go`), and it can make them because it maps without `exclusive`.
 - **Rook** `4778e5f2914c` (Apache-2.0): `Documentation/Storage-Configuration/Block-Storage-RBD/block-storage.md`, "Node Loss", and `ceph-csi-common-issues.md`. A person taints the node, or the volume waits until somebody deletes the pod by force. That is the case this spec is about.
 
 What is different: Kubernetes knows a volume that is attached and a node that is gone, and leaves the proof between them to others. Here the volume moves only with the proof, and the machine that takes the image makes it.

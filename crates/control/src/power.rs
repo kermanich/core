@@ -15,6 +15,7 @@ use crate::{
     loss::{GRACE_MS, LOST_MS, REPLACE_MS, SILENT_MS},
     nodes::{self, MachineRow, NodeState},
     operations, people,
+    upkeep::updates,
     world::sleep_ms,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -219,7 +220,9 @@ pub fn decide(v: &View, r: &PowerRow, f: &Facts) -> Do {
         return Do::Wait(format!("{} is switched off first", name(&x.node)));
     }
     let member = hosts_member(v, &m, &f.members);
-    if r.is.automatic && checked.same && member == Some(false) {
+    // An update told it to start again, so it may only be slow. Until its time is over only a person decides.
+    let restarts = updates::restarts(v, &m.node, f.now);
+    if r.is.automatic && checked.same && member == Some(false) && restarts.is_none() {
         let fresh = |m: &&MachineRow| m.dead.as_ref().is_some_and(|d| d.off && f.now < d.at + REPLACE_MS);
         return match all.iter().find(fresh) {
             Some(x) => Do::Wait(format!("{} was switched off a moment ago. One in ten minutes", x.name)),
@@ -227,6 +230,7 @@ pub fn decide(v: &View, r: &PowerRow, f: &Facts) -> Do {
         };
     }
     let mut tell = vec![format!("is switched off hard, in the boot {boot}")];
+    tell.extend(restarts.map(|why| format!("{why}, and may still come back by itself")));
     tell.push(format!("go on elsewhere then: {}", programs.join(", ")));
     let others = nodes::on(v, &m.node).len().saturating_sub(programs.len());
     if others > 0 {
@@ -439,6 +443,15 @@ impl Power {
                 self.change("core", |v, tx| {
                     let Some(mut r) = same_row(v, r) else { return Ok(()) };
                     r.cut = Some(cut(boot(v, &r.node), &by, 0, tx.now));
+                    // Left over from a restart that took too long.
+                    if let Some(op) = asks(v, &r.node) {
+                        operations::finish(
+                            tx,
+                            op,
+                            Phase::Cancelled,
+                            "it is switched off without a signature",
+                        );
+                    }
                     tx.audit(None, "a lost machine is being switched off", about(&m.name, &r));
                     tx.put(r);
                     Ok(())

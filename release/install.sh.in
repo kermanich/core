@@ -1,0 +1,295 @@
+#!/bin/sh
+# Installs kermanich. Read it first if you like:
+#
+#   curl -fsSLO https://kermanich.github.io/get/install.sh
+#   sh install.sh --plan
+#
+# On your own computer, the command line alone:     sh install.sh
+# On a server with Debian 13, all programs:         sudo sh install.sh --server --installation <name>
+# Take the command line away again:                 sh install.sh --remove
+#
+# Everything is one function that begins at the last line, so half of this file does nothing.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: sh install.sh [options]
+  --plan              Say what would be done, and do nothing
+  --version <v>       This release, such as 0.3.1. Without it the newest
+  --to <folder>       Where `kermanich` goes. Without it ~/.local/bin, and /usr/local/bin for root
+  --from <folder>     Take a release from a folder that `kermanich release get` made. Needs no internet
+  --mirror <address>  Get everything from this address. It need not be trusted
+  --remove            Take away what this script has installed
+  --server            Get the programs for a server and start `kermanich setup`. All options after this
+                      one are for `kermanich setup`: --installation prod for the first server, and
+                      --join <token> for every other one. `kermanich member add <name>` prints the token
+EOF
+}
+say() { printf '%s\n' "$*" >&2; }
+stop() {
+    say "error: $1"
+    [ -z "${2:-}" ] || say "  next: $2"
+    exit 1
+}
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# Keys that may sign a release, from core/release/keys. The spare one may end the main one.
+keys() {
+    cat <<'EOF'
+@KEYS@
+EOF
+}
+get() { # address, file, size limit in bytes
+    say "  $1"
+    case $1 in https://*) only='=https' ;; *) only='=http,https' ;; esac
+    if has curl; then
+        curl -fsSL --proto "$only" --proto-redir "$only" --retry 3 --connect-timeout 20 --max-time 3600 --max-filesize "$3" -o "$2" -- "$1" && return
+    elif has wget; then
+        wget -q -T 60 -O "$2" -- "$1" && return
+    else
+        stop "neither curl nor wget is here" "install one of them"
+    fi
+    stop "$1 cannot be downloaded" "is there a way to the internet? Otherwise take --from <folder>"
+}
+sum_of() { if has sha256sum; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1; }
+size_of() { wc -c <"$1" | tr -d ' '; }
+print_of() { printf '%s\n' "$1" | ssh-keygen -l -f - | cut -d' ' -f2; }
+# signed <file> <purpose>: prints `main` or `spare`. The signature lies next to the file.
+signed() {
+    for who in main spare; do
+        if ssh-keygen -Y verify -f "$work/allowed" -I "$who" -n "$2" -s "$1.sig" <"$1" >/dev/null 2>&1; then
+            echo "$who"
+            return
+        fi
+    done
+    stop "$(basename "$1"): the signature is wrong. Nothing of it was used" "try it again. If it happens twice, do not use it, and tell us"
+}
+allow() { # writes the keys that count, without those in the file `ended`
+    : >"$work/allowed"
+    keys | while read -r role key; do
+        case $role in main | spare) ;; *) continue ;; esac
+        if [ -s "$work/ended" ] && grep -qxF "$(print_of "$key")" "$work/ended"; then continue; fi
+        echo "$role $key" >>"$work/allowed"
+    done
+    [ -s "$work/allowed" ] || stop "this script knows no key that signs releases"
+}
+field() { sed -n "s/^$2 //p" "$1"; } # file, word
+is_version() { printf '%s\n' "$1" | grep -qE '^0\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$'; }
+later() { # whether version $1 is later than $2
+    awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); exit !(x[2] + 0 > y[2] + 0 || (x[2] + 0 == y[2] + 0 && x[3] + 0 > y[3] + 0)) }'
+}
+
+index() { # sets `newest`, if the list is signed, still holds, and is not older than one seen before
+    get "$home/index.txt" "$work/index.txt" 1000000
+    get "$home/index.txt.sig" "$work/index.txt.sig" 10000
+    # `|| exit`: whoever asks `if (index)` has switched `set -e` off.
+    by=$(signed "$work/index.txt" index@kermanich) || exit 1
+    [ "$(head -n 1 "$work/index.txt")" = "kermanich index 1" ] ||
+        stop "this script is too old for the list of releases" "get a new one: https://kermanich.github.io/get/install.sh"
+    number=$(field "$work/index.txt" number) until=$(field "$work/index.txt" until)
+    before=0
+    [ ! -f "$seen" ] || before=$(head -n 1 "$seen")
+    [ "$number" -ge "$before" ] || [ "$by" = spare ] ||
+        stop "the list of releases there has number $number, and this computer has seen $before: somebody shows an old one" "--version <version>, if you know which one you want"
+    [ "$(date -u +%Y%m%d)" -le "$(echo "$until" | tr -d -)" ] ||
+        stop "the list of releases was good until $until. There should be a newer one" "--version <version>, if you know which one you want"
+    if [ "$by" = spare ]; then
+        field "$work/index.txt" ended >>"$work/ended"
+        allow
+    fi
+    newest=$(field "$work/index.txt" newest)
+    [ -z "$plan" ] || return 0
+    # `kermanich` reads the same file, so nobody can lead this computer back to an older list.
+    mkdir -p "$(dirname "$seen")"
+    { echo "$number" && sort -u "$work/ended"; } >"$seen.new"
+    mv -f "$seen.new" "$seen"
+}
+not_withdrawn() {
+    line=$(field "$work/index.txt" withdrawn | grep "^$(echo "$1" | sed 's/\./\\./g') " || true)
+    [ -z "$line" ] || stop "release $1 was taken back: ${line#* why }" "$(echo "$line" | cut -d' ' -f3 | sed 's/^/--version /')"
+}
+# fetch <name>: a file of the release, checked, as $work/release/<name>
+fetch() {
+    line=$(field "$work/release/release.txt" file | awk -v n="$1" '$3 == n')
+    [ -n "$line" ] || stop "release $version has no file $1" "there are programs for Linux and macOS, on amd64 and arm64"
+    size=$(echo "$line" | cut -d' ' -f2)
+    if [ -n "$from" ]; then
+        [ -f "$from/$1" ] || stop "$from has no $1" "kermanich release get $version --to <folder>, with the kind of this machine"
+        cp "$from/$1" "$work/release/$1"
+    else
+        get "$files/v$version/$1" "$work/release/$1" "$size"
+    fi
+    [ "$(size_of "$work/release/$1")" = "$size" ] || stop "$1 has $(size_of "$work/release/$1") bytes instead of $size: it was cut off, or is another file" "try it again"
+    [ "$(sum_of "$work/release/$1")" = "${line%% *}" ] || stop "$1 is not the file that was signed. Nothing of it was used" "try it again. If it happens twice, tell us"
+}
+
+remove() {
+    if [ -x /usr/local/lib/kermanich/kermanich ]; then
+        say "This machine is a server of kermanich, and these are its own programs. To take them off:"
+        say "  sudo kermanich uninstall --plan"
+        exit 1
+    fi
+    [ -f "$record" ] || stop "this script has installed nothing here for $(id -un)" "installed with Homebrew or apt? Then remove it with that"
+    file=$(sed -n 1p "$record") was=$(sed -n 2p "$record")
+    if [ ! -e "$file" ]; then
+        say "$file is gone already"
+    elif [ "$(sum_of "$file")" != "$was" ]; then
+        stop "$file is not what this script has installed, so it stays" "delete it yourself, and then $record"
+    elif [ -n "$plan" ]; then
+        say "Would delete $file"
+        exit 0
+    else
+        rm -f "$file"
+        say "Deleted $file"
+    fi
+    [ -n "$plan" ] || rm -f "$record"
+    [ ! -d "$config" ] || say "$config stays. It has your key for installations, if you made one. To delete it: rm -r $config"
+}
+
+main() {
+    plan='' version='' to='' from='' mirror=${KERMANICH_MIRROR:-} what=laptop
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --version | --to | --from | --mirror) [ $# -ge 2 ] || stop "$1 needs a value" ;;
+        esac
+        case $1 in
+        --plan) plan=1 ;;
+        --version) version=$2 && shift ;;
+        --to) to=$2 && shift ;;
+        --from) from=$2 && shift ;;
+        --mirror) mirror=$2 && shift ;;
+        --remove) what=remove ;;
+        --server) what=server && shift && break ;;
+        -h | --help) usage && exit 0 ;;
+        *) stop "unknown option $1" "sh install.sh --help" ;;
+        esac
+        shift
+    done
+    asked=$version root=''
+    [ "$(id -u)" != 0 ] || root=1
+    if [ -n "$root" ]; then
+        config=/etc/kermanich cache=/var/lib/kermanich-releases seen=/var/lib/kermanich-releases/releases-seen
+        to=${to:-/usr/local/bin}
+    else
+        config=${KERMANICH_REMOTE:-$HOME/.config/kermanich}
+        cache=${XDG_DATA_HOME:-$HOME/.local/share}/kermanich seen=$config/releases-seen
+        to=${to:-$HOME/.local/bin}
+    fi
+    record=$cache/installed-by-script
+    [ "$what" != remove ] || { remove && exit 0; }
+
+    case $(uname -s) in Linux) os=linux ;; Darwin) os=macos ;; *) stop "there are no programs for $(uname -s)" "on Windows take WSL" ;; esac
+    case $(uname -m) in x86_64 | amd64) cpu=amd64 ;; aarch64 | arm64) cpu=arm64 ;; *) stop "there are no programs for the processor $(uname -m)" ;; esac
+    # A shell of the other kind on an Apple processor says x86_64.
+    [ "$os" != macos ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != 1 ] || cpu=arm64
+    if [ "$what" = server ]; then
+        [ "$os" = linux ] || stop "a server needs Debian 13, and this is $(uname -s)" "leave --server out to get the command line for this computer"
+        [ -n "$plan$root" ] || stop "installing a server needs root" "the same with sudo"
+        # Said before a long download. `kermanich setup` looks at everything else.
+        grep -q '^ID=debian' /etc/os-release && grep -qE '^VERSION_ID="?13"?$' /etc/os-release || stop "this is not Debian 13, the only system for servers so far"
+    fi
+    has ssh-keygen || stop "ssh-keygen is missing, which checks the signature" "install openssh-client (Debian, Ubuntu), openssh-clients (Fedora) or openssh-keygen (Alpine)"
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 130' INT TERM HUP
+    mkdir "$work/release"
+    : >"$work/ended"
+    [ ! -f "$seen" ] || sed 1d "$seen" >"$work/ended"
+    allow
+    home=https://kermanich.github.io/get files=https://github.com/kermanich/core/releases/download
+    [ -z "$mirror" ] || home=${mirror%/} files=${mirror%/}
+
+    if [ -n "$from" ]; then
+        say "Looking at $from"
+        for f in release.txt release.txt.sig; do
+            [ -f "$from/$f" ] || stop "$from has no $f" "take a folder from \`kermanich release get\`"
+            cp "$from/$f" "$work/release/$f"
+        done
+    else
+        [ -z "$version" ] || is_version "$version" || stop "\`$version\` is no version, such as 0.3.1"
+        say "Downloading"
+        if [ -z "$version" ]; then
+            index
+            version=$newest
+        elif (index) 2>"$work/why"; then
+            : # Only its file is needed: whether this version was taken back.
+        else
+            say "Nobody knows whether $version was taken back: $(sed -n 's/^error: //p' "$work/why")"
+            : >"$work/index.txt"
+        fi
+        not_withdrawn "$version"
+        get "$files/v$version/release.txt" "$work/release/release.txt" 1000000
+        get "$files/v$version/release.txt.sig" "$work/release/release.txt.sig" 10000
+    fi
+    signed "$work/release/release.txt" release@kermanich >/dev/null || exit 1
+    [ "$(head -n 1 "$work/release/release.txt")" = "kermanich release 1" ] || stop "this script is too old for that release" "get a new one: https://kermanich.github.io/get/install.sh"
+    is=$(field "$work/release/release.txt" version)
+    [ -z "$version" ] || [ "$is" = "$version" ] || stop "this is release $is, not $version. Nothing of it was used"
+    version=$is
+    say "Release $version of $(field "$work/release/release.txt" made): the signature is good"
+
+    if [ "$what" = server ]; then server "$@"; else laptop; fi
+}
+unpack() { # archive, folder
+    mkdir -p "$2"
+    tar -xzf "$1" -C "$2" kermanich
+    [ "$("$2/kermanich" --version)" = "kermanich $version" ] || stop "the program does not start here, or says another version: $("$2/kermanich" --version 2>&1 | head -n 1)"
+}
+laptop() {
+    old=''
+    [ ! -x "$to/kermanich" ] || old=$("$to/kermanich" --version 2>/dev/null | cut -d' ' -f2 | cut -d- -f1)
+    if [ -L "$to/kermanich" ]; then
+        stop "$to/kermanich is a link that something else has made ($(readlink "$to/kermanich"))" "on a server: kermanich upgrade. Otherwise --to <folder>"
+    fi
+    if [ -n "$old" ] && is_version "$old" && later "$old" "$version" && [ -z "$asked" ]; then
+        stop "$old is installed, which is newer than $version" "--version $version, if you want to go back"
+    fi
+    name=kermanich-cli-$version-$os-$cpu.tar.gz
+    if [ -n "$plan" ]; then
+        say "Would get $name, check it, and put the program \`kermanich\` into $to${old:+ in place of $old}."
+        say "Nothing else on this computer changes. --remove takes it away."
+        exit 0
+    fi
+    fetch "$name"
+    unpack "$work/release/$name" "$work/new"
+    mkdir -p "$to" "$cache"
+    # First next to it, so that at each moment the old one or the new one is there.
+    cp "$work/new/kermanich" "$to/.kermanich.new"
+    chmod 755 "$to/.kermanich.new"
+    mv -f "$to/.kermanich.new" "$to/kermanich"
+    printf '%s\n%s\n' "$to/kermanich" "$(sum_of "$to/kermanich")" >"$record"
+    say "Installed: $to/kermanich $version"
+    case ":$PATH:" in
+    *":$to:"*) ;;
+    *)
+        say "Your shell does not look there yet. Add this line to ~/.profile or ~/.zprofile, and open a new terminal:"
+        say "  export PATH=\"$to:\$PATH\""
+        ;;
+    esac
+    say "Next: kermanich --help"
+    say "Take it away again: sh install.sh --remove"
+}
+server() {
+    name=kermanich-$version-linux-$cpu.tar.gz
+    folder=/var/cache/kermanich/releases/v$version
+    if [ -n "$plan" ]; then
+        say "Would get $name, check it, put it into $folder,"
+        say "and start from there, as root:"
+        say "  kermanich setup --from $folder $*"
+        say "setup installs all programs of kermanich and the Debian packages that they need, and starts them."
+        exit 0
+    fi
+    fetch "$name"
+    unpack "$work/release/$name" "$work/new"
+    (umask 077 && mkdir -p "$folder")
+    for f in release.txt release.txt.sig "$name"; do mv -f "$work/release/$f" "$folder/$f"; done
+    say "Starting: kermanich setup --from $folder $*"
+    # Not in the pipe that this script may come from: setup asks questions.
+    if (: </dev/tty) 2>/dev/null; then exec </dev/tty; fi
+    code=0
+    "$work/new/kermanich" setup --from "$folder" "$@" || code=$?
+    [ "$code" = 0 ] || say "setup has stopped, and can be repeated: run the same command again"
+    exit "$code"
+}
+
+main "$@"

@@ -5,10 +5,11 @@
 use kermanich_model::{Id, Object, PlanLine};
 use kermanich_proto::{
     BoxFuture, Fault,
-    cloud::{AdoptRequest, AdoptResult, Inventory, Look, MissingRight},
+    cloud::{AdoptRequest, AdoptResult, Bill, Inventory, Look, MissingRight, Price, Quote},
     engine::{
         Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject,
     },
+    proof::{Vouch, Vouched},
     wire,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -220,6 +221,31 @@ impl Engine for Remote {
         Box::pin(async move {
             match self.ask(Request::Rights(Box::new(l.clone())), ACCOUNT).await? {
                 Reply::Rights(r) => Ok(r),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn prices<'a>(&'a self, q: &'a Quote) -> BoxFuture<'a, Result<Vec<Price>, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Prices(Box::new(q.clone())), ACCOUNT).await? {
+                Reply::Prices(p) if p.len() == q.objects.len() => Ok(p),
+                _ => Err(strange()),
+            }
+        })
+    }
+    fn vouch<'a>(&'a self, q: &'a Vouch) -> BoxFuture<'a, Vouched> {
+        Box::pin(async move {
+            match self.ask(Request::Vouch(Box::new(q.clone())), READ).await {
+                Ok(Reply::Vouched(v)) => v,
+                Ok(_) => Vouched::Unclear(strange().text),
+                Err(f) => Vouched::Unclear(f.text),
+            }
+        })
+    }
+    fn bill<'a>(&'a self, l: &'a Look, days: u32) -> BoxFuture<'a, Result<Bill, Fault>> {
+        Box::pin(async move {
+            match self.ask(Request::Bill(Box::new(l.clone()), days), ACCOUNT).await? {
+                Reply::Bill(b) => Ok(b),
                 _ => Err(strange()),
             }
         })

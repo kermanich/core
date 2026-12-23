@@ -1,0 +1,12 @@
+kind: Service
+name: mail
+spec:
+  ports: [{port: 25, to: smtp}]
+  pod:
+    containers:
+      main:
+        image: registry.example.com/shop@sha256:…
+        ports: {smtp: 2525}
+        checks:
+          ready: {tcp: true, every: 2s}
+          stuck: {exec: [mail-status], every: 30s, failures: 5}

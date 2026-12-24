@@ -701,6 +701,8 @@ fn readable(by: &Program, name: &str, m: &ToNode) -> bool {
     }
     word.is_none()
 }
+/// Between what is wrong and what a person can do about it.
+pub const UNNEEDED: &str = " If nobody needs it, ";
 const OVER: &str = "it counts as over, and others may have its place";
 /// 30 s, then longer up to 8 minutes. The node itself tries sooner.
 fn again_after(n: u32) -> Duration {
@@ -1081,7 +1083,20 @@ impl Conversation {
             let _ = self.links.nodes.wake.send(r);
         }
     }
-    async fn copy(&self, s: CopyState) -> Result<(), Over> {
+    /// A disk is held by a copy that the core does not know. Nobody but a person ends that, so it says how.
+    fn who_holds(&self, text: String) -> String {
+        let known =
+            self.links.nodes.with(&self.node, self.connection, |l| (l.name.clone(), l.strays.clone()));
+        let (machine, strays) = known.unwrap_or_default();
+        match strays.iter().find(|i| text.contains(i.as_str())) {
+            Some(i) => format!(
+                "{text}. The core does not know that copy, so it is left alone.{UNNEEDED}on {machine}: \
+                 kermanich-node copies, kermanich-node stop-copy {i}"
+            ),
+            None => text,
+        }
+    }
+    async fn copy(&self, mut s: CopyState) -> Result<(), Over> {
         if self.links.db.view().copy(&s.copy).is_none() {
             let stray = s.copy.clone();
             self.links.nodes.with(&self.node, self.connection, |l| match s.phase {
@@ -1091,6 +1106,7 @@ impl Conversation {
             });
             return Ok(());
         }
+        s.text = self.who_holds(s.text);
         let mut output = s.last_output;
         if output.len() > OUTPUT {
             let from = (output.len() - OUTPUT..).find(|i| output.is_char_boundary(*i)).unwrap_or(0);
@@ -1127,15 +1143,23 @@ impl Conversation {
             })
             .await
     }
-    async fn volume(&self, s: VolumeState) -> Result<(), Over> {
+    async fn volume(&self, mut s: VolumeState) -> Result<(), Over> {
+        s.text = self.who_holds(s.text);
         self.links
             .change(|v, tx| {
                 let Some(old) = v.row::<VolumeRow>(s.volume.as_str()) else { return };
                 let outdated = old.state.is_some_and(|(order, _)| order > s.revision);
-                if old.node != self.node || s.revision > old.order || outdated {
+                if old.node != self.node || outdated {
                     return;
                 }
                 let mut r = old.clone();
+                if s.revision > old.order {
+                    crate::builtin::newer::answered(&mut r, &s);
+                    if r != old {
+                        tx.put(r);
+                    }
+                    return;
+                }
                 reported(&mut r, s.revision, s.state, &s.text);
                 r.encrypted = s.encrypted.or(r.encrypted);
                 // Only what it says to the last order. Before that it may have been closed for another one.

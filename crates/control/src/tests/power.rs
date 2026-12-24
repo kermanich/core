@@ -304,6 +304,24 @@ fn without_a_word_a_person_has_to_sign() {
         w.fine();
     });
 }
+/// The machine that is lost after a restore may be another one than the one that somebody has signed for.
+#[test]
+fn a_signature_from_before_a_restore_switches_nothing_off() {
+    paused(async {
+        let mut w = begin(12, 4, false).await;
+        w.approver().await;
+        let i = w.on("StatefulService/set")[0];
+        w.unplug(i);
+        w.until(90, "a question", || w.question().is_some()).await;
+        w.sign(&w.question().unwrap().id).await.unwrap();
+        let node = w.nodes[i].0.id.clone();
+        let row = || w.core().db.view().row::<PowerRow>(node.as_str()).unwrap();
+        assert!(row().cut.is_some());
+        let from = kermanich_proto::cluster::BackupView::default();
+        crate::backup::hold(&w.core().db, &from).await.unwrap();
+        assert!(row().cut.is_none() && row().checked.is_some());
+    });
+}
 /// An update of the system has just told machine `i` to start again.
 async fn update(w: &World4, i: usize) {
     use crate::upkeep::{UpkeepRow, updates::*};

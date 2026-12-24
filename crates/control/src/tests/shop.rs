@@ -5,7 +5,7 @@ use crate::{
     sources::Found,
     world::sleep_ms,
 };
-use kermanich_model::{Loss, Object, PlanLine, State};
+use kermanich_model::{Action, Loss, Object, PlanLine, State};
 use kermanich_proto::{
     client::WhyLine,
     engine::{
@@ -25,6 +25,10 @@ fn yaml(text: &str) -> Value {
         ("t/x.yaml".into(), format!("kind: Service\nname: x\nspec:\n{text}").into()),
     ]);
     load(&files, "t").unwrap().objects[0].spec.clone()
+}
+fn extensions(o: &Object) -> Vec<String> {
+    let all = o.spec.get("extensions").and_then(Value::as_list).unwrap_or_default();
+    all.iter().filter_map(|e| e.as_text().map(str::to_owned)).collect()
 }
 impl Engine for Postgres {
     fn describe(&self) -> Manifest {
@@ -58,11 +62,10 @@ impl Engine for Postgres {
         }
         let rotates = memory.get("rotates").and_then(Value::as_int).is_some_and(|t| t > s.now as i64);
         let next = |step, connection| Next {
-            step,
             engine_state: Value::Map(memory.clone()),
             status: made.map_or(Value::Null, |m| Value::map([("dataGeneration", Value::Int(m))])),
             connection,
-            drift: vec![],
+            ..Next::new(step)
         };
         let call = |step: &str, effect, loss| {
             Step::Call(Call {
@@ -108,7 +111,7 @@ impl Engine for Postgres {
                 "  source: {{generate: {{keys: {{password: {{password: 32}}}}}}}}\n  onLoss: reissue\n{access}"
             ))
         };
-        let want = [
+        let mut want = vec![
             child("Volume", "pg-data", yaml("  size: 10Gi\n  keepAfterDelete: 30m\n"), true),
             child(
                 "Secret",
@@ -119,10 +122,14 @@ impl Engine for Postgres {
             child("Service", "pg", yaml(service), true),
             child("Secret", &format!("{}-app", o.name), secret(""), false),
         ];
-        if s.children.len() < want.len() {
-            return next(Step::Children(want.into()), None);
+        // Logins of before, as many as a test sets in its memory.
+        let old = o.engine_state.get("old").and_then(Value::as_int).unwrap_or(0);
+        want.extend((0..old).map(|n| child("Secret", &format!("{}-old-{n}", o.name), secret(""), false)));
+        let wanted = || s.children.iter().filter(|c| c.state == State::Wanted);
+        if wanted().count() != want.len() {
+            return next(Step::Children(want), None);
         }
-        if let Some(c) = s.children.iter().find(|c| !c.is_ready()) {
+        if let Some(c) = wanted().find(|c| !c.is_ready()) {
             return next(Step::Wait { seconds: 2, why: format!("{} is not ready", c.label()) }, None);
         }
         if !found {
@@ -151,13 +158,30 @@ impl Engine for Postgres {
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
         Box::pin(async {
             match self.0.lock().unwrap().get(&s.object.id) {
-                Some(h) => Reading::Found { handle: h.clone(), values: Value::map::<&str>([]) },
+                // Like the real one, with a line for each extension. A test names one in its memory that is missing.
+                Some(h) => {
+                    let missing = s.object.engine_state.get("missing").and_then(Value::as_text);
+                    let there = extensions(&s.object)
+                        .into_iter()
+                        .map(|e| (e.clone(), Value::Bool(missing != Some(&e))));
+                    let values = Value::map([("extensions", Value::Map(there.collect()))]);
+                    Reading::Found { handle: h.clone(), values }
+                }
                 None => Reading::NotFound,
             }
         })
     }
-    fn plan<'a>(&'a self, _: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
-        Box::pin(async { Ok(vec![]) })
+    fn plan<'a>(&'a self, i: &'a PlanInput) -> BoxFuture<'a, Result<Vec<PlanLine>, Fault>> {
+        let (Some(b), Some(o)) = (&i.before, &i.after) else { return Box::pin(async { Ok(vec![]) }) };
+        let old = extensions(&b.object);
+        let new = extensions(o).into_iter().filter(|e| !old.contains(e)).map(|e| {
+            let mut l = PlanLine::new(o.label(), Action::Change);
+            l.path = format!("spec.extensions.{e}");
+            (l.before, l.after) = (Value::Bool(false), Value::Bool(true));
+            l
+        });
+        let new = new.collect();
+        Box::pin(async { Ok(new) })
     }
     fn perform<'a>(&'a self, p: &'a Perform) -> BoxFuture<'a, Outcome> {
         Box::pin(async {
@@ -540,6 +564,77 @@ fn a_program_gets_the_roles_of_its_entries() {
         assert_eq!(known(&s), [text]);
         rotate(&s).await;
         s.until(120, "the next one ends", async || known(&s).is_empty()).await;
+        s.fine();
+    });
+}
+async fn remember(s: &Shop, key: &str, value: Value) {
+    let before = super::contract::object(s.core(), "Postgres/orders");
+    let mut after = before.clone();
+    after.engine_state = Value::map([(key, value)]);
+    let mut tx = s.core().db.tx("test");
+    tx.save(Some(&before), &after);
+    s.core().db.commit(tx).await.unwrap();
+}
+/// The spec has a list of extensions, and the engine reads a map. Only the lines of the engine can be compared.
+#[test]
+fn extensions_as_planned_are_no_wrong_plan() {
+    paused(async {
+        let mut s = Shop::new(32);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        let plain = String::from_utf8(s.files[DATABASE].clone()).unwrap();
+        assert!(plain.contains("spec:\n"), "{plain}");
+        let says = async |s: &mut Shop, list: &str| {
+            let with = plain.replacen("spec:\n", &format!("spec:\n  extensions: [{list}]\n"), 1);
+            s.files.insert(DATABASE.into(), with.into());
+            s.commit().await.unwrap();
+            s.settles(300).await;
+            let o = super::contract::object(s.core(), "Postgres/orders");
+            assert_eq!(extensions(&o).join(", "), list);
+            o.condition("PlanWasWrong").map(|c| c.text.clone())
+        };
+        for list in ["pg_trgm", "pg_trgm, citext", "citext", "hstore", ""] {
+            assert_eq!(says(&mut s, list).await, None, "{list}");
+        }
+        // One that is really not there is still found.
+        remember(&s, "missing", "citext".into()).await;
+        let said = says(&mut s, "pg_trgm, citext").await.expect("a wrong plan");
+        assert!(said.contains("spec.extensions.citext"), "{said}");
+    });
+}
+/// The brake for many deletes can hold back what a database no longer needs. The database runs, so it is ready, and
+/// `why` still names every question.
+#[test]
+fn what_nobody_needs_any_more_does_not_make_it_unready() {
+    paused(async {
+        const DB: &str = "Postgres/orders";
+        let mut s = Shop::new(31);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        remember(&s, "old", 12.into()).await;
+        s.until(120, "all are there", async || s.state("Secret/orders-old-11") == Some(State::Wanted)).await;
+        s.settles(300).await;
+        remember(&s, "old", 0.into()).await;
+        let waits = |s: &Shop| {
+            let all = s.core().db.view().rows::<OpRow>("");
+            all.into_iter().filter(|o| o.kind == OpKind::Permit { at: None }).count()
+        };
+        s.until(120, "the brake asks", async || waits(&s) == 12).await;
+        sleep_ms(400_000).await;
+        assert!(super::contract::object(s.core(), DB).is_ready());
+        let why = s.why(DB).await;
+        assert_eq!(why.len(), 12, "{why:?}");
+        assert!(why.iter().all(|w| w.what.contains("orders-old-") && w.next.contains("kermanich approve")));
+        // Time is no permit, and neither is a new start.
+        sleep_ms(2 * 3_600_000).await;
+        s.start(i64::MAX, false);
+        sleep_ms(120_000).await;
+        assert_eq!((waits(&s), s.state("Secret/orders-old-0")), (12, Some(State::Retiring)));
+        assert_eq!(s.allow().await.len(), 12);
+        s.until(120, "they go", async || s.state("Secret/orders-old-0").is_none()).await;
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        assert!(s.why(DB).await[0].cause.contains("as described"));
         s.fine();
     });
 }

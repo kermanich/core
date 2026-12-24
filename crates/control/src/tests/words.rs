@@ -43,6 +43,34 @@ fn a_new_word_needs_a_new_format() {
     let specs_now: Vec<_> = words::all().into_iter().map(|w| format!("{PLACE} {w}")).collect();
     specs().check(&specs_now);
 }
+/// Whoever writes `FORMAT` means "this is new", and with the next format it takes away from people what they have, until
+/// their upgrade is finished. A feature compares with the number that it came with.
+#[test]
+fn nothing_waits_for_a_format_that_it_did_not_come_with() {
+    let mut files = vec![src()];
+    let mut read = 0;
+    while let Some(f) = files.pop() {
+        if f.is_dir() {
+            let all = std::fs::read_dir(f).unwrap().map(|f| f.unwrap().path());
+            files.extend(all.filter(|f| !f.ends_with("tests")));
+            continue;
+        }
+        // It compares words with their lists, and programs with this one.
+        if f.extension().is_none_or(|e| e != "rs") || f.ends_with("words.rs") {
+            continue;
+        }
+        read += 1;
+        for l in std::fs::read_to_string(&f).unwrap().lines() {
+            let l = l.replace("kermanich_proto::", "").replace("version::", "");
+            let after = |op: &str| l.split_once(&format!("{op} FORMAT")).map(|x| x.1.to_owned());
+            let compares = ["<", ">=", "==", "!=", ">"].iter().find_map(|op| after(op));
+            // `FORMAT.2` is another one, and `sorts` are only there in tests, for the newest format.
+            let fine = compares.is_none_or(|rest| rest.starts_with('.')) || l.contains("tx.sorts");
+            assert!(fine, "{}: write the number that this came with: {}", f.display(), l.trim());
+        }
+    }
+    assert!(read > 50, "{read}");
+}
 fn is_field(w: &str) -> bool {
     w.contains('.')
 }

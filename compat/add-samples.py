@@ -26,7 +26,8 @@ change(
     "[dev-dependencies]\nkermanich-proto = { workspace = true, features = [\"sample\"] }\n",
 )
 
-change("sdk/crates/types/src/lib.rs", "\npub mod ", "\n#[cfg(test)]\nmod words;\npub mod ")
+if "mod words;" not in (root / "sdk/crates/types/src/lib.rs").read_text():
+    change("sdk/crates/types/src/lib.rs", "\npub mod ", "\n#[cfg(test)]\nmod words;\npub mod ")
 (root / "sdk/crates/types/src/known.txt").touch()
 
 # Lines for tables and types that this release does not have.

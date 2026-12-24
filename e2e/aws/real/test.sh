@@ -4,12 +4,18 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd) T=$(mktemp -d) BAD=0
 mkdir "$T/bin" "$T/out" "$T/empty"
-trap '[ -n "${LOOK:-}" ] && echo "$T" || rm -r "$T"' EXIT
+# What hangs here listens to no signal but KILL. Left alone it would run until the computer is switched off, and hold that
+# up. So it is killed at the end, and ends by itself when its folder has gone.
+end() {
+    local p; for p in $(cat "$T"/*/hung 2>/dev/null); do [[ "$(ps -o args= -p "$p")" != *"$T/bin/"* ]] || kill -KILL "$p"; done
+    if [ -n "${LOOK:-}" ]; then echo "$T"; else rm -r "$T"; fi
+}
+trap end EXIT
 # The account is a folder: one file for each thing that is there. `hang` names the call that never comes back.
 cat > "$T/bin/aws" <<'AWS'
 #!/bin/bash
 echo "$*" >> "$W/calls"
-hang() { trap '' INT TERM HUP; echo $$ >> "$W/hung"; while :; do sleep 1; done; }
+hang() { trap '' INT TERM HUP; echo $$ >> "$W/hung"; while [ -d "$W" ]; do sleep 1; done; }
 [ -e "$W/hang" ] && [[ "$*" == $(cat "$W/hang") ]] && hang
 [ -e "$W/broken" ] && { x=$(cat "$W/broken"); [ "$x" -gt 0 ] && { echo $((x - 1)) > "$W/broken"; echo "An error occurred (Throttling)" >&2; exit 254; }; }
 arg() { local w=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$w" ] && { echo "$2"; return; }; shift; done; }
@@ -30,7 +36,7 @@ cat > "$T/empty/kermanich-aws-empty" <<'X'
 cat /dev/stdin >/dev/null; echo "empty $*" >> "$W/calls"; rm -f "$W/there/bucket"
 X
 # The way into the member never opens, and what kermanich made there is a bucket.
-printf '#!/bin/bash\ntouch "$W/there/bucket"; [ -e "$W/hang-ssh" ] || exit 255\ntrap "" INT TERM HUP; echo $$ >> "$W/hung"; while :; do sleep 1; done\n' > "$T/bin/ssh"
+printf '#!/bin/bash\ntouch "$W/there/bucket"; [ -e "$W/hang-ssh" ] || exit 255\ntrap "" INT TERM HUP; echo $$ >> "$W/hung"; while [ -d "$W" ]; do sleep 1; done\n' > "$T/bin/ssh"
 printf '#!/bin/bash\necho "aws cloudformation deploy --stack-name kermanich-$5-start"\n' > "$T/bin/kermanich"
 printf '#!/bin/bash\ntouch "${@: -1}"\n' > "$T/bin/ssh-keygen"
 printf '#!/bin/bash\necho 192.0.2.7\n' > "$T/bin/curl"

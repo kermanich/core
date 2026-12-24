@@ -1,0 +1,83 @@
+{
+  "closed": "01jfk3v8m20000000000000002",
+  "closed_for": "01jfk3v8m20000000000000001",
+  "cloud": {
+    "ceph": "shop-120",
+    "released": true,
+    "zone": "shop-119"
+  },
+  "copies": [
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m20000000000000005",
+        "installation": "shop-3",
+        "number": 7,
+        "pool": "01jfk3v8m20000000000000004",
+        "volume": "01jfk3v8m20000000000000006"
+      },
+      "origin": "shop-8",
+      "read_only": true
+    },
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000000b",
+        "installation": "shop-9",
+        "number": 13,
+        "pool": "01jfk3v8m2000000000000000a",
+        "volume": "01jfk3v8m2000000000000000c"
+      },
+      "origin": "shop-14",
+      "read_only": true
+    }
+  ],
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000003d",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000003e",
+    "secret": "01jfk3v8m2000000000000003f",
+    "version": 112
+  },
+  "node": "01jfk3v8m2000000000000002x",
+  "order": 94,
+  "snapshots": [
+    113,
+    114
+  ],
+  "state": [
+    106,
+    "Ready"
+  ],
+  "text": "shop-107",
+  "trashed_at": 108,
+  "trim": {
+    "at": 115,
+    "back": 116,
+    "held": 117,
+    "text": "shop-118"
+  },
+  "volume": "01jfk3v8m2000000000000002w",
+  "want": {
+    "Copy": {
+      "bytes": 100,
+      "filesystem": "shop-101",
+      "first": true,
+      "from": "Nothing",
+      "gone_below": 105,
+      "key": {
+        "namespace": "01jfk3v8m20000000000000036",
+        "secret": "01jfk3v8m20000000000000037",
+        "version": 104
+      },
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m20000000000000031",
+        "installation": "shop-95",
+        "number": 99,
+        "pool": "01jfk3v8m20000000000000030",
+        "volume": "01jfk3v8m20000000000000032"
+      }
+    }
+  }
+}

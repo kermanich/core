@@ -51,6 +51,16 @@ If you go back to the older version, before you finish, nothing changes either: 
 
 `doctor` of the new version and the plan below say the same about your machines.
 
+### If you have blocked somebody
+
+From this version on, `kermanich person block` also stops the keys and roles of that person, and a login of the same name on a member. That goes for people whom you blocked before, too. **But it counts only when every member runs the new version:** until then a member with the old one can still let them in. So do not wait for the upgrade:
+
+1. See who is blocked: `kermanich person list`. Take their keys and roles away now, and close their logins on the members: `kermanich key remove <fingerprint>` for each in `kermanich key list`, and `kermanich role revoke <name> -n <namespace>` for each in `kermanich role list`.
+2. Does a program use the key of somebody who is blocked? It stops working with the new version. Give it a key with a name of its own first.
+3. When all members are on the new version, look at `kermanich person list` and `kermanich key list` once more. Keys of blocked people say `blocked` there.
+
+If you go back to the old version, a block stops no keys any more. The rest of it: [When somebody leaves](people.md#when-somebody-leaves).
+
 ## 2. See what would happen
 
 ```sh skip="needs two releases. The test of upgrades does this on three machines"
@@ -59,7 +69,7 @@ If you go back to the older version, before you finish, nothing changes either: 
 
 Use the `kermanich` of the new release. If you have machines of both kinds, x86-64 and ARM64, give `--from` twice.
 
-It compares every program with the list in `manifest.json`, and shows all steps and what it will do about the backup. Only the next release is possible: never leave one out.
+It compares every program with the list in `manifest.json`, and shows all steps and what it will do about the backup. Only the next release is possible: never leave one out. The versions of 23 December 2026 and of the night of 24 December (`core` 100f41d) can both go straight to this one. The jump from the one of 23 December was tried too: [What was tried](#what-was-tried).
 
 ## 3. Do it
 
@@ -82,13 +92,32 @@ With one member the core is away for some seconds. Programs do not notice.
 
 A backup of a volume that is being made meanwhile goes on, and so does a new disk that is being filled from one. That was tried on one machine, forward and back.
 
-**What was tried from the version of 23 December 2026,** on four virtual machines of which three were members: forward, back, all machines without power at once, forward again, and `finish`. The programs and two databases ran on without a new start, except when the power was gone, and all rows were there. Not shown there: the content of a plain `Volume`. The check did not find its file, also not before the upgrade.
+### What was tried
+
+On 24 December 2026, on four virtual machines of which three were members. Once from the version of the night of 24 December (`core` 100f41d), and once from the one of 23 December (`core` 97560cc) straight to this one. Both runs did the same, one after the other:
+
+1. The upgrade, and the way back.
+2. All machines lost their power at once. The upgrade began as soon as they answered again, and went through.
+3. The way back once more, and then the upgrade without the fourth machine, which was left out with `--without`. `finish` was refused and named that machine. The same command without the option brought it up to date.
+4. `kermanich upgrade finish`. After that there was no way back.
+
+- **What ran went on.** After each upgrade, after the way back and after `finish` the same copies of the programs ran, and none was started anew, except when the power was gone. The file on a volume was there each time, and a stored secret had the same value.
+- **What is new waited until `finish`.** One signature for a whole plan was refused before. From the version of 23 December the role `tester` was refused too, and the plan said to finish the upgrade first. From the one of 24 December that role could be given during the upgrade.
+- **Only from the version of 24 December,** in an installation for tests: a patch that was laid before the upgrade stayed all the time, and a second one could be laid and dropped at each step.
+
+There was no database in these two runs.
+
+**An earlier run,** from the version of 23 December to a state from shortly before the one of 24 December, on four virtual machines of which three were members: forward, back, all machines without power at once, forward again, and `finish`. The programs and two databases ran on without a new start, except when the power was gone, and all rows were there. Not shown there: the content of a plain `Volume`. The check did not find its file, also not before the upgrade.
 
 ## 4. Look at it for some days
 
 `kermanich status`, `kermanich alert`, and your own numbers.
 
-**New things of the release wait until you finish**, because the old programs could not read them if you go back. If you use one too early, `kermanich plan` or the command says `finish the upgrade first`, and nothing was changed. After an upgrade from the sources of the morning of 23 December 2026 these are:
+**New things of the release wait until you finish**, because the old programs could not read them if you go back. If you use one too early, `kermanich plan` or the command says `finish the upgrade first`, and nothing was changed. What waits depends on the version that you come from:
+
+**From the version of the night of 24 December 2026 (`core` 100f41d),** if you had finished the upgrade to it, or installed it anew: only one signature for a whole plan, `kermanich approve --plan <number>`. All that you have used until now goes on during the upgrade.
+
+**From the version of 23 December 2026,** or if you never ran `kermanich upgrade finish` for the one of 24 December: that, and also these. One `kermanich upgrade finish` at the end is enough for all.
 
 - `Volume`: `backup`, a `from` with `@backup/`, and the operation `backup-key`. `backup` in the `volumes` of a `StatefulService` too
 - `Postgres`: `class: production` (planned), `backup`, `from`, `movedTo`, the role `restore` in `access`, and the operations `update` and `new-backup-key`

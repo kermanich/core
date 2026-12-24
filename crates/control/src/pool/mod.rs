@@ -16,7 +16,7 @@ use crate::{
     driver, mode,
     people::{Rights, same},
 };
-use kermanich_model::{Id, Object, Origin, State, Value, units};
+use kermanich_model::{Condition, Id, Object, Origin, State, Value, units};
 use kermanich_proto::{
     BoxFuture, Fault,
     cluster::Role,
@@ -289,7 +289,8 @@ pub struct TestPools;
 pub struct Seen {
     /// Why none can be made, and what to do.
     trouble: Option<(String, String)>,
-    no_room: Option<String>,
+    /// Why there is no room for one more, and what to do. Nothing to do: it is only not known yet.
+    no_room: Option<(String, String)>,
     failures: u32,
     last: String,
     /// Nobody has these, and they have to go: unfit, made from another capture, too many, or their machine needs room.
@@ -342,26 +343,43 @@ fn trouble(v: &View, pool: &Object, r: &Rules) -> Option<(String, String)> {
 fn with_reset(bytes: u64) -> u64 {
     3 * share(bytes + LUKS_BYTES)
 }
+const MORE_ROOM: &str = "give that machine a larger disk for volumes, delete volumes there that nobody needs, or drop an \
+                         environment that somebody keeps (`kermanich env list`)";
+/// What a person can do while the pool waits for something that does not come by itself.
+fn helps(seen: &Seen) -> String {
+    let missing = seen.want > seen.ready + seen.coming;
+    match &seen.no_room {
+        _ if !missing => String::new(),
+        Some((_, fix)) if seen.all < seen.most => fix.clone(),
+        None if seen.all < seen.most => String::new(),
+        _ if seen.waiting > 0 => {
+            "wait until somebody gives one back (`kermanich env list`), or raise `most` of the pool".into()
+        }
+        _ => String::new(),
+    }
+}
 /// A machine that cannot promise what one more environment takes, or has not said it. A core that has just begun knows of no
 /// machine what room it has, and an environment that is made then may have none for its reset.
-fn no_room(c: &Context, v: &View, disks: &[capture::Disk]) -> Option<String> {
+fn no_room(c: &Context, v: &View, disks: &[capture::Disk]) -> Option<(String, String)> {
     let mut each: BTreeMap<&Id, u64> = BTreeMap::new();
     for d in disks {
         *each.entry(&d.node).or_default() += with_reset(d.bytes);
     }
     each.into_iter().find_map(|(node, one)| {
         let Some(p) = c.nodes.pool(node) else {
-            return Some(format!("{} has not said yet how much room it has", capture::machine(v, node)));
+            let text = format!("{} has not said yet how much room it has", capture::machine(v, node));
+            return Some((text, String::new()));
         };
         let free = p.bytes.saturating_sub(p.promised.max(ordered(v, node)));
         (free < one).then(|| {
-            format!(
+            let text = format!(
                 "{} has no room for one more: with its reset an environment needs {} MiB there that are not promised yet, \
                  and there are {}",
                 capture::machine(v, node),
                 one >> 20,
                 free >> 20
-            )
+            );
+            (text, format!("{MORE_ROOM}, or make a capture with smaller disks"))
         })
     })
 }
@@ -415,7 +433,8 @@ fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let first = lent.min_by_key(|e| e.lease.as_ref().map(|l| l.began));
     let ending = used.filter(|u| u.0 >= FULL && quiet).and_then(|u| Some((first?.id.clone(), u.0)));
     let full = |(used, node): (u8, &Id)| {
-        format!("the disk for volumes of {} is {used} % full", capture::machine(v, node))
+        let text = format!("the disk for volumes of {} is {used} % full", capture::machine(v, node));
+        (text, MORE_ROOM.to_owned())
     };
     let takers = v.rows::<TakerRow>(&format!("{}/", o.id)).into_iter();
     Seen {
@@ -468,7 +487,7 @@ fn decide(s: &Subject, seen: &Seen) -> Step {
     let missing = seen.want > seen.ready + seen.coming;
     match () {
         () if missing && seen.all < seen.most => match &seen.no_room {
-            Some(why) => wait(30, format!("{why}, so no environment is made")),
+            Some((why, _)) => wait(30, format!("{why}, so no environment is made")),
             None => change("make", Value::Null),
         },
         () if missing && seen.waiting > 0 => {
@@ -486,6 +505,7 @@ impl Controller for TestPools {
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         let mut n = next(s, decide(s, &seen));
+        n.fix = helps(&seen);
         let counts = [("ready", seen.ready), ("coming", seen.coming), ("lent", seen.lent)];
         for (k, x) in counts.into_iter().chain([("waiting", seen.waiting)]) {
             set(&mut n.status, k, (x as i64).into());
@@ -814,7 +834,14 @@ fn pool_view(v: &View, o: &Object, now: u64) -> PoolView {
         most: r.most as u32,
         environments: all.iter().map(|e| view(v, e)).collect(),
         waiting: waits.map(|t| WaitView { who: t.who, since: t.since }).collect(),
-        trouble: o.condition("Ready").filter(|_| !o.is_ready()).map(|c| c.text.clone()).unwrap_or_default(),
+        trouble: o.condition("Ready").filter(|_| !o.is_ready()).map(says).unwrap_or_default(),
+    }
+}
+/// With what to do, if there is anything.
+fn says(c: &Condition) -> String {
+    match c.fix.is_empty() || c.fix == driver::BY_ITSELF {
+        true => c.text.clone(),
+        false => format!("{}. To change that: {}", c.text, c.fix),
     }
 }
 /// Every pool that this person may see.

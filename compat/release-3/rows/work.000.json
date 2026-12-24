@@ -1,0 +1,109 @@
+{
+  "begun": true,
+  "connection": {
+    "default_role": "shop-19",
+    "roles": {
+      "shop-11": {
+        "shop-12": "Null",
+        "shop-13": {
+          "Bool": true
+        }
+      },
+      "shop-14": {
+        "shop-15": {
+          "Int": 16
+        },
+        "shop-17": {
+          "Decimal": "shop-18"
+        }
+      }
+    }
+  },
+  "done": [
+    {
+      "at": 7,
+      "step": "shop-6"
+    },
+    {
+      "at": 9,
+      "step": "shop-8"
+    }
+  ],
+  "expected": [
+    {
+      "action": "None",
+      "after": {
+        "Bytes": [
+          23,
+          24
+        ]
+      },
+      "before": {
+        "Text": "shop-22"
+      },
+      "certainty": "Exact",
+      "downtime_seconds": 26,
+      "loss": "Nothing",
+      "object": "shop-20",
+      "path": "shop-21",
+      "why": "shop-25"
+    },
+    {
+      "action": "Create",
+      "after": "Null",
+      "before": {
+        "List": [
+          {
+            "Map": {
+              "shop-29": {
+                "Unknown": {
+                  "until": "shop-30",
+                  "why": "shop-31"
+                }
+              }
+            }
+          },
+          {
+            "Secret": {
+              "key": "shop-34",
+              "secret": "01jfk3v8m20000000000000010",
+              "version": 33
+            }
+          }
+        ]
+      },
+      "certainty": "Estimated",
+      "downtime_seconds": 36,
+      "loss": "Data",
+      "object": "shop-27",
+      "path": "shop-28",
+      "why": "shop-35"
+    }
+  ],
+  "failed": [
+    37,
+    {
+      "code": "shop-38",
+      "fix": "shop-40",
+      "text": "shop-39"
+    }
+  ],
+  "given_up": "shop-4",
+  "handle": "shop-3",
+  "list": {
+    "plan": "shop-43",
+    "surprise": true
+  },
+  "object": "01jfk3v8m20000000000000001",
+  "operation": "shop-5",
+  "over": "shop-44",
+  "plan": "shop-2",
+  "removed": "shop-10",
+  "settled": 41,
+  "surprise": true,
+  "waits": {
+    "plan": "shop-42",
+    "surprise": true
+  },
+  "with_disks": true
+}

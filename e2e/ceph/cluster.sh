@@ -1,6 +1,7 @@
 #!/bin/bash
 # A small Ceph cluster for tests, by hand: one monitor, and an OSD in a file on each of three machines. In the
 # machine: cluster.sh packages [client] | mon <address> | osd | pool <pool> <namespace>
+# COPIES=1 for `mon`: one OSD is enough, and each piece lies there once.
 # It has no manager and one monitor. Nobody should keep data in it.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -19,8 +20,9 @@ fsid = $id
 mon_host = $2
 mon_initial_members = $me
 public_network = ${2%.*}.0/24
-osd_pool_default_size = 3
-osd_pool_default_min_size = 2
+osd_pool_default_size = ${COPIES:-3}
+osd_pool_default_min_size = $((${COPIES:-3} > 1 ? 2 : 1))
+mon_allow_pool_size_one = true
 osd_memory_target = 939524096
 bluestore_block_size = 8589934592
 auth_allow_insecure_global_id_reclaim = false

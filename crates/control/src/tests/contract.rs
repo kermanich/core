@@ -73,7 +73,7 @@ impl Engine for Asks {
             Step::Settled { recheck_seconds: 5 }
         };
         let engine_state = Value::map([("answers", answers.into()), ("rotations", rotations.into())]);
-        Next { step, engine_state, status: Value::Null, connection: None, drift: vec![] }
+        Next { engine_state, ..Next::new(step) }
     }
     fn read<'a>(&'a self, _: &'a Subject) -> BoxFuture<'a, Reading> {
         Box::pin(async { Reading::NotFound })

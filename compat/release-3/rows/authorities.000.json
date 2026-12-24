@@ -1,0 +1,10 @@
+{
+  "made": 5,
+  "number": 1,
+  "only": [
+    "shop-3",
+    "shop-4"
+  ],
+  "root": "shop-2",
+  "signs": true
+}

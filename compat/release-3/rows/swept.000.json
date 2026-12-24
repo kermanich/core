@@ -1,0 +1,12 @@
+{
+  "swept": {
+    "at": 4,
+    "error": "shop-6",
+    "place": {
+      "account": "shop-2",
+      "cloud": "shop-1",
+      "region": "shop-3"
+    },
+    "tried": 5
+  }
+}

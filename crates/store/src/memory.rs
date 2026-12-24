@@ -62,6 +62,12 @@ impl MemoryStore {
         s.raise(format);
         s
     }
+    /// What a backup of this moment holds, in a store of its own.
+    pub fn copy(&self) -> MemoryStore {
+        let i = self.0.lock().unwrap();
+        let (revision, data) = (i.revision, i.data.clone());
+        MemoryStore(Arc::new(Mutex::new(Inner { revision, data, ..Inner::default() })))
+    }
     /// As the end of an upgrade does it.
     pub fn raise(&self, format: u32) {
         let mut i = self.0.lock().unwrap();

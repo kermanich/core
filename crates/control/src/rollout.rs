@@ -208,6 +208,10 @@ pub struct Facts {
     /// Another copy of the new version fits nowhere: what it needs, and what there is.
     #[serde(default)]
     pub no_room: Option<String>,
+    /// In an installation for tests: a patch was laid or ended since this version got its copies. Who tests wants to see
+    /// that at once, and not after the watch of what was there before.
+    #[serde(default)]
+    pub patched: bool,
 }
 
 /// What comes out of one look.
@@ -529,18 +533,27 @@ impl Look<'_> {
                     return Say::Wait("the change was taken back".into());
                 }
                 let watched = matches!(run.stage, Stage::Watch | Stage::After);
+                // New secrets in the same version are no patch.
+                let cut = f.patched && run.stage == Stage::Watch && t.base != run.to.base;
                 let to = self.copies(&run.to.version);
                 // Copies are being replaced and that works. Then it is quicker and safer to finish.
                 let soon = run.stage == Stage::Batch
                     && run.from.as_ref().is_some_and(|from| !self.can_carry(from, &t.version))
                     && to.restarts <= run.restarts
                     && self.lasts(run.since.max(to.ready_since)) < SOON_MS;
-                if soon || watched && !self.off(Rule::WatchSurvivesNewVersion) {
+                if soon || watched && !cut && !self.off(Rule::WatchSurvivesNewVersion) {
                     later = Some(t);
                 } else if !f.frozen && !f.paused {
                     // Between two steps the newer one takes its place, and starts at the first step.
                     run = self.new_run(t, run.from.clone().filter(|_| !watched).or(r.stable.clone()), id);
                     self.begin(r, &mut run);
+                    if cut {
+                        // Never the one whose watch was cut short.
+                        let back = r.stable.as_ref().map_or("none", |s| short(&s.version));
+                        return Say::Wait(format!(
+                            "a patch ended the watch of the version before. The version to go back to stays {back}"
+                        ));
+                    }
                     return Say::Wait("a newer version begins".into());
                 }
             }

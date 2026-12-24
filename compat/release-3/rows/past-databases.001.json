@@ -1,0 +1,51 @@
+{
+  "by": [
+    "shop-53",
+    "shop-54"
+  ],
+  "deleted": 52,
+  "folders": [
+    {
+      "first": 40,
+      "key": {
+        "namespace": "01jfk3v8m2000000000000001a",
+        "secret": "01jfk3v8m2000000000000001b",
+        "version": 44
+      },
+      "last": 41,
+      "number": 38,
+      "since": 39,
+      "unknown": true
+    },
+    {
+      "first": 47,
+      "key": {
+        "namespace": "01jfk3v8m2000000000000001h",
+        "secret": "01jfk3v8m2000000000000001j",
+        "version": 51
+      },
+      "last": 48,
+      "number": 45,
+      "since": 46,
+      "unknown": true
+    }
+  ],
+  "heir": [
+    "01jfk3v8m20000000000000013",
+    36
+  ],
+  "id": "01jfk3v8m2000000000000000x",
+  "name": "shop-30",
+  "namespace": "01jfk3v8m2000000000000000z",
+  "open": [
+    "01jfk3v8m2000000000000001q",
+    "01jfk3v8m2000000000000001r"
+  ],
+  "space": 32,
+  "space_gone": 34,
+  "space_since": 33,
+  "system": "shop-37",
+  "to": {
+    "Bool": true
+  }
+}

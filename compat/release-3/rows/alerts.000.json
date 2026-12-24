@@ -1,0 +1,10 @@
+{
+  "ended": 6,
+  "fired": 5,
+  "machine": "shop-7",
+  "name": "shop-1",
+  "next": "shop-3",
+  "since": 4,
+  "text": "shop-2",
+  "urgent": true
+}

@@ -12,7 +12,7 @@ use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cluster::{ClusterReply, ClusterRequest},
-    signin::{self, PeopleView, PersonChange, Provider},
+    signin::{self, PeopleView, PersonChange, Provider, Stopped},
 };
 use std::time::Duration;
 
@@ -84,11 +84,12 @@ pub enum PersonCommand {
         #[arg(long = "as")]
         name: String,
     },
-    /// Signed out at once, on every computer, and cannot sign in.
+    /// Shut somebody out at once: signed out everywhere, no new sign-in, and their keys and roles open nothing. The
+    /// name may also be one that has only a key or a role.
     Block { name: String },
-    /// They may sign in again.
+    /// Their keys and roles count again, and they may sign in.
     Unblock { name: String },
-    /// Forget them. Take their roles away first.
+    /// Forget them and their keys. Take their roles away first.
     Remove { name: String },
     /// Let people sign in with an OpenID Connect provider. Whoever is signed in there is not yet somebody
     /// here: an owner accepts them, or a group has a role (`role grant group:<name> …`).
@@ -128,6 +129,7 @@ pub struct ProviderArgs {
 pub async fn people(c: PersonCommand, json: bool) -> Out {
     let change = |name, change| ClusterRequest::ChangePerson { name, change };
     let mut next = None;
+    let blocks = matches!(c, PersonCommand::Block { .. });
     let q = match c {
         PersonCommand::List => ClusterRequest::People,
         PersonCommand::Accept { code, name } => {
@@ -157,7 +159,37 @@ pub async fn people(c: PersonCommand, json: bool) -> Out {
     if json {
         return Ok((format!("{:#}\n", serde_json::to_value(&p).map_err(|e| usage(e.to_string()))?), 0));
     }
+    if let Some(s) = &p.stopped {
+        next = Some(stopped(s, blocks));
+    }
     Ok((next.unwrap_or_default() + &show(&p), 0))
+}
+/// What `block` and `remove` ended, and what they did not.
+fn stopped(s: &Stopped, blocks: bool) -> String {
+    let name = clean(&s.person);
+    let mut o = format!("{name} is {}.\n", if blocks { "blocked" } else { "forgotten" });
+    let many = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    if s.sessions + s.computers > 0 {
+        o += &format!("  signed out  {}, {}\n", many(s.sessions, "browser"), many(s.computers, "computer"));
+    }
+    for k in &s.keys {
+        o += &format!(
+            "  key         {}, {}\n",
+            clean(k),
+            if blocks { "opens nothing now" } else { "taken away" }
+        );
+    }
+    if s.sessions + s.computers == 0 && s.keys.is_empty() {
+        o += "  They were not signed in and have no key.\n";
+    }
+    o += "What is still open ends within a few seconds.\n";
+    if s.approver {
+        o += &format!(
+            "\nThere is an approver called {name}. That key still signs for losses, whoever brings the signature. To end \
+             that, with signatures of the others:\n\n  kermanich approver remove {name}\n"
+        );
+    }
+    o + "\n"
 }
 /// The narrow form: whoever copies the line gives away no more than they read.
 pub(crate) fn first_role(name: &str) -> String {
@@ -168,7 +200,11 @@ pub(crate) fn first_role(name: &str) -> String {
 }
 fn show(p: &PeopleView) -> String {
     let Some(x) = &p.provider else {
-        return "people sign in with `kermanich ui` or a key: there is no sign-in provider\n".into();
+        let mut o = "people sign in with `kermanich ui` or a key: there is no sign-in provider\n".to_owned();
+        for p in p.people.iter().filter(|p| p.blocked) {
+            o += &format!("blocked   {}\n", clean(&p.name));
+        }
+        return o;
     };
     let mut o = format!("provider  {} (client {})\n", clean(&x.issuer), clean(&x.client));
     o += &format!("redirect  {}/signin\n", clean(&x.console));

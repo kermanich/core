@@ -1,0 +1,19 @@
+{
+  "by": "shop-10",
+  "is": {
+    "cluster": "shop-4",
+    "monitors": [
+      "shop-2",
+      "shop-3"
+    ],
+    "pool": "shop-5",
+    "secret": [
+      "shop-8",
+      "shop-9"
+    ],
+    "space": "shop-6",
+    "user": "shop-7"
+  },
+  "name": "shop-1",
+  "since": 11
+}

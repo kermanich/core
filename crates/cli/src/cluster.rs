@@ -10,8 +10,8 @@ use kermanich_proto::{
     Fault,
     client::{Reply, Request},
     cluster::{
-        AlertsView, CephCluster, CephView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView,
-        PowerControl, PowerView, Role, SecretsOf, Share, ShareOf,
+        AlertsView, CephCluster, CephView, ClusterReply, ClusterRequest, Counted, InUse, MemberView,
+        NodeView, PowerControl, PowerView, Role, SecretsOf, Share, ShareOf,
     },
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -228,6 +228,22 @@ pub enum MemberCommand {
         plan: bool,
     },
 }
+/// For a change that would stop names or accounts in use. Without one of these, the command says which, and changes
+/// nothing.
+#[derive(clap::Args)]
+pub struct First {
+    /// If this is the first role or share: also give the shares for what is in use, so nothing stops.
+    #[arg(long)]
+    keep: bool,
+    /// Do it although names or accounts in use stop.
+    #[arg(long, conflicts_with = "keep")]
+    yes: bool,
+}
+impl First {
+    fn in_use(&self) -> Option<InUse> {
+        self.keep.then_some(InUse::Share).or(self.yes.then_some(InUse::Lose))
+    }
+}
 /// A person is a login on the machines of the core. Root may do everything.
 #[derive(Subcommand)]
 pub enum RoleCommand {
@@ -241,6 +257,8 @@ pub enum RoleCommand {
         role: String,
         #[arg(short, long, default_value = "/")]
         namespace: String,
+        #[command(flatten)]
+        first: First,
     },
     /// Take the role away that somebody has in this namespace.
     Revoke {
@@ -261,13 +279,16 @@ pub async fn roles(c: RoleCommand, json: bool) -> Out {
     let mut said = String::new();
     let q = match c {
         RoleCommand::List => ClusterRequest::Grants,
-        RoleCommand::Grant { person, role, namespace } => {
+        RoleCommand::Grant { person, role, namespace, first } => {
             let role = Role::ALL.iter().find(|r| r.0 == role).map(|r| r.1);
             let role =
                 role.ok_or_else(|| usage("a role is planner, viewer, tester, developer, operator or owner"))?;
             let namespace = crate::path(&namespace);
             said = counts(&person, role.name(), &namespace);
-            ClusterRequest::Grant { person, namespace, role }
+            match first.in_use() {
+                Some(in_use) => ClusterRequest::GrantFirst { person, namespace, role, in_use },
+                None => ClusterRequest::Grant { person, namespace, role },
+            }
         }
         RoleCommand::Revoke { person, namespace } => {
             ClusterRequest::Ungrant { person, namespace: crate::path(&namespace) }
@@ -296,8 +317,10 @@ pub enum ShareCommand {
     Zone {
         name: String,
         namespace: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "keep")]
         remove: bool,
+        #[command(flatten)]
+        first: First,
     },
     /// Targets of this namespace may use this account of a cloud.
     Account {
@@ -306,26 +329,30 @@ pub enum ShareCommand {
         /// Also change it, not only look.
         #[arg(long)]
         manage: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "keep")]
         remove: bool,
+        #[command(flatten)]
+        first: First,
     },
 }
 pub async fn shares(c: ShareCommand, json: bool) -> Out {
-    let (remove, share) = match c {
-        ShareCommand::List => (false, None),
-        ShareCommand::Zone { name, namespace, remove } => {
+    let (remove, in_use, share) = match c {
+        ShareCommand::List => (false, None, None),
+        ShareCommand::Zone { name, namespace, remove, first } => {
             let namespace = crate::path(&namespace);
-            (remove, Some(Share { of: ShareOf::Zone, name, namespace, manage: false }))
+            (remove, first.in_use(), Some(Share { of: ShareOf::Zone, name, namespace, manage: false }))
         }
-        ShareCommand::Account { id, namespace, manage, remove } => {
+        ShareCommand::Account { id, namespace, manage, remove, first } => {
             let namespace = crate::path(&namespace);
-            (remove, Some(Share { of: ShareOf::Account, name: id, namespace, manage }))
+            (remove, first.in_use(), Some(Share { of: ShareOf::Account, name: id, namespace, manage }))
         }
     };
-    let q = match share {
-        None => ClusterRequest::Shares,
-        Some(s) if remove => ClusterRequest::Unshare(s),
-        Some(s) => ClusterRequest::Share(s),
+    let q = match (share, in_use) {
+        (None, _) => ClusterRequest::Shares,
+        (Some(s), Some(_)) if remove => ClusterRequest::UnshareInUse(s),
+        (Some(s), None) if remove => ClusterRequest::Unshare(s),
+        (Some(share), Some(in_use)) => ClusterRequest::ShareFirst { share, in_use },
+        (Some(s), None) => ClusterRequest::Share(s),
     };
     let ClusterReply::Shares(all) = cluster(q).await? else { return Err(unexpected()) };
     if json {
@@ -615,6 +642,9 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
             Some("tell people of alerts")
         }
         ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => Some("keep limits"),
+        ClusterRequest::GrantFirst { .. }
+        | ClusterRequest::ShareFirst { .. }
+        | ClusterRequest::UnshareInUse(_) => Some("look at what is in use. Write neither --keep nor --yes"),
         ClusterRequest::People | ClusterRequest::SetProvider(_) | ClusterRequest::ChangePerson { .. } => {
             Some("use a sign-in provider")
         }
@@ -672,7 +702,7 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
                 true => (format!("{:#}\n", serde_json::json!({"token": t})), 0),
                 false => (
                     format!(
-                        "Run this on that machine within 15 minutes:\n\n  kermanich-node new-keys {t}\n\nThen compare its key and accept it: kermanich node list\n"
+                        "Run this on that machine within 15 minutes:\n\n  kermanich-node new-keys {t}\n\nThen compare its key and accept it: kermanich node list\n\nWas the core restored from a backup while that machine ran on? Then this instead. It keeps its keys, and says how to go on:\n\n  kermanich-node new-core {t}\n"
                     ),
                     0,
                 ),

@@ -1,0 +1,72 @@
+{
+  "domain": "01jfk3v8m20000000000000001",
+  "failed": {
+    "at": 24,
+    "authority": "shop-26",
+    "not_before": 27,
+    "times": 23,
+    "why": "shop-25"
+  },
+  "forgotten": 4,
+  "good": {
+    "authority": "shop-16",
+    "brought": {
+      "namespace": "01jfk3v8m2000000000000000m",
+      "secret": "01jfk3v8m2000000000000000n",
+      "version": 22
+    },
+    "chain": "shop-17",
+    "from": 18,
+    "until": 19,
+    "version": 15
+  },
+  "issued": [
+    29,
+    30
+  ],
+  "namespace": "01jfk3v8m20000000000000002",
+  "open": {
+    "again": 11,
+    "order": {
+      "proof": "shop-7",
+      "terms": "shop-9",
+      "token": "shop-8",
+      "url": "shop-6"
+    },
+    "rehearsal": true,
+    "since": 10,
+    "tries": 12,
+    "version": 5,
+    "why": "shop-13",
+    "written": 14
+  },
+  "rehearsed": "shop-28",
+  "renewal": {
+    "again": 36,
+    "asked": 37,
+    "at": 35,
+    "version": 31,
+    "window": {
+      "after": 34,
+      "from": 32,
+      "until": 33
+    }
+  },
+  "sweep": [
+    44,
+    45
+  ],
+  "top": 3,
+  "written": [
+    {
+      "name": "shop-39",
+      "text": "shop-40",
+      "zone": "01jfk3v8m20000000000000016"
+    },
+    {
+      "name": "shop-42",
+      "text": "shop-43",
+      "zone": "01jfk3v8m20000000000000019"
+    }
+  ]
+}

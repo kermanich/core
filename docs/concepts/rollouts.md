@@ -22,7 +22,7 @@ A change that a running program would notice: another image, variable, file, por
 2. **One new copy.** It has to be healthy for a minute, alone, before anything else is touched.
 3. **`steps`,** such as `[5%, 25%]`: so much of the traffic goes to the new version, for at least `hold`. Without steps this part is left out.
 4. **The rest in batches.** `maxExtra` says how many copies may be too many meanwhile, `maxDown` how many too few. By default none is too few.
-5. **Watch.** The version is `stable` only after 30 minutes with all of the traffic. The next change waits for the end of that. If you do not want to wait: `kermanich rollout skip Service/<name>` when this version is good, `kermanich rollout back Service/<name>` when it is bad. While you try things out, `watch: 30s` in the file is better.
+5. **Watch.** The version is `stable` only after 30 minutes with all of the traffic. The next change waits for the end of that. If you do not want to wait: `kermanich rollout skip Service/<name>` when this version is good, `kermanich rollout back Service/<name>` when it is bad. While you try things out, `watch: 30s` in the file is better. In an installation for tests a [patch](../develop/test.md), or its end, does not wait: it ends the watch. The version to go back to stays the last one that was watched to its end.
 6. **`after`:** jobs that run once it is stable.
 
 ## When it goes back

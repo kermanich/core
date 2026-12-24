@@ -219,7 +219,7 @@ pub async fn status(name: &str, as_json: bool) -> Out {
     };
     if as_json {
         let j = json!({
-            "accounts": s.accounts.iter().map(|a| json!({"account": a.place.account, "region": a.place.region, "folder": a.folder, "manage": a.manage, "correct": a.correct, "objects": a.objects, "oldestLook": a.oldest_look})).collect::<Vec<_>>(),
+            "accounts": s.accounts.iter().map(|a| json!({"account": a.place.account, "region": a.place.region, "folder": a.folder, "manage": a.manage, "correct": a.correct, "objects": a.objects, "oldestLook": a.oldest_look, "missingShares": a.missing})).collect::<Vec<_>>(),
             "budgets": s.budgets.iter().map(|b| json!({"account": b.place.account, "region": b.place.region, "api": b.api, "perSecond": b.rate_milli as f64 / 1000.0, "calls": b.calls, "throttled": b.throttled, "waiting": b.waiting, "waitedMs": b.waited_ms})).collect::<Vec<_>>(),
             "drift": s.drift.iter().map(|(o, l, n)| json!({"object": o, "corrected": n, "paths": l.iter().map(|d| &d.path).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "strays": s.strays.iter().map(|s| json!({"account": s.place.account, "region": s.place.region, "what": s.what, "object": s.object, "since": s.since})).collect::<Vec<_>>(),
@@ -234,6 +234,7 @@ pub async fn status(name: &str, as_json: bool) -> Out {
     for a in &s.accounts {
         let does = match (a.manage, a.correct) {
             (false, _) => "only looks",
+            _ if !a.missing.is_empty() => "manages only where there is a share",
             (true, false) => "manages, reports drift",
             (true, true) => "manages, corrects drift",
         };
@@ -243,6 +244,12 @@ pub async fn status(name: &str, as_json: bool) -> Out {
             t => format!("oldest look {}", ago(t)),
         };
         o += &format!("{}  {}  {does}  {} objects, {look}\n", at(&a.place), clean(&a.folder), a.objects);
+        for c in &a.missing {
+            o += &format!(
+                "  a share is missing, so nothing is changed there. An owner of / gives it: {}\n",
+                clean(c)
+            );
+        }
     }
     if !s.budgets.is_empty() {
         o += "\nCalls\n";

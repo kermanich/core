@@ -111,11 +111,14 @@ pub async fn act(
                 t.join(", ")
             }
         };
-        let (reason, fix) = match &fight {
+        let share = super::lacks_share(v, o);
+        let (reason, fix) = match (&fight, share) {
             _ if found.is_empty() => ("Same", String::new()),
-            Some(p) => ("Fighting", format!("something else writes {p} again and again. It was put right {FIGHT} times today and is now left alone")),
-            None if correct => ("Changed", "what can be put right without losing anything is put right. The rest waits for a change of the files".into()),
-            None => ("Changed", "take it over into the files, or undo it in the account".into()),
+            // It may be the files that have changed, and nothing may follow them.
+            (_, Some(f)) => ("Changed", f.fix),
+            (Some(p), _) => ("Fighting", format!("something else writes {p} again and again. It was put right {FIGHT} times today and is now left alone")),
+            _ if correct => ("Changed", "what can be put right without losing anything is put right. The rest waits for a change of the files".into()),
+            _ => ("Changed", "take it over into the files, or undo it in the account".into()),
         };
         o.set_condition(Condition {
             name: "Drift".into(),

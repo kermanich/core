@@ -16,6 +16,8 @@ A machine with a TPM keeps its keys sealed in it. After a new mainboard, or when
 
 **Is an upgrade not finished?** Then `replace-key` is refused. `kermanich upgrade finish` first, or [go back](upgrade.md).
 
+**Was the core restored from a backup while this machine ran on?** Then its keys are still good, and new ones are not the way: [Machines that ran on](restore.md#machines-that-ran-on).
+
 ## New keys
 
 On a member:

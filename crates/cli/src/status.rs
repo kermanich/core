@@ -20,6 +20,8 @@
 //!       - {file: targets/dev/bad.yaml, line: 1, what: …}
 //! waits:                  # one entry per operation that needs a person, printed with `kermanich approve <id>`
 //!   - {id: op-7f3a, object: Postgres/orders, namespace: /shop, step: delete, loses: ["all data of …"]}
+//! plans:                  # of these, plans with more than one object that waits, for `kermanich approve --plan`
+//!   - {plan: 3f9a…, objects: 12}
 //! problems:               # objects that are not ready and do not only wait for another object
 //!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
 //! later:                  # changes that wait until the version before has been watched to its end
@@ -124,6 +126,11 @@ pub fn print(v: &Value, p: &Paint) -> String {
         let verb = if question { "answer" } else { "approve" };
         o.push(format!("  kermanich {verb} {}", clean(text(w, "id"))));
     }
+    for x in list(v, "plans") {
+        let plan: String = clean(text(x, "plan")).chars().take(12).collect();
+        o.push(p.warn(&format!("{} objects wait with one plan", number(x, "objects"))));
+        o.push(format!("  all of them with one signature: kermanich approve --plan {plan}"));
+    }
     for x in list(v, "problems") {
         o.push(p.bad(&format!("{} in {}", clean(text(x, "object")), clean(text(x, "namespace")))));
         explain(x, &mut o);
@@ -165,12 +172,14 @@ mod tests {
             "waits": [{"id": "op-7f3a", "object": "Postgres/orders", "namespace": "/shop", "step": "delete",
                 "loses": ["all data"]}, {"id": "q-1", "object": "Volume/a", "namespace": "/shop",
                 "step": "DataMissing", "loses": ["its disk is gone"], "question": true}],
+            "plans": [{"plan": "3f9a1c2b7d8e9f00", "objects": 12}],
         });
         let t = print(&Value::from_json(&j), &Paint(false));
         for want in [
             "targets/dev/bad.yaml:1: ",
             "kermanich approve op-7f3a\n",
             "kermanich answer q-1\n",
+            "12 objects wait with one plan\n  all of them with one signature: kermanich approve --plan 3f9a1c2b7d8e\n",
             "1 detached",
             "newest is 22222222",
         ] {

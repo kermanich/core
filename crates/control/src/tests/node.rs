@@ -536,11 +536,32 @@ impl State {
         }
     }
     fn writers(&self, v: &Id) -> usize {
-        let holds = |c: &&OnNode| {
+        self.who_writes(v).count()
+    }
+    fn who_writes(&self, v: &Id) -> impl Iterator<Item = &OnNode> {
+        let holds = move |c: &&OnNode| {
             !matches!(c.phase, Phase::Gone | Phase::Waiting)
                 && c.a.volumes.iter().any(|m| m.volume == *v && !m.read_only)
         };
-        self.copies.values().filter(holds).count()
+        self.copies.values().filter(holds)
+    }
+    /// What it has to say. As the agent, it names the copy that keeps a disk.
+    fn say(&mut self) -> Vec<FromNode> {
+        let mut out = std::mem::take(&mut self.out);
+        for m in &mut out {
+            if let FromNode::Volume(s) = m
+                && let Some(c) = self.who_writes(&s.volume).next()
+            {
+                s.text = s.text.replace("a copy still", &format!("copy {} still", c.a.copy));
+            }
+        }
+        out
+    }
+    /// `kermanich-node stop-copy` on this machine.
+    pub fn stop_by_hand(&mut self, copy: &Id, now: u64) {
+        let c = self.copies.get_mut(copy).unwrap();
+        (c.stop, c.since, c.ready, c.phase) = (true, now, false, Phase::Leaving);
+        self.tell(copy, now);
     }
     /// The rules of `volumes/environment.rs` of the agent.
     fn capture(&mut self, o: VolumeOrder, now: u64, links: &Links) {
@@ -718,7 +739,7 @@ impl State {
             self.volume(&id, String::new());
         }
     }
-    fn hear(&mut self, m: ToNode, now: u64, links: &Links) {
+    pub fn hear(&mut self, m: ToNode, now: u64, links: &Links) {
         match m {
             ToNode::Assign(a) => {
                 if self.damaged.remove(&a.copy) {
@@ -825,7 +846,8 @@ impl State {
             }
             ToNode::Volume(o) => {
                 if self.volumes.get(&o.volume).is_some_and(|x| x.0 > o.revision) {
-                    return;
+                    // As the agent: it carries nothing out, and says what holds, with the number of its last one.
+                    return self.volume(&o.volume, String::new());
                 }
                 let image = matches!(o.want, VolumeWant::Image { .. });
                 let there = match image {
@@ -1381,7 +1403,7 @@ impl FakeNode {
                 let p = Pulse { pool, clock, care: care.map(Box::new), moving, ..Pulse::default() };
                 let _ = l.out.send(FromNode::Pulse(p)).await;
             }
-            let out = std::mem::take(&mut self.state.lock().unwrap().out);
+            let out = self.state.lock().unwrap().say();
             for m in out {
                 if l.out.send(m).await.is_err() {
                     return;

@@ -142,14 +142,23 @@ pub(crate) async fn write(
         }
     }
 }
-/// Before anything else that this leader does.
+/// Before anything else that this leader does. It is the same write that takes back every yes from before: `again.rs`.
 pub async fn hold(db: &Db, from: &BackupView) -> Result<(), Fault> {
     write(db, "setup", |v, tx| {
-        if held(v).is_none() {
-            let detail = [("backup", from.name.as_str().into()), ("from", from.member.as_str().into())];
-            tx.audit(None, "restored", Value::map(detail));
-            tx.put(HoldRow { rev: 0, from: from.clone(), since: tx.now, missing: None });
+        let before = held(v);
+        // This write was made, and then the program ended. A hold from inside the backup is about an earlier one.
+        if before.as_ref().is_some_and(|h| h.from == *from) {
+            return Ok(());
         }
+        let detail = [("backup", from.name.as_str().into()), ("from", from.member.as_str().into())];
+        tx.audit(None, "restored", Value::map(detail));
+        crate::again::ask_again(v, tx);
+        tx.put(HoldRow {
+            rev: before.map_or(0, |h| h.rev),
+            from: from.clone(),
+            since: tx.now,
+            missing: None,
+        });
         Ok(())
     })
     .await
@@ -334,7 +343,9 @@ async fn release(db: &Db, nodes: &Nodes, who: &str, reason: &str, named: &[Strin
                 format!("these machines do not answer and would count as dead: {list}"),
             )
             .fix(format!(
-                "if all of them are off for good: kermanich backup release --why … --dead {list}"
+                "does one still run? Bring it back first: kermanich node replace-key <machine>, and there \
+                 kermanich-node new-core <token>. If all of them are off for good: kermanich backup release \
+                 --why … --dead {list}"
             )));
         }
         let mut dead = vec![];

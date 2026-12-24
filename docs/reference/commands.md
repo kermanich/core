@@ -866,7 +866,7 @@ kermanich patch [OBJECT] [PATH=VALUE] [options]
 | `[OBJECT]` |  | Such as Service/shop. |
 | `[PATH=VALUE]` |  | Fields as `kermanich get -o yaml` shows them, such as copies=3. `image`, `command`, `args` and `env` are those of the main container. Nothing after the `=` takes the field away. |
 | `--from <FOLDER>` |  | Instead: everything in which the files of this target differ from what runs. |
-| `-n, --namespace <NAMESPACE>` |  | Namespace, such as /shop. Not needed when the name is unique. Or the variable `KERMANICH_NAMESPACE`. |
+| `-n, --namespace <NAMESPACE>` |  | Namespace, such as /shop. Not needed when the name is unique. With --from: the environment that gets the change, and not the target itself. Or the variable `KERMANICH_NAMESPACE`. |
 | `--for <TIME>` |  | How long it stays, such as 30m. Default: 2h, at most 7d. |
 | `--wait <TIME>` | `10m` | How long to wait until the changed programs serve and the old ones are gone. 0: not at all. |
 | `--plan` |  | Only show what it would change. |
@@ -875,6 +875,7 @@ kermanich patch [OBJECT] [PATH=VALUE] [options]
 kermanich patch Service/shop copies=3 --for 30m
 kermanich patch Service/shop env.LOG_LEVEL=debug --plan
 kermanich patch --from targets/dev
+kermanich patch --from targets/dev --namespace /test/shop-3
 ```
 
 ### kermanich patch list
@@ -1311,12 +1312,13 @@ kermanich secret set Secret/shop-tls --file tls.crt=shop.crt --file tls.key=shop
 Sign that something may be lost, after showing what.
 
 ```text
-kermanich approve <OPERATIONS> [options]
+kermanich approve [OPERATIONS] [options]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `<OPERATIONS>` | **required** | IDs from `kermanich operations`. |
+| `[OPERATIONS]` |  | IDs from `kermanich operations`. |
+| `--plan <PLAN>` |  | Everything that waits with this plan, with one signature. `kermanich status` shows the plan. |
 | `-k, --key <KEY>` |  | Key to sign with. A `.pub` file uses the key in ssh-agent. Default: ~/.ssh/id_ed25519_sk. |
 | `--print` |  | Print what has to be signed, for `kermanich sign` on the machine with the key. |
 | `--content <CONTENT>` |  | What was signed elsewhere, as `--print` gave it. The signature comes from standard input. |
@@ -2151,8 +2153,11 @@ kermanich role grant <PERSON> <ROLE> [options]
 | `<PERSON>` | **required** | Name of a person, or `group:` and a name of the provider. |
 | `<ROLE>` | **required** | planner (plans files and sees nothing else, for CI), viewer, tester (takes environments, and does everything in its own), developer (changes what runs), operator (permits, drains) or owner (roles, exec). |
 | `-n, --namespace <NAMESPACE>` | `/` | In this one, and in everything below it. |
+| `--keep` |  | If this is the first role or share: also give the shares for what is in use, so nothing stops. |
+| `--yes` |  | Do it although names or accounts in use stop. |
 
 ```text
+kermanich role grant kim owner --keep
 kermanich role grant kim developer -n /shop
 kermanich role grant group:operators operator
 ```
@@ -2203,6 +2208,8 @@ kermanich share zone <NAME> <NAMESPACE> [options]
 | `<NAME>` | **required** | The zone, such as corp.example. |
 | `<NAMESPACE>` | **required** | This one, and everything below it. |
 | `--remove` |  | Take it back. |
+| `--keep` |  | If this is the first role or share: also give the shares for what is in use, so nothing stops. |
+| `--yes` |  | Do it although names or accounts in use stop. |
 
 ```text
 kermanich share zone example.com /shop
@@ -2222,6 +2229,8 @@ kermanich share account <ID> <NAMESPACE> [options]
 | `<NAMESPACE>` | **required** | This one, and everything below it. |
 | `--manage` |  | Also change it, not only look. |
 | `--remove` |  | Take it back. |
+| `--keep` |  | If this is the first role or share: also give the shares for what is in use, so nothing stops. |
+| `--yes` |  | Do it although names or accounts in use stop. |
 
 ```text
 kermanich share account 123456789012 /shop --manage
@@ -2540,7 +2549,7 @@ kermanich authority new --only example.com
 
 ### kermanich authority use
 
-Sign with this one from now on. Every page gets a new certificate within about ten minutes.
+Sign with this one from now on. Every page gets a new certificate, which can take up to a quarter of an hour.
 
 ```text
 kermanich authority use <NUMBER>
@@ -2775,7 +2784,7 @@ kermanich person accept <code> --as kim
 
 ### kermanich person block
 
-Signed out at once, on every computer, and cannot sign in.
+Shut somebody out at once: signed out everywhere, no new sign-in, and their keys and roles open nothing. The name may also be one that has only a key or a role.
 
 ```text
 kermanich person block <NAME>
@@ -2791,7 +2800,7 @@ kermanich person block kim
 
 ### kermanich person unblock
 
-They may sign in again.
+Their keys and roles count again, and they may sign in.
 
 ```text
 kermanich person unblock <NAME>
@@ -2807,7 +2816,7 @@ kermanich person unblock kim
 
 ### kermanich person remove
 
-Forget them. Take their roles away first.
+Forget them and their keys. Take their roles away first.
 
 ```text
 kermanich person remove <NAME>

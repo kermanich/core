@@ -13,7 +13,7 @@ use kermanich_proto::{
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -32,7 +32,8 @@ pub struct Patch {
     /// Instead: everything in which the files of this target differ from what runs.
     #[arg(long, value_name = "FOLDER")]
     from: Option<PathBuf>,
-    /// Namespace, such as /shop. Not needed when the name is unique.
+    /// Namespace, such as /shop. Not needed when the name is unique. With --from: the environment that gets the
+    /// change, and not the target itself.
     #[arg(short, long, env = "KERMANICH_NAMESPACE")]
     namespace: Option<String>,
     /// How long it stays, such as 30m. Default: 2h, at most 7d.
@@ -138,10 +139,7 @@ pub async fn run(c: Patch, json: bool, p: &Paint) -> Out {
                     .ok_or_else(|| usage(format!("--for {t}: write a time such as 2h")))?,
             };
             let what = match (c.from, c.object) {
-                (Some(folder), _) => {
-                    let (target, files) = local::target(&folder)?;
-                    PatchOf::Files { files, target }
-                }
+                (Some(folder), _) => of_files(&folder, c.namespace)?,
                 (None, Some(object)) => {
                     let set = c.set.iter().map(|s| field(s)).collect::<Result<Vec<_>, _>>()?;
                     if set.is_empty() {
@@ -152,9 +150,33 @@ pub async fn run(c: Patch, json: bool, p: &Paint) -> Out {
                 }
                 (None, None) => return Err(usage("name an object, or files with --from")),
             };
-            send(EnvRequest::Patch { what, for_ms, plan: c.plan }, c.plan, wait, json, p).await
+            let into = matches!(what, PatchOf::Into { .. });
+            let sent = send(EnvRequest::Patch { what, for_ms, plan: c.plan }, c.plan, wait, json, p).await;
+            sent.map_err(|f| if into && f.code == "NotFound" { no_environment(f) } else { f })
         }
     }
+}
+/// Another namespace than that of the files can only be an environment that was made of them. The core refuses every other.
+fn of_files(folder: &Path, namespace: Option<String>) -> Result<PatchOf, Fault> {
+    // Such as a variable of a script that was never set. Nobody meant the target that everybody uses.
+    if namespace.as_ref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(usage("--namespace, or KERMANICH_NAMESPACE, is empty").fix("kermanich env list"));
+    }
+    let (target, files) = local::target(folder)?;
+    let other = namespace.filter(|n| local::namespace(folder).as_ref() != Some(n));
+    Ok(match other {
+        Some(environment) => PatchOf::Into { files, target, environment },
+        None => PatchOf::Files { files, target },
+    })
+}
+/// Many have the variable in their shell and do not think of it.
+fn no_environment(f: Fault) -> Fault {
+    let text = format!(
+        "{}. It comes from --namespace or from the variable KERMANICH_NAMESPACE. Without both, the patch goes to \
+         the target of these files",
+        f.text
+    );
+    Fault::new(&f.code, text).fix("kermanich env list")
 }
 /// For a program that has an environment: it stays until that is reset or given back.
 pub async fn lay(namespace: &str, label: &str, set: Set, wait: Duration) -> Result<(), Fault> {
@@ -309,6 +331,35 @@ mod tests {
         for bad in ["copies", "=3", "a..b=1", "a=[", "a=1\nb: 2"] {
             assert_eq!(f(bad), None, "{bad}");
         }
+    }
+    /// Whoever names an environment never changes the target that everybody uses.
+    #[test]
+    fn files_go_where_the_namespace_says() {
+        let d = std::env::temp_dir().join(format!("kermanich-patch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let to = |namespace: Option<&str>| of_files(&d, namespace.map(Into::into)).unwrap();
+        let into = |p: PatchOf| match p {
+            PatchOf::Into { environment, .. } => environment,
+            other => panic!("{other:?}"),
+        };
+        std::fs::write(d.join("target.yaml"), "target: t\nnamespace: /test/shop\n").unwrap();
+        assert!(matches!(to(None), PatchOf::Files { .. }));
+        assert!(matches!(to(Some("/test/shop")), PatchOf::Files { .. }));
+        assert_eq!(into(to(Some("/test/shop/shop-1"))), "/test/shop/shop-1");
+        for empty in ["", " "] {
+            assert!(of_files(&d, Some(empty.into())).is_err());
+        }
+        // One that is wrong is asked for as it is, so that the core refuses it.
+        for wrong in ["/test/shop/", "/test", "test/shop", "/nowhere"] {
+            assert_eq!(into(to(Some(wrong))), wrong);
+        }
+        let no = no_environment(Fault::new("NotFound", "there is no environment /nowhere"));
+        assert!(no.code == "NotFound" && no.text.starts_with("there is no environment /nowhere. "));
+        assert!(no.text.contains("KERMANICH_NAMESPACE"));
+        // Nobody can say what they are the files of. The core says what is wrong with them.
+        std::fs::write(d.join("target.yaml"), "namespace: [\n").unwrap();
+        assert_eq!(into(to(Some("/test/shop"))), "/test/shop");
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn the_list_says_who_and_what() {

@@ -1,0 +1,51 @@
+{
+  "op": {
+    "asked": {
+      "by": "shop-11",
+      "from": "Person",
+      "reason": "shop-12"
+    },
+    "created": 10,
+    "ended": 13,
+    "id": "shop-1",
+    "input": "Null",
+    "kind": {
+      "Permit": {
+        "at": 9
+      }
+    },
+    "label": "shop-3",
+    "loses": [
+      "shop-6",
+      "shop-7"
+    ],
+    "lost": [
+      {
+        "kind": "shop-17",
+        "name": "shop-18",
+        "namespace": "shop-16",
+        "object": "01jfk3v8m2000000000000000f",
+        "what": "shop-19"
+      },
+      {
+        "kind": "shop-22",
+        "name": "shop-23",
+        "namespace": "shop-21",
+        "object": "01jfk3v8m2000000000000000m",
+        "what": "shop-24"
+      }
+    ],
+    "object": "01jfk3v8m20000000000000002",
+    "operation": true,
+    "phase": "Planned",
+    "plan": "shop-5",
+    "reason": "shop-8",
+    "result": "shop-14",
+    "signed_by": [
+      "shop-25",
+      "shop-26"
+    ],
+    "step": "shop-4",
+    "used": true
+  }
+}

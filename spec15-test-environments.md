@@ -7,7 +7,7 @@
 | Test mode (section 3) | built. Simulated, against a real OpenBao, and on three VMs (`e2e/testing/run.sh`) |
 | Patches on ordinary targets (section 4) | built. Simulated, and on three VMs. That a command returns only when the new program serves is newer than that run. `--parameter`, `patch move` and `--image` are planned |
 | Capture with programs stopped, local disks (section 5) | built and simulated, on three machines with a rising number. On one VM: `e2e/trial/run.sh`. On three VMs: in `e2e/testing/run.sh`, not run yet. Ceph is planned |
-| Pools, lending and reset, local disks | built and simulated. On one VM, twice on 2026-12-23: 200 of 200 tests by 10 takers with 2 environments, a power cut, 20 more, and an installation for production that refuses all of it (`e2e/trial/run.sh`). Several machines and Ceph: not on machines |
+| Pools, lending and reset, local disks | built and simulated. On one VM, three times on 2026-12-23: each time 200 of 200 tests by 10 takers with 2 environments, a power cut, 20 more, and an installation for production that refuses all of it (`e2e/trial/run.sh`). Several machines and Ceph: not on machines |
 | The libraries, jobs of CI, `env keep` | built, not tried on machines |
 | What is marked "planned" below | design |
 
@@ -96,6 +96,8 @@ kermanich patch drop [<number>]
 
 Paths are those that `kermanich get -o yaml` shows. `image`, `command`, `args` and `env` mean the main container. Nothing after the `=` takes a field away.
 
+**A patch ends the watch of a rollout.** A new version is watched for 30 minutes, and the next change waits for that. A test cannot. So while a patch lies over the target, or when one ended since the watch began, another version takes its place at once, but not when only its secrets are new. The one to go back to stays the last one that was watched to its end, never the one that was cut short, and the log of the object says both. The end of a patch counts as well, or `patch drop` would wait half an hour. Asked is `mode::look`, all four places: in production nothing changes. Right after a reset nothing was ever watched. There, as in every first rollout, the first version of which all copies are ready is stable. A patch that comes before that has nothing to go back to, and if it does not work, `patch drop` is the way out. Prior art: Kubernetes has no watch, and a new template takes over a rollout in progress at once (`pkg/controller/deployment/sync.go`, `getNewReplicaSet`, v1.34.0); there going back is a person's step.
+
 **The command returns when a test meets only the new state,** also for `patch drop`. `Ready` is not enough for that: right after the change it is still the answer about the state before, and during a rollout an old copy answers beside a new one. So it waits until
 
 - each changed object has reached its new description, and each program that uses one of them as well,
@@ -115,7 +117,7 @@ A patch is kept as changes to the finished objects: a new value at a path, a pat
 
 **What the objects were without any patch is kept next to it.** So a patch can end while the repository is away, after a force push, and on a target that was applied by hand. The rest of the target comes from the store, and only objects that a patch names can change or go.
 
-`--from` compares with what runs without patches. It takes the place of the earlier patch from files, so whoever saves a file again has one patch and not ten.
+`--from` compares with what runs without patches. It takes the place of the earlier patch from files, so whoever saves a file again has one patch and not ten. With `--namespace` and the name of an environment, the patch goes there, and the files are those of the target that the capture was made of. Any other namespace than that of the files is refused, and an empty one too.
 
 - **One owner at a time.** Somebody else's patch on the same target is refused with who and until when: "two people need two environments". Only the owner and an operator end it. The same owner can lay several. If two set the same path, the later number counts, and `patch list` marks the earlier one as covered. Dropping the later one brings the earlier one back. A number is never used twice.
 - **An end is always there:** 2 hours by default, 7 days at most, as with claims. In an environment it ends with the lease.

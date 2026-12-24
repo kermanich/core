@@ -5,13 +5,16 @@
 //! and remembers. Nothing here acts outside.
 use crate::{
     api::Api,
-    db::{ApproverRow, DoneRow, OpKind, OpRow, RolloutRow, Tx, UsedRow, View},
-    driver::{ask_gate, loses, lost},
+    db::{
+        ApproverRow, DoneRow, OpKind, OpRow, RolloutRow, Signed, Tx, UsedRow, View, Work, WriteError, op_id,
+    },
+    driver::{ask_gate, first_step, loses, lost},
     gate::Verdict,
     leave,
     loads::Need,
     rollout::Stage,
     runs::{self, WorkflowRow},
+    world::sleep_ms,
 };
 use kermanich_model::{Id, Loss, Object, State, Value, definition::BUILD};
 use kermanich_proto::{
@@ -20,6 +23,7 @@ use kermanich_proto::{
     change::{Asked, AskedFrom, CLAIM_MAX_MS, CLAIM_MS, ClaimKind, Details, Phase, RolloutOrder, Step},
     client::{Operation, Reply},
     engine::Effect,
+    version::FORMAT,
 };
 use std::collections::BTreeMap;
 
@@ -135,7 +139,66 @@ impl Api {
         let now = self.db().world.now().max(op.created);
         Ok(Reply::Approval(content(v, &op, now, now + LONGEST_MS)?.encode()))
     }
+    /// The same for everything that waits with one plan, also for what nobody has been asked about yet.
+    pub async fn approval_of_plan(&self, v: &View, plan: &str) -> Result<Reply, Fault> {
+        ready_for_plans(v)?;
+        let plan = whole_plan(v, plan)?;
+        if v.rows::<ApproverRow>("").is_empty() {
+            return Err(nobody_may());
+        }
+        let all = self.going(v, &plan).await;
+        let asked = last_asked(v, &all);
+        let now = self.db().world.now().max(asked);
+        Ok(Reply::Approval(content_of_plan(v, &plan, &all, now, now + LONGEST_MS)?.encode()))
+    }
+    /// What goes with this plan and has not begun, and the parts that ask now. Always in the same order.
+    async fn going(&self, v: &View, plan: &str) -> Vec<Going> {
+        let mut out = vec![];
+        for o in waiting(v, plan) {
+            let op = leave::question(v, &o.id);
+            let (step, lost) = match &op {
+                Some(op) => (op.step.clone(), op.lost.clone()),
+                None => {
+                    let now = self.db().world.now();
+                    let f = first_step(&self.planner.engines, v, &o, &self.c.installation, now).await;
+                    (f.step, lost(&f.loss, &o))
+                }
+            };
+            out.push(Going { o, step, lost, op });
+        }
+        let parts = parts_that_ask(v).into_iter().filter(|p| p.1.plan == plan);
+        out.extend(parts.map(|(o, op)| Going {
+            o,
+            step: op.step.clone(),
+            lost: op.lost.clone(),
+            op: Some(op),
+        }));
+        out
+    }
+    async fn approve_plan(
+        &self,
+        who: &str,
+        bytes: &[u8],
+        signature: &str,
+        plan: &str,
+    ) -> Result<String, Fault> {
+        loop {
+            // The machines and clouds are asked before the write, and the write fails if anything has changed since.
+            let (v, mut tx) = (self.db().view(), self.db().tx(who));
+            ready_for_plans(&v)?;
+            let all = self.going(&v, plan).await;
+            let done = approve_all(&v, &mut tx, bytes, signature, &all)?;
+            match self.db().commit(tx).await {
+                Ok(_) => return Ok(done),
+                Err(WriteError::Conflict(_)) => sleep_ms(5).await,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     pub async fn approve(&self, who: &str, bytes: &[u8], signature: &str) -> Result<Reply, Fault> {
+        if let Some(c) = Content::decode(bytes).ok().filter(|c| c.operation.starts_with(PLAN)) {
+            return self.approve_plan(who, bytes, signature, &c.plan_hash).await.map(Reply::Done);
+        }
         let done = self.change(who, |v, tx| approve(v, tx, bytes, signature)).await?;
         Ok(Reply::Done(done))
     }
@@ -492,7 +555,7 @@ pub fn ask_with_id(
         return Err(Fault::new("UnknownOperation", text));
     };
     if crate::words::operation(v, &o.kind, operation) {
-        crate::words::ready(v, &format!("the operation `{operation}` of {}", o.kind))?;
+        crate::words::ready(v, FORMAT, &format!("the operation `{operation}` of {}", o.kind))?;
     }
     if o.kind == "Volume" && operation == "snapshot" && crate::builtin::volume::shared(&o.spec).is_some() {
         let text = format!("{label} is a folder on a server that is not ours. Make the snapshot there");
@@ -545,14 +608,18 @@ pub fn ask_with_id(
 
 /// What is lost, with the place where it is now.
 fn lost_now(v: &View, op: &OpRow) -> Vec<Lost> {
+    places_now(v, &op.lost)
+}
+fn places_now(v: &View, lost: &[Lost]) -> Vec<Lost> {
     let place = |l: &Lost| v.object(&l.object).map_or_else(|| l.namespace.clone(), |o| v.path(&o.namespace));
-    op.lost.iter().map(|l| Lost { namespace: place(l), ..l.clone() }).collect()
+    lost.iter().map(|l| Lost { namespace: place(l), ..l.clone() }).collect()
+}
+fn identity(v: &View) -> Result<String, Fault> {
+    v.identity().ok_or_else(|| Fault::new("NotYet", "this installation has no identity yet"))
 }
 fn content(v: &View, op: &OpRow, from: u64, to: u64) -> Result<Content, Fault> {
-    let installation =
-        v.identity().ok_or_else(|| Fault::new("NotYet", "this installation has no identity yet"))?;
     Ok(Content {
-        installation,
+        installation: identity(v)?,
         operation: op.id.clone(),
         plan_hash: op.plan.clone(),
         lost: lost_now(v, op),
@@ -561,8 +628,160 @@ fn content(v: &View, op: &OpRow, from: u64, to: u64) -> Result<Content, Fault> {
     })
 }
 
-/// Every field is compared with the operation as it is now. What was signed is the only input.
-pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<String, Fault> {
+/// A core from before drops `Work.signed` and `Work.since` when it writes the row. Then half of the plan would ask again,
+/// and a signature from before a restore could count once more.
+fn ready_for_plans(v: &View) -> Result<(), Fault> {
+    crate::words::ready(v, 4, "one signature for a whole plan")
+}
+/// How the approval of a whole plan is called, before the hash.
+pub const PLAN: &str = "plan-";
+/// So much of the hash has to be typed.
+const SHORTEST: usize = 8;
+/// One object that goes with a plan, and what its question is or will be.
+struct Going {
+    o: Object,
+    step: String,
+    lost: Vec<Lost>,
+    op: Option<OpRow>,
+}
+/// When the last of them was ordered or asked about. What was signed before that was signed for something else.
+fn last_asked(v: &View, all: &[Going]) -> u64 {
+    let when = |g: &Going| v.work(&g.o.id).since.max(g.op.as_ref().map_or(0, |op| op.created));
+    all.iter().map(when).max().unwrap_or(0)
+}
+fn waiting(v: &View, plan: &str) -> Vec<Object> {
+    let works = v.rows::<Work>("").into_iter();
+    let mine = works.filter(|w| w.waits.as_ref().is_some_and(|l| l.plan == plan));
+    mine.filter_map(|w| v.object(&w.object)).collect()
+}
+/// Parts of what has begun, such as the disks of a `StatefulService`. Their class orders their delete only when their
+/// turn comes, so nobody could be asked about them before.
+fn parts_that_ask(v: &View) -> Vec<(Object, OpRow)> {
+    let open = |op: &OpRow| !op.operation && op.kind == OpKind::Permit { at: None };
+    let all = v.rows::<OpRow>("").into_iter().filter(open);
+    let with = all.filter_map(|op| Some((v.object(&op.object)?, op)));
+    with.filter(|(o, op)| o.state == State::Retiring && v.work(&o.id).plan == op.plan).collect()
+}
+/// The plans whose deletes wait, and for how many objects.
+pub fn plans_that_wait(v: &View) -> BTreeMap<String, usize> {
+    let mut all = BTreeMap::new();
+    let orders = v.rows::<Work>("").into_iter().filter_map(|w| w.waits).map(|l| l.plan);
+    for plan in orders.chain(parts_that_ask(v).into_iter().map(|p| p.1.plan)) {
+        *all.entry(plan).or_default() += 1;
+    }
+    all
+}
+fn whole_plan(v: &View, typed: &str) -> Result<String, Fault> {
+    if typed.len() < SHORTEST {
+        let text = format!("write at least {SHORTEST} characters of the plan");
+        return Err(Fault::new("NotFound", text).fix("`kermanich status` shows it"));
+    }
+    let mut all = plans_that_wait(v).into_keys().filter(|p| p.starts_with(typed));
+    match (all.next(), all.next()) {
+        (Some(p), None) => Ok(p),
+        (None, _) => Err(Fault::new("NotFound", format!("nothing waits with a plan {typed}"))
+            .fix("`kermanich status` shows what waits")),
+        _ => {
+            Err(Fault::new("NotFound", format!("more than one plan begins with {typed}"))
+                .fix("write more of it"))
+        }
+    }
+}
+/// The namespace that holds everything that goes with it. Whoever may see that may see what would be signed.
+pub fn place_of_plan(v: &View, typed: &str) -> String {
+    let Ok(plan) = whole_plan(v, typed) else { return "/".into() };
+    let parts = parts_that_ask(v).into_iter().filter(|p| p.1.plan == plan).map(|p| p.0);
+    let mut all = waiting(v, &plan).into_iter().chain(parts).map(|o| v.path(&o.namespace));
+    let Some(mut place) = all.next() else { return "/".into() };
+    for path in all {
+        while !covers(&place, &path) {
+            place.truncate(place.rfind('/').unwrap_or(0));
+            if place.is_empty() {
+                return "/".into();
+            }
+        }
+    }
+    place
+}
+/// Its name stands for the steps, too: another first step of one object is another approval.
+fn content_of_plan(v: &View, plan: &str, all: &[Going], from: u64, to: u64) -> Result<Content, Fault> {
+    let steps = all.iter().map(|g| op_id(&g.o.id, &g.step, plan).into()).collect();
+    Ok(Content {
+        installation: identity(v)?,
+        operation: format!("{PLAN}{}", &Value::List(steps).digest()[..16]),
+        plan_hash: plan.into(),
+        lost: all.iter().flat_map(|g| places_now(v, &g.lost)).collect(),
+        not_before: from,
+        not_after: to,
+    })
+}
+/// One signature for everything that waits with a plan. Whoever was asked already gets the permit now. The others keep
+/// it beside their order, and it counts only if their question turns out to be the one that was signed.
+fn approve_all(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str, all: &[Going]) -> Result<String, Fault> {
+    let no = |text: &str| Err(Fault::new("NotApproved", text));
+    let s = signer(v, bytes, signature)?;
+    let c = &s.content;
+    let is = content_of_plan(v, &c.plan_hash, all, c.not_before, c.not_after)?;
+    if all.is_empty() {
+        return no("nothing waits with this plan any more, so nothing was done");
+    }
+    if *c != is {
+        return no(
+            "what waits with this plan, or what is lost, is not the same any more: look at it and sign again",
+        );
+    }
+    let asked = last_asked(v, all);
+    in_time(c, asked, tx.now)?;
+    all.iter().try_for_each(|g| s.may(v, Some(&g.o)))?;
+    tx.put(UsedRow {
+        rev: 0,
+        key: s.used.clone(),
+        at: tx.now,
+        operation: c.operation.clone(),
+        by: s.by.name.clone(),
+    });
+    let by = format!("{}{}", s.by.name, s.how);
+    for g in all {
+        tx.expect_object(&g.o);
+        let work = v.work(&g.o.id);
+        let signed = Signed {
+            plan: c.plan_hash.clone(),
+            step: g.step.clone(),
+            lost: g.lost.clone(),
+            at: tx.now,
+            by: by.clone(),
+            key: s.by.key.clone(),
+        };
+        // A part was asked already, and its next step asks for itself.
+        if work.waits.is_some() {
+            tx.put(Work { signed: Some(signed), ..work });
+        }
+        let what = [
+            ("operation", c.operation.as_str().into()),
+            ("by", s.by.name.as_str().into()),
+            ("plan", c.plan_hash.as_str().into()),
+        ];
+        tx.audit(Some(&g.o), &format!("approved with its whole plan{}", s.how), Value::map(what));
+        if let Some(op) = g.op.clone().filter(|op| op.kind == OpKind::Permit { at: None }) {
+            tx.put(OpRow { kind: OpKind::Permit { at: Some(tx.now) }, signed_by: vec![by.clone()], ..op });
+        }
+    }
+    let n = all.len();
+    Ok(format!(
+        "{n} deletes are approved. Each begins when nobody needs the object any more, within 24 hours. One that would \
+         lose anything else asks again, and parts such as disks ask when it is their turn"
+    ))
+}
+
+/// Whose signature it is, and what they signed.
+struct Signer {
+    content: Content,
+    by: Approver,
+    how: &'static str,
+    /// The key of the row that says that this signature was used.
+    used: String,
+}
+fn signer(v: &View, bytes: &[u8], signature: &str) -> Result<Signer, Fault> {
     let no = |text: String| Err(Fault::new("NotApproved", text));
     let c = match Content::decode(bytes) {
         Ok(c) => c,
@@ -586,6 +805,39 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
     if v.identity().as_ref() != Some(&c.installation) {
         return no("this was signed for another installation".into());
     }
+    let how = if key.is_hardware() { "" } else { " (with a software key)" };
+    Ok(Signer { content: c, by, how, used })
+}
+impl Signer {
+    /// In the place of this object, and where it was before.
+    fn may(&self, v: &View, o: Option<&Object>) -> Result<(), Fault> {
+        let path = o.map_or_else(|| "/".into(), |o| v.path(&o.namespace));
+        let before = o.and_then(|o| v.namespace(&o.namespace)).map(|n| n.formerly).unwrap_or_default();
+        for path in [path].iter().chain(&before) {
+            if !self.by.namespaces.iter().any(|n| covers(n, path)) {
+                let was = if before.contains(path) { ", where this was before" } else { "" };
+                let text = format!("{} may not approve in {path}{was}", self.by.name);
+                return Err(Fault::new("NotApproved", text));
+            }
+        }
+        Ok(())
+    }
+}
+fn in_time(c: &Content, created: u64, now: u64) -> Result<(), Fault> {
+    // Made before the question was asked, or for longer than one may look ahead.
+    if c.not_before < created || c.not_after < c.not_before || c.not_after - c.not_before > LONGEST_MS {
+        return Err(Fault::new("NotApproved", "the time in it is not possible"));
+    }
+    if now < c.not_before || now > c.not_after {
+        return Err(Fault::new("NotApproved", "it is not valid now: sign again"));
+    }
+    Ok(())
+}
+/// Every field is compared with the operation as it is now. What was signed is the only input.
+pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<String, Fault> {
+    let no = |text: String| Err(Fault::new("NotApproved", text));
+    let s = signer(v, bytes, signature)?;
+    let (c, by, how) = (&s.content, &s.by, s.how);
     let Some(mut op) = v.row::<OpRow>(&c.operation) else {
         return no(format!("there is no operation {} any more, so nothing was done", c.operation));
     };
@@ -605,21 +857,8 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
     if c.lost != lost_now(v, &op) {
         return no("what is lost is not the same any more".into());
     }
-    // Made before the question was asked, or for longer than one may look ahead.
-    if c.not_before < op.created || c.not_after < c.not_before || c.not_after - c.not_before > LONGEST_MS {
-        return no("the time in it is not possible".into());
-    }
-    if tx.now < c.not_before || tx.now > c.not_after {
-        return no("it is not valid now: sign again".into());
-    }
-    let path = o.as_ref().map_or_else(|| "/".into(), |o| v.path(&o.namespace));
-    let before = o.as_ref().and_then(|o| v.namespace(&o.namespace)).map(|n| n.formerly).unwrap_or_default();
-    for path in [path].iter().chain(&before) {
-        if !by.namespaces.iter().any(|n| covers(n, path)) {
-            let was = if before.contains(path) { ", where this was before" } else { "" };
-            return no(format!("{} may not approve in {path}{was}", by.name));
-        }
-    }
+    in_time(c, op.created, tx.now)?;
+    s.may(v, o.as_ref())?;
 
     // The permit and what it is for belong together: if the object changes at this moment, this is looked at again.
     if let Some(o) = &o {
@@ -634,8 +873,13 @@ pub fn approve(v: &View, tx: &mut Tx, bytes: &[u8], signature: &str) -> Result<S
             return Ok(text);
         }
     }
-    tx.put(UsedRow { rev: 0, key: used, at: tx.now, operation: op.id.clone(), by: by.name.clone() });
-    let how = if key.is_hardware() { "" } else { " (with a software key)" };
+    tx.put(UsedRow {
+        rev: 0,
+        key: s.used.clone(),
+        at: tx.now,
+        operation: op.id.clone(),
+        by: by.name.clone(),
+    });
     op.signed_by.push(format!("{}{how}", by.name));
     let what = [
         ("operation", op.id.as_str().into()),

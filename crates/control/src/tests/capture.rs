@@ -40,13 +40,13 @@ fn shop(n: usize) -> String {
     all[..n].concat().replace("cpu: 100m", "cpu: 3000m")
 }
 
-struct Lab {
-    w: World4,
+pub struct Lab {
+    pub w: World4,
     /// Passes the number along as long as the test runs.
     _writer: JoinSet<()>,
 }
 impl Lab {
-    async fn new(seed: u64) -> Lab {
+    pub async fn new(seed: u64) -> Lab {
         let w = World4::of(Machine::for_tests(seed).await, 3).await;
         // One after the other, so that each disk goes where there is room for its program.
         for (i, label) in CHAIN.iter().enumerate() {
@@ -86,7 +86,13 @@ impl Lab {
         let (tx, _rx) = mpsc::channel(16);
         self.w.core().api.answer(who, Request::Env(q), &tx).await
     }
-    async fn begin(&self, who: &str, name: &str, without: &[&str], plan: bool) -> Result<CaptureView, Fault> {
+    pub async fn begin(
+        &self,
+        who: &str,
+        name: &str,
+        without: &[&str],
+        plan: bool,
+    ) -> Result<CaptureView, Fault> {
         let without = without.iter().map(|w| (*w).to_owned()).collect();
         let q = EnvRequest::Capture { namespace: "/x".into(), name: name.into(), without, plan };
         match self.ask(who, q).await? {
@@ -94,14 +100,14 @@ impl Lab {
             r => panic!("{r:?}"),
         }
     }
-    async fn drop(&self, name: &str) -> Reply {
+    pub async fn drop(&self, name: &str) -> Reply {
         let q = EnvRequest::DropCapture { namespace: "/x".into(), name: name.into() };
         self.ask("ann", q).await.unwrap()
     }
-    fn rows(&self) -> Vec<CaptureRow> {
+    pub fn rows(&self) -> Vec<CaptureRow> {
         self.w.core().db.view().rows("")
     }
-    fn is(&self, stage: Stage) -> bool {
+    pub fn is(&self, stage: Stage) -> bool {
         self.rows().iter().any(|r| r.stage == stage)
     }
     /// What the capture holds, in the order of the chain.

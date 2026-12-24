@@ -34,11 +34,15 @@ fn fixtures(format: u32) -> PathBuf {
 }
 /// The files name their ports, so each one has its own.
 fn name_of(format: u32) -> &'static str {
-    ["kfx", "kfy"][format as usize - 1]
+    ["kfx", "kfy", "kfz"][format as usize - 1]
 }
 /// As `kermanich upgrade finish` of the old programs has left it.
 async fn has_old_format(all: &[Core]) {
     if old_format() > 1 {
+        // Since format 3 a core asks for what the agents read as well.
+        if old_format() > 2 {
+            new_agent(all).await;
+        }
         let q = ClusterRequest::RaiseFormat { to: old_format() };
         until("the format of the old programs", 20, async || all[0].cluster(q.clone()).await.is_ok()).await;
     }
@@ -82,8 +86,12 @@ async fn files_of_release_1() {
     files_of(1).await;
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn files_of_the_published_state() {
+async fn files_of_the_state_of_23_december() {
     files_of(2).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_the_state_of_24_december() {
+    files_of(3).await;
 }
 async fn files_of(old: u32) {
     let mut all: Vec<Core> = (1..=3).map(|i| Core::new(name_of(old), i)).collect();

@@ -1,0 +1,22 @@
+{
+  "failed": {
+    "at": 13,
+    "times": 12,
+    "why": "shop-14"
+  },
+  "forgotten": 4,
+  "good": {
+    "chain": "shop-9",
+    "from": 10,
+    "hosts": [
+      "shop-7",
+      "shop-8"
+    ],
+    "root": 6,
+    "until": 11,
+    "version": 5
+  },
+  "namespace": "01jfk3v8m20000000000000002",
+  "route": "01jfk3v8m20000000000000001",
+  "top": 3
+}

@@ -24,7 +24,7 @@ fn page(w: &World4) -> PageRow {
 }
 /// Says why a test fails on a store of programs from before (`compat/refused.txt`).
 fn there_is_a_root(w: &World4) {
-    crate::words::ready(&w.core().db.view(), "one root for all machines").unwrap();
+    crate::words::ready(&w.core().db.view(), 3, "one root for all machines").unwrap();
 }
 async fn signed(w: &World4) {
     there_is_a_root(w);

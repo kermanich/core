@@ -561,6 +561,7 @@ mod tests {
             objects,
             oldest_look: 0,
             kinds: kinds.iter().map(|k| (*k).into()).collect(),
+            missing: vec![],
         };
         let s = |accounts| CloudStatus { accounts, ..Default::default() };
         let all = s(vec![

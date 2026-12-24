@@ -54,7 +54,7 @@ pub struct Seen {
     ending: bool,
     /// What the machine said about the last order.
     state: Option<String>,
-    text: String,
+    pub(crate) text: String,
     bytes: u64,
     trashed_at: u64,
     has_key: bool,
@@ -315,7 +315,7 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
         lost,
         keeps: lost.then(|| keeps(&v, &r)).flatten(),
         changed: is.as_ref().is_ok_and(|is| before.is_some_and(|b| b != is)),
-        text: r.text,
+        text: super::newer::text(&v, &r),
         broken,
         snapshots: r.snapshots,
         rule,

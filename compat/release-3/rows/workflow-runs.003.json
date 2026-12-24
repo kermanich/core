@@ -1,0 +1,71 @@
+{
+  "asked": {
+    "by": "shop-22",
+    "from": "Controller",
+    "reason": "shop-23"
+  },
+  "ended": 25,
+  "id": "shop-113",
+  "inputs": {
+    "shop-18": "shop-19",
+    "shop-20": "shop-21"
+  },
+  "label": "shop-116",
+  "namespace": "01jfk3v8m2000000000000003k",
+  "now": {
+    "shop-11": {
+      "deadline": 14,
+      "ended": 13,
+      "phase": "Planned",
+      "result": "shop-15",
+      "since": 16,
+      "started": 12
+    },
+    "shop-5": {
+      "deadline": 8,
+      "ended": 7,
+      "phase": "Planned",
+      "result": "shop-9",
+      "since": 10,
+      "started": 6
+    }
+  },
+  "object": "01jfk3v8m2000000000000003j",
+  "phase": "Planned",
+  "started": 24,
+  "steps": [
+    {
+      "after": [
+        "shop-118",
+        "shop-119"
+      ],
+      "deadline_ms": 120,
+      "go_on": true,
+      "id": "shop-117",
+      "what": {
+        "RaisePin": {
+          "group": "Null",
+          "targets": "Null",
+          "to": "Null"
+        }
+      }
+    },
+    {
+      "after": [
+        "shop-2",
+        "shop-3"
+      ],
+      "deadline_ms": 4,
+      "go_on": true,
+      "id": "shop-1",
+      "what": {
+        "RaisePin": {
+          "group": "Null",
+          "targets": "Null",
+          "to": "Null"
+        }
+      }
+    }
+  ],
+  "text": "shop-17"
+}

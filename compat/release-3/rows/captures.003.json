@@ -1,0 +1,87 @@
+{
+  "began": 40,
+  "by": "shop-38",
+  "commit": "shop-45",
+  "disks": [
+    {
+      "at": "shop-47",
+      "bytes": 51,
+      "filesystem": "shop-52",
+      "is": "01jfk3v8m2000000000000001h",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000001n",
+        "secret": "01jfk3v8m2000000000000001p",
+        "version": 55
+      },
+      "label": "shop-48",
+      "node": "01jfk3v8m2000000000000001j",
+      "of": "01jfk3v8m2000000000000001e"
+    },
+    {
+      "at": "shop-57",
+      "bytes": 61,
+      "filesystem": "shop-62",
+      "is": "01jfk3v8m2000000000000001v",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000001z",
+        "secret": "01jfk3v8m20000000000000020",
+        "version": 65
+      },
+      "label": "shop-58",
+      "node": "01jfk3v8m2000000000000001w",
+      "of": "01jfk3v8m2000000000000001r"
+    }
+  ],
+  "ended": 41,
+  "id": "01jfk3v8m20000000000000015",
+  "killed": [
+    "shop-86",
+    "shop-87"
+  ],
+  "namespaces": [
+    "01jfk3v8m2000000000000001a",
+    "01jfk3v8m2000000000000001b"
+  ],
+  "secrets": [
+    {
+      "at": "shop-66",
+      "is": {
+        "namespace": "01jfk3v8m20000000000000027",
+        "secret": "01jfk3v8m20000000000000028",
+        "version": 73
+      },
+      "label": "shop-67",
+      "of": {
+        "namespace": "01jfk3v8m20000000000000024",
+        "secret": "01jfk3v8m20000000000000025",
+        "version": 70
+      }
+    },
+    {
+      "at": "shop-74",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000002f",
+        "secret": "01jfk3v8m2000000000000002g",
+        "version": 81
+      },
+      "label": "shop-75",
+      "of": {
+        "namespace": "01jfk3v8m2000000000000002c",
+        "secret": "01jfk3v8m2000000000000002d",
+        "version": 78
+      }
+    }
+  ],
+  "since": 39,
+  "stage": "Done",
+  "stops": [
+    "shop-84",
+    "shop-85"
+  ],
+  "target": "01jfk3v8m2000000000000001c",
+  "why": "shop-88",
+  "without": [
+    "shop-82",
+    "shop-83"
+  ]
+}

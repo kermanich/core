@@ -76,6 +76,7 @@ struct Sim {
     said: Option<Step>,
     /// Fewest copies that served since somebody began to count.
     fewest: usize,
+    patches: bool,
 }
 impl Sim {
     fn new(seed: u64) -> Sim {
@@ -120,6 +121,7 @@ impl Sim {
             room: None,
             down: 0,
             fewest: usize::MAX,
+            patches: seed % 4 == 3,
             secrets: String::new(),
             job: None,
             said: None,
@@ -265,6 +267,8 @@ impl Sim {
             paused: false,
             frozen: false,
             no_room: self.full().values().find(|f| !f.soon).map(|f| f.why.clone()),
+            // Every fourth world is one for tests, in which each new version comes by a patch.
+            patched: self.patches,
         }
     }
     /// All copies are alike here, so each that goes makes room for one.
@@ -737,4 +741,44 @@ fn a_newer_version_in_the_middle_takes_no_copies_away() {
     }
     let bad = (0..200).any(|s| fewest(s, &[Rule::EnoughServeMeanwhile]) < 3);
     assert!(bad, "nobody notices that EnoughServeMeanwhile is missing");
+}
+
+/// `patched` is only said in an installation for tests. Without it a newer version waits, as before.
+#[test]
+fn only_a_patch_ends_a_watch_and_the_stable_version_stays() {
+    for (patched, stage) in [(false, Stage::Watch), (true, Stage::Watch), (true, Stage::Hold)] {
+        let known = |v: &str| crate::rollout::Known { version: v.into(), base: format!("base-{v}") };
+        let mut s = Sim::new(4);
+        for v in ["v2", "v3"] {
+            s.kinds.insert(v.into(), Kind::Good);
+        }
+        (s.wanted, s.patches) = ("v3".into(), patched);
+        s.row.stable = Some(known("v1"));
+        s.row.run = Some(crate::rollout::Run {
+            id: "x".into(),
+            to: known("v2"),
+            from: Some(known("v1")),
+            stage,
+            step: 0,
+            since: s.now,
+            started: s.now,
+            note: String::new(),
+            stuck: None,
+            compare: None,
+            restarts: 0,
+        });
+        let (row, say) = crate::rollout::advance(&s.row, &s.facts(), &s.o.id);
+        let cut = patched && stage == Stage::Watch;
+        let run = row.run.unwrap();
+        // During a hold nothing is new: the newer version takes the place of the one that is tried.
+        assert_eq!(run.to.version, if cut || stage == Stage::Hold { "v3" } else { "v2" });
+        assert_eq!((row.stable, run.from), (Some(known("v1")), Some(known("v1"))));
+        let crate::rollout::Say::Wait(text) = say else { panic!("{say:?}") };
+        assert_eq!(text.contains("The version to go back to stays v1"), cut, "{text}");
+        // Only other secrets: nobody patched anything.
+        let mut f = s.facts();
+        f.wanted = Ok(crate::rollout::Known { version: "v2+new".into(), base: known("v2").base });
+        let (row, _) = crate::rollout::advance(&s.row, &f, &s.o.id);
+        assert_eq!(row.run.unwrap().to.version == "v2", stage == Stage::Watch);
+    }
 }

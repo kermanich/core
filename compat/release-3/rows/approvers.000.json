@@ -1,0 +1,11 @@
+{
+  "approver": {
+    "hardware": true,
+    "key": "shop-2",
+    "name": "shop-1",
+    "namespaces": [
+      "shop-3",
+      "shop-4"
+    ]
+  }
+}

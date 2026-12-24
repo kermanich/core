@@ -1,0 +1,14 @@
+{
+  "blocked": true,
+  "by": "shop-7",
+  "groups": [
+    "shop-5",
+    "shop-6"
+  ],
+  "issuer": "shop-2",
+  "label": "shop-4",
+  "last": 9,
+  "name": "shop-1",
+  "since": 8,
+  "subject": "shop-3"
+}

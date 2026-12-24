@@ -64,6 +64,28 @@ pub fn of(v: &View, o: &Object) -> Option<InCloud> {
     })
 }
 
+/// Why nothing is changed for a namespace although its target says `manage: true`.
+pub fn lacks_share(v: &View, o: &Object) -> Option<Fault> {
+    let a: AccountRow = v.row(o.origin.target.as_ref()?.as_str())?;
+    lacking(&crate::outside::Shares::of(v), &a, &v.path(&o.namespace)).map(|c| {
+        let text = format!(
+            "its namespace has no share of the account {}, so nothing is changed there",
+            a.place.account
+        );
+        Fault::new("NoShare", text).fix(format!("an owner of / gives it: `{c}`"))
+    })
+}
+/// The command for the share that this namespace lacks.
+pub fn lacking(shares: &crate::outside::Shares, a: &AccountRow, namespace: &str) -> Option<String> {
+    let s = kermanich_proto::cluster::Share {
+        of: kermanich_proto::cluster::ShareOf::Account,
+        name: a.place.account.clone(),
+        namespace: namespace.into(),
+        manage: true,
+    };
+    (a.manage && !shares.account(namespace, &a.place.account, true)).then(|| crate::outside::command(&s))
+}
+
 /// What the files say about the account, against what is stored.
 pub fn row(v: &View, t: &Target) -> Option<AccountRow> {
     let a = t.account.as_ref()?;

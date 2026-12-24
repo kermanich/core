@@ -1,9 +1,10 @@
 //! The whole core in one thread with a simulated clock: a store that survives, and a program
 //! around it that can be killed between any two writes.
+mod again;
 mod alerts;
 mod archive;
 mod backups;
-mod before;
+pub(crate) mod before;
 mod capture;
 mod ceph;
 mod changes;
@@ -14,6 +15,7 @@ mod console;
 mod contract;
 mod entry;
 mod jobs;
+mod leaders;
 mod limits;
 mod live;
 mod locked;
@@ -22,6 +24,7 @@ mod mode;
 mod moving;
 mod names;
 mod newcomers;
+mod newer;
 mod node;
 mod origin;
 mod own;

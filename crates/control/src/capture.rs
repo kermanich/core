@@ -471,7 +471,7 @@ impl Api {
             return Err(Fault::new("BadName", format!("`{name}` is no name"))
                 .fix("use up to 63 small letters, digits and `-`"));
         }
-        crate::words::ready(&self.db().view(), "captures")?;
+        crate::words::ready(&self.db().view(), 3, "captures")?;
         self.change(who, |v, tx| {
             let mut f = find(v, &self.c, path, without)?;
             f.row.by = who.into();

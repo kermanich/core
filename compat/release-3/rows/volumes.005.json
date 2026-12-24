@@ -1,0 +1,115 @@
+{
+  "closed": "01jfk3v8m2000000000000003p",
+  "closed_for": "01jfk3v8m2000000000000003n",
+  "cloud": {
+    "ceph": "shop-116",
+    "released": true,
+    "zone": "shop-115"
+  },
+  "copies": [
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m20000000000000001",
+        "installation": "shop-119",
+        "number": 3,
+        "pool": "01jfk3v8m2000000000000003r",
+        "volume": "01jfk3v8m20000000000000002"
+      },
+      "origin": "shop-4",
+      "read_only": true
+    },
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m20000000000000007",
+        "installation": "shop-5",
+        "number": 9,
+        "pool": "01jfk3v8m20000000000000006",
+        "volume": "01jfk3v8m20000000000000008"
+      },
+      "origin": "shop-10",
+      "read_only": true
+    }
+  ],
+  "encrypted": true,
+  "holder": "01jfk3v8m20000000000000039",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000003a",
+    "secret": "01jfk3v8m2000000000000003b",
+    "version": 108
+  },
+  "node": "01jfk3v8m20000000000000026",
+  "order": 71,
+  "snapshots": [
+    109,
+    110
+  ],
+  "state": [
+    102,
+    "Released"
+  ],
+  "text": "shop-103",
+  "trashed_at": 104,
+  "trim": {
+    "at": 111,
+    "back": 112,
+    "held": 113,
+    "text": "shop-114"
+  },
+  "volume": "01jfk3v8m20000000000000025",
+  "want": {
+    "Image": {
+      "anew": "01jfk3v8m20000000000000035",
+      "backup": {
+        "files": 100,
+        "key": {
+          "namespace": "01jfk3v8m20000000000000031",
+          "secret": "01jfk3v8m20000000000000032",
+          "version": 99
+        },
+        "number": 95,
+        "snapshot": "shop-96",
+        "volume": "01jfk3v8m2000000000000002y"
+      },
+      "bytes": 81,
+      "filesystem": "shop-82",
+      "first": true,
+      "from": {
+        "at": 90,
+        "key": {
+          "namespace": "01jfk3v8m2000000000000002v",
+          "secret": "01jfk3v8m2000000000000002w",
+          "version": 93
+        },
+        "volume": "01jfk3v8m2000000000000002s"
+      },
+      "is": {
+        "cluster": "shop-72",
+        "login": {
+          "namespace": "01jfk3v8m2000000000000002e",
+          "secret": "01jfk3v8m2000000000000002f",
+          "version": 80
+        },
+        "monitors": [
+          "shop-73",
+          "shop-74"
+        ],
+        "pool": "shop-75",
+        "space": "shop-76",
+        "user": "shop-77"
+      },
+      "key": {
+        "namespace": "01jfk3v8m2000000000000002k",
+        "secret": "01jfk3v8m2000000000000002m",
+        "version": 85
+      },
+      "over": "No",
+      "snapshots": {
+        "every": 86,
+        "keep": 87
+      },
+      "take": 88
+    }
+  }
+}

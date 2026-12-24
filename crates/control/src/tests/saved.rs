@@ -20,7 +20,7 @@ fn the_keys_of_certificates_are_asked_for() {
     paused(async {
         let w = World4::new(60, 2).await;
         // Says why this fails on a store of programs from before (`compat/refused.txt`).
-        crate::words::ready(&w.core().db.view(), "one root for all machines").unwrap();
+        crate::words::ready(&w.core().db.view(), 3, "one root for all machines").unwrap();
         let route = "---\nkind: Route\nname: web\nspec: {hosts: [a.example.net], to: Service/web}\n";
         w.apply(&(program("Service", "web", "web", "  copies: 1\n") + route)).await;
         let page = || {

@@ -142,7 +142,11 @@ pub async fn keys(c: KeyCommand, json: bool) -> Out {
     }
     let mut rows = vec![["PERSON", "KEY", "BY", "USED"].map(str::to_owned).to_vec()];
     rows.extend(all.iter().map(|k| {
-        let used = if k.used == 0 { "never".into() } else { crate::show::time(k.used) };
+        let used = match (k.blocked, k.used) {
+            (true, _) => "blocked".into(),
+            (_, 0) => "never".into(),
+            (_, at) => crate::show::time(at),
+        };
         vec![k.person.clone(), k.fingerprint.clone(), k.by.clone(), used]
     }));
     Ok((table(&rows), 0))

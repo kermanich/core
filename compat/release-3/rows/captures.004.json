@@ -1,0 +1,87 @@
+{
+  "began": 92,
+  "by": "shop-90",
+  "commit": "shop-97",
+  "disks": [
+    {
+      "at": "shop-99",
+      "bytes": 103,
+      "filesystem": "shop-104",
+      "is": "01jfk3v8m20000000000000035",
+      "key": {
+        "namespace": "01jfk3v8m20000000000000039",
+        "secret": "01jfk3v8m2000000000000003a",
+        "version": 107
+      },
+      "label": "shop-100",
+      "node": "01jfk3v8m20000000000000036",
+      "of": "01jfk3v8m20000000000000032"
+    },
+    {
+      "at": "shop-109",
+      "bytes": 113,
+      "filesystem": "shop-114",
+      "is": "01jfk3v8m2000000000000003f",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000003k",
+        "secret": "01jfk3v8m2000000000000003m",
+        "version": 117
+      },
+      "label": "shop-110",
+      "node": "01jfk3v8m2000000000000003g",
+      "of": "01jfk3v8m2000000000000003c"
+    }
+  ],
+  "ended": 93,
+  "id": "01jfk3v8m2000000000000002s",
+  "killed": [
+    "shop-18",
+    "shop-19"
+  ],
+  "namespaces": [
+    "01jfk3v8m2000000000000002y",
+    "01jfk3v8m2000000000000002z"
+  ],
+  "secrets": [
+    {
+      "at": "shop-118",
+      "is": {
+        "namespace": "01jfk3v8m20000000000000003",
+        "secret": "01jfk3v8m20000000000000004",
+        "version": 5
+      },
+      "label": "shop-119",
+      "of": {
+        "namespace": "01jfk3v8m2000000000000003r",
+        "secret": "01jfk3v8m20000000000000001",
+        "version": 2
+      }
+    },
+    {
+      "at": "shop-6",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000000b",
+        "secret": "01jfk3v8m2000000000000000c",
+        "version": 13
+      },
+      "label": "shop-7",
+      "of": {
+        "namespace": "01jfk3v8m20000000000000008",
+        "secret": "01jfk3v8m20000000000000009",
+        "version": 10
+      }
+    }
+  ],
+  "since": 91,
+  "stage": "GivenUp",
+  "stops": [
+    "shop-16",
+    "shop-17"
+  ],
+  "target": "01jfk3v8m20000000000000030",
+  "why": "shop-20",
+  "without": [
+    "shop-14",
+    "shop-15"
+  ]
+}

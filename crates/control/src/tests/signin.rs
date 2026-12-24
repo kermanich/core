@@ -473,6 +473,55 @@ fn a_computer_comes_in_with_a_code() {
     });
 }
 
+/// A browser, a computer and a key of the same person.
+#[test]
+fn a_block_ends_everything_that_somebody_comes_with() {
+    paused(async {
+        let (w, p) = ann().await;
+        let c = w.core();
+        let (own, other) = (SecretKey::fresh().public(), SecretKey::fresh().public());
+        c.links.nodes.set_cores(vec![kermanich_proto::node::CoreAt {
+            address: "10.0.0.1:14610".parse().unwrap(),
+            key: SecretKey::fresh().public(),
+        }]);
+        cluster(c, "root", ClusterRequest::AddKey { person: "ann".into(), key: own }).await.unwrap();
+        let s = session(c, &p).await;
+        let knock = Ask::Computer { key: other, name: "laptop".into() };
+        let Reply::Waits { code, .. } = ask(c, COMPUTER, knock).await.unwrap() else { panic!() };
+        ask(c, "kermanich-ui", Ask::Allow { session: s.clone(), code }).await.unwrap();
+        let who = |key| crate::people::by_key(&c.db.view(), key, c.db.world.now());
+        assert_eq!(who(&own).as_deref(), Some("ann (key)"));
+        assert_eq!(who(&other).as_deref(), Some("ann (sso)"));
+
+        let said = change(c, "ann", PersonChange::Block).await.unwrap().stopped.unwrap();
+        assert_eq!((said.sessions, said.computers), (1, 1));
+        assert_eq!(said.keys, [own.fingerprint()]);
+        assert_eq!((who(&own), who(&other)), (None, None));
+        assert_eq!(fault(as_session(c, &s, Request::Status).await), "SignedOut");
+        assert_eq!(fault(sign_in(c, &p).await), "Blocked");
+        // The key counts again, and the sign-ins from before do not.
+        change(c, "ann", PersonChange::Unblock).await.unwrap();
+        assert!(who(&own).is_some() && who(&other).is_none());
+        session(c, &p).await;
+    });
+}
+/// Somebody who had only a key is blocked. Nobody becomes that person through the provider meanwhile.
+#[test]
+fn a_blocked_name_is_given_to_nobody() {
+    paused(async {
+        let (w, p) = begin(provider()).await;
+        let c = w.core();
+        grant(c, "ann", Role::Owner).await;
+        change(c, "ann", PersonChange::Block).await.unwrap();
+        let code = code_of(c, &p).await;
+        let accept = || change(c, "ann", PersonChange::Accept { code: code.clone() });
+        assert_eq!(fault(accept().await), "Blocked");
+        change(c, "ann", PersonChange::Unblock).await.unwrap();
+        accept().await.unwrap();
+        session(c, &p).await;
+    });
+}
+
 #[test]
 fn settings_that_cannot_work_are_refused() {
     paused(async {

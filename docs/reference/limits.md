@@ -34,6 +34,7 @@ Sizes that installations of our tests have had. More may work. Nobody has seen i
 | An image, unpacked | 20 GiB, 1,000,000 files |
 | Values of one version of a secret | 64 KiB together |
 | Logs that are kept | 64 MiB for each container |
+| Lines that `--tail` of `kermanich logs` shows | the last 100,000 of each copy. If you ask for more, you get these, and nothing says so |
 | Steps of a workflow | 200, with those of the workflows that it calls. At most 4 deep |
 | Runs of a job that are kept | `keepRuns`, 50 by default |
 

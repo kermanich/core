@@ -358,7 +358,7 @@ fn allow(v: &View, tx: &mut Tx, who: &str, r: &Rule) -> Told<()> {
             .fix("kermanich upgrade finish"));
     }
     if r.role == Role::Tester {
-        crate::words::ready(v, "the role `tester`")?;
+        crate::words::ready(v, 3, "the role `tester`")?;
     }
     let old = v.row::<RuleRow>(&r.name);
     // Whoever came in did so under the old conditions.

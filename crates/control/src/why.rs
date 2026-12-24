@@ -104,6 +104,11 @@ fn explain(v: &View, o: &Object, now: u64, out: &mut Vec<WhyLine>, seen: &mut BT
         good = false;
     }
     if good {
+        // It works. A part that it no longer needs can still wait for a person before it goes.
+        let asks = |c: &Object| c.condition("Ready").is_some_and(|r| r.reason == "NeedsPerson");
+        for c in v.children(&o.id).iter().filter(|c| c.state == State::Retiring && asks(c)) {
+            explain(v, c, now, out, seen);
+        }
         return;
     }
     // Copies with the same trouble give one line.

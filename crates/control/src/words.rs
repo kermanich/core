@@ -83,17 +83,17 @@ pub fn without_hint(d: &Definition, format: u32, old: Option<&Object>, spec: &mu
         pod.remove("processors");
     }
     let begins = |o: &Object| d.changes(&o.spec, &out).iter().any(|c| c.on_change == OnChange::NewVersion);
-    if format < FORMAT || old.is_some_and(|o| !begins(o)) {
+    if format < 3 || old.is_some_and(|o| !begins(o)) {
         *spec = out;
     }
 }
 /// Why this object cannot be in a plan yet, with the path in it.
 pub fn refused(v: &View, o: &Object) -> Option<(String, &'static str)> {
-    // The published engine reads this word and does the work only in tests: it knows nothing of the backups of such a
+    // An engine of format 2 reads this word and does the work only in tests: it knows nothing of the backups of such a
     // database. One that is there already stays as it is.
     let real = |o: &Object| o.kind == "Postgres" && o.spec.get("class") == Some(&"production".into());
     let before = || v.named(&o.namespace, &o.label()).is_some_and(|b| real(&b));
-    if v.format() < FORMAT && real(o) && !before() {
+    if v.format() < 3 && real(o) && !before() {
         return Some(("spec.class".into(), FINISH));
     }
     // Programs from before take this only with `class: aws`. Otherwise they would never delete the key.
@@ -103,7 +103,7 @@ pub fn refused(v: &View, o: &Object) -> Option<(String, &'static str)> {
     }
     // A new word inside of a text.
     let backup = || crate::builtin::volume::source(&o.spec).is_some_and(|s| s.is_ok_and(|s| s.backup));
-    if v.format() < FORMAT && o.kind == "Volume" && backup() {
+    if v.format() < 3 && o.kind == "Volume" && backup() {
         return Some(("spec.from".into(), FINISH));
     }
     in_spec(v.format(), &o.kind, &o.spec).map(|(_, path)| (path, FINISH))
@@ -138,9 +138,11 @@ pub async fn behind(v: &View, engines: &Engines) -> Vec<String> {
 pub fn reads(who: &str, p: &Program) -> String {
     format!("{who} reads formats up to {}, and not {FORMAT} ({})", p.format, p.name)
 }
-/// For an order that is no object: older cores do not know `what`.
-pub fn ready(v: &View, what: &str) -> Result<(), Fault> {
-    if v.format() >= FORMAT {
+/// For an order that is no object: cores that read less than the format `since` do not know `what`. That is the number
+/// that it came with, and not `FORMAT`: otherwise the next new format would take away from people what they have. It may
+/// be written here before `FORMAT` is raised to it.
+pub fn ready(v: &View, since: u32, what: &str) -> Result<(), Fault> {
+    if v.format() >= since.min(FORMAT) {
         return Ok(());
     }
     let text = format!("programs from before the upgrade can still come back, and they do not know {what}");

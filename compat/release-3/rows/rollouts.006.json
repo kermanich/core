@@ -1,0 +1,74 @@
+{
+  "avoid": "shop-107",
+  "keep": "shop-108",
+  "last": "shop-13",
+  "object": "shop-98",
+  "order": [
+    "Back",
+    "shop-12"
+  ],
+  "previous": {
+    "base": "shop-102",
+    "version": "shop-101"
+  },
+  "rejected": [
+    {
+      "at": 4,
+      "base": "shop-2",
+      "version": "shop-1",
+      "why": "shop-3"
+    },
+    {
+      "at": 8,
+      "base": "shop-6",
+      "version": "shop-5",
+      "why": "shop-7"
+    }
+  ],
+  "run": {
+    "compare": [
+      "Copies",
+      "Limit"
+    ],
+    "from": {
+      "base": "shop-113",
+      "version": "shop-112"
+    },
+    "id": "shop-109",
+    "note": "shop-117",
+    "restarts": 120,
+    "since": 115,
+    "stage": "Batch",
+    "started": 116,
+    "step": 114,
+    "stuck": [
+      "shop-118",
+      119
+    ],
+    "to": {
+      "base": "shop-111",
+      "version": "shop-110"
+    }
+  },
+  "split": [
+    {
+      "copies": "All",
+      "version": "shop-103",
+      "weight": 104
+    },
+    {
+      "copies": "All",
+      "version": "shop-105",
+      "weight": 106
+    }
+  ],
+  "stable": {
+    "base": "shop-100",
+    "version": "shop-99"
+  },
+  "untested": [
+    "shop-9",
+    10,
+    11
+  ]
+}

@@ -1,5 +1,5 @@
 //! Copies as rows: the scheduler, starting, stopping and clearing.
-use super::{Context, refused, write};
+use super::{Context, MORE_MACHINES, refused, refused_until, write};
 use crate::{
     compile::{Compiled, compile},
     db::{CopyRow, NodeRow, Slot, Tx, View, VolumeRow},
@@ -210,7 +210,7 @@ pub async fn start_as(
                 Need { node: node.as_ref(), old: &old, ..Need::of(o, s.version, t.cpu_milli, t.memory) };
             let chosen = loads.choose_many(&need, count, from, tx.now).map_err(|closed| {
                 let why = Some(loads.missing(&need, tx.now)).filter(|w| !w.is_empty()).unwrap_or(closed);
-                refused("NoRoom", format!("no room for another copy: {why}"))
+                refused_until("NoRoom", format!("no room for another copy: {why}"), MORE_MACHINES)
             })?;
             loads.end(&held);
             held.clone_from(&chosen);

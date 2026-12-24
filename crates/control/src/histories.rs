@@ -27,11 +27,12 @@ use kermanich_proto::{
     engine::{Effect, Next, Step, Subject},
     node::{VolumeIs, VolumeWant},
     secrets::{PlacedBackup, PlacedCopy, Recipe, Reply, Request, VersionRef},
-    version::FORMAT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The format that this came with. Older cores would not look at the rows.
+const SINCE: u32 = 3;
 const LOOK_MS: u64 = 10_000;
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
@@ -810,7 +811,7 @@ pub fn wrong(v: &View, o: &Object) -> Vec<(&'static str, String)> {
         }
     }
     let to = backup::last(v).0.map(|b| b.to);
-    if v.format() < FORMAT {
+    if v.format() < SINCE {
         // `words::refused` has said it already, and nothing else can be done before.
     } else if !to.as_deref().is_some_and(is_bucket) {
         let why = match to {
@@ -1262,7 +1263,7 @@ pub async fn run(c: Context) {
 /// `here`: the machines that speak to us now.
 pub(crate) async fn step(c: &Context, here: &BTreeSet<Id>) {
     let v = c.db.view();
-    if v.format() < FORMAT || backup::held(&v).is_some() || passwords(c, &v).await {
+    if v.format() < SINCE || backup::held(&v).is_some() || passwords(c, &v).await {
         return;
     }
     let mut tx = c.db.tx("core");
@@ -1506,7 +1507,7 @@ async fn chore(c: &Context, member: &str, before: &str) -> Result<Option<Chore>,
     let mut out = None;
     backup::write(&c.db, "root", |v, tx| {
         out = None;
-        if v.format() < FORMAT || backup::held(v).is_some() {
+        if v.format() < SINCE || backup::held(v).is_some() {
             return Ok(());
         }
         let node = this_machine(v, member)?;

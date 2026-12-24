@@ -1,0 +1,46 @@
+{
+  "accepted": [
+    "shop-52",
+    "shop-53"
+  ],
+  "closed_for": [
+    "shop-48",
+    "shop-49"
+  ],
+  "drained_for": [
+    "shop-50",
+    "shop-51"
+  ],
+  "last": {
+    "at": 66,
+    "skipped": "shop-67",
+    "stays": [
+      "shop-68",
+      "shop-69"
+    ]
+  },
+  "node": "01jfk3v8m2000000000000001f",
+  "update": {
+    "boot": "shop-64",
+    "calm": 65,
+    "id": "shop-54",
+    "packages": [
+      {
+        "from": "shop-57",
+        "name": "shop-56",
+        "to": "shop-58"
+      },
+      {
+        "from": "shop-60",
+        "name": "shop-59",
+        "to": "shop-61"
+      }
+    ],
+    "reboot": [
+      "shop-62",
+      "shop-63"
+    ],
+    "since": 55,
+    "step": "Install"
+  }
+}

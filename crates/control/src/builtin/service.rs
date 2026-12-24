@@ -72,7 +72,13 @@ impl Controller for Services {
     const KIND: &'static str = "Service";
     type Seen = Seen;
     fn look<'a>(&'a self, c: &'a Context, s: &'a Subject) -> BoxFuture<'a, Result<Seen, Reading>> {
-        Box::pin(async move { Ok(look(c, &c.db.view(), &s.object, s.now)) })
+        Box::pin(async move {
+            let v = c.db.view();
+            let mut seen = look(c, &v, &s.object, s.now);
+            // Asks OpenBao as well, so only when the answer counts.
+            seen.facts.patched = patched(&v, &s.object, &seen.row) && crate::mode::look(c).await.is_test();
+            Ok(seen)
+        })
     }
 
     fn next(&self, s: &Subject, seen: Seen) -> Next {
@@ -290,6 +296,16 @@ pub fn bounds(o: &Object) -> Option<(u32, u32)> {
     let n = |k| o.spec.get(k).and_then(Value::as_int).map(|i| i as u32);
     Some((n("scale.min")?, n("scale.max")?))
 }
+/// This version is watched, and a patch lies over its target, or one ended since the watch began.
+pub(crate) fn patched(v: &View, o: &Object, row: &RolloutRow) -> bool {
+    let Some(target) =
+        o.origin.target.as_ref().filter(|_| row.run.as_ref().is_some_and(|r| r.stage == Stage::Watch))
+    else {
+        return false;
+    };
+    v.row::<crate::db::SourceRow>(target.as_str()).is_some_and(|s| !s.patches.is_empty())
+        || v.row::<crate::patch::PatchRow>(target.as_str()).is_some_and(|p| p.rev > row.rev)
+}
 /// Everything that a decision about this service needs. Changes nothing.
 pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
     let compiled = compile(v, o, &c.installation);
@@ -371,6 +387,7 @@ pub(crate) fn look(c: &Context, v: &View, o: &Object, now: u64) -> Seen {
         paused: has(ClaimKind::Pause),
         frozen: has(ClaimKind::Freeze),
         no_room: no_room.map(|f| f.why.clone()),
+        patched: false,
     };
     let calm = row.run.is_none() && !facts.frozen && !facts.rules.one_only;
     let follows = writes

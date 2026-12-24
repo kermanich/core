@@ -1,5 +1,5 @@
 //! Files of the person who types: what `plan` and `apply` send, and `fmt`.
-use kermanich_file::{Files, format};
+use kermanich_file::{Files, format, parse};
 use kermanich_gitsync::packages;
 use kermanich_proto::Fault;
 use std::fs;
@@ -41,6 +41,11 @@ pub fn target(folder: &Path) -> Result<(String, Sent), Fault> {
         }
     }
     Ok((name(&root, &full)?, out.into_iter().collect()))
+}
+/// The namespace that its target.yaml names.
+pub fn namespace(folder: &Path) -> Option<String> {
+    let text = fs::read(folder.join("target.yaml")).ok()?;
+    Some(parse("target.yaml", &text).ok()?.first()?.value.get("namespace")?.as_text()?.to_owned())
 }
 
 /// An answer about the files of a target, with their names as seen from here.

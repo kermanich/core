@@ -103,7 +103,7 @@ fn reissued() -> Value {
     Value::map([("source", source), ("onLoss", "reissue".into())])
 }
 fn server(name: &str) -> Child {
-    let image = format!("example.com/pg@sha256:{}", "0".repeat(64));
+    let image = format!("example.com/pg@sha256:{}", "1".repeat(64));
     let main = Value::map([("image", image.as_str().into())]);
     let pod = Value::map([("containers", Value::map([("main", main)]))]);
     let spec = Value::map([("pod", pod)]);

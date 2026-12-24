@@ -23,6 +23,6 @@ written by programs of their own release: a file that the new program made shows
 
 The same day, in the postgres repository: `KERM_RELEASE=<commit> cargo test --test published -- --ignored` writes the databases that the published engine makes into `tests/published/<commit>`. Every later engine is tested against them: an upgrade changes no pod.
 
-A new field in a row that published programs have gets a line in `fields.txt`: why nothing goes wrong when they drop it. A new kind of row gets a line in `each_row!`. Both are asked for by a test.
+A new field in a row that published programs have gets a line in `fields.txt`: why nothing goes wrong when they drop it. A new kind of row gets a line in `each_row!`, and what is written beside an object with `Tx::keep` one in `each_beside!`. All of it is asked for by a test.
 
 A new release, before anything else: raise `RELEASE` in `version.rs` of the sdk. Leave out the folder of the release that no longer is a neighbour once nobody has its files.

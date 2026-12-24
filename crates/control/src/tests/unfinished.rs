@@ -17,10 +17,13 @@ use kermanich_proto::{
 use kermanich_store::{Batch, Key, Store, Write};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// Programs of the last published state have written this store.
+/// Programs that read formats up to 2 have written this store, and what these tests order came with 3.
 fn before() -> Machine {
+    at(2)
+}
+fn at(format: u32) -> Machine {
     let mut m = Machine::new(1);
-    m.store = MemoryStore::of_format(FORMAT - 1);
+    m.store = MemoryStore::of_format(format);
     m
 }
 fn grant(role: Role) -> Request {
@@ -32,38 +35,42 @@ async fn root(c: &Core, q: Request) -> Result<Reply, Fault> {
     c.api.answer("root", q, &tx).await
 }
 
+/// Kind, spec, and the word that a person hears of.
+fn came_with_3() -> Vec<(&'static str, String, &'static str)> {
+    let bucket = "backup: {to: {endpoint: s3.example.com, bucket: b, login: Secret/l, reader: Secret/r}}";
+    let image = "{image: \"example.com/a@sha256:{}\", resources: {cpu: 100m, memory: 64Mi}}";
+    let image = image.replace("{}", &"a".repeat(64));
+    vec![
+        ("Postgres", "{class: production}".to_owned(), "`class`"),
+        ("Postgres", format!("{{{bucket}}}"), "`backup`"),
+        ("Postgres", "{access: [{to: Postgres/y, role: restore}]}".into(), "`access.0.role`"),
+        ("Volume", "{size: 1Gi, backup: {every: 1h, keep: 1d}}".into(), "`backup`"),
+        ("Volume", "{size: 1Gi, from: \"Volume/a@backup/2026-12-21T10:00:00Z\"}".into(), "`from`"),
+        ("TestPool", "{capture: a}".into(), "TestPool/x"),
+        (
+            "Domain",
+            "{dnsName: a.example.com, visibility: public, to: Entry/y, \
+                 certificate: {from: acme, agreeToTerms: true}}"
+                .into(),
+            "`certificate`",
+        ),
+        (
+            "Authority",
+            "{acme: {directory: \"https://acme.example.com/d\", agreeToTerms: true}}".into(),
+            "Authority/x",
+        ),
+        (
+            "Service",
+            format!("{{pod: {{containers: {{main: {image}}}, processors: [amd64]}}}}"),
+            "`pod.processors`",
+        ),
+    ]
+}
 #[test]
 fn new_kinds_and_fields_wait_for_its_end() {
     paused(async {
         let c = before().run();
-        let bucket = "backup: {to: {endpoint: s3.example.com, bucket: b, login: Secret/l, reader: Secret/r}}";
-        let image = "{image: \"example.com/a@sha256:{}\", resources: {cpu: 100m, memory: 64Mi}}";
-        let image = image.replace("{}", &"a".repeat(64));
-        for (kind, spec, path) in [
-            ("Postgres", "{class: production}".to_owned(), "`class`"),
-            ("Postgres", format!("{{{bucket}}}"), "`backup`"),
-            ("Postgres", "{access: [{to: Postgres/y, role: restore}]}".into(), "`access.0.role`"),
-            ("Volume", "{size: 1Gi, backup: {every: 1h, keep: 1d}}".into(), "`backup`"),
-            ("Volume", "{size: 1Gi, from: \"Volume/a@backup/2026-12-21T10:00:00Z\"}".into(), "`from`"),
-            ("TestPool", "{capture: a}".into(), "TestPool/x"),
-            (
-                "Domain",
-                "{dnsName: a.example.com, visibility: public, to: Entry/y, \
-                 certificate: {from: acme, agreeToTerms: true}}"
-                    .into(),
-                "`certificate`",
-            ),
-            (
-                "Authority",
-                "{acme: {directory: \"https://acme.example.com/d\", agreeToTerms: true}}".into(),
-                "Authority/x",
-            ),
-            (
-                "Service",
-                format!("{{pod: {{containers: {{main: {image}}}, processors: [amd64]}}}}"),
-                "`pod.processors`",
-            ),
-        ] {
+        for (kind, spec, path) in came_with_3() {
             let mut t = one(kind);
             t.insert("t/x.yaml".into(), format!("kind: {kind}\nname: x\nspec: {spec}\n").into());
             let r = format!("{:?}", c.apply(&t, "t").await.map(|_| ()));
@@ -73,6 +80,31 @@ fn new_kinds_and_fields_wait_for_its_end() {
         let mut t = one("Volume");
         t.insert("t/x.yaml".into(), "kind: Volume\nname: x\nspec: {size: 1Gi}\n".into());
         c.apply(&t, "t").await.unwrap();
+    });
+}
+/// An installation has finished the upgrade to format 3 and uses what came with it. While the end of the next upgrade is
+/// awaited nothing of that is taken away.
+#[test]
+fn what_came_with_format_3_does_not_wait_for_the_next_one() {
+    paused(async {
+        let m = at(3);
+        let c = m.run();
+        for (kind, spec, _) in came_with_3() {
+            let mut t = one(kind);
+            t.insert("t/x.yaml".into(), format!("kind: {kind}\nname: x\nspec: {spec}\n").into());
+            // What these name is not there, so there are other faults.
+            let r = format!("{:?}", c.apply(&t, "t").await.map(|_| ()));
+            assert!(!r.contains(FINISH), "{kind} {spec}: {r}");
+        }
+        root(&c, grant(Role::Tester)).await.unwrap();
+        let v = c.db.view();
+        crate::words::ready(&v, 3, "captures").unwrap();
+        // This one belongs to a format that is still to come.
+        assert_eq!(crate::words::ready(&v, FORMAT + 1, "x").is_ok(), FORMAT == 3);
+        // An operation, and a word that only an engine writes.
+        for (kind, name) in [("Postgres", "new-backup-key"), ("Postgres", "rotate")] {
+            assert!(!crate::words::operation(&v, kind, name), "{name}");
+        }
     });
 }
 /// No way around the plan either.
@@ -119,12 +151,14 @@ fn a_forgotten_question_ends_at_the_store() {
         write(Role::Developer).await.unwrap();
     });
 }
-/// The list of the published definitions is not empty, and has nothing of today.
+/// The list of the published definitions is not empty, and each word needs the format that it came with.
 #[test]
 fn the_lists_are_of_the_published_state() {
     let has = |w: &str| specs().all().any(|(x, _)| x == format!("spec {w}"));
     assert!(has("Postgres") && has("Volume.size") && has("Postgres!rotate"));
-    assert!(!has("TestPool") && !has("Volume.backup") && !has("Postgres!new-backup-key"));
+    for w in ["TestPool", "Volume.backup", "Postgres!new-backup-key"] {
+        assert_eq!(specs().needs("spec", w), 3, "{w}");
+    }
 }
 /// Both programs say 0.2.0 here, so only the format that they read counts. A machine that has not ended its greeting, or
 /// is away, is named too.
@@ -135,7 +169,7 @@ fn whoever_has_not_said_what_it_reads_is_named() {
         let c = m.run();
         let hello = FakeNode::numbered(&m, 1, None).0.hello().clone();
         let mut tx = c.db.tx("test");
-        for (i, format) in [Some(FORMAT), Some(FORMAT - 1), None].into_iter().enumerate() {
+        for (i, format) in [Some(FORMAT), Some(2), None].into_iter().enumerate() {
             let i = i as u8 + 1;
             let mut h = hello.clone();
             (h.node, h.name) = (Id::from_parts(START, u128::from(i)), format!("n{i}"));
@@ -263,7 +297,7 @@ fn a_database_that_runs_keeps_its_pod() {
 /// never made anew, whatever the format is.
 #[test]
 fn a_part_that_cannot_be_read_stays_as_it_is() {
-    for (format, damaged) in [(FORMAT - 1, true), (FORMAT - 1, false), (FORMAT, true), (FORMAT, false)] {
+    for (format, damaged) in [(2, true), (2, false), (3, true), (3, false)] {
         paused(async {
             let new = Arc::new(AtomicBool::new(false));
             let mut m = before();
@@ -307,14 +341,14 @@ fn the_hint_comes_with_a_new_version_and_never_alone() {
     for (format, old, image, want) in [
         // A record of the format that is missing or cannot be read counts as 1.
         (1, None, "a", false),
-        (FORMAT - 1, None, "a", false),
-        (FORMAT - 1, Some(false), "a", false),
-        (FORMAT - 1, Some(false), "b", false),
-        (FORMAT, None, "a", true),
-        (FORMAT, Some(false), "a", false),
-        (FORMAT, Some(false), "b", true),
-        (FORMAT, Some(true), "a", true),
-        (FORMAT - 1, Some(true), "a", true),
+        (2, None, "a", false),
+        (2, Some(false), "a", false),
+        (2, Some(false), "b", false),
+        (3, None, "a", true),
+        (3, Some(false), "a", false),
+        (3, Some(false), "b", true),
+        (3, Some(true), "a", true),
+        (2, Some(true), "a", true),
     ] {
         let old = old.map(|h| crate::db::new_object(id(), "StatefulService", id(), "x", spec("a", h), 0));
         let mut now = spec(image, true);

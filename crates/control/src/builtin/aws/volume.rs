@@ -52,7 +52,7 @@ pub struct Seen {
     released: bool,
     /// What the machine said about the last order.
     state: Option<String>,
-    text: String,
+    pub(crate) text: String,
     /// The disk that the machine was told to use.
     disk: String,
     bytes: u64,
@@ -313,7 +313,7 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
         zone: cloud.zone.clone(),
         released: cloud.released,
         state: said(&r).map(|s| format!("{s:?}")),
-        text: r.text,
+        text: crate::builtin::newer::text(&v, &r),
         disk,
         bytes,
         trashed_at: r.trashed_at,

@@ -11,7 +11,6 @@ use kermanich_proto::{
         Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject,
     },
     proof::{Vouch, Vouched},
-    version::FORMAT,
     wire,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -33,6 +32,7 @@ const CRASHES: u32 = 5;
 const PARKED: Duration = Duration::from_secs(3600);
 /// `Subject::copied_from`: an engine that does not know it would make an empty database.
 const COPIES_SINCE: u32 = 3;
+const OLDEST: u32 = 2;
 const MAX_STATE: usize = 64 << 10;
 
 pub struct Remote {
@@ -101,7 +101,8 @@ impl Remote {
             let of_spec = words::in_spec(format, &o.kind, &o.spec).map(|w| w.1);
             of_spec.or_else(|| (copied && format < COPIES_SINCE).then(|| "a copy of a capture".into()))
         };
-        if word(FORMAT - 1).is_none() {
+        // The lists do not tell 1 and 2 apart, so an object without a newer word needs no question.
+        if word(OLDEST).is_none() {
             return Ok(());
         }
         let Some(word) = word(self.format().await?) else { return Ok(()) };
@@ -181,11 +182,9 @@ impl Engine for Remote {
     /// `Backend` uses `decide`, which can say that there was no decision.
     fn next(&self, s: &Subject) -> Next {
         self.handle.block_on(self.decide(s)).unwrap_or_else(|f| Next {
-            step: Step::Wait { seconds: 5, why: f.text },
             engine_state: s.object.engine_state.clone(),
             status: s.object.status.clone(),
-            connection: None,
-            drift: vec![],
+            ..Next::new(Step::Wait { seconds: 5, why: f.text })
         })
     }
     fn read<'a>(&'a self, s: &'a Subject) -> BoxFuture<'a, Reading> {
@@ -298,6 +297,7 @@ impl Engine for Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kermanich_model::Value;
     /// It takes connections and says nothing, as a program does that hangs.
     #[test]
     fn a_silent_engine_is_not_asked_for_every_object() {
@@ -319,6 +319,17 @@ mod tests {
                 assert_eq!(r.read_only(Request::Describe, READ).await.unwrap_err().code, "Timeout");
             }
             assert!(start.elapsed() < READ * 4, "{:?}", start.elapsed());
+            // Nobody has to ask it for what every engine knows. For a word that came with format 3 somebody has to,
+            // also when the newest format is a later one.
+            let volume = |spec: Vec<(&str, Value)>| {
+                let id = || kermanich_model::Id::from_parts(1, 1);
+                crate::db::new_object(id(), "Volume", id(), "x", Value::map(spec), 0)
+            };
+            let size = || ("size", Value::from("1Gi"));
+            r.understands(&volume(vec![size()]), false).await.unwrap();
+            let backup = Value::map([("every", "1h".into()), ("keep", "1d".into())]);
+            let new = volume(vec![size(), ("backup", backup)]);
+            assert_eq!(r.understands(&new, false).await.unwrap_err().code, "Timeout");
             // After a while it is tried again.
             tokio::time::sleep(TRY_AGAIN).await;
             let start = Instant::now();

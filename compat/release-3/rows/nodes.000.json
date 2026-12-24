@@ -1,0 +1,103 @@
+{
+  "booted": 101,
+  "hello": {
+    "address": "12.13.14.15",
+    "agent_version": "shop-4",
+    "boot": "shop-3",
+    "closed": true,
+    "cpu_milli": 9,
+    "endpoint": "51.52.53.54:55",
+    "features": [
+      "shop-48",
+      "shop-49"
+    ],
+    "hardware": "shop-62",
+    "kernel": "shop-8",
+    "key": [
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47
+    ],
+    "locked": "shop-97",
+    "macs": [
+      [
+        85,
+        86,
+        87,
+        88,
+        89,
+        90
+      ],
+      [
+        91,
+        92,
+        93,
+        94,
+        95,
+        96
+      ]
+    ],
+    "memory_bytes": 10,
+    "mode": "shop-98",
+    "name": "shop-2",
+    "networks": [
+      [
+        "63.64.65.66",
+        67
+      ],
+      [
+        "4445:4647:4849:4a4b:4c4d:4e4f:5051:5253",
+        84
+      ]
+    ],
+    "node": "01jfk3v8m20000000000000001",
+    "packet_size": 56,
+    "platform": "shop-7",
+    "program": {
+      "format": 61,
+      "name": "shop-60",
+      "release": 59
+    },
+    "protocol_max": 6,
+    "protocol_min": 5,
+    "slots": 11,
+    "tunnel_key": "shop-50",
+    "unknown": [
+      "shop-99",
+      "shop-100"
+    ],
+    "whole": [
+      57,
+      58
+    ]
+  }
+}

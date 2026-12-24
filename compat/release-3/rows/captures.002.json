@@ -1,0 +1,87 @@
+{
+  "began": 108,
+  "by": "shop-106",
+  "commit": "shop-113",
+  "disks": [
+    {
+      "at": "shop-115",
+      "bytes": 119,
+      "filesystem": "shop-120",
+      "is": "01jfk3v8m2000000000000003n",
+      "key": {
+        "namespace": "01jfk3v8m20000000000000001",
+        "secret": "01jfk3v8m20000000000000002",
+        "version": 3
+      },
+      "label": "shop-116",
+      "node": "01jfk3v8m2000000000000003p",
+      "of": "01jfk3v8m2000000000000003j"
+    },
+    {
+      "at": "shop-5",
+      "bytes": 9,
+      "filesystem": "shop-10",
+      "is": "01jfk3v8m20000000000000007",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000000b",
+        "secret": "01jfk3v8m2000000000000000c",
+        "version": 13
+      },
+      "label": "shop-6",
+      "node": "01jfk3v8m20000000000000008",
+      "of": "01jfk3v8m20000000000000004"
+    }
+  ],
+  "ended": 109,
+  "id": "01jfk3v8m20000000000000039",
+  "killed": [
+    "shop-34",
+    "shop-35"
+  ],
+  "namespaces": [
+    "01jfk3v8m2000000000000003e",
+    "01jfk3v8m2000000000000003f"
+  ],
+  "secrets": [
+    {
+      "at": "shop-14",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000000k",
+        "secret": "01jfk3v8m2000000000000000m",
+        "version": 21
+      },
+      "label": "shop-15",
+      "of": {
+        "namespace": "01jfk3v8m2000000000000000g",
+        "secret": "01jfk3v8m2000000000000000h",
+        "version": 18
+      }
+    },
+    {
+      "at": "shop-22",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000000v",
+        "secret": "01jfk3v8m2000000000000000w",
+        "version": 29
+      },
+      "label": "shop-23",
+      "of": {
+        "namespace": "01jfk3v8m2000000000000000r",
+        "secret": "01jfk3v8m2000000000000000s",
+        "version": 26
+      }
+    }
+  ],
+  "since": 107,
+  "stage": "Copying",
+  "stops": [
+    "shop-32",
+    "shop-33"
+  ],
+  "target": "01jfk3v8m2000000000000003g",
+  "why": "shop-36",
+  "without": [
+    "shop-30",
+    "shop-31"
+  ]
+}

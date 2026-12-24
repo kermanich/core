@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 pub struct Seen {
     known: bool,
     state: Option<String>,
-    text: String,
+    pub(crate) text: String,
     /// Ordered to go.
     going: bool,
     /// Its machine was told to open it for nobody, and says that nobody has it open.
@@ -96,7 +96,7 @@ pub fn look(v: &View, o: &Object) -> Option<Seen> {
             bytes: if let VolumeWant::Copy { bytes, .. } = r.want { bytes } else { 0 },
             stays,
             has_key: r.key.is_some(),
-            text: r.text,
+            text: crate::builtin::newer::text(v, &r),
         },
     })
 }

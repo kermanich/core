@@ -1,0 +1,99 @@
+{
+  "closed": "01jfk3v8m20000000000000019",
+  "closed_for": "01jfk3v8m20000000000000018",
+  "cloud": {
+    "ceph": "shop-39",
+    "released": true,
+    "zone": "shop-38"
+  },
+  "copies": [
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000001c",
+        "installation": "shop-42",
+        "number": 46,
+        "pool": "01jfk3v8m2000000000000001b",
+        "volume": "01jfk3v8m2000000000000001d"
+      },
+      "origin": "shop-47",
+      "read_only": true
+    },
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000001j",
+        "installation": "shop-48",
+        "number": 52,
+        "pool": "01jfk3v8m2000000000000001h",
+        "volume": "01jfk3v8m2000000000000001k"
+      },
+      "origin": "shop-53",
+      "read_only": true
+    }
+  ],
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000000w",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000000x",
+    "secret": "01jfk3v8m2000000000000000y",
+    "version": 31
+  },
+  "node": "01jfk3v8m20000000000000002",
+  "order": 3,
+  "snapshots": [
+    32,
+    33
+  ],
+  "state": [
+    25,
+    "Ready"
+  ],
+  "text": "shop-26",
+  "trashed_at": 27,
+  "trim": {
+    "at": 34,
+    "back": 35,
+    "held": 36,
+    "text": "shop-37"
+  },
+  "volume": "01jfk3v8m20000000000000001",
+  "want": {
+    "Exists": {
+      "anew": "01jfk3v8m2000000000000000r",
+      "backup": {
+        "files": 23,
+        "key": {
+          "namespace": "01jfk3v8m2000000000000000m",
+          "secret": "01jfk3v8m2000000000000000n",
+          "version": 22
+        },
+        "number": 18,
+        "snapshot": "shop-19",
+        "volume": "01jfk3v8m2000000000000000h"
+      },
+      "bytes": 4,
+      "filesystem": "shop-5",
+      "first": true,
+      "from": {
+        "at": 13,
+        "key": {
+          "namespace": "01jfk3v8m2000000000000000e",
+          "secret": "01jfk3v8m2000000000000000f",
+          "version": 16
+        },
+        "volume": "01jfk3v8m2000000000000000c"
+      },
+      "key": {
+        "namespace": "01jfk3v8m20000000000000006",
+        "secret": "01jfk3v8m20000000000000007",
+        "version": 8
+      },
+      "snapshots": {
+        "every": 9,
+        "keep": 10
+      },
+      "take": 11
+    }
+  }
+}

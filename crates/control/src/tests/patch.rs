@@ -401,3 +401,124 @@ fn what_a_patch_does_not_name_is_left_alone() {
         assert_eq!(l.object("Volume/disk").unwrap().state, State::Detached);
     });
 }
+
+/// With machines that run copies.
+struct Rolls(super::cluster::World4);
+impl Rolls {
+    async fn new(seed: u64) -> Rolls {
+        let w = super::cluster::World4::of(Machine::for_tests(seed).await, 2).await;
+        let l = Rolls(w);
+        l.0.apply(&says("git")).await;
+        l.within(300, "the first version", || l.runs("git") && l.rollout().run.is_none()).await;
+        l
+    }
+    fn web(&self) -> kermanich_model::Object {
+        let c = self.0.core();
+        c.api.find(&c.db.view(), "/x", "Service/web").unwrap()
+    }
+    fn rollout(&self) -> crate::db::RolloutRow {
+        self.0.core().db.view().row(self.web().id.as_str()).unwrap_or_default()
+    }
+    /// All copies that serve were started with this word.
+    fn runs(&self, word: &str) -> bool {
+        let (v, id) = (self.0.core().db.view(), self.web().id);
+        let its = |c: &crate::db::CopyRow| {
+            v.template(&id, &c.version).is_some_and(|t| format!("{t:?}").contains(&format!("word-{word}")))
+        };
+        let all: Vec<_> = v.copies(&id).into_iter().filter(|c| c.serves()).collect();
+        !all.is_empty() && all.iter().all(its)
+    }
+    fn watches(&self, word: &str) -> bool {
+        self.runs(word) && self.rollout().run.is_some_and(|r| r.stage == crate::rollout::Stage::Watch)
+    }
+    async fn within(&self, seconds: u64, what: &str, f: impl Fn() -> bool) {
+        for _ in 0..seconds {
+            if f() {
+                return;
+            }
+            sleep_ms(1_000).await;
+        }
+        panic!("not within {seconds} s: {what}: {:?}", self.rollout());
+    }
+    async fn patch(&self, word: &str) {
+        let args = Value::List(vec![format!("word-{word}").into()]);
+        let what = PatchOf::Fields {
+            namespace: "/x".into(),
+            label: "Service/web".into(),
+            set: vec![(vec!["args".into()], args)],
+        };
+        self.ask(EnvRequest::Patch { what, for_ms: 0, plan: false }).await;
+    }
+    async fn drop(&self, number: Option<u32>) {
+        self.ask(EnvRequest::DropPatch { namespace: "/x".into(), number, plan: false }).await;
+    }
+    async fn ask(&self, q: EnvRequest) {
+        let (tx, _rx) = mpsc::channel(16);
+        self.0.core().api.answer("ann", Request::Env(q), &tx).await.unwrap();
+    }
+}
+/// The watch lasts half an hour, as it does without a word in the file.
+fn says(word: &str) -> String {
+    format!(
+        "---\nkind: Service\nname: web\nspec:\n  copies: 2\n  pod: {{containers: {{main: {{image: '{IMAGE}', args: [word-{word}]}}}}}}\n"
+    )
+}
+/// A test does not wait for the watch.
+#[test]
+fn a_patch_ends_the_watch_and_never_becomes_what_one_goes_back_to() {
+    paused(async {
+        let l = Rolls::new(21).await;
+        // Nothing was ever watched here, as right after a reset. The first version that serves counts.
+        let first = l.rollout().stable.unwrap();
+        for word in ["one", "two", "three"] {
+            l.patch(word).await;
+            l.within(300, word, || l.watches(word)).await;
+            assert_eq!(l.rollout().stable.as_ref(), Some(&first), "{word} was never watched to its end");
+        }
+        let cut = || {
+            let past = l.0.core().db.view().history(&l.web().id, 300);
+            past.iter().filter(|e| format!("{e:?}").contains("a patch ended the watch")).count()
+        };
+        assert_eq!(cut(), 2);
+        // One patch less is a change by a patch as well, and so is none at all.
+        l.drop(Some(3)).await;
+        l.within(300, "the patch before", || l.watches("two")).await;
+        assert_eq!(cut(), 3);
+        l.drop(None).await;
+        l.within(300, "what Git says", || l.runs("git")).await;
+        assert_eq!(l.rollout().stable, Some(first));
+    });
+}
+#[test]
+fn a_commit_waits_for_the_watch_and_a_patch_over_it_does_not() {
+    paused(async {
+        let l = Rolls::new(22).await;
+        // Without a patch it is as in production, also in an installation for tests.
+        l.0.apply(&says("second")).await;
+        l.within(300, "the commit", || l.watches("second")).await;
+        l.0.apply(&says("third")).await;
+        sleep_ms(600_000).await;
+        assert!(l.watches("second"));
+        l.within(3_600, "the commit after it", || l.watches("third")).await;
+        let second = l.rollout().stable;
+        l.patch("one").await;
+        l.within(300, "the patch", || l.watches("one")).await;
+        // The files are back at once, although no version of them was watched to its end since.
+        l.drop(None).await;
+        l.within(300, "the files again", || l.watches("third")).await;
+        assert_eq!(l.rollout().stable, second);
+    });
+}
+/// A patch before the first version serves has nothing to go back to. Its end is the way out.
+#[test]
+fn a_bad_patch_right_after_a_reset_ends_with_the_patch() {
+    paused(async {
+        let l = Rolls(super::cluster::World4::of(Machine::for_tests(23).await, 2).await);
+        l.0.apply(&says("git")).await;
+        l.patch("early").await;
+        assert_eq!(l.rollout().stable, None);
+        l.within(300, "the patch", || l.runs("early")).await;
+        l.drop(None).await;
+        l.within(600, "the files", || l.runs("git")).await;
+    });
+}

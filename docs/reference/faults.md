@@ -37,6 +37,8 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | Name | What happened | What to do |
 |---|---|---|
 | `VolumeInUse`, `MayStillWrite`, `DiskMoves` | Another copy still writes, or the disk is on its way | Wait. If that machine is dead, say so |
+| `OrderPassedOver` | After a restore of the core, the machine of a volume knows a later order than the core, and passes over this one. The core goes on by itself if the disk is to stay, but not if it is to be deleted | `kermanich undelete Volume/<name>` keeps the disk: [After a restore](../operate/restore.md#their-volumes) |
+| `AgentTooOld` | A volume waits, because the agent on its machine does not know the order | [Upgrade](../operate/upgrade.md) it. For `class: ceph` the machine also needs `ceph-common` |
 | `DiskTaken` | Another machine took the image of a `ceph` volume while a program here still runs with it. What the program writes is lost | [Another machine took a disk](../alerts/volume-taken.md) |
 | `VolumeMissing`, `DataMissing`, `SnapshotMissing`, `KeyMissing` | What should be there is not. **Nothing new and empty is made in its place** | [A disk is dead](../operate/dead-disk.md). Do not order it again before you know why |
 | `KeyOnlyThere`, and `CannotTell` at a volume | A disk of `class: ceph` or `aws` should leave its machine, but the secret store has lost its key, or does not answer. The next machine could not open it, so it stays | See the sentence: it says how the program runs again where it was. Do not install or remove that machine |
@@ -75,9 +77,10 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 
 | Name | What happened | What to do |
 |---|---|---|
+| `WouldStop` | A role or a share, or taking one away, would stop names or accounts that are in use. Nothing was changed | `--keep` or `--yes`: [Before the first role](../operate/people.md#before-the-first-role) |
 | `NotAllowed`, `Forbidden` | Your role is not enough | [Roles and rights](roles.md). An owner gives it |
 | `NoRole`, `RightsChanged` | You have no role, or it has just changed | Sign in again, or ask an owner |
-| `SignedOut`, `SignInEnded`, `SignIn`, `Blocked` | Your sign-in is over, took too long, or is refused | `kermanich signin`. `Blocked`: an owner has shut you out |
+| `SignedOut`, `SignInEnded`, `SignIn`, `Blocked` | Your sign-in is over, took too long, or is refused | `kermanich signin`. `Blocked`: an owner has shut out this name, with its keys and roles. An owner can undo it with `kermanich person unblock <name>` |
 | `Provider`, `NoProvider`, `NoClientSecret` | The sign-in provider does not answer or is not set up | [Signing in with your provider](../operate/people.md#signing-in-with-your-provider) |
 | `KeyTaken`, `BadKey`, `WrongKey`, `WrongUser`, `Nobody`, `NotRoot` | The key or the user is not the right one for this | See the sentence |
 | `NoToken`, `NoTokenKey`, `NoIssuer`, `NotPublished`, `TooEarly` | Tokens for others are not set up, or a key is still needed | [Tokens for others](../operate/tokens.md) |
@@ -149,6 +152,7 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 |---|---|---|
 | `NoAccount`, `OtherAccount`, `TwoRoles`, `UnknownAccount`, `NoRights`, `NoProof`, `NoBroker`, `AccessDenied` | The account is not connected, is another one, or a right is missing | `kermanich doctor aws` names what is missing |
 | `ObserveOnly` | The target only looks: `manage: false` | Set it to true if you want to change something there |
+| `NoShare` | The target may change the account, but the namespace has no share of it. Nothing is changed there | An owner of `/` runs the command that `kermanich why` shows. [Before the first role](../operate/people.md#before-the-first-role) |
 | `OwnedByOthers`, `NotOurs`, `NotOurMachine`, `BeingReplaced`, `NoSuchMachine`, `NotACopy` | The thing there is not ours, or not the one we know. **It is not touched** | Look at it in the console of AWS |
 | `CannotManage`, `ReadOnlyType`, `NoList`, `NeedsParent`, `NotInCloud`, `CannotList`, `CallFailed` | AWS or we cannot do that with this type | [Types of AWS](aws-types.md) |
 | `ChangeLimit`, `CostLimit`, `OtherMoney`, `StrangeAnswer` | A limit for costs or for changes in a time | See the sentence |

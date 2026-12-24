@@ -2,6 +2,7 @@
 # Environments for tests, on real disks: a shop with a database is captured, and many tests at once take, spoil, kill and
 # give back copies of it. In between the power is cut. Then a second machine for production, where all of that is refused.
 # Usage: run.sh <folder with the Linux programs, kerm-e2e and shop>. VM=<name>, TESTS=200, TAKERS=10, KEEP=1 leaves the VMs.
+# PART=hand: only what people type by hand, on one VM: `env run --patch`, `take`, `reset`, `give` and `keep`.
 # A stopped VM `kerm-base` (Debian 13) is cloned. Needs no person.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd) OUT=$(cd "${1:?folder with the programs}" && pwd) VM=${VM:-kerm-trial}
@@ -18,6 +19,12 @@ prepare() { # name, GiB of memory
 }
 failed=0
 prepare "$VM" 8
+if [ -n "${PART:-}" ]; then
+    in_vm "$VM" /opt/e2e/inside.sh "$PART" || failed=$?
+    [ -n "${KEEP:-}" ] || limactl delete -f "$VM"
+    echo "failed steps: $failed"
+    exit "$failed"
+fi
 in_vm "$VM" /opt/e2e/inside.sh first || failed=$?
 if [ "$failed" = 0 ]; then
     # The power is cut in the middle of resets.

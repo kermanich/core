@@ -8,9 +8,11 @@ use kermanich_proto::{
     client::{Reply, Request},
     cluster::{
         AskAnswer, AskMember, ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView, Newcomer,
+        Role,
     },
     node::{FromNode, Hello, Pulse, ToNode},
     secrets,
+    signin::PersonChange,
     tls::{Dialer, PublicKey, Purpose, SecretKey},
     wire::{self, Link},
 };
@@ -921,4 +923,65 @@ fn no_core_outlives_a_test_that_is_killed() {
     test.wait().unwrap();
     wait("the core goes on without its test", &|| !runs());
     let _ = fs::remove_file(file);
+}
+
+/// At the door of every member, over the network: whoever is blocked is as unknown as a stranger, also in the words, and
+/// what is open already ends. Needs root for the part with a role, because only root gives the first one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_of_somebody_who_is_blocked_opens_no_door() {
+    let all = three("kcd").await;
+    let l = leader(&all).await;
+    let (key, stranger) = (SecretKey::fresh(), SecretKey::fresh());
+    let add = ClusterRequest::AddKey { person: "ann".into(), key: key.public() };
+    let ClusterReply::Token(t) = all[l].cluster(add).await.unwrap() else { panic!() };
+    let cores = kermanich_proto::join::JoinToken::read(&t).unwrap().cores;
+    assert_eq!(cores.len(), 3);
+    let grant = ClusterRequest::Grant { person: "ann".into(), namespace: "/".into(), role: Role::Viewer };
+    let has_role = all[l].cluster(grant).await.is_ok();
+    let dial = async |key: &SecretKey, at: &kermanich_proto::node::CoreAt| {
+        let d = Dialer::new(key).unwrap();
+        d.dial(&at.address.to_string(), &[at.key], Purpose::Person).await.unwrap()
+    };
+    let asks = async |key: &SecretKey, at| {
+        let q = Request::Cluster(ClusterRequest::Nodes);
+        wire::call_over::<_, Reply>(dial(key, at).await, &q).await.map(drop)
+    };
+    let unknown = |f: &Fault| f.text.starts_with("nobody here knows the key");
+    let mut open = vec![];
+    for at in &cores {
+        until("the member has heard of the key", 10, async || {
+            asks(&key, at).await.map_or_else(|f| !unknown(&f), |()| true)
+        })
+        .await;
+        if has_role {
+            asks(&key, at).await.unwrap();
+            let mut s = dial(&key, at).await;
+            wire::send(&mut s, &Request::Watch).await.unwrap();
+            open.push(tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut all = vec![];
+                // It may also end without a good-bye.
+                let _ = s.read_to_end(&mut all).await;
+                all.len()
+            }));
+        }
+    }
+    sleep(Duration::from_secs(7)).await;
+    assert!(open.iter().all(|o| !o.is_finished()), "they are open");
+
+    let block = ClusterRequest::ChangePerson { name: "ann".into(), change: PersonChange::Block };
+    let ClusterReply::People(p) = all[l].cluster(block).await.unwrap() else { panic!() };
+    assert_eq!(p.stopped.unwrap().keys, [key.public().fingerprint()]);
+    for at in &cores {
+        until("the key opens nothing", 10, async || asks(&key, at).await.is_err_and(|f| unknown(&f))).await;
+        let same =
+            |f: Fault, key: &SecretKey| (f.code, f.text.replace(&key.public().to_string(), "<key>"), f.fix);
+        let (a, b) = (asks(&key, at).await.unwrap_err(), asks(&stranger, at).await.unwrap_err());
+        assert_eq!(same(a, &key), same(b, &stranger), "the answer tells more than a stranger hears");
+    }
+    let began = Instant::now();
+    for o in open {
+        assert!(timeout(Duration::from_secs(15), o).await.expect("it stays open").unwrap() > 0);
+    }
+    println!("with a role: {has_role}. What was open has ended after {:?}", began.elapsed());
 }

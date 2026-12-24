@@ -80,6 +80,7 @@ const EXAMPLES: &[(&str, &[&str])] = &[
             "patch Service/shop copies=3 --for 30m",
             "patch Service/shop env.LOG_LEVEL=debug --plan",
             "patch --from targets/dev",
+            "patch --from targets/dev --namespace /test/shop-3",
         ],
     ),
     ("patch list", &["patch list", "patch list --json"]),
@@ -170,7 +171,14 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     ("person no-provider", &["person no-provider"]),
     ("role list", &["role list"]),
-    ("role grant", &["role grant kim developer -n /shop", "role grant group:operators operator"]),
+    (
+        "role grant",
+        &[
+            "role grant kim owner --keep",
+            "role grant kim developer -n /shop",
+            "role grant group:operators operator",
+        ],
+    ),
     ("role revoke", &["role revoke kim -n /shop"]),
     ("share list", &["share list"]),
     ("share zone", &["share zone example.com /shop"]),

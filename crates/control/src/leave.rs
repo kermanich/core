@@ -158,6 +158,7 @@ pub fn turn_back(tx: &mut Tx, v: &View, o: &Object) {
     w.restart(&order.plan, order.surprise);
     w.waits = Some(order.clone());
     w.over = "an older release began this delete, and nobody has permitted it".into();
+    w.since = tx.now;
     tx.count_delete(v, o);
     let asked = v.operations(&o.id).iter().any(|op| is_delete(op, &w));
     let ends: Vec<OpRow> = parts(v, o).iter().skip(1).flat_map(|p| v.operations(&p.id)).collect();
@@ -178,6 +179,8 @@ pub fn wait(tx: &mut Tx, v: &View, o: &Object, order: Leave, why: Option<(&str, 
     let mut w = v.work(&o.id);
     w.waits = Some(order.clone());
     w.over = over.into();
+    w.signed = None;
+    w.since = tx.now;
     tx.put(w);
     tx.count_delete(v, o);
     if let Some((step, loss, why)) = why {
@@ -193,8 +196,19 @@ pub fn take_back(tx: &mut Tx, v: &View, o: &Object) -> bool {
     forget(tx, v, o);
     w.waits = None;
     w.over.clear();
+    w.signed = None;
+    w.since = 0;
     tx.put(w);
     true
+}
+/// After a restore. Whoever signed for a whole plan may have taken it back after the backup was made, and a signature
+/// from after the backup was used already. Nobody here knows of either, so only a new one counts.
+pub fn sign_again(v: &View, tx: &mut Tx) {
+    for mut w in v.rows::<Work>("").into_iter().filter(|w| w.waits.is_some() || w.signed.is_some()) {
+        w.signed = None;
+        w.since = tx.now;
+        tx.put(w);
+    }
 }
 /// It stays, because somebody says so. What it names stays as well, and what it may need without naming it. Only what
 /// was asked about for itself, and is not named, keeps its own question.

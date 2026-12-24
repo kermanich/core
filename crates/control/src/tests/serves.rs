@@ -129,23 +129,27 @@ fn a_version_that_went_back_is_said_to_have_ended() {
         panic!("{:?}", left(&w, "Service/web").await);
     });
 }
-/// The second change within the time of the watch waits, and that is what a person reads. With either order it comes.
+/// The second commit within the time of the watch waits, and that is what a person reads. With either order it comes. A
+/// patch would not wait: `tests/patch.rs`.
 #[test]
 fn a_change_that_waits_for_the_watch_says_so() {
     paused(async {
         for order in [RolloutOrder::Skip, RolloutOrder::Back] {
             let w = World4::of(Machine::for_tests(9).await, 3).await;
-            w.apply(&web().replace("watch: 10s", "watch: 20m")).await;
+            let text = |t: &str| {
+                web().replace("watch: 10s", "watch: 20m").replace("{a: one}", &format!("{{a: {t}}}"))
+            };
+            w.apply(&text("none")).await;
             w.ready(200, "Service/web").await;
             w.until(3_000, "the first one is stable", || rollout(&w).is_some_and(|r| r.run.is_none())).await;
-            patch(&w, "Service/web", "env.TEXT", "one".into()).await;
+            w.apply(&text("one")).await;
             all_serve(&w).await;
             let status = async || match ask_any(&w, Request::Status).await {
                 Reply::Status(v) => v.get("later").and_then(Value::as_list).unwrap().to_vec(),
                 r => panic!("{r:?}"),
             };
             assert!(status().await.is_empty(), "nothing waits yet");
-            patch(&w, "Service/web", "env.TEXT", "two".into()).await;
+            w.apply(&text("two")).await;
             sleep_ms(60_000).await;
             let l = left(&w, "Service/web").await;
             assert!(!l[0].ended && l[0].why.contains("20 min in all"), "{l:?}");

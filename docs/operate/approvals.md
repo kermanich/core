@@ -101,11 +101,11 @@ Config/word-1 in /words: … waits for a person
 …
 ```
 
-If all of it is meant, give all the numbers at once. They are all shown once more. `--yes` leaves out the last question, which you would answer with `12 losses`:
+If all of it is meant, sign the whole plan. `kermanich status` shows its number, too. Every object is shown once more, with what is lost. `--yes` leaves out the last question, which you would answer with `12 losses`:
 
 ```sh m1
 kermanich approve --yes --key /root/approver \
-  $(kermanich status | sed -n 's/^ *kermanich approve //p')
+  --plan $(kermanich status | sed -n 's/.*kermanich approve --plan //p')
 ```
 
 ```out
@@ -120,9 +120,12 @@ nothing waits
 2
 -->
 
-- **There may be a second round.** First goes what uses something, and only then what it used. So look at `kermanich status` again after a minute.
-- **A yes counts for one hour.** What has not had its turn by then asks again.
-- **Each one is signed by itself.** With a security key you touch it once for each object.
+- **Not between an upgrade and its end:** until `kermanich upgrade finish` it is refused, because the old programs do not know it. Give the numbers then, as above.
+- **It is one signature**, so with a security key you touch it once. It counts for exactly the objects that you saw, for exactly what they lose, and for a day.
+- **First goes what uses something**, and only then what it used. You need not come back for what it used.
+- **Parts ask when it is their turn**, such as the disks of a `StatefulService`: only its class knows whether they go. `kermanich status` shows them with the same plan, and one more signature with `--plan` is enough for all that ask at that moment. Parts can also ask one after the other: with a `Postgres` it is its service, then its disk, once more before the disk is destroyed for good, and then its password. So look at `kermanich status` again until nothing waits.
+- **What is different asks again:** an object that would lose something else, one that a later commit takes away, and one that was back in the files meanwhile. After a restore from a backup every yes that was not used yet is gone. A signature from before the restore counts for nothing in the restored installation, so sign again.
+- **If only some of them are meant,** give their numbers: `kermanich approve op-… op-…`. Each of these is signed by itself and counts for one hour, and what they used asks in a second round.
 
 ## If you do not want it
 

@@ -8,9 +8,83 @@ So make a plan of each target soon after the upgrade, also if you have changed n
 kermanich plan targets/production
 ```
 
-## Not published yet
+## Since the night of 24 December 2026
 
-What has changed since the sources of the morning of 23 December 2026 (`core` 67ed8e2). What is still wrong: [Known faults](known-faults.md).
+What has changed since the sources that were published in that night (`core` 100f41d). What is still wrong: [Known faults](known-faults.md).
+
+### Blocking a person stops their keys and roles too
+
+**Repaired.** `kermanich person block` ended only what came through the sign-in provider. With a key, or with a login of the same name on a member, a blocked person still got in, with all their roles. Now the name is shut out everywhere, and what is open ends within a few seconds. The command says what it stopped, and works also for somebody who never came through the provider.
+
+**This counts for people whom you have blocked before.** Their keys and roles stop as soon as the new core runs, and you do not have to block them again. During the upgrade a member that still has the old core may still let such a key in, so look at it as closed only when all members are upgraded: [what to do until then](../operate/upgrade.md#if-you-have-blocked-somebody). If a program uses the key of somebody who is blocked, it stops working: look at `kermanich person list` and `kermanich key list` before you upgrade, and give the program a key of its own name.
+
+`kermanich person remove` takes the keys of the name away too. Before, a later person with the same name got them. **Keys of people whom you removed before are still there:** compare `kermanich key list` with the people you know.
+
+Their signature as an approver is another thing and still counts: [When somebody leaves](../operate/people.md#when-somebody-leaves).
+
+### The first role asks before it takes something away
+
+**Changed.** The first `kermanich role grant` or `kermanich share` ends the time in which every namespace may use every name and every cloud account. If one of them is in use without a share, the command now changes nothing and lists them. `--keep` gives the missing shares in the same step, `--yes` goes on without: [Before the first role](../operate/people.md#before-the-first-role). The same goes for `kermanich share zone` or `account` with `--remove` when something in use needs the share: a script that means it adds `--yes`. A script that gives the first role in an installation with a `Domain` or an account needs one of the two. A `kermanich` on your computer that is older than the core does not know them: bring the new one, or give the command on a machine with a core.
+
+If a share is missing later, `kermanich why` and `kermanich status aws` name it. Before, they advised `manage: true`, or said that the account is managed.
+
+### After a restore, what was allowed before is asked again
+
+**Repaired.** The backup of the installation also holds signatures that were given and not used yet. If you restored it and let it work within an hour of such a signature, it deleted without asking, even if somebody had taken the deletion back since the backup. Now `kermanich status` shows the question again, and nothing that destroys data goes on without a new signature. That holds also for a deletion that had begun.
+
+**Changed.** After a restore everybody signs in again. Tokens for new machines and members, and jobs of CI that ran at the time of the backup, are not accepted any more: make a new token, and run the job again.
+
+### Machines that ran on come back to a restored core
+
+**Repaired.** When the core was lost and restored from a backup, a machine that ran on refused it for ever, because the restored core has a new key. Now a person on that machine can say that the old core is gone: `kermanich-node new-core`. It keeps its keys, its programs and its disks: [Machines that ran on](../operate/restore.md#machines-that-ran-on). `kermanich-node new-keys` now refuses a core that the machine does not know, before it changes anything.
+
+**New.** `kermanich-node copies` lists the programs of a machine, and `kermanich-node stop-copy <id>` ends one. That is for programs that were started after the backup, which the restored core does not know. `kermanich status` names them, and nothing ends them by itself.
+
+Seen on five virtual machines, with disks of the machines and with Ceph.
+
+### After a restore, volumes change again
+
+**Repaired.** After a restore of the core from a backup, the machine of a volume could know a later order than the core. It then passed over what the core said, for example a new size, and the volume waited for ever. Now the core goes on after the last order of the machine. It never does that to delete a disk: [Their volumes](../operate/restore.md#their-volumes). Seen on virtual machines for disks of the machine and for `ceph`, and with simulated ones only for `aws`. Disks of test environments and captures are not covered.
+
+`kermanich status` also names an agent that is too old for an order. Before, it said that this goes on by itself too.
+
+### A database stays ready while old passwords wait
+
+**Repaired.** After `kermanich operate Postgres/<name> rotate` the old passwords are deleted, and that can wait for your signature. Until you had signed, the database said `not ready` although it ran, and further changes of it waited too. Now it stays `ready`, changes go on, and `kermanich why Postgres/<name>` names each old password with the command that signs for it: [New passwords](../develop/database.md#new-passwords).
+
+### No false `PlanWasWrong` after a change of `extensions`
+
+**Repaired.** After a change of the list `extensions` of a `Postgres` that already runs, the condition `PlanWasWrong` said that the plan had been wrong, and asked you to report it. Nothing was wrong. An extension that is really missing is still reported.
+
+### A patch from files goes to the environment that you name
+
+Only in an installation for tests: production refuses every patch.
+
+**Repaired.** `kermanich patch --from <folder>` ignored `--namespace`, and the patch lay over the target that everybody uses. Now the name of a [test environment](../develop/test.md) sends it there. Without a namespace, or with the one that the `target.yaml` of the files names, it goes to the target, as before. Seen on a virtual machine.
+
+**Changed.** Any other namespace is refused, and so is an empty one. The same goes for the variable `KERMANICH_NAMESPACE`: a script that sets it to another namespace, or to nothing, worked before and stops now. Take the variable away there, or name an environment. `kermanich env list` shows them.
+
+**Did it happen to you before?** `kermanich patch list` shows a patch over your target. `kermanich patch drop --namespace <namespace>`, with the namespace from the list, takes it away, and what the files say runs again. If the patch added a volume or a database, its deletion asks for a signature. We tried that only for other patches, and the signature only in tests without machines. In a small environment, dropping several within an hour [can ask too](known-faults.md#dropping-patches-can-block-a-small-test-environment).
+
+### A patch does not wait for the watch
+
+**Changed, only in an installation for tests.** A new version is watched for 30 minutes, and the next change waits for that. A patch, and the end of a patch, now end the watch by themselves. The version to go back to stays the last one that was watched to its end. In production nothing changes.
+
+### `kermanich plan` puts in brackets how sure it is
+
+**Changed.** Each line ends with `[exact]`, `[estimated]` or `[cannot be checked: …]`. Before, the word ran into a longer text before it. Scripts: use `--json`, which stays as it was.
+
+### `kermanich why` says what to do when there is no room
+
+**Changed.** For a pool of test environments that makes no more, and for volumes and copies without room, it now says what you can do. Before, it said that there was nothing to do.
+
+### One signature for a whole plan
+
+**New.** `kermanich approve --plan <number>` signs for everything that waits with one plan, also for what it would ask about only later, when nobody needs an object any more. Parts such as the disks of a database still ask when it is their turn. `kermanich status` shows the number: [Many at once](../operate/approvals.md#many-at-once). After an upgrade it works only once you have run `kermanich upgrade finish`.
+
+## Published in the night of 24 December 2026
+
+The sources of that night (`core` 100f41d). "Before" means the ones of the morning of 23 December (`core` 67ed8e2).
 
 ### `kermanich upgrade` wants a good backup first
 
@@ -62,7 +136,7 @@ The same is repaired for volumes of the classes `ceph` and `aws`. There it was o
 
 **Repaired.** After a change of `backup` of a `Postgres`, `kermanich status` said that the plan had promised something else, and asked you to report it. The change had been made as planned. A word of the engine had the name of this field and meant something else.
 
-This is repaired for `backup` only. After a change of `extensions` the same message still comes: [Known faults](known-faults.md#planwaswrong-after-a-change-of-extensions).
+In this version that is so for `backup` only. After a change of `extensions` the same message still came, and that is [repaired since](#no-false-planwaswrong-after-a-change-of-extensions).
 
 ### A database that is gone was called ready
 

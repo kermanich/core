@@ -1,0 +1,87 @@
+{
+  "began": 4,
+  "by": "shop-2",
+  "commit": "shop-9",
+  "disks": [
+    {
+      "at": "shop-11",
+      "bytes": 15,
+      "filesystem": "shop-16",
+      "is": "01jfk3v8m2000000000000000d",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000000h",
+        "secret": "01jfk3v8m2000000000000000j",
+        "version": 19
+      },
+      "label": "shop-12",
+      "node": "01jfk3v8m2000000000000000e",
+      "of": "01jfk3v8m2000000000000000a"
+    },
+    {
+      "at": "shop-21",
+      "bytes": 25,
+      "filesystem": "shop-26",
+      "is": "01jfk3v8m2000000000000000q",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000000v",
+        "secret": "01jfk3v8m2000000000000000w",
+        "version": 29
+      },
+      "label": "shop-22",
+      "node": "01jfk3v8m2000000000000000r",
+      "of": "01jfk3v8m2000000000000000m"
+    }
+  ],
+  "ended": 5,
+  "id": "01jfk3v8m20000000000000001",
+  "killed": [
+    "shop-50",
+    "shop-51"
+  ],
+  "namespaces": [
+    "01jfk3v8m20000000000000006",
+    "01jfk3v8m20000000000000007"
+  ],
+  "secrets": [
+    {
+      "at": "shop-30",
+      "is": {
+        "namespace": "01jfk3v8m20000000000000013",
+        "secret": "01jfk3v8m20000000000000014",
+        "version": 37
+      },
+      "label": "shop-31",
+      "of": {
+        "namespace": "01jfk3v8m20000000000000010",
+        "secret": "01jfk3v8m20000000000000011",
+        "version": 34
+      }
+    },
+    {
+      "at": "shop-38",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000001b",
+        "secret": "01jfk3v8m2000000000000001c",
+        "version": 45
+      },
+      "label": "shop-39",
+      "of": {
+        "namespace": "01jfk3v8m20000000000000018",
+        "secret": "01jfk3v8m20000000000000019",
+        "version": 42
+      }
+    }
+  ],
+  "since": 3,
+  "stage": "Stopping",
+  "stops": [
+    "shop-48",
+    "shop-49"
+  ],
+  "target": "01jfk3v8m20000000000000008",
+  "why": "shop-52",
+  "without": [
+    "shop-46",
+    "shop-47"
+  ]
+}

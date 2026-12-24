@@ -440,7 +440,7 @@ pub async fn answer(c: &Context, who: &str, q: &ClusterRequest) -> Option<Result
     );
     let v = c.db.view();
     if of_us && late(&v) {
-        return crate::words::ready(&v, "one root for all machines").err().map(Err);
+        return crate::words::ready(&v, 3, "one root for all machines").err().map(Err);
     }
     let r = match q {
         ClusterRequest::Authorities => Ok(()),

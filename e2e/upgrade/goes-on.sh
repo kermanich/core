@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by run.sh with PUBLISHED=1: what the published version has made goes on through the upgrade, the way back and the
 # upgrade again. Nothing is started anew that nobody asked for, and no row is lost.
 #

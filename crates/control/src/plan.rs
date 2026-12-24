@@ -1057,6 +1057,8 @@ impl Planner {
                     let mut w = v.work(&new.id);
                     let waited = w.waits.take().is_some();
                     w.over.clear();
+                    w.signed = None;
+                    w.since = 0;
                     let again = old.state == State::Retiring || new.spec_version != old.spec_version;
                     if again {
                         w.restart(plan, false);

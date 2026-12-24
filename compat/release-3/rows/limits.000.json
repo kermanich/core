@@ -1,0 +1,9 @@
+{
+  "by": "shop-4",
+  "most": {
+    "Cpu": 2,
+    "Memory": 3
+  },
+  "namespace": "shop-1",
+  "since": 5
+}

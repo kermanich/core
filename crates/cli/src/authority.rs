@@ -28,7 +28,7 @@ pub enum AuthorityCommand {
         #[arg(long, value_name = "NAME")]
         only: Vec<String>,
     },
-    /// Sign with this one from now on. Every page gets a new certificate within about ten minutes.
+    /// Sign with this one from now on. Every page gets a new certificate, which can take up to a quarter of an hour.
     Use {
         /// Its number, as `kermanich authority` shows it.
         number: u64,

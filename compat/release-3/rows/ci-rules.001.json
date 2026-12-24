@@ -1,0 +1,21 @@
+{
+  "by": "shop-23",
+  "is": {
+    "branch": "shop-19",
+    "environment": "shop-20",
+    "event": "shop-18",
+    "forge": "GitLab",
+    "issuer": "shop-15",
+    "name": "shop-14",
+    "namespaces": [
+      "shop-21",
+      "shop-22"
+    ],
+    "number": 17,
+    "project": "shop-16",
+    "protected": true,
+    "role": "Viewer"
+  },
+  "name": "shop-13",
+  "since": 24
+}

@@ -102,7 +102,7 @@ kermanich operate Postgres/notes rotate
 
 There are two logins for each role. The new password goes into the one that is free, the programs start anew with it one after the other, and then the old one is locked. Do this also after you took a role away from a program: until then it still knows the password.
 
-**It can wait for a person at the end.** Each time the three passwords from before are deleted. More than 10 deletes within an hour, or more than a fifth of the objects of a target, need a signature. So in a small target it can wait the first time already, and in a larger one if you do it twice within an hour. Then `kermanich status` asks about each old password, and `kermanich get Postgres/notes` says `not ready`, although the database runs and the programs have the new one.
+**It can wait for a person at the end.** Each time the three passwords from before are deleted. More than 10 deletes within an hour, or more than a fifth of the objects of a target, need a signature. So in a small target it can wait the first time already, and in a larger one if you do it twice within an hour. With `class: production` (planned) the answer `from-backup` counts as well, because it makes new passwords too. Then `kermanich status` asks about each old password. The database stays `ready` meanwhile, the programs have the new one, and `kermanich why Postgres/notes` names what waits. In the version published on 24 December 2026 it says `not ready` until you have signed, although it runs.
 
 No row is lost by it. The names are `Secret/notes-app-1`, `Secret/notes-owner-1` and `Secret/notes-reader-1`, and the number grows with each change. The highest one is in use, so sign only for lower ones: [Approve a loss](../operate/approvals.md).
 

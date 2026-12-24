@@ -1,5 +1,8 @@
 //! `Volume`: one local disk. A delete first moves it aside, and only much later destroys it.
-use super::{Context, Controller, call, change, next, one_role, refused, retiring, set, wait, write};
+use super::{
+    Context, Controller, MORE_DISK, MORE_MACHINES, call, change, next, one_role, refused, refused_until,
+    retiring, set, wait, write,
+};
 use crate::db::{CopyRow, NodeRow, Tx, View, VolumeRow};
 use crate::{
     compile::size,
@@ -298,7 +301,16 @@ impl Controller for Volumes {
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         let backup = seen.backup.clone();
+        let text = match (&seen.aws, &seen.ceph, &seen.trial) {
+            (Some(x), ..) => x.text.clone(),
+            (_, Some(x), _) => x.text.clone(),
+            (.., Some(x)) => x.text.clone(),
+            _ => seen.text.clone(),
+        };
         let mut n = self.next_of_disk(s, seen);
+        if let (Step::Wait { .. }, Some(f)) = (&n.step, super::newer::fault(&s.object, &text, retiring(s))) {
+            n.step = Step::Failed(f);
+        }
         crate::histories::next(s, &backup, &mut n);
         n
     }
@@ -357,7 +369,7 @@ impl Volumes {
             let node = r.node.to_string();
             // Only a clear no counts. A secret store that does not answer has lost nothing.
             let failed = state.as_deref() == Some("Failed");
-            let mut text = r.text;
+            let mut text = super::newer::text(&v, &r);
             let mut key_missing = false;
             if let Some(what) = r.key.clone().filter(|_| failed) {
                 match c.courier.ask(Request::Exists { what }).await {
@@ -744,7 +756,7 @@ impl Volumes {
                     }
                     if let Some(used) = c.nodes.pool_used(&r.node).filter(|used| *used >= CROWDED) {
                         let text = format!("the disk of its node is {used} % full, so there is no snapshot");
-                        return Err(refused("NoRoom", text));
+                        return Err(refused_until("NoRoom", text, MORE_DISK));
                     }
                 }
                 // This call was carried out before, and only its end was not written down.
@@ -783,7 +795,7 @@ impl Volumes {
                     && c.nodes.without_room(new - old, |n| coming(v, n)).contains(&r.node)
                 {
                     let text = "the disk of its node has no room for a larger volume";
-                    return Err(refused("NoRoom", text));
+                    return Err(refused_until("NoRoom", text, MORE_DISK));
                 }
                 if let (VolumeWant::Exists { bytes: new, .. }, VolumeWant::Exists { bytes: old, .. }) =
                     (&order, &r.want)
@@ -936,7 +948,7 @@ pub(crate) fn place(
     };
     choose(c, need, backup, now).map_err(|why| match unable.first() {
         Some((_, name)) => refused("NoNode", format!("{why}. {}", needs_program(name))),
-        None => refused("NoNode", why),
+        None => refused_until("NoNode", why, MORE_MACHINES),
     })
 }
 /// A machine that has the memory to bring the backup back, too. Its program runs only after that, so it is not both.

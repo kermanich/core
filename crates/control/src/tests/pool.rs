@@ -1188,6 +1188,14 @@ fn a_full_disk_ends_environments_before_volumes_fail() {
         let c = l.has("cid", "c").await.namespace;
         sleep_ms(300_000).await;
         assert_eq!(l.envs().len(), 3, "no new one is made");
+        let why = || {
+            let v = l.view();
+            let pool = l.object("/x", "TestPool/shop").unwrap();
+            let all = crate::why::why(&v, &pool, l.w.core().db.world.now());
+            all.into_iter().find(|w| w.what == "TestPool/shop").unwrap()
+        };
+        assert!(why().cause.contains("70 % full, so no environment is made"), "{:?}", why());
+        assert!(why().next.starts_with("give that machine a larger disk for volumes"), "{:?}", why());
         l.give("cid", &c).await;
         l.ready(3).await;
         full(kermanich_proto::disk::NEARLY_FULL);
@@ -1242,6 +1250,7 @@ fn no_more_environments_are_made_than_can_be_reset() {
         }
         assert_eq!(l.envs().len(), 1, "nobody knows whether there is room");
         assert!(said().contains("has not said yet how much room it has"), "{}", said());
+        assert!(said().contains(crate::driver::BY_ITSELF), "nobody has to do anything: {}", said());
         free(3 * on - 1);
         for _ in 0..60 {
             sleep_ms(5_000).await;
@@ -1250,6 +1259,7 @@ fn no_more_environments_are_made_than_can_be_reset() {
         assert_eq!(l.envs().len(), 1, "there would be no room to reset it");
         let said = said();
         assert!(said.contains(&format!("needs {} MiB", 3 * 1024 * on)), "{said}");
+        assert!(said.contains("or make a capture with smaller disks"), "{said}");
         free(3 * on);
         let b = l.has("bob", "b").await.namespace;
         assert_ne!(a, b);

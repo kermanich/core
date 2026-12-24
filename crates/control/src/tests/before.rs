@@ -106,20 +106,22 @@ fn rows_of_release_1_are_readable() {
 }
 /// What is new since has no example there, but every example has to be read by somebody.
 #[test]
-fn rows_of_the_published_state_are_readable() {
+fn rows_of_published_states_are_readable() {
     type Seen = RefCell<BTreeSet<String>>;
     fn check<T: DeserializeOwned + Serialize>((from, seen): &(&Path, Seen), name: &str) {
         let (good, bad) = sample::read::<T>(from, name);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
         seen.borrow_mut().extend((good > 0).then(|| name.to_owned()));
     }
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compat/release-2/rows");
-    let all = (&*from, Seen::default());
-    each_row!(check, &all);
-    let files = std::fs::read_dir(&from).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
-    let there: BTreeSet<String> = files.map(|f| f.split('.').next().unwrap().to_owned()).collect();
-    assert_eq!(there, all.1.into_inner());
-    assert!(there.len() > 40, "{there:?}");
+    for format in [2, 3] {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../compat/release-{format}/rows"));
+        let all = (&*from, Seen::default());
+        each_row!(check, &all);
+        let files = std::fs::read_dir(&from).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+        let there: BTreeSet<String> = files.map(|f| f.split('.').next().unwrap().to_owned()).collect();
+        assert_eq!(there, all.1.into_inner());
+        assert!(there.len() > 40, "{there:?}");
+    }
 }
 #[test]
 #[ignore = "writes files for other versions, see compat/README.md"]
@@ -157,6 +159,22 @@ const OTHERS: &[&str] = &[
     "run_keys",
     "used_by",
 ];
+/// What lies beside an object (`Tx::keep`) and has no row of its own.
+macro_rules! each_beside {
+    ($f:ident, $at:expr) => {{
+        $f::<capture::Kept>($at, "blobs");
+    }};
+}
+/// Everything that a test writes stands in this list. Otherwise the next programs would take it for new, and refuse it
+/// until somebody has finished the upgrade.
+pub fn is_listed(table: &str, words: &BTreeSet<String>) {
+    static ALL: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(self::words);
+    let missing: Vec<&String> = words.iter().filter(|w| !ALL.contains(&format!("{table} {w}"))).collect();
+    assert!(
+        ALL.contains(&format!("{table} *")) && missing.is_empty(),
+        "add its type to the lists in tests/before.rs: {table} {missing:?}"
+    );
+}
 /// The words of this program's own rows, for the list of the programs after it: `SAMPLES/rows.txt`. `Type.field` stands
 /// there too, for `every_new_field_was_thought_about`.
 pub fn words() -> BTreeSet<String> {
@@ -170,6 +188,10 @@ pub fn words() -> BTreeSet<String> {
         add(T::TABLE, sample::words::<T>());
     }
     each_row!(row, &add);
+    fn beside<T: DeserializeOwned>(add: &dyn Fn(&str, BTreeSet<String>), table: &str) {
+        add(table, sample::words::<T>());
+    }
+    each_beside!(beside, &add);
     add("objects", sample::words::<Object>());
     // Pods as they were for each version.
     add("blobs", sample::words::<Assignment>());

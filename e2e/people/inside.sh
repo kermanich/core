@@ -13,6 +13,8 @@ k() { kermanich "$@"; }
 commit() { git -C $WORK add -A && git -C $WORK commit -qm "$1" && git -C $WORK push -q origin main && k sync >/dev/null; }
 said() { grep " $1 " $GOT | tail -1 | grep -q -- "$2"; }
 b() { python3 "$HERE/browser.py" "$@"; }
+# A token has no blanks, and every refusal has some.
+token() { [[ $T =~ ^[^[:space:]]{30,}$ ]]; }
 # As another computer: this mount namespace has no core.
 far() { unshare -m bash -c 'mount -t tmpfs none /run && exec "$@"' - env -u KERMANICH_RUN HOME=/root/far kermanich "$@"; }
 
@@ -52,7 +54,7 @@ check "somebody unknown waits: $W" grep -q '^waits ' <<< "$W"
 check "an owner accepts them" k person accept "${W#waits }" --as ann
 check "without a role they stay outside" grep -q '^no NoRole' <<< "$(b in)"
 k role grant root owner >/dev/null; k role grant ann operator >/dev/null
-T=$(b in); check "with a role they are in" [ ${#T} -gt 30 ]
+T=$(b in); check "with a role they are in" token
 check "the console says who it is" grep -q '"sso": true' <<< "$(b ask "$T" session '{}')"
 check "a change carries their name" grep -q '^200' <<< "$(b ask "$T" alert-test '{}')"
 k role grant ann owner >/dev/null
@@ -68,14 +70,21 @@ check "the other computer is signed in" far status
 EVE=$(HOME=/root/eve kermanich key new | grep -oE '[0-9a-f]{64}')
 check "it cannot let anybody else in" refused far key add eve "$EVE"
 b live "$T" > /root/live.out & sleep 3
-far logs nothing >/dev/null 2>&1; AT=$(date +%s); k person block ann >/dev/null
+mkdir -p /root/own; KEY=$(HOME=/root/own kermanich key new | grep -oE '[0-9a-f]{64}')
+OWN=$(k key add ann "$KEY" | grep -oE 'kj1[^ ]*'); own() { unshare -m bash -c 'mount -t tmpfs none /run && exec "$@"' - env -u KERMANICH_RUN HOME=/root/own kermanich "$@"; }
+own key use "$OWN" >/dev/null; check "a key of their own lets them in" own status
+far logs nothing >/dev/null 2>&1; AT=$(date +%s); SAID=$(k person block ann)
+check "blocked: the answer names the key" grep -q 'opens nothing now' <<< "$SAID"
+check "blocked: their own key is out" refused own status
 check "blocked: the next change is refused" grep -q '"SignedOut"' <<< "$(b ask "$T" alert-test '{}')"
 check "blocked: the other computer is out" refused far status
 until_ok 20 grep -qE '^[0-9]+$' /root/live.out
 check "blocked: the open page ends after $(($(tail -1 /root/live.out) - AT)) s" [ $(($(tail -1 /root/live.out) - AT)) -le 7 ]
 check "blocked: no new sign-in" grep -q '^no Blocked' <<< "$(b in)"
 provider '{"sub":"7","preferred_username":"bob","groups":["ops"]}'; k role grant group:ops viewer >/dev/null
-T=$(b in); check "a group with a role comes in by itself" [ ${#T} -gt 30 ]
+# This provider has other keys, and the core reads them again 10 s after it last did, not earlier.
+for _ in $(seq 15); do T=$(b in); token && break; sleep 1; done
+check "a group with a role comes in by itself" token
 pkill -x provider
 check "the provider is down: whoever is in stays" grep -q '^200' <<< "$(b ask "$T" session '{}')"
 check "the provider is down: nobody new comes in" grep -q '^no ' <<< "$(b in)"

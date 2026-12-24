@@ -232,7 +232,7 @@ pub fn plan(x: &Plan, applied: bool, p: &Paint) -> String {
             Action::Detach => "!",
             Action::Change | Action::Restart => "~",
         };
-        let certainty = match &l.certainty {
+        let certainty: String = match &l.certainty {
             Certainty::Exact => "exact".into(),
             Certainty::Estimated => "estimated".into(),
             Certainty::UnknownUntil(s) => format!("unknown until {}", clean(s)),
@@ -268,7 +268,8 @@ pub fn plan(x: &Plan, applied: bool, p: &Paint) -> String {
             }
             format!("    {sign} {}", clean(l.path.strip_prefix("spec.").unwrap_or(&l.path)))
         };
-        rows.push((first, what.join(", "), certainty));
+        // In brackets, because the text before it can be longer than its column, and would run into this one.
+        rows.push((first, what.join(", "), format!("[{certainty}]")));
         last = &l.object;
         if x.lines.get(i + 1).is_none_or(|n| n.object != l.object) {
             for w in waits.extract_if(.., |w| w.object == l.object) {
@@ -282,7 +283,7 @@ pub fn plan(x: &Plan, applied: bool, p: &Paint) -> String {
     let mut t = String::new();
     for (a, b, c) in &rows {
         let line = format!(
-            "{a}{} {b}{} {c}",
+            "{a}{}  {b}{}  {c}",
             " ".repeat(one.saturating_sub(n(a))),
             " ".repeat(two.saturating_sub(n(b)))
         );
@@ -422,6 +423,16 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want} not in\n{t}");
         }
+        // A text that is longer than its column does not run into the word of its certainty.
+        let long = "the old copy cannot be read, and whatever was written after the last backup is lost";
+        x.lines.push(PlanLine {
+            certainty: Certainty::CannotCheck("the node is away".into()),
+            ..line("Config/switches", Action::Change, "spec.values.x", long)
+        });
+        let t = plan(&x, false, &Paint(false));
+        assert!(t.contains("backup is lost  [cannot be checked: the node is away]\n"), "{t}");
+        assert!(t.lines().all(|l| !l.contains("[") || l.contains("  [")), "{t}");
+        x.lines.pop();
         let t = plan(&x, true, &Paint(false));
         assert!(t.ends_with("\n3 changes are ordered. 1 waits for a signature.\n"), "{t}");
         assert_eq!(json_plan(&x)["lines"][3]["loses"], "data");

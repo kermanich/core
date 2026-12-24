@@ -27,4 +27,6 @@ VolumeWant::Exists.anew: the same
 VolumeWant::Image.anew: the same
 VolumeWant::Exists.backup: only a volume that begins with a backup has it, and `from: …@backup/…` needs format 3
 VolumeWant::Image.backup: the same
+Work.signed: nobody can sign for a whole plan before `upgrade finish` (`operations::ready_for_plans`)
+Work.since: only a signature for a whole plan asks for it, and that needs `upgrade finish`
 Work.with_disks: only for parts of an environment of a pool, and captures and pools need format 3

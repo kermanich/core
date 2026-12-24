@@ -1,0 +1,58 @@
+{
+  "op": {
+    "asked": {
+      "by": "shop-30",
+      "from": "Person",
+      "reason": "shop-31"
+    },
+    "created": 29,
+    "ended": 34,
+    "id": "shop-19",
+    "input": {
+      "Bytes": [
+        32,
+        33
+      ]
+    },
+    "kind": {
+      "Claim": {
+        "kind": "Hold",
+        "until": 28,
+        "value": 27
+      }
+    },
+    "label": "shop-21",
+    "loses": [
+      "shop-24",
+      "shop-25"
+    ],
+    "lost": [
+      {
+        "kind": "shop-38",
+        "name": "shop-39",
+        "namespace": "shop-37",
+        "object": "01jfk3v8m20000000000000014",
+        "what": "shop-40"
+      },
+      {
+        "kind": "shop-43",
+        "name": "shop-44",
+        "namespace": "shop-42",
+        "object": "01jfk3v8m20000000000000019",
+        "what": "shop-45"
+      }
+    ],
+    "object": "01jfk3v8m2000000000000000m",
+    "operation": true,
+    "phase": "Unknown",
+    "plan": "shop-23",
+    "reason": "shop-26",
+    "result": "shop-35",
+    "signed_by": [
+      "shop-46",
+      "shop-47"
+    ],
+    "step": "shop-22",
+    "used": true
+  }
+}

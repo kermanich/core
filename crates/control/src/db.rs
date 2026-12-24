@@ -79,6 +79,10 @@ macro_rules! row {
 
 pub use crate::rollout::RolloutRow;
 
+/// Left out of the row, so that a row without it stays as it was.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 /// What the core itself remembers about driving one object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Work {
@@ -118,12 +122,31 @@ pub struct Work {
     /// gate counts only one hour, and time is no permit. Empty: it was not too many.
     #[serde(default)]
     pub over: String,
+    /// Somebody has signed for everything that waits with this plan, before it was this one's turn. It counts until the
+    /// delete begins, and goes with the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<Signed>,
+    /// When the order came that waits, and the last restore of the core if that was later. A signature for the whole plan
+    /// must be younger, or one that was used after a backup would count once more in the core restored from it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub since: u64,
     /// Its delete began after the gate had let it. Releases before `leave.rs` began first and asked then.
     #[serde(default)]
     pub begun: bool,
     /// Its parts have got their order, and it goes after them without its engine: `pool::goes_with_its_disks`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub with_disks: bool,
+}
+/// What the question of this object will be, and who has said yes to exactly that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Signed {
+    pub plan: String,
+    pub step: String,
+    pub lost: Vec<Lost>,
+    pub at: u64,
+    pub by: String,
+    /// Of an approver. Once nobody has it any more, this counts no more.
+    pub key: String,
 }
 /// An order that has not begun.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,6 +174,8 @@ impl Work {
             waits: None,
             list: None,
             over: String::new(),
+            signed: None,
+            since: 0,
             begun: false,
             with_disks: false,
         }
@@ -1109,6 +1134,10 @@ impl Db {
             self.waits(&word);
             return Err(WriteError::TooNew(word));
         }
+        #[cfg(test)]
+        for (k, sort) in &tx.sorts {
+            crate::tests::before::is_listed(&k.table, sort);
+        }
         // After the end of the upgrade no older program reads this any more.
         #[cfg(test)]
         for (k, sort) in tx.sorts.iter().filter(|_| self.view().format() < kermanich_proto::version::FORMAT) {
@@ -1453,6 +1482,8 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             let row = view.row::<crate::proof::InstanceRow>(&k.key);
             row.map(|r| r.group).into_iter().collect()
         }
+        // Otherwise an account would see a share that came back only with its daily look.
+        "shares" | "grants" => crate::outside::concerned(view, k.table.as_str(), &k.key),
         "accounts" => first().iter().flat_map(|t| view.of_target(t)).map(|o| o.id).collect(),
         // An object has gone: whatever it used may go now.
         USED_BY if t.deleted => {

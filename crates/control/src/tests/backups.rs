@@ -51,7 +51,10 @@ impl Home {
         Home::with(seed, 2).await
     }
     async fn with(seed: u64, machines: u8) -> Home {
-        let w = World4::new(seed, machines).await;
+        Home::of(Machine::new(seed), machines).await
+    }
+    async fn of(m: Machine, machines: u8) -> Home {
+        let w = World4::of(m, machines).await;
         w.nodes.iter().for_each(|n| n.0.state.lock().unwrap().files = 100);
         Home { w, place: Place::default(), chores: vec![] }
     }
@@ -177,7 +180,10 @@ impl Home {
         Home::begun_on(seed, 2, backup).await
     }
     async fn begun_on(seed: u64, machines: u8, backup: &str) -> Home {
-        let mut h = Home::with(seed, machines).await;
+        Home::with(seed, machines).await.begins(backup).await
+    }
+    async fn begins(self, backup: &str) -> Home {
+        let mut h = self;
         h.saved("s3://example-backup/a").await;
         h.w.apply(&with(backup)).await;
         h.w.ready(120, "Volume/uploads").await;
@@ -191,6 +197,21 @@ impl Home {
     }
 }
 
+/// Backups came with format 3. An upgrade to the next one that nobody has finished yet does not stop them.
+#[test]
+fn a_newer_format_that_waits_stops_no_backups() {
+    paused(async {
+        let mut m = Machine::new(57);
+        m.store = MemoryStore::of_format(3);
+        let mut h = Home::of(m, 2).await.begins(DAILY).await;
+        for _ in 0..30 {
+            sleep_ms(H).await;
+            h.member().await;
+        }
+        assert!(h.row().backups.iter().filter(|b| b.seen).count() > 1, "{:?}", h.row());
+        assert_eq!(h.w.core().db.view().format(), 3);
+    });
+}
 #[test]
 fn a_backup_waits_until_its_password_is_safe() {
     paused(async {
@@ -600,6 +621,9 @@ fn the_password_leaves_only_with_a_signature() {
         );
         let ClusterReply::BackupKeys(l) = ask().await.unwrap() else { panic!() };
         assert!(l.len() == 1 && l[0].key == h.row().key && given() == 1, "{l:?}");
+        // Not from a restored core either, which may have come back within the hour.
+        crate::backup::hold(&h.w.core().db, &BackupView::default()).await.unwrap();
+        assert_eq!((ask().await.unwrap_err().code.as_str(), given()), ("NeedsSignature", 0));
         sleep_ms(H).await;
         assert_eq!((ask().await.unwrap_err().code.as_str(), given()), ("NeedsSignature", 0));
         let audit = h.w.core().db.view().audit();

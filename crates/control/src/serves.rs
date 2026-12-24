@@ -51,7 +51,8 @@ fn differs(c: &Context, v: &View, o: &Object) -> Option<(String, bool)> {
         }
         // Nothing moves then. Without a word about it, people look for something that is broken.
         let watched = |r: &Run| matches!(r.stage, Stage::Watch | Stage::After) && r.to.version != wanted;
-        if row.run.as_ref().is_some_and(watched) {
+        // A patch ends the watch by itself.
+        if row.run.as_ref().is_some_and(watched) && !service::patched(v, o, &row) {
             let all = why::duration(service::watch_ms(o));
             let text = format!(
                 "it waits until the version before has been watched to its end, {all} in all. Or {}",

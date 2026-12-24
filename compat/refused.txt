@@ -1,19 +1,6 @@
 # Tests that order something which programs of the newest published state do not know. See run.sh.
-tests::backups::*
-tests::capture::*
-tests::names::*
-tests::own::*
-tests::pool::*
-tests::contract::only_secrets_that_cannot_come_back_need_a_person
-tests::origin::a_database_of_an_earlier_namespace_is_given_by_an_owner
-tests::origin::a_database_whose_folders_cannot_be_read_does_not_vanish
-tests::origin::a_deleted_database_comes_back_as_a_new_one
-tests::origin::a_key_whose_backups_nobody_has_noted_is_kept_as_well
-tests::origin::a_new_database_needs_a_machine_that_can_run_it
-tests::origin::a_new_namespace_with_an_old_name_reads_no_database_of_it
-tests::origin::backups_find_their_way_out
-tests::origin::the_key_of_a_deleted_database_never_becomes_the_one_of_the_next
-tests::quiet::whoever_waits_for_a_signature_writes_nothing
-tests::saved::the_keys_of_certificates_are_asked_for
-tests::waits::an_empty_repository_stops_nothing_until_somebody_signs
-tests::waits::parts_come_back_with_their_parent
+tests::again::a_signature_for_a_plan_does_not_outlive_a_restore
+tests::waits::a_signature_for_a_plan_does_not_count_again_after_a_restore
+tests::waits::a_signed_plan_counts_for_a_day
+tests::waits::a_signed_plan_counts_for_nothing_else
+tests::waits::one_signature_lets_a_whole_plan_go

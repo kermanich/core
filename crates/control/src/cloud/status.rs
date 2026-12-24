@@ -52,10 +52,14 @@ impl Api {
     fn cloud_status(&self) -> CloudStatus {
         let v = self.c.db.view();
         let engines = &self.planner.engines;
+        let shares = crate::outside::Shares::of(&v);
         let accounts = v.rows::<AccountRow>("").into_iter().map(|a| {
             let mine: Vec<_> = v.of_target(&a.target).into_iter().filter(|o| in_cloud(&o.kind)).collect();
+            let paths: BTreeSet<String> = mine.iter().map(|o| v.path(&o.namespace)).collect();
+            let missing = paths.iter().filter_map(|p| super::lacking(&shares, &a, p)).collect();
             let looks = engines.looks.lock().unwrap();
             AccountUse {
+                missing,
                 place: a.place,
                 folder: v.row::<SourceRow>(a.target.as_str()).map(|s| s.folder).unwrap_or_default(),
                 manage: a.manage,

@@ -10,6 +10,7 @@ pub mod domain;
 pub mod identity;
 pub mod job;
 pub mod moving;
+pub mod newer;
 pub mod own;
 pub mod per_node;
 pub mod place;
@@ -193,13 +194,7 @@ pub fn retiring(s: &Subject) -> bool {
 }
 /// The step, with status and private state unchanged.
 pub fn next(s: &Subject, step: Step) -> Next {
-    Next {
-        step,
-        engine_state: s.object.engine_state.clone(),
-        status: s.object.status.clone(),
-        connection: None,
-        drift: vec![],
-    }
+    Next { engine_state: s.object.engine_state.clone(), status: s.object.status.clone(), ..Next::new(step) }
 }
 pub fn wait(seconds: u64, why: impl Into<String>) -> Step {
     Step::Wait { seconds: seconds.clamp(1, 3600) as u32, why: why.into() }
@@ -225,6 +220,16 @@ pub fn done() -> Outcome {
 pub fn refused(code: &str, text: impl Into<String>) -> Outcome {
     Outcome::Refused { fault: Fault::new(code, text), permanent: false }
 }
+/// The same, with what a person can do. It is tried again anyway.
+pub fn refused_until(code: &str, text: impl Into<String>, fix: &str) -> Outcome {
+    let fault = Fault::new(code, text).fix(format!("it goes on by itself once that has changed: {fix}"));
+    Outcome::Refused { fault, permanent: false }
+}
+/// For a disk for volumes without room.
+pub const MORE_DISK: &str =
+    "give that machine a larger disk for volumes, or delete volumes there that nobody needs";
+pub const MORE_MACHINES: &str =
+    "`kermanich node list` shows what is free. Lower what is asked for, or add a machine";
 pub fn one_role(keys: BTreeMap<String, Value>) -> Connection {
     Connection { roles: BTreeMap::from([("default".into(), keys)]), default_role: "default".into() }
 }

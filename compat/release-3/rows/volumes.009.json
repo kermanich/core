@@ -1,0 +1,88 @@
+{
+  "closed": "01jfk3v8m2000000000000001e",
+  "closed_for": "01jfk3v8m2000000000000001d",
+  "cloud": {
+    "ceph": "shop-44",
+    "released": true,
+    "zone": "shop-43"
+  },
+  "copies": [
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000001h",
+        "installation": "shop-47",
+        "number": 51,
+        "pool": "01jfk3v8m2000000000000001g",
+        "volume": "01jfk3v8m2000000000000001j"
+      },
+      "origin": "shop-52",
+      "read_only": true
+    },
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000001q",
+        "installation": "shop-53",
+        "number": 57,
+        "pool": "01jfk3v8m2000000000000001p",
+        "volume": "01jfk3v8m2000000000000001r"
+      },
+      "origin": "shop-58",
+      "read_only": true
+    }
+  ],
+  "encrypted": true,
+  "holder": "01jfk3v8m20000000000000011",
+  "key": {
+    "namespace": "01jfk3v8m20000000000000012",
+    "secret": "01jfk3v8m20000000000000013",
+    "version": 36
+  },
+  "node": "01jfk3v8m2000000000000000g",
+  "order": 17,
+  "snapshots": [
+    37,
+    38
+  ],
+  "state": [
+    30,
+    "Ready"
+  ],
+  "text": "shop-31",
+  "trashed_at": 32,
+  "trim": {
+    "at": 39,
+    "back": 40,
+    "held": 41,
+    "text": "shop-42"
+  },
+  "volume": "01jfk3v8m2000000000000000f",
+  "want": {
+    "Base": {
+      "from": {
+        "Capture": {
+          "is": "01jfk3v8m2000000000000000t",
+          "key": {
+            "namespace": "01jfk3v8m2000000000000000v",
+            "secret": "01jfk3v8m2000000000000000w",
+            "version": 29
+          }
+        }
+      },
+      "key": {
+        "namespace": "01jfk3v8m2000000000000000q",
+        "secret": "01jfk3v8m2000000000000000r",
+        "version": 25
+      },
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000000m",
+        "installation": "shop-18",
+        "number": 22,
+        "pool": "01jfk3v8m2000000000000000k",
+        "volume": "01jfk3v8m2000000000000000n"
+      }
+    }
+  }
+}

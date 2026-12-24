@@ -335,7 +335,10 @@ impl Api {
             Request::As { .. } | Request::AsSignedIn { .. } => {
                 Err(Fault::new("NotAllowed", "only the web console asks for somebody else"))
             }
-            Request::Approval { id } => self.approval(&v, &id),
+            Request::Approval { id } => match id.strip_prefix(crate::operations::PLAN) {
+                Some(plan) => self.approval_of_plan(&v, plan).await,
+                None => self.approval(&v, &id),
+            },
             Request::Approve { content, signature } => self.approve(who, &content, &signature).await,
             Request::Approvers => Ok(self.approvers(&v)),
             Request::AddApprover(a) => self.add_approver(who, a).await,
@@ -860,6 +863,9 @@ impl Api {
             ])
         });
         let patched: Vec<Value> = patched.collect();
+        let plans = crate::operations::plans_that_wait(v).into_iter().filter(|p| p.1 > 1);
+        let plans =
+            plans.map(|(plan, n)| Value::map([("plan", text(&plan)), ("objects", count(n))])).collect();
         let waits: Vec<Value> = ops
             .iter()
             .filter(|o| matches!(o.kind, OpKind::Permit { at: None } | OpKind::Question { answer: None, .. }))
@@ -882,7 +888,7 @@ impl Api {
         let live = self
             .c
             .nodes
-            .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len(), l.network_refused.clone()));
+            .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.clone(), l.network_refused.clone()));
         let mut notes = crate::people::alerts(v, self.db().world.now());
         notes.extend(crate::backup::notes(v, self.db().world.now()));
         notes.extend(crate::words::note(v, &self.db().late()));
@@ -910,10 +916,16 @@ impl Api {
                             n.hello.name, p.used
                         ));
                     }
-                    if *strays > 0 {
+                    if !strays.is_empty() {
+                        let mut ids: Vec<&str> = strays.iter().take(5).map(Id::as_str).collect();
+                        ids.extend((strays.len() > 5).then_some("…"));
                         notes.push(format!(
-                            "{} runs {strays} copies that the core does not know. They are left alone",
-                            n.hello.name
+                            "{} runs {} copies that the core does not know. They are left alone, and keep their \
+                             disks: {}. To see what they are, and to stop one, on that machine: kermanich-node \
+                             copies, kermanich-node stop-copy <id>",
+                            n.hello.name,
+                            strays.len(),
+                            ids.join(", ")
                         ));
                     }
                     if p.disk_size > 0 && p.disk_free < p.disk_size / 10 {
@@ -957,6 +969,7 @@ impl Api {
             ("sources", Value::List(sources)),
             ("patched", Value::List(patched)),
             ("waits", Value::List(waits.clone())),
+            ("plans", Value::List(plans)),
             ("waiting", Value::List(waits)),
             ("problems", Value::List(problems)),
             ("later", Value::List(later)),

@@ -1,0 +1,134 @@
+{
+  "backups": [
+    {
+      "at": 6,
+      "bytes": 8,
+      "disk": 9,
+      "files": 7,
+      "id": "shop-5",
+      "lost": true,
+      "seen": true
+    },
+    {
+      "at": 11,
+      "bytes": 13,
+      "disk": 14,
+      "files": 12,
+      "id": "shop-10",
+      "lost": true,
+      "seen": true
+    }
+  ],
+  "begun": true,
+  "broken": true,
+  "check_all": true,
+  "check_at": 38,
+  "checked": 37,
+  "chore": {
+    "id": "01jfk3v8m2000000000000001a",
+    "node": "01jfk3v8m2000000000000001d",
+    "read": [
+      "shop-43",
+      "shop-44"
+    ],
+    "since": 46,
+    "until": 47,
+    "what": {
+      "Check": {
+        "known": {
+          "shop-49": 50,
+          "shop-51": 52
+        },
+        "part": "shop-48"
+      }
+    }
+  },
+  "closed": true,
+  "days": 59,
+  "ended": true,
+  "every": 3,
+  "foreign": [
+    "shop-69",
+    "shop-70"
+  ],
+  "gone": 58,
+  "guessed": true,
+  "heir": [
+    "01jfk3v8m2000000000000003r",
+    1
+  ],
+  "keep": 4,
+  "key": {
+    "namespace": "01jfk3v8m2000000000000003j",
+    "secret": "01jfk3v8m2000000000000003k",
+    "version": 116
+  },
+  "key_made": true,
+  "known_since": 66,
+  "last": {
+    "at": 20,
+    "ended": 21,
+    "sent": 23,
+    "took_ms": 22,
+    "why": "shop-24"
+  },
+  "left": 71,
+  "looked_at": 53,
+  "moves": [
+    "01jfk3v8m2000000000000001w",
+    {
+      "bytes": 63,
+      "files": 61,
+      "held": 65,
+      "of": 62,
+      "of_bytes": 64
+    }
+  ],
+  "name": "shop-113",
+  "number": 112,
+  "open_to": "01jfk3v8m20000000000000019",
+  "open_until": 40,
+  "over": true,
+  "place": "shop-2",
+  "restored": true,
+  "run": {
+    "id": "01jfk3v8m2000000000000000f",
+    "node": "01jfk3v8m2000000000000000g",
+    "since": 17,
+    "stop": true,
+    "test": "01jfk3v8m2000000000000000k",
+    "until": 18,
+    "whole": true
+  },
+  "space": 117,
+  "space_gone": 119,
+  "space_since": 118,
+  "strange": 57,
+  "taken": true,
+  "test_at": 35,
+  "tested": {
+    "at": 32,
+    "files": 34,
+    "of": 31,
+    "took_ms": 33
+  },
+  "testing": {
+    "id": "01jfk3v8m2000000000000000t",
+    "node": "01jfk3v8m2000000000000000v",
+    "of": 30,
+    "since": 28,
+    "stop": true,
+    "until": 29
+  },
+  "tidied_at": 54,
+  "trouble": "shop-55",
+  "unread": [
+    "shop-67",
+    "shop-68"
+  ],
+  "unsound": "shop-39",
+  "untested": "shop-36",
+  "untidy": "shop-56",
+  "volume": "01jfk3v8m2000000000000003f",
+  "whole_at": 25
+}

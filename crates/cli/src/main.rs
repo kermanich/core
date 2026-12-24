@@ -1123,6 +1123,7 @@ mod tests {
             "kermanich person accept BCDF-GHJK --as ann",
             "kermanich person provider --issuer https://x --client c --secret Secret/s --console https://y --require hd=z",
             "kermanich approve op-1 op-2 --yes --key /x",
+            "kermanich approve --plan 3f9a1c2b --yes",
             "kermanich sign abc",
             "kermanich approver add ann /x.pub --software -n /shop",
             "kermanich claim hold Volume/x --for 2h --reason because",

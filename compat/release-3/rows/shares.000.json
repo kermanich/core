@@ -1,0 +1,10 @@
+{
+  "by": "shop-3",
+  "share": {
+    "manage": true,
+    "name": "shop-1",
+    "namespace": "shop-2",
+    "of": "Zone"
+  },
+  "since": 4
+}

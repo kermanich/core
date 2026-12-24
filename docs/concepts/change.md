@@ -16,7 +16,7 @@ You change a file. Some seconds later a program runs differently. This page foll
 
 **2. Check.** All files of the target are read together. **One mistake stops all of it**, and the last good state stays. You see the same mistakes on your computer with [`kermanich check`](../develop/check.md).
 
-**3. Plan.** The core compares three things: your files, what it wrote down before, and what is really there. The result is a list of lines. `kermanich plan` shows it and changes nothing. Each line says how sure it is:
+**3. Plan.** The core compares three things: your files, what it wrote down before, and what is really there. The result is a list of lines. `kermanich plan` shows it and changes nothing. Each line says at its end, in brackets, how sure it is:
 
 | Word | Meaning |
 |---|---|

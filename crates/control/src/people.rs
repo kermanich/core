@@ -2,7 +2,7 @@
 use crate::{
     ci::BY_JOB,
     db::{Db, OpRow, Row, View},
-    signin::BY_PROVIDER,
+    signin::{BY_PROVIDER, PersonRow},
 };
 use kermanich_model::Value;
 use kermanich_proto::{
@@ -14,7 +14,6 @@ use kermanich_proto::{
     look::Question,
     node::CoreAt,
     tls::PublicKey,
-    version::FORMAT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,12 +57,42 @@ impl Row for KeyRow {
     }
 }
 const BY_KEY: &str = " (key)";
-/// The name of a person who has proven this key over the network.
+/// The name of a person who has proven this key over the network. The key of somebody who is blocked is a key that nobody
+/// knows, so its answer tells nothing.
 pub fn by_key(v: &View, key: &PublicKey, now: u64) -> Option<String> {
-    v.row::<KeyRow>(&key.fingerprint())
-        .map(|k| k.person + BY_KEY)
-        .or_else(|| crate::signin::by_key(v, key, now))
-        .or_else(|| crate::ci::by_key(v, key, now))
+    match v.row::<KeyRow>(&key.fingerprint()) {
+        Some(k) => (!is_blocked(v, &k.person)).then(|| k.person + BY_KEY),
+        None => crate::signin::by_key(v, key, now).or_else(|| crate::ci::by_key(v, key, now)),
+    }
+}
+/// Whether an owner has shut out whoever comes with this name: at a machine, with a key, at the console, or from the
+/// provider. A name is one person, as for the roles.
+pub fn is_blocked(v: &View, who: &str) -> bool {
+    let mut name = who;
+    while login(name) != name {
+        name = login(name);
+    }
+    !always(name) && v.row::<PersonRow>(name).is_some_and(|p| p.blocked)
+}
+/// Nobody shuts these out. Root on a member can write its files anyway, and the administrator key is for the day on which
+/// nobody else gets in.
+fn always(name: &str) -> bool {
+    ["root", ADMINISTRATOR].contains(&name)
+}
+/// Before somebody is blocked or removed: does that shut out the last who can undo it?
+pub fn can_be_shut_out(who: &str, name: &str) -> Result<(), Fault> {
+    if name == ADMINISTRATOR {
+        let f = "the administrator key is for the day on which nobody else gets in, so it is taken away by itself";
+        return Err(Fault::new("NotAllowed", f).fix("kermanich key list, then key remove"));
+    }
+    if name == "root" {
+        return Err(Fault::new("NotAllowed", "whoever is root on a member can write its files anyway"));
+    }
+    if !first(who) && same(login(who), name) {
+        let f = Fault::new("NotAllowed", "you would shut yourself out");
+        return Err(f.fix("another owner of / does it, or root on a member"));
+    }
+    Ok(())
 }
 /// For emergencies: may do everything, without any role. Whoever uses it is seen by all.
 const ADMINISTRATOR: &str = "administrator";
@@ -135,6 +164,10 @@ impl Rights {
         if is_administrator(who) {
             return Rights(None);
         }
+        // Also what a member passes on that has not heard of it yet.
+        if is_blocked(v, who) {
+            return Rights(Some(vec![]));
+        }
         if who.ends_with(BY_JOB) {
             return Rights(Some(crate::ci::rights(v, who)));
         }
@@ -200,7 +233,7 @@ impl Rights {
 /// Everybody with this role there. Empty: there are no roles yet.
 pub fn who_may(v: &View, role: Role, namespace: &str) -> Vec<String> {
     let all = v.rows::<GrantRow>("").into_iter();
-    let its = all.filter(|g| g.role >= role && covers(&g.namespace, namespace));
+    let its = all.filter(|g| g.role >= role && covers(&g.namespace, namespace) && !is_blocked(v, &g.person));
     its.map(|g| g.person).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
@@ -219,6 +252,9 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
     let root = || "/".to_owned();
     // An operation that nobody knows is refused later. Until then it belongs to the owner of everything.
     let of_operation = |id: &str| {
+        if let Some(plan) = id.strip_prefix(crate::operations::PLAN) {
+            return crate::operations::place_of_plan(v, plan);
+        }
         let op = v.row::<OpRow>(id).and_then(|o| v.object(&o.object));
         op.map_or_else(root, |o| v.path(&o.namespace))
     };
@@ -338,11 +374,14 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::RetireMembers { .. }
             | ClusterRequest::RaiseFormat { .. }
             | ClusterRequest::Grant { .. }
+            | ClusterRequest::GrantFirst { .. }
             | ClusterRequest::Ungrant { .. }
             | ClusterRequest::AddKey { .. }
             | ClusterRequest::RemoveKey { .. }
             | ClusterRequest::Share(_)
+            | ClusterRequest::ShareFirst { .. }
             | ClusterRequest::Unshare(_)
+            | ClusterRequest::UnshareInUse(_)
             | ClusterRequest::SaveStore
             | ClusterRequest::SetIssuer { .. }
             | ClusterRequest::NewIssuerKey
@@ -369,6 +408,10 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
     })
 }
 pub fn check(v: &View, who: &str, q: &Request) -> Result<(), Fault> {
+    // Before everything else: some requests need no role, and a test environment that somebody has needs none either.
+    if is_blocked(v, who) {
+        return Err(Fault::new("Blocked", "an owner has shut you out here").fix("ask an owner of /"));
+    }
     if who.ends_with(BY_PROVIDER) && crate::signin::refused(q) {
         return Err(Fault::new(
             "NotAllowed",
@@ -429,8 +472,9 @@ pub async fn answer(
     who: &str,
     q: &ClusterRequest,
 ) -> Option<Result<ClusterReply, Fault>> {
-    use ClusterRequest::{AddKey, Grant, Grants, Keys, RemoveKey, Ungrant};
-    if !matches!(q, Grants | Grant { .. } | Ungrant { .. } | Keys | AddKey { .. } | RemoveKey { .. }) {
+    use ClusterRequest::{AddKey, Grant, GrantFirst, Grants, Keys, RemoveKey, Ungrant};
+    let roles = matches!(q, Grants | Grant { .. } | GrantFirst { .. } | Ungrant { .. });
+    if !roles && !matches!(q, Keys | AddKey { .. } | RemoveKey { .. }) {
         return None;
     }
     if matches!(q, AddKey { .. }) && cores.is_empty() {
@@ -459,7 +503,8 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
             Value::map([("person", person.into()), ("namespace", namespace.into()), ("role", role.into())])
         };
         match q {
-            ClusterRequest::Grant { person, namespace, role } => {
+            ClusterRequest::Grant { person, namespace, role }
+            | ClusterRequest::GrantFirst { person, namespace, role, .. } => {
                 plain(person)?;
                 let good = namespace == "/"
                     || namespace.strip_prefix('/').is_some_and(|n| n.split('/').all(|p| !p.is_empty()));
@@ -473,9 +518,7 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
                     );
                     return Err(f.fix("do it as root"));
                 }
-                if (*role == Role::Planner && v.format() < 2)
-                    || (*role == Role::Tester && v.format() < FORMAT)
-                {
+                if (*role == Role::Planner && v.format() < 2) || (*role == Role::Tester && v.format() < 3) {
                     return Err(Fault::new(
                         "UpgradeNotFinished",
                         format!("older cores do not know the role `{}`", role.name()),
@@ -491,6 +534,13 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
                     since: tx.now,
                 };
                 g.rev = v.row::<GrantRow>(&g.key()).map_or(0, |old| old.rev);
+                let in_use = match q {
+                    ClusterRequest::GrantFirst { in_use, .. } => Some(*in_use),
+                    _ => None,
+                };
+                let at = if namespace == "/" { String::new() } else { format!(" --namespace {namespace}") };
+                let command = format!("kermanich role grant {person} {}{at}", role.name());
+                crate::outside::ask(&v, &mut tx, who, crate::outside::Change::Role, in_use, &command)?;
                 tx.audit(None, "role granted", said(role.name(), person, namespace));
                 tx.put(g);
             }
@@ -511,6 +561,11 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
                 if person == ADMINISTRATOR && who != "root" {
                     let f = Fault::new("NotAllowed", "only root on a member makes an administrator key");
                     return Err(f.fix("sudo kermanich key administrator <folder>"));
+                }
+                if is_blocked(&v, person) {
+                    let f =
+                        Fault::new("Blocked", format!("{person} is blocked, so a key would open nothing"));
+                    return Err(f.fix(format!("kermanich person unblock {person}")));
                 }
                 if let Some(k) = v.row::<KeyRow>(&key.fingerprint()) {
                     let f = Fault::new("KeyTaken", format!("this key belongs to {} already", k.person));
@@ -543,14 +598,16 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
             return Ok(ClusterReply::Token(t.write().map_err(|e| Fault::new("Bug", e.to_string()))?));
         }
         ClusterRequest::Keys | ClusterRequest::RemoveKey { .. } => {
+            let v = db.view();
             let show = |k: KeyRow| KeyView {
+                blocked: is_blocked(&v, &k.person),
                 fingerprint: k.key.fingerprint(),
                 person: k.person,
                 by: k.by,
                 since: k.since,
                 used: k.used,
             };
-            return Ok(ClusterReply::Keys(db.view().rows::<KeyRow>("").into_iter().map(show).collect()));
+            return Ok(ClusterReply::Keys(v.rows::<KeyRow>("").into_iter().map(show).collect()));
         }
         _ => {}
     }

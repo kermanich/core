@@ -7,8 +7,8 @@ use crate::{
     cloud::{self, drift::DriftRow},
     courier::PlacementFile,
     db::{
-        Db, DetachedRow, Intent, Leave, OpKind, OpRow, Row as _, StrayRow, TimerRow, Tx, View, VolumeRow,
-        Work, WriteError, new_object, op_id, stray_plan, target_key, touched,
+        ApproverRow, Db, DetachedRow, Intent, Leave, OpKind, OpRow, Row as _, Signed, StrayRow, TimerRow, Tx,
+        View, VolumeRow, Work, WriteError, new_object, op_id, stray_plan, target_key, touched,
     },
     engines::{Backend, Engines},
     gate::{Declared, Pass, Permit, Verdict, gate},
@@ -23,7 +23,7 @@ use kermanich_model::{
 };
 use kermanich_proto::{
     Fault,
-    approval::Lost,
+    approval::{LONGEST_MS, Lost},
     change::{Asked, AskedFrom, ClaimKind, Phase},
     engine::{Again, Call, Child, Effect, Found, Outcome, Perform, Reading, Step, Subject, TypeInfo},
     node::CoreAt,
@@ -164,6 +164,11 @@ impl Round {
         tx.save(Some(&self.old), &self.o);
     }
     fn ready(&mut self, now: u64, answer: Answer, reason: &str, text: &str, fix: &str) {
+        // The step is right, and yet it waits for a person.
+        let by_hand = text.split_once(crate::link::UNNEEDED).filter(|_| fix == BY_ITSELF);
+        let person = by_hand.map(|(_, how)| format!("if nobody needs it, {how}"));
+        let text = by_hand.map_or(text, |(text, _)| text);
+        let fix = person.as_deref().unwrap_or(fix);
         self.o.set_condition(Condition {
             name: "Ready".into(),
             answer,
@@ -341,6 +346,8 @@ pub fn order_delete_alone(tx: &mut Tx, v: &View, old: &Object, plan: &str, surpr
     w.restart(plan, surprise);
     w.waits = None;
     w.over.clear();
+    w.signed = None;
+    w.since = 0;
     w.begun = true;
     tx.put(w);
     drop_stale(tx, v, &o.id);
@@ -381,6 +388,11 @@ pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
     }
 }
 
+/// An engine is only told that it may not write, and takes that for the word of the target. It can be a missing share.
+fn truly(r: &Round, f: Fault) -> Fault {
+    let share = (f.code == "ObserveOnly").then(|| cloud::lacks_share(&r.v, &r.o)).flatten();
+    share.unwrap_or(f)
+}
 impl Driver {
     pub fn new(db: Db, engines: Arc<Engines>, installation: &str, placements: Arc<PlacementFile>) -> Driver {
         Driver {
@@ -694,6 +706,7 @@ impl Driver {
         if next.connection.is_some() && r.o.state == State::Wanted {
             r.work.connection = next.connection;
         }
+        let fix = if next.fix.is_empty() { BY_ITSELF } else { &next.fix };
         match next.step {
             Step::Call(call) => {
                 // What has vanished held data, so nothing empty takes its place without a person.
@@ -715,7 +728,7 @@ impl Driver {
             Step::Children(list) => self.children(r, list, &b).await,
             Step::Wait { seconds, why } => {
                 self.with(id, |m| m.failures = 0);
-                r.ready(now, Answer::No, "Working", &why, BY_ITSELF);
+                r.ready(now, Answer::No, "Working", &why, fix);
                 self.keep(r, Pause::After(u64::from(seconds.clamp(1, 86_400)) * 1000)).await
             }
             Step::Settled { recheck_seconds } => {
@@ -732,6 +745,7 @@ impl Driver {
                 Ok(Pause::Idle)
             }
             Step::Failed(f) => {
+                let f = truly(&r, f);
                 r.ready(now, Answer::No, &f.code, &f.text, &f.fix);
                 // Looking at our own rows costs nothing, and what is wrong may pass.
                 let again = if b.local { 15_000 } else { 300_000 };
@@ -822,6 +836,7 @@ impl Driver {
             m.failures += 1;
             m.failures
         });
+        let f = &truly(&r, f.clone());
         let fix = if f.fix.is_empty() { "nothing to do: it is tried again" } else { &f.fix };
         r.ready(self.now(), a, &f.code, &f.text, fix);
         self.keep(r, Pause::After(pause(&self.db.world, n))).await
@@ -1100,7 +1115,8 @@ impl Driver {
             Now::Stay => return Ok(None),
             Now::Begin => crate::leave::begin(&mut tx, v, o, &order),
             Now::AskAgain(mut op) => {
-                (op.kind, op.used, op.signed_by) = (OpKind::Permit { at: None }, false, vec![]);
+                let (at, by) = already(v, &r.work, &op.plan, &op.step, &op.lost, tx.now);
+                (op.kind, op.used, op.signed_by) = (OpKind::Permit { at }, false, by);
                 op.created = tx.now;
                 r.also_the_object(&mut tx);
                 tx.put(*op);
@@ -1219,9 +1235,12 @@ impl Driver {
                 }
             };
             if cloud::of(&r.v, &r.o).is_some_and(|c| !c.manage) {
-                let text =
-                    format!("the step `{step}` would change the account, and this target only observes");
-                r.ready(now, Answer::No, "ObserveOnly", &text, "write `manage: true` in its target.yaml");
+                let f = cloud::lacks_share(&r.v, &r.o).unwrap_or_else(|| {
+                    let text = "would change the account, and this target only observes";
+                    Fault::new("ObserveOnly", format!("the step `{step}` {text}"))
+                        .fix("write `manage: true` in its target.yaml")
+                });
+                r.ready(now, Answer::No, &f.code, &f.text, &f.fix);
                 return self.keep(r, Pause::After(300_000)).await;
             }
             if b.local || place.is_some() {
@@ -1596,8 +1615,14 @@ impl Driver {
         let Some(Reading::Found { values, .. }) = reading else { return };
         let real = |path: &str| values.get(path.strip_prefix("spec.").unwrap_or(path));
         // A reading may use the name of a field for something else: `copies` of a `Service` is a list of
-        // copies there, and a number in the spec. Such a pair says nothing about the plan.
-        let nested = |v: &Value| matches!(v, Value::List(_) | Value::Map(_));
+        // copies there, and a number in the spec. Or it has another shape: `extensions` of a `Postgres` is a list in the
+        // spec, and a map with a line for each in the reading. Such a pair is never the same and says nothing about the
+        // plan.
+        let shape = |v: &Value| match v {
+            Value::List(_) => 1,
+            Value::Map(_) => 2,
+            _ => 0,
+        };
         // Types of a cloud say themselves how their values are compared.
         let cloud = kermanich_types::get(&r.o.kind).filter(|d| d.cloud.is_some());
         let untrue = |l: &&PlanLine| {
@@ -1612,7 +1637,7 @@ impl Driver {
             l.certainty == Certainty::Exact
                 && !l.path.is_empty()
                 && real(&l.path).is_some_and(|x| {
-                    x.is_known() && *x != Value::Null && nested(x) == nested(&l.after) && !same(x, &l.after)
+                    x.is_known() && *x != Value::Null && shape(x) == shape(&l.after) && !same(x, &l.after)
                 })
         });
         if let Some(l) = wrong {
@@ -1900,13 +1925,42 @@ fn orders(r: &Round, i: &Intent) -> Work {
 fn question_id(o: &Object, code: &str) -> String {
     op_id(&o.id, code, &stamp(o).to_string())
 }
+/// Whether somebody has signed for this very question before it was asked, with the whole plan: `approve --plan`.
+fn already(
+    v: &View,
+    w: &Work,
+    plan: &str,
+    step: &str,
+    lost: &[Lost],
+    now: u64,
+) -> (Option<u64>, Vec<String>) {
+    let same = |s: &&Signed| {
+        (s.plan.as_str(), s.step.as_str(), s.lost.as_slice()) == (plan, step, lost)
+            && s.at <= now
+            && now < s.at + LONGEST_MS
+            && v.rows::<ApproverRow>("").iter().any(|a| a.approver.key == s.key)
+    };
+    let s = w.signed.as_ref().filter(same);
+    (s.map(|_| now), s.map(|s| s.by.clone()).into_iter().collect())
+}
 /// Asks for the permit of a delete that has not begun.
 pub fn ask(tx: &mut Tx, v: &View, o: &Object, order: &Leave, step: &str, loss: &Loss, why: &str) {
     let mut r = Round::load(v.clone(), &o.id).expect("it is in this picture");
     r.work.plan = order.plan.clone();
     let id = op_id(&o.id, step, &order.plan);
     let rev = v.row::<OpRow>(&id).map_or(0, |op| op.rev);
-    add_op(tx, &r, rev, id, step, loss, why, OpKind::Permit { at: None });
+    let (at, by) = already(v, &r.work, &order.plan, step, &lost(loss, o), tx.now);
+    match at {
+        None => add_op(tx, &r, rev, id, step, loss, why, OpKind::Permit { at }),
+        Some(_) => {
+            let d = [("operation", id.as_str().into()), ("by", by.join(", ").into())];
+            tx.audit(Some(o), "permitted with its whole plan", Value::map(d));
+            tx.put(OpRow {
+                signed_by: by,
+                ..op_row(tx.now, &r, rev, id, step, loss, why, OpKind::Permit { at })
+            });
+        }
+    }
 }
 /// Is a permit from then still good?
 pub fn covers_now(at: u64, now: u64) -> bool {
@@ -1937,10 +1991,17 @@ pub async fn first_step(engines: &Engines, v: &View, old: &Object, installation:
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss, reason: &str, kind: OpKind) {
-    let d = [("operation", id.as_str().into()), ("why", reason.into())];
-    tx.audit(Some(&r.o), "waits for a person", Value::map(d));
-    tx.put(OpRow {
+fn op_row(
+    now: u64,
+    r: &Round,
+    rev: u64,
+    id: String,
+    step: &str,
+    loss: &Loss,
+    reason: &str,
+    kind: OpKind,
+) -> OpRow {
+    OpRow {
         rev,
         id,
         object: r.o.id.clone(),
@@ -1949,7 +2010,7 @@ fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss,
         plan: r.work.plan.clone(),
         loses: loses(loss, &r.o),
         reason: reason.into(),
-        created: tx.now,
+        created: now,
         operation: false,
         asked: Asked { by: "core".into(), from: AskedFrom::Controller, reason: r.o.origin.commit.clone() },
         input: Value::Null,
@@ -1960,7 +2021,13 @@ fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss,
         signed_by: vec![],
         used: false,
         kind,
-    });
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn add_op(tx: &mut Tx, r: &Round, rev: u64, id: String, step: &str, loss: &Loss, reason: &str, kind: OpKind) {
+    let d = [("operation", id.as_str().into()), ("why", reason.into())];
+    tx.audit(Some(&r.o), "waits for a person", Value::map(d));
+    tx.put(op_row(tx.now, r, rev, id, step, loss, reason, kind));
 }
 
 /// Objects by the time of their next turn. Each is in it at most once, with its earliest time.

@@ -1,4 +1,5 @@
 //! The control logic of the core: what should be, how to get there, and what must never happen.
+pub mod again;
 pub mod alerts;
 pub mod api;
 pub mod archive;

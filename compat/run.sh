@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd) core=$(cd "$here/.." && pwd) sdk=$(cd "$here
 mkdir -p "$1"; all=$(cd "$1" && pwd) todo=${2:-}
 # The states that people have programs of: the newest format that each of them reads, and the commits of core and sdk.
 # `release-<format>` holds their files.
-states=("1 af18eb0 eab51b8" "2 67ed8e2 ef37e2e")
+states=("1 af18eb0 eab51b8" "2 67ed8e2 ef37e2e" "3 100f41d 9e313b0")
 
 in_old() { (cd "$old/with-samples/$1" && shift && CARGO_TARGET_DIR="$old/target" "$@"); }
 here_in() { (cd "$1" && shift && "$@"); }

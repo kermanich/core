@@ -1,0 +1,25 @@
+{
+  "after": 76,
+  "at": 72,
+  "attempt": 73,
+  "call": {
+    "again": "Never",
+    "effect": "Create",
+    "longest_seconds": 69,
+    "loss": "Nothing",
+    "request": "Null",
+    "step": "shop-67",
+    "target": "shop-68"
+  },
+  "corrects": [
+    "shop-77",
+    "shop-78"
+  ],
+  "fresh_name": "shop-71",
+  "handle": "shop-74",
+  "object": "01jfk3v8m20000000000000022",
+  "refused": true,
+  "spec": "Null",
+  "token": "shop-70",
+  "why": "shop-75"
+}

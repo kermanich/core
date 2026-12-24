@@ -16,7 +16,7 @@ use kermanich_proto::{
 };
 
 const DATA: &str = "---\nkind: Volume\nname: data\nspec: {class: ceph, size: 1Gi, keepAfterDelete: 1h}\n";
-const LOGIN: &str = "---\nkind: Secret\nname: ceph\nspec: {source: {import: {keys: [key]}}}\n";
+pub const LOGIN: &str = "---\nkind: Secret\nname: ceph\nspec: {source: {import: {keys: [key]}}}\n";
 const USES: &str = "  copies: 1\n  uses: [{ref: Volume/data, at: /data}]\n";
 
 async fn ceph(w: &World4, q: ClusterRequest) -> Result<Vec<CephView>, Fault> {
@@ -642,5 +642,74 @@ fn a_snapshot_of_another_class_is_refused_in_the_plan() {
         let e =
             format!("{:?}", s.w.core().apply(&files(&with("", &local)), "targets/dev").await.unwrap_err());
         assert!(e.contains("another `class`"), "{e}");
+    });
+}
+
+/// The core as it was, with the machines as they are now.
+async fn back(s: &mut Shop, old: VolumeRow) {
+    let db = s.w.core().db.clone();
+    let mut tx = db.tx("test");
+    tx.put(VolumeRow { rev: s.row().rev, ..old });
+    db.commit(tx).await.unwrap();
+    s.w.stop();
+    s.w.start();
+}
+fn grown(size: u64) -> String {
+    let data = DATA.replace("size: 1Gi", &format!("size: {size}Gi"));
+    LOGIN.to_owned() + &data + &program("Service", "app", "a", USES)
+}
+#[test]
+fn an_image_grows_after_a_restore() {
+    paused(async {
+        let mut s = Shop::service(34, 3).await;
+        let (old, i) = (s.row(), s.at());
+        let bytes = |s: &Shop| match s.row().want {
+            VolumeWant::Image { bytes, .. } => bytes >> 30,
+            _ => 0,
+        };
+        for size in 2..5 {
+            s.w.apply(&grown(size)).await;
+            s.w.until(300, "it grows", || bytes(&s) == size && s.w.object("Volume/data").is_ready()).await;
+        }
+        let machine = s.row().order;
+        assert!(machine > old.order + 2);
+        back(&mut s, old).await;
+        s.w.until(300, "it grows again", || bytes(&s) == 4 && s.w.object("Volume/data").is_ready()).await;
+        let order = s.row().order;
+        assert!(order > machine);
+        s.w.pass(1_200_000).await;
+        assert_eq!((s.row().order, s.at(), s.writes(), s.cuts()), (order, i, Some(i), vec![]));
+        // And it can go elsewhere again.
+        s.w.ask(drain(i)).await.unwrap();
+        s.w.until(300, "it runs elsewhere", || s.w.on("Service/app").iter().any(|n| *n != i)).await;
+        assert_eq!((s.writes(), s.cuts()), (Some(s.at()), vec![]));
+        s.w.fine();
+    });
+}
+/// It went to another machine since the backup. This core names the first one, which does not have it any more.
+#[test]
+fn an_image_that_moved_since_the_backup_is_a_question() {
+    paused(async {
+        let mut s = Shop::service(35, 3).await;
+        let (old, i) = (s.row(), s.at());
+        s.w.ask(drain(i)).await.unwrap();
+        s.w.until(300, "it runs elsewhere", || s.w.on("Service/app").iter().any(|n| *n != i)).await;
+        s.w.ready(200, "Service/app").await;
+        let has = s.writes();
+        s.w.ask(ClusterRequest::Undrain { name: format!("n{}", i + 1) }).await.unwrap();
+        back(&mut s, old).await;
+        let asked = |s: &Shop| {
+            let mut all = s.w.core().db.view().rows::<OpRow>("").into_iter().filter(waits);
+            all.find(|o| matches!(&o.kind, OpKind::Question { code, .. } if code == "NewerOrder"))
+        };
+        s.w.until(300, "a person is asked", || asked(&s).is_some()).await;
+        s.w.pass(1_200_000).await;
+        assert_eq!((s.writes(), s.cuts()), (has, vec![]), "nobody took it meanwhile");
+        let c = s.w.object("Volume/data").condition("Ready").cloned().unwrap();
+        assert!(!c.fix.contains("by itself"), "{c:?}");
+        let question = asked(&s).unwrap().id.to_string();
+        s.w.core().ask(Request::Answer { question, choice: "take-it".into() }).await.unwrap();
+        s.w.until(300, "it is here", || s.writes() == Some(i)).await;
+        s.w.ready(200, "Volume/data").await;
     });
 }

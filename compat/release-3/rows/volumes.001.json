@@ -1,0 +1,62 @@
+{
+  "closed": "01jfk3v8m20000000000000029",
+  "closed_for": "01jfk3v8m20000000000000028",
+  "cloud": {
+    "ceph": "shop-71",
+    "released": true,
+    "zone": "shop-70"
+  },
+  "copies": [
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000002c",
+        "installation": "shop-74",
+        "number": 78,
+        "pool": "01jfk3v8m2000000000000002b",
+        "volume": "01jfk3v8m2000000000000002d"
+      },
+      "origin": "shop-79",
+      "read_only": true
+    },
+    {
+      "mark": {
+        "empty": true,
+        "environment": "01jfk3v8m2000000000000002j",
+        "installation": "shop-80",
+        "number": 84,
+        "pool": "01jfk3v8m2000000000000002h",
+        "volume": "01jfk3v8m2000000000000002k"
+      },
+      "origin": "shop-85",
+      "read_only": true
+    }
+  ],
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000001w",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000001x",
+    "secret": "01jfk3v8m2000000000000001y",
+    "version": 63
+  },
+  "node": "01jfk3v8m2000000000000001q",
+  "order": 56,
+  "snapshots": [
+    64,
+    65
+  ],
+  "state": [
+    57,
+    "Trashed"
+  ],
+  "text": "shop-58",
+  "trashed_at": 59,
+  "trim": {
+    "at": 66,
+    "back": 67,
+    "held": 68,
+    "text": "shop-69"
+  },
+  "volume": "01jfk3v8m2000000000000001p",
+  "want": "Trashed"
+}

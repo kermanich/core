@@ -1,0 +1,93 @@
+{
+  "based": true,
+  "began": 102,
+  "capture": "01jfk3v8m20000000000000033",
+  "commit": "shop-100",
+  "disks": [
+    {
+      "at": "shop-106",
+      "bytes": 110,
+      "filesystem": "shop-111",
+      "is": "01jfk3v8m2000000000000003c",
+      "key": {
+        "namespace": "01jfk3v8m2000000000000003g",
+        "secret": "01jfk3v8m2000000000000003h",
+        "version": 114
+      },
+      "label": "shop-107",
+      "node": "01jfk3v8m2000000000000003d",
+      "of": "01jfk3v8m20000000000000039"
+    },
+    {
+      "at": "shop-116",
+      "bytes": 120,
+      "filesystem": "shop-1",
+      "is": "01jfk3v8m2000000000000003p",
+      "key": {
+        "namespace": "01jfk3v8m20000000000000002",
+        "secret": "01jfk3v8m20000000000000003",
+        "version": 4
+      },
+      "label": "shop-117",
+      "node": "01jfk3v8m2000000000000003q",
+      "of": "01jfk3v8m2000000000000003k"
+    }
+  ],
+  "id": "01jfk3v8m2000000000000002v",
+  "kept": true,
+  "lease": {
+    "began": 22,
+    "request": "shop-24",
+    "until": 23,
+    "who": "shop-21"
+  },
+  "name": "shop-93",
+  "number": 104,
+  "path": "shop-94",
+  "pool": "01jfk3v8m2000000000000002w",
+  "secrets": [
+    {
+      "at": "shop-5",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000000a",
+        "secret": "01jfk3v8m2000000000000000b",
+        "version": 12
+      },
+      "label": "shop-6",
+      "of": {
+        "namespace": "01jfk3v8m20000000000000007",
+        "secret": "01jfk3v8m20000000000000008",
+        "version": 9
+      }
+    },
+    {
+      "at": "shop-13",
+      "is": {
+        "namespace": "01jfk3v8m2000000000000000j",
+        "secret": "01jfk3v8m2000000000000000k",
+        "version": 20
+      },
+      "label": "shop-14",
+      "of": {
+        "namespace": "01jfk3v8m2000000000000000f",
+        "secret": "01jfk3v8m2000000000000000g",
+        "version": 17
+      }
+    }
+  ],
+  "since": 101,
+  "spaces": [
+    [
+      "01jfk3v8m2000000000000002z",
+      "01jfk3v8m20000000000000030"
+    ],
+    [
+      "01jfk3v8m20000000000000031",
+      "01jfk3v8m20000000000000032"
+    ]
+  ],
+  "stage": "Ready",
+  "started": 103,
+  "was_ready": true,
+  "why": "shop-25"
+}

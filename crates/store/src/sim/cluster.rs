@@ -1317,7 +1317,8 @@ fn the_lead_moves_while_two_are_taken_out() {
     let mut at: BTreeMap<(usize, bool), u32> = BTreeMap::new();
     let (mut seed, mut without) = (0, 0);
     for second in [false, true] {
-        for wait in 0..60 {
+        // After about 16 ms two are out already. What this is about happens before that, but not each time.
+        for wait in (0..60).map(|n| n % 20) {
             seed += 1;
             let (when, voteless) = at_peace(seed, 5, async |c: Arc<Cluster>| {
                 let (l, leader) = c.leads().await;
@@ -1332,7 +1333,8 @@ fn the_lead_moves_while_two_are_taken_out() {
                 let when = (when.0, leader.members().len() == 5);
                 leader.push_to(ids[usize::from(second)]).await;
                 let mut voteless = false;
-                for _ in 0..200 {
+                // It can also come with the next try, about a second later.
+                for _ in 0..400 {
                     sleep(Duration::from_millis(5)).await;
                     voteless |= c.leader().is_some_and(|x| x.1.sets() == (1, false));
                 }

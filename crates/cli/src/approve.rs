@@ -19,8 +19,11 @@ use std::{
 
 #[derive(clap::Args)]
 pub struct Approve {
-    #[arg(required = true)]
+    #[arg(required_unless_present = "plan")]
     operations: Vec<String>,
+    /// Everything that waits with this plan, with one signature. `kermanich status` shows the plan.
+    #[arg(long, conflicts_with = "operations")]
+    plan: Option<String>,
     /// Key to sign with. A `.pub` file uses the key in ssh-agent. Default: ~/.ssh/id_ed25519_sk.
     #[arg(short, long)]
     key: Option<PathBuf>,
@@ -69,13 +72,26 @@ fn done(r: Reply) -> Result<String, Fault> {
         _ => Err(unexpected()),
     }
 }
-/// Signed content names its operation. Whoever typed another one means something else.
-fn belongs(content: &[u8], typed: &[String]) -> Result<(), Fault> {
-    let is = Content::decode(content).map_err(usage)?.operation;
+/// Signed content names its operation, or its plan. Whoever typed another one means something else.
+fn belongs(content: &[u8], typed: &[String], plan: Option<&str>) -> Result<(), Fault> {
+    let c = Content::decode(content).map_err(usage)?;
+    if let Some(p) = plan {
+        return match is_of_plan(&c, p) {
+            true => Ok(()),
+            false => {
+                Err(usage(format!("this content is not for the plan {}. Nothing was approved", clean(p))))
+            }
+        };
+    }
+    let is = c.operation;
     if typed.iter().any(|t| *t != is) {
         return Err(usage(format!("this content belongs to {}. Nothing was approved", clean(&is))));
     }
     Ok(())
+}
+const PLAN: &str = "plan-";
+fn is_of_plan(c: &Content, typed: &str) -> bool {
+    c.operation.starts_with(PLAN) && !typed.is_empty() && c.plan_hash.starts_with(typed)
 }
 async fn content_of(id: &str) -> Result<Vec<u8>, Fault> {
     match ask(Request::Approval { id: id.into() }, SHORT).await? {
@@ -89,10 +105,21 @@ pub async fn approve(a: Approve) -> Out {
         let mut signature = String::new();
         io::stdin().take(16 << 10).read_to_string(&mut signature).map_err(|e| usage(e.to_string()))?;
         let content = decode(c)?;
-        belongs(&content, &a.operations)?;
+        belongs(&content, &a.operations, a.plan.as_deref())?;
         return Ok((done(ask(Request::Approve { content, signature }, SHORT).await?)?, 0));
     }
     let mut all = vec![];
+    if let Some(p) = &a.plan {
+        let b = content_of(&format!("{PLAN}{p}")).await?;
+        let c = Content::decode(&b).map_err(|e| Fault::new("Protocol", e))?;
+        if !is_of_plan(&c, p) {
+            return Err(Fault::new(
+                "Protocol",
+                format!("the core gave something else than the plan {}", clean(p)),
+            ));
+        }
+        all.push((b, c));
+    }
     for id in &a.operations {
         let b = content_of(id).await?;
         // The core could answer with another operation than the one that was asked about.
@@ -230,11 +257,19 @@ mod tests {
             not_before: 1,
             not_after: 2,
         };
-        assert!(belongs(&c.encode(), &["op-a".into()]).is_ok());
+        assert!(belongs(&c.encode(), &["op-a".into()], None).is_ok());
         for typed in [vec!["op-b".to_owned()], vec!["op-a".into(), "op-b".into()]] {
-            let e = belongs(&c.encode(), &typed).unwrap_err();
+            let e = belongs(&c.encode(), &typed, None).unwrap_err();
             assert!(format!("{e:?}").contains("belongs to op-a"), "{e:?}");
         }
-        assert!(belongs(b"x", &["op-a".into()]).is_err());
+        assert!(belongs(b"x", &["op-a".into()], None).is_err());
+        // The signature for one operation is none for its plan, and that of a plan none for another one.
+        assert!(belongs(&c.encode(), &[], Some("p")).is_err());
+        let all = Content { operation: "plan-1".into(), plan_hash: "3f9a1c2b7d8e".into(), ..c };
+        assert!(belongs(&all.encode(), &[], Some("3f9a1c2b")).is_ok());
+        for typed in ["", "9f3a1c2b"] {
+            assert!(belongs(&all.encode(), &[], Some(typed)).is_err(), "{typed}");
+        }
+        assert!(belongs(&all.encode(), &["op-a".into()], None).is_err());
     }
 }

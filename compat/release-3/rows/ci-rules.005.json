@@ -1,0 +1,21 @@
+{
+  "by": "shop-71",
+  "is": {
+    "branch": "shop-67",
+    "environment": "shop-68",
+    "event": "shop-66",
+    "forge": "GitHub",
+    "issuer": "shop-63",
+    "name": "shop-62",
+    "namespaces": [
+      "shop-69",
+      "shop-70"
+    ],
+    "number": 65,
+    "project": "shop-64",
+    "protected": true,
+    "role": "Owner"
+  },
+  "name": "shop-61",
+  "since": 72
+}

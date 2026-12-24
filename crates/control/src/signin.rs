@@ -12,7 +12,7 @@
 //! - The secret of the client never leaves the core.
 use crate::{
     builtin::{Context, secret},
-    db::{Row, Tx, View, WriteError},
+    db::{ApproverRow, Row, Tx, View, WriteError},
     people::{self, GrantRow, KeyRow, Rights},
     world::sleep_ms,
 };
@@ -24,7 +24,7 @@ use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, Role},
     join::JoinToken,
     secrets::{self, Hidden, VersionRef},
-    signin::{PeopleView, PersonChange, PersonView, Provider, Reply, Request, WaitingView, Word},
+    signin::{PeopleView, PersonChange, PersonView, Provider, Reply, Request, Stopped, WaitingView, Word},
     tls::PublicKey,
 };
 use serde::{Deserialize, Serialize};
@@ -742,12 +742,12 @@ impl SignIn {
 
     pub async fn manage(&self, who: &str, q: &ClusterRequest) -> Option<Told<ClusterReply>> {
         let done = match q {
-            ClusterRequest::People => Ok(()),
-            ClusterRequest::SetProvider(p) => self.set(who, q, p.as_deref()).await,
+            ClusterRequest::People => Ok(None),
+            ClusterRequest::SetProvider(p) => self.set(who, q, p.as_deref()).await.map(|()| None),
             ClusterRequest::ChangePerson { name, change } => self.person(who, q, name, change).await,
             _ => return self.ci(who, q).await,
         };
-        Some(done.map(|()| ClusterReply::People(Box::new(self.view()))))
+        Some(done.map(|stopped| ClusterReply::People(Box::new(PeopleView { stopped, ..self.view() }))))
     }
     async fn set(&self, who: &str, q: &ClusterRequest, p: Option<&Provider>) -> Told<()> {
         let mut new = p.cloned();
@@ -794,7 +794,13 @@ impl SignIn {
         })
         .await
     }
-    async fn person(&self, who: &str, q: &ClusterRequest, name: &str, change: &PersonChange) -> Told<()> {
+    async fn person(
+        &self,
+        who: &str,
+        q: &ClusterRequest,
+        name: &str,
+        change: &PersonChange,
+    ) -> Told<Option<Stopped>> {
         let accept = match change {
             PersonChange::Accept { code } => {
                 free(name)?;
@@ -809,16 +815,44 @@ impl SignIn {
             }
             _ => None,
         };
-        self.change(who, |v, tx| {
+        let stopped = self.change(who, |v, tx| {
             people::check(v, who, &client::Request::Cluster(q.clone()))?;
             let row = v.row::<PersonRow>(name);
-            let known = || row.clone().ok_or_else(|| Fault::new("NotFound", format!("nobody is called {name}")));
+            let keys: Vec<_> = v.rows::<KeyRow>("").into_iter().filter(|k| k.person == name).collect();
+            let roles: Vec<_> = v.rows::<GrantRow>("").into_iter().filter(|g| g.person == name).collect();
+            let approver = v.rows::<ApproverRow>("").iter().any(|a| a.approver.name == name);
+            // Many never came through the provider: they have a key, or a role for their login.
+            let known = || {
+                if row.is_some() || !keys.is_empty() || !roles.is_empty() {
+                    return Ok(());
+                }
+                let f = Fault::new("NotFound", format!("nobody is called {name}"));
+                Err(match approver {
+                    true => f.fix(format!("as an approver there is one: kermanich approver remove {name}")),
+                    false => f.fix("kermanich person list, key list and role list show who is here"),
+                })
+            };
             let out = |tx: &mut Tx| {
                 let of = v.rows::<SessionRow>("").into_iter().filter(|s| s.person == name);
-                of.for_each(|s| tx.drop_row(s));
+                let (computers, browsers): (Vec<_>, Vec<_>) = of.partition(|s| s.computer.is_some());
+                let live = |l: &[SessionRow]| l.iter().filter(|s| s.until > tx.now).count() as u64;
+                let stopped = Stopped {
+                    person: name.into(),
+                    sessions: live(&browsers),
+                    computers: live(&computers),
+                    keys: keys.iter().map(|k| k.key.fingerprint()).collect(),
+                    approver,
+                };
+                computers.into_iter().chain(browsers).for_each(|s| tx.drop_row(s));
+                stopped
             };
+            let mut stopped = None;
             let what = match change {
                 PersonChange::Accept { .. } => {
+                    if row.as_ref().is_some_and(|p| p.blocked && p.issuer.is_empty()) {
+                        let f = Fault::new("Blocked", format!("{name} is blocked here"));
+                        return Err(f.fix(format!("kermanich person unblock {name}, or give another name")));
+                    }
                     if row.is_some() {
                         return Err(Fault::new("NameTaken", format!("somebody is called {name} already")));
                     }
@@ -833,46 +867,71 @@ impl SignIn {
                     let (blocked, by, since) = (false, who.to_owned(), tx.now);
                     let name = name.to_owned();
                     tx.put(PersonRow { rev: 0, name, issuer, subject, label, groups, blocked, by, since, last: 0 });
-                    return Ok(());
+                    return Ok(None);
                 }
                 PersonChange::Block => {
-                    let mut p = known()?;
-                    p.blocked = true;
+                    people::can_be_shut_out(who, name)?;
+                    free(name)?;
+                    known()?;
+                    // Without an issuer nobody can sign in as this one. The row only says that the name is blocked, and
+                    // cores from before read it too.
+                    let none = || PersonRow {
+                        rev: 0,
+                        name: name.into(),
+                        issuer: String::new(),
+                        subject: String::new(),
+                        label: String::new(),
+                        groups: vec![],
+                        blocked: true,
+                        by: who.into(),
+                        since: tx.now,
+                        last: 0,
+                    };
+                    let p = PersonRow { blocked: true, ..row.clone().unwrap_or_else(none) };
                     tx.put(p);
-                    out(tx);
+                    stopped = Some(out(tx));
                     "person blocked"
                 }
                 PersonChange::Unblock => {
-                    let mut p = known()?;
-                    p.blocked = false;
-                    tx.put(p);
+                    known()?;
+                    match row.clone() {
+                        Some(p) if p.issuer.is_empty() => tx.drop_row(p),
+                        Some(p) => tx.put(PersonRow { blocked: false, ..p }),
+                        None => return Ok(None),
+                    }
                     "person unblocked"
                 }
                 PersonChange::Remove => {
-                    let p = known()?;
+                    people::can_be_shut_out(who, name)?;
+                    known()?;
                     // A later person with this name would inherit them.
-                    let left: Vec<_> =
-                        v.rows::<GrantRow>("").into_iter().filter(|g| g.person == name).collect();
-                    if let Some(g) = left.first() {
+                    if let Some(g) = roles.first() {
                         let f = format!("{name} still has the role `{}` in {}", g.role.name(), g.namespace);
                         return Err(Fault::new("InUse", f).fix(format!(
                             "kermanich role revoke {name} --namespace {}. To shut them out now: kermanich person block {name}",
                             g.namespace
                         )));
                     }
-                    tx.drop_row(p);
-                    out(tx);
+                    row.clone().into_iter().for_each(|p| tx.drop_row(p));
+                    // The same holds for the keys, and there is no use in asking for each of them.
+                    for k in keys.clone() {
+                        let d = [("person", name.into()), ("key", k.key.fingerprint().into())];
+                        tx.audit(None, "key taken away", Value::map(d));
+                        tx.drop_row(k);
+                    }
+                    stopped = Some(out(tx));
                     "person removed"
                 }
             };
-            tx.audit(None, what, Value::map([("person", name.into())]));
-            Ok(())
+            let n = stopped.as_ref().map_or(0, |s: &Stopped| s.keys.len());
+            tx.audit(None, what, Value::map([("person", name.into()), ("keys", n.to_string().into())]));
+            Ok(stopped)
         })
         .await?;
         if let Some((issuer, subject, ..)) = accept {
             self.m.lock().unwrap().waiting.retain(|x| x.issuer != issuer || x.subject != subject);
         }
-        Ok(())
+        Ok(stopped)
     }
     fn view(&self) -> PeopleView {
         let (v, now) = (self.c.db.view(), self.now());
@@ -908,6 +967,7 @@ impl SignIn {
             provider: row.map(|r| r.is),
             people: people.collect(),
             waiting: waiting.collect(),
+            stopped: None,
         }
     }
     /// Where the cores are. There is no secret in it.

@@ -310,6 +310,7 @@ impl Sim {
                 operation: None,
                 cloud: None,
                 machine: None,
+                copied_from: None,
                 now: self.now,
             };
             let step = decide(&s, &seen);

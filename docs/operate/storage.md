@@ -8,7 +8,7 @@ Where your data lies decides what you survive. There are three kinds of disks fo
 | [NFS](#nfs) | The program goes on elsewhere | Two virtual machines, also while the server was away |
 | [Ceph](#ceph) | The program goes on elsewhere with its data | Five virtual machines with a small cluster. A lost monitor or disk of Ceph was not tried |
 
-**None of them is a backup.** kermanich does not copy the content of volumes anywhere (planned). Do that yourself, from inside a program, to a place outside.
+**None of them is a backup.** Volumes on the machine and on Ceph can have one, in a bucket: [Backup of volumes](volume-backup.md). What is on your NFS server you copy yourself, to a place outside.
 
 ## A volume on the machine
 

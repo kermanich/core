@@ -6,8 +6,9 @@ use crate::{
     routes,
 };
 use kermanich_model::{Id, Object, State, Value, units};
-use kermanich_proto::node::{
-    Edge, EdgeHost, EdgeRule, Part, Role, Service, ServicePort, Services, Target, Tracing,
+use kermanich_proto::{
+    node::{Edge, EdgeHost, EdgeRule, Part, Role, Service, ServicePort, Services, Target, Tracing},
+    secrets::{PlacedCopy, VersionRef},
 };
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
@@ -161,7 +162,37 @@ pub fn edge(v: &View) -> Edge {
             .iter()
             .filter(|t| t.state != State::Retiring)
             .find_map(|t| tracing(&t.spec).ok().flatten()),
+        roots: crate::builtin::own::roots(v),
+        proofs: crate::builtin::certificate::proofs(v),
     }
+}
+/// Only a machine that takes requests from outside gets the keys of certificates. The others keep the routes:
+/// callers inside use them, and then see a certificate that the machine has signed itself.
+/// To give every machine every key, let this be true for all.
+pub fn may_have_keys(v: &View, m: &crate::nodes::MachineRow) -> bool {
+    let entry = routes::entry(v);
+    // A balancer of a cloud reaches all.
+    !m.gone()
+        && entry.is_none_or(|e| crate::builtin::aws::is_class(&e) || crate::builtin::moving::fits(&e, m))
+}
+/// Which machine gets the key of which certificate: exactly those that are served.
+pub fn keys(v: &View) -> Vec<PlacedCopy> {
+    let served = edge(v).hosts.into_iter().flat_map(|h| h.certificates).map(|c| (c.holder().clone(), c.what));
+    let served: std::collections::BTreeSet<_> = served.collect();
+    if served.is_empty() {
+        return vec![];
+    }
+    let machines = crate::nodes::machines(v).into_iter().filter(|m| may_have_keys(v, m));
+    let nodes: Vec<Id> = machines.map(|m| m.node).collect();
+    let one = |((holder, what), node): (&(Id, VersionRef), &Id)| PlacedCopy {
+        copy: holder.clone(),
+        node: node.clone(),
+        secrets: vec![what.clone()],
+        identity: None,
+        audiences: vec![],
+        workload: String::new(),
+    };
+    served.iter().flat_map(|w| nodes.iter().map(move |n| (w, n))).map(one).collect()
 }
 /// What a `Telemetry` says about spans. `None`: they go nowhere.
 pub fn tracing(spec: &Value) -> Result<Option<Tracing>, (&'static str, String)> {
@@ -192,6 +223,15 @@ pub fn digests(hosts: &[EdgeHost]) -> Routes {
         more => Value::from(more.join(" ")).digest(),
     };
     all.into_iter().map(|(id, l)| (id.to_owned(), one(l))).collect()
+}
+/// Everything that a machine says it has in force: the routes, and the answers for authorities.
+pub fn in_force(e: &Edge) -> Routes {
+    let proofs = e.proofs.iter().map(|p| (proof(&p.token), String::new()));
+    digests(&e.hosts).into_iter().chain(proofs).collect()
+}
+/// Under this name a machine that has taken over a picture is known to answer for the token.
+pub fn proof(token: &str) -> String {
+    format!("proof:{token}")
 }
 pub fn volume_orders(v: &View, node: &Id) -> Vec<crate::db::VolumeRow> {
     v.rows::<crate::db::VolumeRow>("").into_iter().filter(|r| r.node == *node).collect()

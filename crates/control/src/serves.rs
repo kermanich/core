@@ -6,7 +6,9 @@
 use crate::{
     builtin::{Context, is_workload, service},
     compile::compile,
-    db::{RolloutRow, SourceRow, View},
+    db::{SourceRow, View},
+    rollout::{RolloutRow, Run, Stage},
+    why,
 };
 use kermanich_model::{Object, State};
 use kermanich_proto::env::NotYet;
@@ -46,6 +48,16 @@ fn differs(c: &Context, v: &View, o: &Object) -> Option<(String, bool)> {
         let row = v.row::<RolloutRow>(o.id.as_str()).filter(|_| o.kind == "Service").unwrap_or_default();
         if let Some(r) = row.rejected.iter().find(|r| r.version == wanted) {
             return Some((format!("it went back to the version before: {}", r.why), true));
+        }
+        // Nothing moves then. Without a word about it, people look for something that is broken.
+        let watched = |r: &Run| matches!(r.stage, Stage::Watch | Stage::After) && r.to.version != wanted;
+        if row.run.as_ref().is_some_and(watched) {
+            let all = why::duration(service::watch_ms(o));
+            let text = format!(
+                "it waits until the version before has been watched to its end, {all} in all. Or {}",
+                why::ends_the_watch(o)
+            );
+            return Some((text, false));
         }
         // Copies that are kept for a quick way back get no traffic.
         let old =

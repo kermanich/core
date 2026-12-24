@@ -5,7 +5,7 @@
 set -euo pipefail
 v=$1 docs=${2:-https://kermanich.github.io/docs}; short=${v%.*}
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-curl -fsSL --retry 3 --max-time 60 -o "$w/pages" "$docs/$short/pages.txt" || { echo "the docs of $short are not there: $docs/$short/pages.txt" >&2; exit 1; }
+curl -q -fsSL --retry 3 --max-time 60 -o "$w/pages" "$docs/$short/pages.txt" || { echo "the docs of $short are not there: $docs/$short/pages.txt" >&2; exit 1; }
 sort -u "$w/pages" > "$w/there"; [ -s "$w/there" ] || { echo "$docs/$short/pages.txt is empty" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 grep -rhoE 'version::docs\((&format!\()?"[^"]*"' "$root"/{sdk,core,node,postgres,ui,aws}/{crates,src} --include='*.rs' 2>/dev/null |

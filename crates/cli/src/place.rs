@@ -2,9 +2,9 @@
 //! have to guess.
 use crate::{SHORT, What, ask, remote, show::clean};
 use crate::{
-    SecretCommand, SourceCommand, accounts::CloudCommand, approve::ApproverCommand, backup::BackupCommand,
-    ci::CiCommand, cluster::*, operate::*, release::ReleaseCommand, remote::KeyCommand,
-    signin::PersonCommand, updates::UpdatesCommand,
+    SecretCommand, SourceCommand, accounts::CloudCommand, approve::ApproverCommand,
+    authority::AuthorityCommand, backup::BackupCommand, ci::CiCommand, cluster::*, operate::*,
+    release::ReleaseCommand, remote::KeyCommand, signin::PersonCommand, updates::UpdatesCommand,
 };
 use kermanich_model::Value;
 use kermanich_proto::client::{Reply, Request};
@@ -64,6 +64,7 @@ fn changes(what: &What) -> bool {
         | What::Source(SourceCommand::Accept { .. }) => true,
         What::Approve(a) => !a.print,
         What::Patch(c) => c.changes(),
+        What::Env(c) => c.changes(),
         What::Answer { choice, .. } => choice.is_some(),
         What::Approver(c) => !matches!(c, ApproverCommand::List),
         What::Node(NodeCommand::Power(c)) => !matches!(c, PowerCommand::List | PowerCommand::Check { .. }),
@@ -76,6 +77,9 @@ fn changes(what: &What) -> bool {
         What::Updates { what } => !matches!(what, None | Some(UpdatesCommand::List)),
         What::Alert { what } => !matches!(what, None | Some(AlertCommand::List)),
         What::Identity { what } => !matches!(what, None | Some(IdentityCommand::Files { .. })),
+        What::Authority { what } => {
+            matches!(what, Some(AuthorityCommand::New { .. } | AuthorityCommand::Use { .. }))
+        }
         What::Key(c) => {
             matches!(c, KeyCommand::Add { .. } | KeyCommand::Administrator { .. } | KeyCommand::Remove { .. })
         }
@@ -89,6 +93,8 @@ fn changes(what: &What) -> bool {
         What::Release(
             ReleaseCommand::List { .. } | ReleaseCommand::Get { .. } | ReleaseCommand::Check { .. },
         ) => false,
+        // It is about a machine outside of every installation.
+        What::BackupServer(_) => false,
         What::Setup(_)
         | What::Upgrade(_)
         | What::Uninstall(_)

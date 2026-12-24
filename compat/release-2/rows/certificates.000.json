@@ -1,0 +1,26 @@
+{
+  "domain": "01jfk3v8m20000000000000001",
+  "failed": {
+    "at": 14,
+    "authority": "shop-16",
+    "times": 13,
+    "why": "shop-15"
+  },
+  "forgotten": 4,
+  "good": {
+    "authority": "shop-9",
+    "chain": "shop-10",
+    "from": 11,
+    "until": 12,
+    "version": 8
+  },
+  "namespace": "01jfk3v8m20000000000000002",
+  "open": {
+    "order": {
+      "proof": "shop-7",
+      "url": "shop-6"
+    },
+    "version": 5
+  },
+  "top": 3
+}

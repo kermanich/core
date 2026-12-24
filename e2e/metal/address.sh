@@ -84,7 +84,7 @@ done
 on 1 'kermanich sync' >/dev/null
 for a in $A $B $SIX; do check "$a is on one machine" until_ok 120 one $a; done
 [ "$(who $A)" != "$(who $B)" ] && say "$A and $B are on different machines" || say "NOTE  $A and $B are on one machine"
-check "a call over IPv6" until_ok 20 on 1 "curl -fsS --max-time 2 -o /dev/null -H 'Host: shop.test' 'http://[$SIX]/ready'"
+check "a call over IPv6" until_ok 20 on 1 "curl -q -fsS --max-time 2 -o /dev/null -H 'Host: shop.test' 'http://[$SIX]/ready'"
 check "status says where they are" until_ok 60 eval 'on 1 "kermanich get Entry/public -n /shop --output json" | grep -q "\"$A\": \"m[345]\""'
 on 1 "systemctl reset-failed caller 2>/dev/null; systemd-run -q --unit caller python3 -I /root/caller.py $A"
 sleep 3

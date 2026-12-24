@@ -157,6 +157,7 @@ fn cluster(q: &ClusterRequest) -> Result<ClusterReply, Fault> {
         fingerprint: String::new(),
         left: vec![],
         program: Default::default(),
+        processor: "amd64".into(),
     };
     Ok(match q {
         ClusterRequest::Members => {
@@ -168,6 +169,7 @@ fn cluster(q: &ClusterRequest) -> Result<ClusterReply, Fault> {
                 votes: true,
                 applied: None,
                 program: None,
+                secrets: None,
             };
             ClusterReply::Members(vec![one(1, "m3"), one(2, "m1"), one(3, "m2")])
         }

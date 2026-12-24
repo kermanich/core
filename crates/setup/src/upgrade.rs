@@ -2,7 +2,7 @@
 //! cut off anywhere and repeated.
 use crate::{bundle::*, files::*, units::LIB, *};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::Ipv4Addr};
 
 /// What is replaced together on a machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,6 +62,27 @@ impl Part {
     }
 }
 
+/// How the way back of the last upgrade ended. Without this note nobody could tell the two from each other later: in
+/// both cases nothing from before is kept any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Way {
+    /// `back` brought the programs from before.
+    Used,
+    /// `finish` gave them up.
+    Finished,
+}
+const WAY: &str = "way-back.json";
+impl Way {
+    fn write(self) -> Done {
+        let text = serde_json::to_vec(&self).map_err(|e| fault(e.to_string()))?;
+        write(&Path::new(LIB).join(WAY), &text, "root", "root", 0o644).map(drop)
+    }
+    /// It only makes a message better, so a damaged one counts as none.
+    fn read() -> Option<Way> {
+        serde_json::from_slice(&fs::read(Path::new(LIB).join(WAY)).ok()?).ok()
+    }
+}
 /// How one part of a machine is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Installed {
@@ -91,11 +112,88 @@ pub struct Machine {
     pub units: Vec<UnitState>,
     /// Whether its OpenBao is the one that this release wants, and `Active`, `Standby` or what is wrong.
     pub openbao: Option<(bool, String)>,
+    /// Its OpenBao says `Active` or `Standby` and sees no member that leads. With the members of which it gets no answer.
+    #[serde(default)]
+    pub cut_off: Option<Vec<Ipv4Addr>>,
     /// `None`: well.
     pub courier: Option<String>,
     pub free_mib: u64,
     /// Processes that hold copies, with the moment of their start.
     pub holders: BTreeMap<u32, u64>,
+    /// Its pages are signed by a root of its own, as before there was one for the whole installation.
+    #[serde(default)]
+    pub own_root: bool,
+    /// It belongs to an installation for tests. `false` also when nobody knows.
+    #[serde(default)]
+    pub test: bool,
+    /// What an upgrade that is not finished has to bring here.
+    #[serde(default)]
+    pub awaits: Option<Awaits>,
+    /// `None` also while the way back is open.
+    #[serde(default)]
+    pub way: Option<Way>,
+}
+const DATA: &str = "/var/lib/kermanich-node";
+/// Whether this machine has signed pages and its agent is of a release from before the common root.
+pub fn has_root_of_before() -> bool {
+    root_of_before(Path::new(DATA))
+}
+fn root_of_before(data: &Path) -> bool {
+    data.join("edge/ca.key").exists() && !data.join("edge/ca.crt").exists()
+}
+/// An agent from before the common root writes its own into this file only if the file is not there. If this machine
+/// has never signed, the file has the common root alone, and that agent would sign with one that nobody can find.
+fn root_for_before(data: &Path) -> std::io::Result<()> {
+    if data.join("edge/ca.key").try_exists()? {
+        return Ok(());
+    }
+    match fs::remove_file(data.join("edge-ca.pem")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+/// Written on every machine before the first program is replaced. So an upgrade that broke off is seen also where no
+/// other machine has the same programs to compare with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Awaits {
+    pub name: String,
+    /// Of the bundle for its processor.
+    pub id: String,
+    /// Why a person began it without a good backup, until the audit log has that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_backup: Option<String>,
+}
+const AWAITS: &str = "awaits.json";
+/// `None`: the way back has begun, so nothing new is to come.
+pub fn expect(what: Option<Awaits>) -> Done {
+    expect_in(Path::new(LIB), what)
+}
+fn expect_in(lib: &Path, what: Option<Awaits>) -> Done {
+    let p = lib.join(AWAITS);
+    match what {
+        Some(a) => {
+            let b = serde_json::to_vec(&a).map_err(|e| fault(e.to_string()))?;
+            crate::files::write(&p, &b, "root", "root", 0o644).map(drop)
+        }
+        None => gone(&p),
+    }
+}
+/// A note that nobody can read fits nothing, so the upgrade is not finished until the same one has written it anew.
+fn awaited(lib: &Path) -> Result<Option<Awaits>, Fault> {
+    let p = lib.join(AWAITS);
+    let Some(b) = read_if_there(&p)? else { return Ok(None) };
+    let unread = |_| Awaits {
+        name: format!("what {} says, which nobody can read", p.display()),
+        id: String::new(),
+        without_backup: None,
+    };
+    Ok(Some(serde_json::from_slice(&b).unwrap_or_else(unread)))
+}
+fn gone(p: &Path) -> Done {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(at(p)(e)),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn agent_folder() -> &'static Path {
@@ -195,6 +293,11 @@ fn holders() -> BTreeMap<u32, u64> {
     all
 }
 
+/// Not from the courier: before an upgrade it can be one that does not know the question.
+async fn no_leader(health: Health) -> bool {
+    let Ok(key) = LoginKey::load(Path::new(LOGIN)) else { return false };
+    key.somebody_leads(&Bao::new(SOCKET), health).await.is_err_and(|f| f.code == NO_LEADER)
+}
 pub async fn look() -> Result<Machine, Fault> {
     let member = Path::new(LIB).join("kermanich-core").exists();
     let part = |p: Part| -> Result<Option<Installed>, Fault> {
@@ -211,9 +314,14 @@ pub async fn look() -> Result<Machine, Fault> {
         stale: stale(u),
     });
     let units = units.collect();
-    let (mut openbao, mut courier) = (None, None);
+    let (mut openbao, mut cut_off, mut courier) = (None, None, None);
     if member {
         let health = tokio::time::timeout(Duration::from_secs(5), Bao::new(SOCKET).health()).await;
+        if let Ok(Ok(h @ (Health::Active | Health::Standby))) = &health
+            && no_leader(*h).await
+        {
+            cut_off = Some(member::silent().unwrap_or_default());
+        }
         let health = match health {
             Ok(Ok(h)) => format!("{h:?}"),
             Ok(Err(f)) => f.text,
@@ -231,9 +339,14 @@ pub async fn look() -> Result<Machine, Fault> {
         agent: part(Part::Agent)?,
         units,
         openbao,
+        cut_off,
         courier,
         free_mib: (f.f_bavail * f.f_frsize) >> 20,
         holders: holders(),
+        own_root: has_root_of_before(),
+        test: member::mode().is_ok_and(|m| m.is_test()),
+        awaits: awaited(Path::new(LIB))?,
+        way: Way::read(),
     })
 }
 
@@ -266,6 +379,11 @@ fn keep(p: Part, old: &Manifest) -> Done {
         fs::remove_dir_all(&to).map_err(at(&to))?;
     }
     fs::rename(&tmp, &to).map_err(at(&to))?;
+    // From here on there is a way back again.
+    match fs::remove_file(Path::new(LIB).join(WAY)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(Path::new(WAY))(e)),
+        _ => {}
+    }
     write(&p.installed(), old.text().as_bytes(), "root", "root", 0o644)?;
     Ok(())
 }
@@ -284,7 +402,7 @@ pub fn gobgp_archives(folder: &Path, cpu: &str) -> Vec<PathBuf> {
 }
 /// Lays the archive where the agent looks for it before it downloads one, which it does only if this machine
 /// announces addresses. The agent checks what is in it.
-pub(crate) fn gobgp(from: &Path) -> Done {
+fn gobgp(from: &Path) -> Done {
     for p in gobgp_archives(from, std::env::consts::ARCH) {
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let Some(v) = gobgp_version(&name, std::env::consts::ARCH) else { continue };
@@ -297,6 +415,44 @@ pub(crate) fn gobgp(from: &Path) -> Done {
         }
     }
     Ok(())
+}
+
+/// Makes the backups of volumes. As its makers publish it, unpacked: processor, name of it there, SHA-256 of the program.
+const RESTIC: &str = "0.20.0";
+const RESTIC_SUMS: [(&str, &str, &str); 2] = [
+    ("x86_64", "amd64", "c109579d3a1a4d26094bef5400ac5645fceb1043414c05f51b8fb48272001c72"),
+    ("aarch64", "arm64", "763416877dfa22cd26ac032b9cf45ea3f3363c6dad1070fa97044e4b7cf90e7b"),
+];
+/// The one for that processor in this folder, if it is there.
+pub fn restic_program(folder: &Path, cpu: &str) -> Option<PathBuf> {
+    let (_, arch, _) = RESTIC_SUMS.iter().find(|s| s.0 == cpu)?;
+    Some(folder.join(format!("restic_{RESTIC}_linux_{arch}"))).filter(|p| p.is_file())
+}
+/// The agent and the courier start it from here. Without it all but the backups of volumes works, so programs that were
+/// built by hand do not need it.
+fn restic(from: &Path, cpu: &str, to: &Path) -> Done {
+    let Some(p) = restic_program(from, cpu) else { return Ok(()) };
+    let b = fs::read(&p).map_err(at(&p))?;
+    if !RESTIC_SUMS.iter().any(|s| s.0 == cpu && s.2 == sha256(&b)) {
+        let text = format!("{} is not restic {RESTIC} as its makers published it", p.display());
+        return Err(fault(text).fix("take the archive of the release again, or remove this file"));
+    }
+    make_folder(to, "root", "root", 0o755)?;
+    write(&to.join("restic"), &b, "root", "root", 0o755).map(drop)
+}
+/// Without it the agent asks the registry.
+fn proxy(from: &Path, to: &Path) -> Done {
+    match read_if_there(&from.join(PROXY))? {
+        Some(b) => write(&to.join(PROXY), &b, "root", "root", 0o644).map(drop),
+        None => Ok(()),
+    }
+}
+/// What others made and lies beside ours, except OpenBao, which only members need.
+pub(crate) fn others(from: &Path) -> Done {
+    gobgp(from)?;
+    make_folder(Path::new(LIB), "root", "root", 0o755)?;
+    proxy(from, Path::new(LIB))?;
+    restic(from, std::env::consts::ARCH, &Path::new(LIB).join("restic"))
 }
 
 /// Puts one part of the bundle in `from` into place, and waits until it runs.
@@ -340,7 +496,7 @@ pub async fn replace(p: Part, from: &Path, origin: &str, say: &mut (dyn FnMut(St
         keep(p, &old)?;
     }
     if p == Part::Agent {
-        gobgp(from)?;
+        others(from)?;
     }
     let changes = s.put(folder_of(p), programs)?;
     if p == Part::Agent && is_plain() {
@@ -380,7 +536,12 @@ pub async fn back(p: Part, say: &mut (dyn FnMut(String) + Send)) -> Done {
         command(Command::new("systemctl").arg("daemon-reload"))?;
     }
     write(&p.installed(), old.text().as_bytes(), "root", "root", 0o644)?;
+    if p == Part::Agent {
+        root_for_before(Path::new(DATA)).map_err(at(Path::new(DATA)))?;
+    }
     s.begin(p, Path::new(LIB).join("kermanich-core").exists(), changes || reload).await?;
+    // First the note: if it ends between the two, the same command goes back once more.
+    Way::Used.write()?;
     fs::remove_dir_all(&from).map_err(at(&from))
 }
 /// After `finish` nobody may go back, so nothing is kept for it.
@@ -391,7 +552,8 @@ pub fn tidy() -> Done {
             fs::remove_dir_all(&d).map_err(at(&d))?;
         }
     }
-    Ok(())
+    expect(None)?;
+    Way::Finished.write()
 }
 
 impl Setup<'_> {
@@ -452,7 +614,26 @@ impl Setup<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::gobgp_version;
+    use super::*;
+
+    #[test]
+    fn an_agent_from_before_can_show_its_root_again() {
+        let d = std::env::temp_dir().join(format!("kermanich-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("edge")).unwrap();
+        let people = d.join("edge-ca.pem");
+        root_for_before(&d).unwrap();
+        fs::write(&people, "common").unwrap();
+        root_for_before(&d).unwrap();
+        assert!(!people.exists() && !root_of_before(&d), "it has signed nothing");
+        fs::write(&people, "common and own").unwrap();
+        fs::write(d.join("edge/ca.key"), "key").unwrap();
+        root_for_before(&d).unwrap();
+        assert!(people.exists() && root_of_before(&d));
+        fs::write(d.join("edge/ca.crt"), "own").unwrap();
+        assert!(!root_of_before(&d), "the new agent has been here");
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn only_an_archive_for_this_processor_counts() {
@@ -464,5 +645,39 @@ mod tests {
         {
             assert_eq!(gobgp_version(odd, "aarch64"), None, "{odd}");
         }
+    }
+    #[test]
+    fn a_note_that_cannot_be_read_is_not_taken_for_none() {
+        let d = std::env::temp_dir().join(format!("kerm-awaits-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(awaited(&d).unwrap(), None);
+        let a = Awaits {
+            name: "0.2.1".into(),
+            id: "ab".into(),
+            without_backup: Some("it is a \"drill\"".into()),
+        };
+        fs::write(d.join(AWAITS), serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(awaited(&d).unwrap(), Some(a));
+        fs::write(d.join(AWAITS), r#"{"name": "0.2"#).unwrap();
+        assert_eq!(awaited(&d).unwrap().unwrap().id, "");
+        expect_in(&d, None).unwrap();
+        expect_in(&d, None).unwrap();
+        assert_eq!(awaited(&d).unwrap(), None);
+        fs::remove_dir_all(d).unwrap();
+    }
+    /// Whatever else lies there under its name is not started as root one day.
+    #[test]
+    fn only_the_published_restic_is_put_into_place() {
+        let d = std::env::temp_dir().join(format!("kerm-restic-{}", std::process::id()));
+        let (from, to) = (d.join("from"), d.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        let put = || restic(&from, "x86_64", &to);
+        put().expect("programs built by hand come without it");
+        fs::write(from.join("restic_0.20.0_linux_arm64"), "for the other processor").unwrap();
+        put().unwrap();
+        fs::write(from.join("restic_0.20.0_linux_amd64"), "something else").unwrap();
+        assert!(put().unwrap_err().text.contains("is not restic 0.20.0"));
+        assert!(!to.exists(), "nothing was written");
+        fs::remove_dir_all(d).unwrap();
     }
 }

@@ -87,10 +87,10 @@ And for your shell:
 | bash | `source <(kermanich completion bash)` |
 | zsh | `source <(kermanich completion zsh)` |
 
-fish and PowerShell are there too, but were never tried.
+The one for fish is tested too. The one for PowerShell is there, and it is not certain that it ever ran.
 
 ## Try it on your computer
 
-`kermanich dev up targets/home` starts a small virtual machine on your computer with an installation of your own, and applies that folder there. It runs on Linux with KVM. On a Mac it is (planned). [Try it on your own computer](laptop.md)
+`kermanich dev up targets/home` starts a small virtual machine on your computer with an installation of your own, and applies that folder there. It runs on Linux with KVM, and on a Mac. [Try it on your own computer](laptop.md)
 
 Without it, take a virtual machine with Debian 13 and go through [First service on one server](../try/first-service.md).

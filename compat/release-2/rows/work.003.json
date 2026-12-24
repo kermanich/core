@@ -1,0 +1,75 @@
+{
+  "begun": true,
+  "connection": {
+    "default_role": "shop-10",
+    "roles": {
+      "shop-4": {
+        "shop-5": "Null",
+        "shop-6": "Null"
+      },
+      "shop-7": {
+        "shop-8": "Null",
+        "shop-9": "Null"
+      }
+    }
+  },
+  "done": [
+    {
+      "at": 120,
+      "step": "shop-119"
+    },
+    {
+      "at": 2,
+      "step": "shop-1"
+    }
+  ],
+  "expected": [
+    {
+      "action": "Move",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 14,
+      "loss": "Nothing",
+      "object": "shop-11",
+      "path": "shop-12",
+      "why": "shop-13"
+    },
+    {
+      "action": "Detach",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 18,
+      "loss": "Nothing",
+      "object": "shop-15",
+      "path": "shop-16",
+      "why": "shop-17"
+    }
+  ],
+  "failed": [
+    19,
+    {
+      "code": "shop-20",
+      "fix": "shop-22",
+      "text": "shop-21"
+    }
+  ],
+  "given_up": "shop-117",
+  "handle": "shop-116",
+  "list": {
+    "plan": "shop-25",
+    "surprise": true
+  },
+  "object": "01jfk3v8m2000000000000003j",
+  "operation": "shop-118",
+  "over": "shop-26",
+  "plan": "shop-115",
+  "removed": "shop-3",
+  "settled": 23,
+  "surprise": true,
+  "waits": {
+    "plan": "shop-24",
+    "surprise": true
+  }
+}

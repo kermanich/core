@@ -1,14 +1,17 @@
-//! A small client for OpenBao over its Unix socket. One connection per request: they are rare.
+//! A small client for OpenBao: over its Unix socket, or at another member. One connection per request: they are rare.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use kermanich_proto::{Fault, secrets::Hidden};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use std::path::PathBuf;
-use std::{collections::BTreeMap, time::Duration};
-use tokio::net::UnixStream;
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
+use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -18,8 +21,16 @@ const MAX_ANSWER: usize = 4 << 20;
 
 #[derive(Clone)]
 pub struct Bao {
-    pub socket: PathBuf,
+    door: Door,
 }
+#[derive(Clone)]
+enum Door {
+    Here(PathBuf),
+    /// Another member, over the connection that only members can make.
+    There(SocketAddr, TlsConnector),
+}
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// Status and content of an answer. The content may hold a value, so it cannot be printed.
 pub struct Answer {
@@ -45,6 +56,12 @@ impl Answer {
 pub fn odd(text: impl Into<String>) -> Fault {
     Fault::new("OpenBao", text)
 }
+pub const NO_LEADER: &str = "NoLeader";
+/// The program is well, and it is alone.
+pub fn nobody_leads() -> Fault {
+    Fault::new(NO_LEADER, "no member of OpenBao leads, as far as the one on this machine knows")
+        .fix("kermanich doctor on each member")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
@@ -56,7 +73,40 @@ pub enum Health {
 
 impl Bao {
     pub fn new(socket: impl Into<PathBuf>) -> Bao {
-        Bao { socket: socket.into() }
+        Bao { door: Door::Here(socket.into()) }
+    }
+    /// The OpenBao of another member. `certificate` and `key` are PEM and the same on each member: who answers there
+    /// has to show that they have this key, and nothing is said before that.
+    pub fn at(address: SocketAddr, certificate: &[u8], key: &[u8]) -> Result<Bao, Fault> {
+        let bad =
+            |e: &dyn std::fmt::Display| odd(format!("the certificate of the members cannot be used: {e}"));
+        let own = CertificateDer::from_pem_slice(certificate).map_err(|e| bad(&e))?;
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| bad(&e))?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(own.clone()).map_err(|e| bad(&e))?;
+        // The other provider needs a C build with parts under the OpenSSL licence.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| bad(&e))?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![own], key)
+            .map_err(|e| bad(&e))?;
+        Ok(Bao { door: Door::There(address, Arc::new(tls).into()) })
+    }
+    async fn open(&self) -> std::io::Result<Box<dyn Stream>> {
+        Ok(match &self.door {
+            Door::Here(p) => Box::new(UnixStream::connect(p).await?),
+            Door::There(a, tls) => {
+                let reach = async {
+                    let name = ServerName::try_from(crate::bootstrap::CLUSTER_NAME).expect("a valid name");
+                    tls.connect(name, TcpStream::connect(a).await?).await
+                };
+                let s = tokio::time::timeout(Duration::from_secs(5), reach).await;
+                Box::new(s.map_err(|_| std::io::Error::other("no answer within 5 s"))??)
+            }
+        })
     }
     pub async fn call(
         &self,
@@ -66,6 +116,16 @@ impl Bao {
         body: Hidden,
     ) -> Result<Answer, Fault> {
         self.talk(method, path, token, body, LIMIT, None).await
+    }
+    /// Its members, as raft on this machine sees them at this moment.
+    pub async fn servers(&self, token: &Hidden) -> Result<Vec<Json>, Fault> {
+        let none = Hidden::new(vec![]);
+        let a = self.call("GET", "sys/storage/raft/configuration", Some(token), none).await?;
+        if !a.ok() {
+            return Err(odd(format!("OpenBao does not name its members: {}", a.complaint())));
+        }
+        let a: Json = a.read()?;
+        Ok(a["data"]["config"]["servers"].as_array().cloned().unwrap_or_default())
     }
     /// The whole content, written to a file while it comes. For the backup.
     pub async fn download(&self, path: &str, token: &Hidden, to: &mut std::fs::File) -> Result<(), Fault> {
@@ -86,10 +146,12 @@ impl Bao {
         to: Option<&mut std::fs::File>,
     ) -> Result<Answer, Fault> {
         let down = |e: &dyn std::fmt::Display| {
-            Fault::new("OpenBaoDown", format!("OpenBao does not answer: {e}")).fix("systemctl status openbao")
+            let at = if let Door::There(a, _) = &self.door { format!(" at {a}") } else { String::new() };
+            Fault::new("OpenBaoDown", format!("OpenBao{at} does not answer: {e}"))
+                .fix("systemctl status openbao")
         };
         let work = async {
-            let s = UnixStream::connect(&self.socket).await.map_err(|e| down(&e))?;
+            let s = self.open().await.map_err(|e| down(&e))?;
             let (mut send, connection) =
                 hyper::client::conn::http1::handshake(TokioIo::new(s)).await.map_err(|e| down(&e))?;
             let connection = tokio::spawn(connection);
@@ -156,6 +218,17 @@ impl Bao {
             H { standby: true, .. } => Health::Standby,
             _ => Health::Active,
         })
+    }
+    /// The last record that this one has applied. It says so without a login, and also without a leader
+    /// (`GetLeaderStatusLocked`, `internal/vault/logical_system.go` of 2.7.4).
+    pub async fn applied(&self) -> Result<u64, Fault> {
+        #[derive(Deserialize)]
+        struct L {
+            #[serde(default)]
+            raft_applied_index: u64,
+        }
+        let l: L = self.json("GET", "sys/leader", None, &Json::Null).await?.read()?;
+        Ok(l.raft_applied_index)
     }
 }
 

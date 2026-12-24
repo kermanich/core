@@ -76,6 +76,26 @@ kermanich role grant jenkins planner --namespace /shop
 
 This key is a secret that you keep, and it works until you remove it. The first role that you give ends the rule that every member of the group `kermanich` may do everything, and it stops names and cloud accounts of namespaces without a share: [Before the first role](../operate/people.md#before-the-first-role).
 
+## Tests in an environment of their own
+
+In an installation for tests, a job can take an environment from a pool, test in it and give it back:
+
+```sh skip="needs a repository at GitHub"
+kermanich ci allow shop-tests --github acme/shop --event pull_request --branch main --namespace /test --role tester
+```
+
+It prints the job. The command in it that matters:
+
+```sh skip="needs a pool and a program to test"
+kermanich env run shop --patch Service/web:image=ghcr.io/acme/web@sha256:… --connect Service/web -- npm test
+```
+
+- The tests find the environment in `KERMANICH_ENV` and the address of the service in `KERMANICH_SERVICE_WEB`.
+- The exit code is that of the tests. The environment goes back whatever happens, also when the job is cancelled. If the runner is lost, that takes 10 minutes.
+- In its environment the job may do everything, also run commands and read secrets. Outside it only sees what is in the namespaces of the rule. **So what you capture for a pool belongs to a test, and never comes from production.**
+- Each job has a name of its own in the audit log, such as `shop-tests 1a2b… (ci)`, and cannot touch the environment of another job.
+- Its key lives as long as it has an environment, and 15 minutes longer. After 24 hours it ends in any case.
+
 ## From dev to production
 
 Describe the program once as a package, and list its targets in groups in a `TargetSet`: first dev, then production. A `Promotion` takes each new commit of the package from group to group, as long as it stays healthy. The installation does that itself, without a job of CI.

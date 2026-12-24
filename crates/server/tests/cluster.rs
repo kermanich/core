@@ -228,6 +228,7 @@ async fn two_of_three_gone() {
             digests: vec![],
             places: vec![],
             program: Default::default(),
+            beside: None,
         };
         let e = Envelope { from, to: to.id, history: None, ask: Ask::Status(status) };
         Tls::new(&key).unwrap().ask(&place, e).await.unwrap()
@@ -255,6 +256,27 @@ async fn two_of_three_gone() {
     sleep(Duration::from_secs(4)).await;
     assert!(d.read().await.unwrap() >= 10);
     assert_eq!(names(d.members().await), ["m1", "m3", "m4"]);
+}
+
+/// A machine that is off refuses nothing: whoever dials it hears nothing for a long time. The one that is left still
+/// takes it for the leader, because nobody else can become one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_does_not_wait_for_a_leader_that_is_off() {
+    let mut all = three("kco").await;
+    let l = leader(&all).await;
+    let (dead, left) = ((l + 1) % 3, (l + 2) % 3);
+    all[dead].kill();
+    all[l].signal("-STOP");
+    sleep(Duration::from_secs(3)).await;
+    for _ in 0..6 {
+        let started = Instant::now();
+        let r = all[left].ask(Request::Status, Duration::from_millis(1700)).await;
+        let Ok(Reply::Status(s)) = r else { panic!("after {:?}: {r:?}", started.elapsed()) };
+        assert!(format!("{s:?}").contains("no core leads"), "{s:?}");
+        sleep(Duration::from_millis(700)).await;
+    }
+    all[l].signal("-CONT");
+    until("two are a majority", 30, async || all[left].write(8).await.is_ok()).await;
 }
 
 /// The keys for a new member pass through the core: only to that machine, only after its code, and never into
@@ -503,7 +525,7 @@ async fn a_machine_joins_over_the_network_and_follows_the_leader() {
     for q in [
         envelope(&other),
         secrets::Request::Forget { what: vec![], permit: "p".into() },
-        secrets::Request::RetireMember { address: "127.0.0.1".into() },
+        secrets::Request::RetireMember { address: "127.0.0.1".into(), up: None },
         secrets::Request::Health,
     ] {
         assert_eq!(ask(q).await.unwrap_err().code, "NotAllowed");
@@ -577,7 +599,15 @@ async fn strangers_get_little() {
     let _ = ended.expect("a large message ends it at once");
     let status = || {
         let program = Default::default();
-        let s = Status { id: 9, applied: 0, room: Room::Enough, digests: vec![], places: vec![], program };
+        let s = Status {
+            id: 9,
+            applied: 0,
+            room: Room::Enough,
+            digests: vec![],
+            places: vec![],
+            program,
+            beside: None,
+        };
         Envelope { from: 9, to: 0, history: None, ask: Ask::Status(s) }
     };
     let wires = Tls::new(&SecretKey::fresh()).unwrap();
@@ -752,6 +782,107 @@ async fn one_grows_to_three_and_one_leaves() {
     drop((b, c, d));
 }
 
+/// Two of five machines are lost. Neither can be taken out while the other one counts, so both go at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_lost_members_go_in_one_order() {
+    let mut all = three("kbt").await;
+    let more = [grow(&all[0], 4, "kbt").await, grow(&all[0], 5, "kbt").await];
+    all.extend(more);
+    let votes = async |c: &Core| c.members().await.iter().filter(|m| m.votes).count();
+    until("five vote", 60, async || votes(&all[0]).await == 5).await;
+    let at = leader(&all).await;
+    let lost = [(at + 1) % 5, (at + 2) % 5];
+    let names = lost.map(|i| all[i].name.clone());
+    lost.iter().for_each(|i| all[*i].kill());
+    sleep(Duration::from_secs(5)).await;
+    let f = all[at].cluster(ClusterRequest::RetireMembers { names: vec![] }).await.unwrap_err();
+    assert_eq!(f.code, "BadRequest", "{f:?}");
+    let nobody = vec![names[0].clone(), "nobody".into()];
+    let f = all[at].cluster(ClusterRequest::RetireMembers { names: nobody }).await.unwrap_err();
+    assert_eq!(f.code, "NotFound", "{f:?}");
+    let f = all[at].cluster(ClusterRequest::RetireMember { name: names[0].clone() }).await.unwrap_err();
+    assert!(f.text.contains("only 1, 3 or 5"), "{f:?}");
+    assert_eq!(all[at].members().await.len(), 5, "a refusal changes nothing");
+    all[at].cluster(ClusterRequest::RetireMembers { names: names.to_vec() }).await.unwrap();
+    let now = all[at].members().await;
+    assert!(now.len() == 3 && now.iter().all(|m| m.votes && !names.contains(&m.name)), "{now:?}");
+    all[at].write(5).await.unwrap();
+}
+/// Everybody works on meanwhile, and each of the three gives the lead to each other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lead_goes_where_it_is_told() {
+    let mut all = three("kho").await;
+    whole(&all).await;
+    let to = |name: &str, plan| ClusterRequest::HandOverTo { name: name.into(), plan };
+    let load = Load::on(&all);
+    let before = leader(&all).await;
+    let mut at = before;
+    let mut took = vec![];
+    // The six directions, from whoever leads.
+    let (a, b, c) = (at, (at + 1) % 3, (at + 2) % 3);
+    for next in [b, c, a, c, b, a] {
+        let (from, name) = (all[at].name.clone(), all[next].name.clone());
+        // It does not matter who is asked.
+        let asked = &all[took.len() % 3];
+        let lead = ClusterReply::Lead { before: from, now: name.clone() };
+        assert_eq!(asked.cluster(to(&name, true)).await.unwrap(), lead);
+        assert_eq!(leader(&all).await, at, "a plan changes nothing");
+        let since = Instant::now();
+        assert_eq!(asked.cluster(to(&name, false)).await.unwrap(), lead);
+        took.push(since.elapsed().as_millis());
+        assert_eq!(leader(&all).await, next);
+        let again = ClusterReply::Lead { before: name.clone(), now: name.clone() };
+        assert_eq!(asked.cluster(to(&name, false)).await.unwrap(), again);
+        at = next;
+        sleep(Duration::from_millis(700)).await;
+    }
+    let (confirmed, gap) = load.end().await;
+    eprintln!("six orders took {took:?} ms, {confirmed} is the last confirmed write, {gap} ms without one");
+    for c in &all {
+        until("nothing is lost", 10, async || c.read().await.is_ok_and(|n| n >= confirmed)).await;
+    }
+    assert!(gap < 5000, "{gap} ms without a write");
+    // The writes are in there too, so page after page.
+    let (mut orders, mut before) = (BTreeMap::new(), 0);
+    loop {
+        let q = Request::Activity { before, limit: 1000 };
+        let Reply::History(h) = all[0].ask(q, Duration::from_secs(5)).await.unwrap() else { panic!() };
+        let Some(first) = h.first().map(|e| e.at) else { break };
+        orders.extend(h.into_iter().filter(|e| e.what == "lead ordered to a member").map(|e| (e.number, e)));
+        if before == first {
+            break;
+        }
+        before = first;
+    }
+    assert_eq!(orders.len(), 6, "neither a plan nor an order without effect is noted: {orders:?}");
+    // Two people at once: one gets their way, and the other one is told who did.
+    let two = (all[b].name.clone(), all[c].name.clone());
+    let r = tokio::join!(all[a].cluster(to(&two.0, false)), all[b].cluster(to(&two.1, false)));
+    let now = all[leader(&all).await].name.clone();
+    eprintln!("two at once: {r:?}, and {now} leads");
+    for (r, name) in [(r.0, &two.0), (r.1, &two.1)] {
+        match r {
+            // Both may go through, one after the other.
+            Ok(ClusterReply::Lead { now, .. }) => assert_eq!(now, *name),
+            Err(f) => assert!(f.text.contains("leads now") || f.code == "Interrupted", "{f:?}"),
+            r => panic!("{r:?}"),
+        }
+    }
+    assert!(now == two.0 || now == two.1, "{now}");
+    all[a].cluster(to(&all[at].name, false)).await.unwrap();
+    // One is off, and one does not exist.
+    let gone = b;
+    all[gone].kill();
+    sleep(Duration::from_secs(4)).await;
+    for (name, why) in [(all[gone].name.clone(), "does not answer"), ("nobody".into(), "there is no member")]
+    {
+        for plan in [true, false] {
+            let e = all[at].cluster(to(&name, plan)).await.unwrap_err();
+            assert!(e.code == "Refused" && e.text.contains(why), "{e:?}");
+        }
+    }
+    assert_eq!(leader(&all).await, at);
+}
 /// Somebody stops the tests, and nothing is dropped. Once three cores went on for 90 minutes like this, with the lock
 /// for builds in their hands.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

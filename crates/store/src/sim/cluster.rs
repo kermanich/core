@@ -32,6 +32,8 @@ struct Slot {
     /// The number that it takes again with an empty disk, wrongly.
     old_id: Option<u64>,
     differs: Option<u64>,
+    /// Only this member has it, for programs of two releases side by side.
+    flaw: Option<Flaw>,
     /// Bits of a file have changed. It may refuse to start, and then it is replaced.
     rotten: Option<String>,
 }
@@ -150,6 +152,7 @@ impl Cluster {
             fresh: i > 0,
             old_id: None,
             differs: None,
+            flaw: None,
             rotten: None,
         };
         let c = Arc::new(Cluster {
@@ -195,6 +198,7 @@ impl Cluster {
                 files: Arc::new(disk),
                 differs: s.differs,
                 old_id: s.old_id,
+                flaw: s.flaw.or(self.flaw),
                 ..self.options.clone()
             };
             (s.machine.clone(), o)
@@ -336,6 +340,20 @@ impl Cluster {
                 for i in out {
                     self.replace(i, self.round.fetch_add(1, Ordering::SeqCst) as u8);
                 }
+                // It was away while everybody it knew was replaced, and it trusts nobody else. A person sees it in
+                // the list as silent, takes it out and lets it join again.
+                let all = leader.members();
+                let lost = |s: &DiskStore| {
+                    let others = all.iter().filter(|m| m.id != s.id()).map(|m| m.place.key);
+                    members.contains(&s.id()) && all.len() > 1 && s.strangers(&others.collect::<Vec<_>>())
+                };
+                if self.all_whole()
+                    && self.spare()
+                    && let Some((i, _)) = self.stores().into_iter().find(|(_, s)| lost(s))
+                {
+                    seen("a member whose friends had all been replaced");
+                    self.replace(i, self.round.fetch_add(1, Ordering::SeqCst) as u8);
+                }
             }
             let wanted: Vec<(usize, u64, Place)> = {
                 let s = self.slots.lock().unwrap();
@@ -346,15 +364,22 @@ impl Cluster {
                     .filter_map(|(i, s)| Some((i, id(s)?, s.place.clone())))
                     .collect()
             };
+            // One that is away stands in the way of the others that go, so all of them go in one order.
+            let old: Vec<u64> = {
+                let same = |m: &MemberState| {
+                    wanted.iter().any(|(_, id, p)| m.place.address == p.address && m.id != *id)
+                };
+                leader.members().into_iter().filter(same).map(|m| m.id).collect()
+            };
             for (i, id, p) in wanted {
                 // First the old one of the same machine goes, if a substitute lets it.
-                let old = leader.members().into_iter().find(|m| m.place.address == p.address && m.id != id);
+                let has_old = leader.members().iter().any(|m| m.place.address == p.address && m.id != id);
                 let limit = Duration::from_secs(3);
-                if let Some(old) = old {
+                if has_old {
                     // Not possible as long as it would leave two or four.
                     let _ =
                         tokio::time::timeout(limit, leader.add_member(id, p.clone(), &Program::this())).await;
-                    let _ = tokio::time::timeout(limit, leader.retire_members(&[old.id])).await;
+                    let _ = tokio::time::timeout(limit, leader.retire_members(&old)).await;
                 } else if let Ok(Ok(())) =
                     tokio::time::timeout(limit, leader.add_member(id, p.clone(), &Program::this())).await
                     && leader.members().iter().any(|m| m.id == id)
@@ -550,6 +575,18 @@ impl Cluster {
                     let mut s = self.slots.lock().unwrap();
                     s[i].frozen = true;
                     s[i].machine.freeze(true);
+                }
+                9 if j < n / 2 + 1 => {
+                    if let Some((_, l)) = self.leader() {
+                        let to = self.slots.lock().unwrap()[i].place.name.clone();
+                        // Sometimes nobody waits for the end.
+                        let r = tokio::time::timeout(between(1_000, 9_000_000), l.hand_over_to(&to)).await;
+                        seen(match r {
+                            Ok(Ok(_)) => "the lead given to a certain member",
+                            Ok(Err(_)) => "a certain member that did not get the lead",
+                            Err(_) => "a hand-over that nobody waited for",
+                        });
+                    }
                 }
                 9 => {
                     if let Some((_, l)) = self.leader() {
@@ -818,19 +855,13 @@ fn five_members_under_every_fault() {
 fn soak() {
     let hours: f64 = std::env::var("HOURS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.01);
     let (first, since) = (seeds().start, std::time::Instant::now());
-    let (mut total, mut said, mut starts, mut stuck) = (Report::default(), since, 0, 0);
+    let (mut total, mut said, mut stuck) = (Report::default(), since, 0);
     println!("soak: from SEED={first} for {hours} hours");
     for seed in first.. {
         let (machines, seconds) = life(seed);
         match report(seed, machines, seconds, None) {
             Ok(r) => total.add(r),
-            // Known and open: a member that loses its power right after it was made may not start again. Nothing
-            // that anybody saw is wrong then, so the search goes on.
-            Err(e) if e.contains(" does not start ") && e.contains("are lost on this node") => {
-                println!("soak: a member does not start at SEED={seed}: {e}");
-                starts += 1;
-            }
-            // Also open: no leader for two minutes. Slow is not wrong, so only the seed is noted.
+            // Slow is not wrong, so only the seed is noted. It needs somebody who looks too.
             Err(e) if e.starts_with("no common state after two minutes") => {
                 println!("soak: STUCK at SEED={seed} with {machines} members for {seconds} s: {e}");
                 stuck += 1;
@@ -843,9 +874,7 @@ fn soak() {
         if said.elapsed() > Duration::from_secs(600) || since.elapsed().as_secs_f64() > hours * 3600.0 {
             said = std::time::Instant::now();
             let s = since.elapsed().as_secs();
-            println!(
-                "soak: {s} s, seeds {first} to {seed} are correct. {stuck} stuck, {starts} with a member that did not start: {total:?}"
-            );
+            println!("soak: {s} s, seeds {first} to {seed} are correct. {stuck} stuck: {total:?}");
         }
         if since.elapsed().as_secs_f64() > hours * 3600.0 {
             return println!("soak: done without a violation");
@@ -961,4 +990,660 @@ fn a_member_that_differs_is_found_and_heals() {
 #[test]
 fn reads_without_a_majority_are_noticed() {
     notices(Flaw::StaleReads);
+}
+
+// ---- the lead goes to a certain member ----
+
+/// Members that all vote and answer, and then `f`. Meanwhile never two lead.
+fn at_peace<T, F: Future<Output = T>>(seed: u64, machines: usize, f: impl FnOnce(Arc<Cluster>) -> F) -> T {
+    at_peace_with(seed, machines, None, f)
+}
+/// All of them have this flaw at first. A member that is started again without it has the new program.
+fn at_peace_with<T, F: Future<Output = T>>(
+    seed: u64,
+    machines: usize,
+    flaw: Option<Flaw>,
+    f: impl FnOnce(Arc<Cluster>) -> F,
+) -> T {
+    with_seed(seed, async move {
+        let c = Cluster::new(machines, None);
+        c.slots.lock().unwrap().iter_mut().for_each(|s| s.flaw = flaw);
+        c.grow().await;
+        let work = async {
+            while c.leader().is_none_or(|(_, l)| {
+                let all = l.members();
+                let votes = all.iter().filter(|m| m.voter).count();
+                all.len() < machines
+                    || (machines > 2 && votes < machines - (machines + 1) % 2)
+                    || !l.settled()
+            }) {
+                sleep(Duration::from_millis(100)).await;
+            }
+            // Everybody has said something as a member.
+            sleep(Duration::from_secs(3)).await;
+            f(c.clone()).await
+        };
+        tokio::select! {
+            biased;
+            r = work => r,
+            () = c.care() => unreachable!(),
+            () = c.one_leader() => unreachable!(),
+        }
+    })
+}
+fn name(i: usize) -> String {
+    place(i, 0).name
+}
+impl Cluster {
+    async fn leads(&self) -> (usize, DiskStore) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(l) = self.leader() {
+                return l;
+            }
+            assert!(Instant::now() < end, "nobody leads for 20 s");
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    async fn fill(&self, records: u32) {
+        for n in 0..records {
+            let key = Key::new("fill", n.to_string());
+            let batch = Batch { writes: vec![Write::Put(key, vec![1])], ..Batch::default() };
+            self.leads().await.1.commit(batch).await.unwrap();
+        }
+    }
+    /// Nothing that the leader sends arrives there. What the member itself asks does.
+    fn deaf(&self, leader: usize, member: usize) {
+        self.net.lock().unwrap().cut.insert((leader, member));
+    }
+}
+#[test]
+fn the_lead_goes_where_it_is_told_in_every_direction() {
+    for seed in 0..20 {
+        let longest = at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let until = Instant::now() + Duration::from_secs(60);
+            let clients: Vec<_> = (0..4).map(|me| tokio::spawn(c.clone().client(me, until))).collect();
+            let (mut longest, mut at) = (Duration::ZERO, c.leads().await.0);
+            for to in [0, 1, 2, 0, 2, 1, 0] {
+                let l = c.leads().await.1;
+                let since = Instant::now();
+                let moved = l.hand_over_to(&name(to)).await;
+                let now = c.leads().await.0;
+                longest = longest.max(since.elapsed());
+                assert_eq!((moved.unwrap(), now), (at != to, to));
+                assert!(!c.leads().await.1.hand_over_to(&name(to)).await.unwrap(), "it leads already");
+                at = to;
+                sleep(between(0, 1_500_000)).await;
+            }
+            clients.iter().for_each(|c| c.abort());
+            longest
+        });
+        assert!(longest < Duration::from_millis(300), "seed {seed}: nobody led for {longest:?}");
+    }
+}
+#[test]
+fn who_is_not_fit_does_not_get_the_lead() {
+    for seed in 0..10 {
+        at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let term = leader.leading().borrow().me;
+            let (far, near) = ((l + 1) % 3, (l + 2) % 3);
+            let refused = async |to: &str, why: &str| {
+                let looks = leader.may_lead(to).await.unwrap_err().to_string();
+                let e = leader.hand_over_to(to).await.unwrap_err().to_string();
+                assert!(e == looks && e.contains(why), "{to}: {e}, {looks}");
+                assert_eq!(leader.leading().borrow().me, term, "nothing has changed");
+            };
+            refused("nobody", "there is no member nobody").await;
+            c.deaf(l, far);
+            c.fill(150).await;
+            refused(&name(far), "records behind").await;
+            // Now it does not hear and cannot be heard.
+            c.net.lock().unwrap().cut.insert((far, l));
+            sleep(Duration::from_secs(4)).await;
+            refused(&name(far), "does not answer").await;
+            c.crash(near);
+            c.heal();
+            sleep(Duration::from_secs(4)).await;
+            assert_eq!(leader.leading().borrow().me, term);
+            refused(&name(near), "does not answer").await;
+            // The leader asks one that did not answer less and less often.
+            let end = Instant::now() + Duration::from_secs(10);
+            while leader.may_lead(&name(far)).await.is_err() {
+                assert!(Instant::now() < end, "{}", leader.why_alone());
+                sleep(Duration::from_millis(100)).await;
+            }
+            assert!(leader.hand_over_to(&name(far)).await.unwrap(), "two of three are enough");
+        });
+        // One that only learns.
+        at_peace(seed, 2, async |c: Arc<Cluster>| {
+            let leader = c.leads().await.1;
+            let e = leader.hand_over_to(&name(1)).await.unwrap_err().to_string();
+            assert!(e.contains("has no vote"), "{e}");
+        });
+    }
+}
+#[test]
+fn a_member_that_is_cut_off_in_the_middle_leaves_the_lead_where_it_was() {
+    for seed in 0..20 {
+        at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let term = leader.leading().borrow().me;
+            let to = (l + 1) % 3;
+            // It misses the last records, so nobody asks it to take over, and the same one goes on.
+            c.deaf(l, to);
+            c.fill(5).await;
+            let since = Instant::now();
+            let e = leader.hand_over_to(&name(to)).await.unwrap_err().to_string();
+            assert!(e.contains("last records") && e.contains(&format!("{} leads as before", name(l))), "{e}");
+            assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+            assert_eq!(leader.leading().borrow().me, term);
+            c.heal();
+            sleep(Duration::from_secs(4)).await;
+            // It has everything, and the order itself is lost.
+            c.deaf(l, to);
+            let e = leader.hand_over_to(&name(to)).await.unwrap_err().to_string();
+            let (now, _) = c.leads().await;
+            assert!(e.contains("in time") && e.contains(&format!("{} leads", name(now))), "{e}, but {now}");
+            c.heal();
+            c.fill(5).await;
+        });
+    }
+}
+#[test]
+fn either_of_the_two_dies_during_a_hand_over() {
+    let mut ends = [0; 2];
+    for seed in 0..60 {
+        let moved = at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let to = (l + 1) % 3;
+            let dies = if seed % 2 == 0 { to } else { l };
+            let its = name(to);
+            let order = tokio::spawn(async move { leader.hand_over_to(&its).await });
+            sleep(between(0, 40_000)).await;
+            if seed % 4 < 2 {
+                c.kill(dies)
+            } else {
+                c.crash(dies)
+            }
+            let r = tokio::time::timeout(Duration::from_secs(12), order).await;
+            // The two that are left go on, whoever leads.
+            let (now, _) = c.leads().await;
+            assert_ne!(now, dies);
+            c.fill(5).await;
+            c.start(dies).await;
+            sleep(Duration::from_secs(3)).await;
+            c.fill(5).await;
+            if dies == to {
+                // The one that was asked lives, so whoever asked is told how it ended.
+                match r.expect("it ends").unwrap() {
+                    Ok(moved) => assert!(moved),
+                    Err(e) => {
+                        assert!(e.to_string().contains(&format!("{} leads", name(now))), "{e}, but {now}")
+                    }
+                }
+            }
+            now == to
+        });
+        ends[usize::from(moved)] += 1;
+    }
+    eprintln!("stayed or went elsewhere {}, moved {}", ends[0], ends[1]);
+    assert!(ends[0] > 5 && ends[1] > 5, "both ends have to come up: {ends:?}");
+}
+#[test]
+fn of_two_orders_at_once_one_wins_and_both_are_told() {
+    for seed in 0..30 {
+        at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+            let late = async |to: String| {
+                sleep(between(0, if seed % 3 == 0 { 1 } else { 60_000 })).await;
+                leader.hand_over_to(&to).await
+            };
+            let r = tokio::join!(late(name(a)), late(name(b)));
+            let (now, _) = c.leads().await;
+            let (won, lost) = if now == a { (r.0, r.1) } else { (r.1, r.0) };
+            assert!(now != l && won.unwrap(), "{now}");
+            let e = lost.unwrap_err();
+            assert!(matches!(&e, MemberError::NotLeader(Some(n)) if *n == name(now)), "{e}");
+        });
+        // Both want the same.
+        at_peace(seed, 3, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let to = name((l + 1) % 3);
+            let r = tokio::join!(leader.hand_over_to(&to), leader.hand_over_to(&to));
+            assert_eq!([r.0.unwrap(), r.1.unwrap()], [true, false]);
+        });
+    }
+}
+// ---- a leader without a vote ----
+// Seen in the simulator: two of five are taken out, the lead moves to one of them in the middle, and it finishes the
+// change that takes its own vote.
+
+impl Cluster {
+    /// The leader and one more lose their votes. Returns the leader.
+    async fn takes_its_own_vote(&self) -> usize {
+        let (l, leader) = self.leads().await;
+        let ids: Vec<u64> = leader.members().iter().map(|m| m.id).filter(|id| *id != leader.id()).collect();
+        leader.only_these_vote(ids[1..].iter().copied().collect()).await;
+        l
+    }
+    /// Everybody votes, and so does the leader.
+    async fn all_vote(&self, within: u64) {
+        let end = Instant::now() + Duration::from_secs(within);
+        loop {
+            let (i, l) = self.leads().await;
+            if l.members().iter().all(|m| m.voter) && l.settled() {
+                return;
+            }
+            assert!(Instant::now() < end, "{i} leads, and not all vote: {}", l.why_alone());
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    /// The longest time in which nobody led.
+    async fn longest_gap(&self, longest: &std::cell::Cell<Duration>) {
+        let mut last = Instant::now();
+        loop {
+            sleep(Duration::from_millis(1)).await;
+            if self.leader().is_some() {
+                last = Instant::now();
+            }
+            longest.set(longest.get().max(last.elapsed()));
+        }
+    }
+}
+#[test]
+fn a_leader_that_lost_its_vote_gives_the_lead_away() {
+    for seed in 0..20 {
+        let gap = std::cell::Cell::new(Duration::ZERO);
+        at_peace(seed, 5, async |c: Arc<Cluster>| {
+            let until = Instant::now() + Duration::from_secs(20);
+            let clients: Vec<_> = (0..4).map(|me| tokio::spawn(c.clone().client(me, until))).collect();
+            let work = async {
+                let l = c.takes_its_own_vote().await;
+                assert_eq!(
+                    c.leader().map(|x| (x.0, x.1.sets())),
+                    Some((l, (1, false))),
+                    "openraft lets it lead"
+                );
+                c.all_vote(10).await;
+                assert_ne!(c.leads().await.0, l);
+            };
+            tokio::select! { () = work => {}, () = c.longest_gap(&gap) => {} }
+            clients.iter().for_each(|c| c.abort());
+            c.fill(5).await;
+        });
+        assert!(gap.get() < Duration::from_millis(300), "seed {seed}: nobody led for {:?}", gap.get());
+    }
+    // Without the repair it stays like this until a person does something.
+    at_peace_with(1, 5, Some(Flaw::LeadsWithoutVote), async |c: Arc<Cluster>| {
+        let l = c.takes_its_own_vote().await;
+        sleep(Duration::from_secs(120)).await;
+        let (now, leader) = c.leads().await;
+        assert_eq!((now, leader.members().iter().filter(|m| m.voter).count()), (l, 3));
+        // What a person can do about it: `kermanich member hand-over`.
+        leader.hand_over().await.unwrap();
+        c.all_vote(20).await;
+    });
+}
+/// Who was the active OpenBao and is off now must not look like it for ever.
+#[test]
+fn what_a_member_said_of_its_openbao_does_not_outlive_it() {
+    use kermanich_proto::{cluster::Beside, secrets::Standing};
+    at_peace(1, 3, async |c: Arc<Cluster>| {
+        let (l, leader) = c.leads().await;
+        let other = (l + 1) % 3;
+        let store = c.slots.lock().unwrap()[other].store.clone().unwrap();
+        let says = Beside {
+            now: Some(Standing { active: true, applied: 7, votes: vec![], led: true }),
+            before: Some(5),
+        };
+        store.tell_beside(says.clone());
+        let id = store.id();
+        drop(store);
+        let heard = || leader.members().into_iter().find(|m| m.id == id).unwrap();
+        c.fill(5).await;
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(heard().beside, Some(says));
+        c.kill(other);
+        sleep(Duration::from_secs(6)).await;
+        let m = heard();
+        assert!(m.beside.is_none() && m.applied.is_some_and(|a| a.1 >= Duration::from_secs(5)), "{m:?}");
+    });
+}
+/// A person takes two of five out. The lead goes to each of these two, at every moment of that.
+#[test]
+fn the_lead_moves_while_two_are_taken_out() {
+    let mut at: BTreeMap<(usize, bool), u32> = BTreeMap::new();
+    let (mut seed, mut without) = (0, 0);
+    for second in [false, true] {
+        for wait in 0..60 {
+            seed += 1;
+            let (when, voteless) = at_peace(seed, 5, async |c: Arc<Cluster>| {
+                let (l, leader) = c.leads().await;
+                let two = [(l + 1) % 5, (l + 2) % 5];
+                let ids = two.map(|i| c.slots.lock().unwrap()[i].store.as_ref().unwrap().id());
+                let order = {
+                    let leader = leader.clone();
+                    tokio::spawn(async move { leader.retire_members(&ids).await })
+                };
+                sleep(Duration::from_millis(wait)).await;
+                let when = leader.sets();
+                let when = (when.0, leader.members().len() == 5);
+                leader.push_to(ids[usize::from(second)]).await;
+                let mut voteless = false;
+                for _ in 0..200 {
+                    sleep(Duration::from_millis(5)).await;
+                    voteless |= c.leader().is_some_and(|x| x.1.sets() == (1, false));
+                }
+                order.abort();
+                // Whoever is out for good gets in again as a new one, and then all five vote.
+                c.settle().await;
+                c.all_vote(30).await;
+                c.fill(5).await;
+                (when, voteless)
+            });
+            *at.entry(when).or_default() += 1;
+            without += u32::from(voteless);
+        }
+    }
+    eprintln!(
+        "sets of voters and still five members when the lead moved: {at:?}; {without} had a leader without a vote"
+    );
+    assert!(at.keys().any(|k| k.0 == 2) && at.keys().filter(|k| k.0 == 1).count() == 2, "every step: {at:?}");
+    assert!(without > 0, "no run had what this is about");
+}
+#[test]
+fn who_gets_the_lead_from_one_without_a_vote_dies() {
+    let mut seen = 0;
+    for seed in 0..60 {
+        seen += at_peace(seed, 5, async |c: Arc<Cluster>| {
+            let l = c.takes_its_own_vote().await;
+            let leader = c.leads().await.1;
+            // From now on it may ask the next one at any moment.
+            let mut asked = leader.leading();
+            let heir = loop {
+                let heir = leader.next_leader();
+                if tokio::time::timeout(Duration::from_millis(1), asked.wait_for(|l| l.me.is_none()))
+                    .await
+                    .is_ok()
+                {
+                    break heir.unwrap();
+                }
+            };
+            sleep(between(0, 25_000)).await;
+            let heir = c.stores().into_iter().find(|(_, s)| s.id() == heir).unwrap().0;
+            let had = c.leader().map(|x| x.0) == Some(heir);
+            if seed % 2 == 0 {
+                c.kill(heir)
+            } else {
+                c.crash(heir)
+            }
+            let since = Instant::now();
+            while c.leader().is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            // No longer than after the death of any leader.
+            assert!(since.elapsed() < Duration::from_secs(5), "seed {seed}: {:?}", since.elapsed());
+            c.fill(5).await;
+            c.start(heir).await;
+            c.all_vote(40).await;
+            assert!(c.leader().is_some_and(|x| x.1.sets().1), "{l} led without a vote");
+            u32::from(!had)
+        });
+    }
+    eprintln!("{seen} of 60 died before they led");
+    assert!(seen > 10);
+}
+/// It has stood like this for a while, and now the machines get the new programs, one after the other.
+#[test]
+fn an_installation_in_that_state_comes_out_with_the_new_programs() {
+    for seed in 0..15 {
+        at_peace_with(seed, 5, Some(Flaw::LeadsWithoutVote), async |c: Arc<Cluster>| {
+            let l = c.takes_its_own_vote().await;
+            sleep(Duration::from_secs(60)).await;
+            let stands = c.leads().await;
+            assert_eq!((stands.0, stands.1.members().iter().filter(|m| m.voter).count()), (l, 3));
+            drop(stands);
+            // The one that leads is the first, one in the middle, or the last.
+            let mut order: Vec<usize> = (0..5).filter(|i| *i != l).collect();
+            order.insert([0, 2, 4][seed as usize % 3], l);
+            for i in order {
+                c.slots.lock().unwrap()[i].flaw = None;
+                // In order, as systemd ends it, or not.
+                if seed % 2 == 0
+                    && let Some((now, s)) = c.leader()
+                    && now == i
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), s.hand_over()).await;
+                }
+                c.kill(i);
+                c.start(i).await;
+                c.leads().await;
+                sleep(Duration::from_secs(3)).await;
+                c.fill(3).await;
+            }
+            c.all_vote(20).await;
+        });
+    }
+}
+#[test]
+fn a_member_that_knows_nobody_any_more_is_replaced() {
+    for seed in 0..5 {
+        at_peace_with(seed, 5, Some(Flaw::RetiresBlindly), async |c: Arc<Cluster>| {
+            let away = (c.leads().await.0 + 1) % 5;
+            c.crash(away);
+            for i in (0..5).filter(|i| *i != away) {
+                c.replace(i, 100 + i as u8);
+                c.start(i).await;
+                let name = place(i, 100 + i as u8).name;
+                let end = Instant::now() + Duration::from_secs(60);
+                // Until the change is over: another machine less in the middle of it would take the majority.
+                loop {
+                    let l = c.leads().await.1;
+                    let all = l.members();
+                    if l.settled() && all.len() == 5 && all.iter().any(|m| m.place.name == name && m.voter) {
+                        break;
+                    }
+                    assert!(Instant::now() < end, "{name} does not get in: {}", l.why_alone());
+                    sleep(Duration::from_millis(200)).await;
+                }
+            }
+            c.start(away).await;
+            c.settle().await;
+            // It is in as a new one first, and then the old one goes.
+            let new = |l: &DiskStore| l.members().iter().all(|m| !m.place.name.ends_with("-0"));
+            let end = Instant::now() + Duration::from_secs(20);
+            while !new(&c.leads().await.1) {
+                assert!(
+                    Instant::now() < end,
+                    "it came back as the old one: {}",
+                    c.leads().await.1.why_alone()
+                );
+                sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+}
+
+// ---- a member that is away while others are exchanged ----
+
+impl Cluster {
+    /// One of three votes is away. A new machine joins meanwhile and is to take the place of another one.
+    /// Gives the leader, who is away, the new one, and who is to go.
+    async fn one_away(self: &Arc<Self>) -> (usize, usize, usize, usize) {
+        let (l, leader) = self.leads().await;
+        let votes = |i: &usize| {
+            let id = self.slots.lock().unwrap()[*i].store.as_ref().unwrap().id();
+            leader.members().iter().any(|m| m.id == id && m.voter)
+        };
+        let (others, listens): (Vec<usize>, Vec<usize>) = (0..4).filter(|i| *i != l).partition(votes);
+        let (away, goes, new) = (others[0], others[1], listens[0]);
+        self.crash(away);
+        self.replace(new, 200);
+        self.start(new).await;
+        let name = place(new, 200).name;
+        self.until(60, "the new machine has joined", |l| {
+            let all = l.members();
+            l.settled() && all.len() == 4 && all.iter().any(|m| m.place.name == name && m.applied.is_some())
+        })
+        .await;
+        // It has everything, and could take a place.
+        sleep(Duration::from_secs(3)).await;
+        (l, away, new, goes)
+    }
+    async fn until(&self, within: u64, what: &str, is: impl Fn(&DiskStore) -> bool) {
+        let end = Instant::now() + Duration::from_secs(within);
+        while !is(&self.leads().await.1) {
+            assert!(
+                Instant::now() < end,
+                "not after {within} s: {what}: {}",
+                self.leads().await.1.why_alone()
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    fn id(&self, i: usize) -> u64 {
+        self.slots.lock().unwrap()[i].store.as_ref().unwrap().id()
+    }
+}
+fn all_of(s: &DiskStore) -> Vec<(String, crate::Entry)> {
+    s.snapshot().scan("fill", "", None, usize::MAX)
+}
+/// What the release of 23 December 2026 allows. Two of three votes are there, and still nobody leads. A person ends
+/// that without any loss, as in the docs ("Members are lost").
+#[test]
+fn two_that_do_not_know_each_other_and_the_way_out() {
+    for seed in 0..15 {
+        at_peace_with(seed, 4, Some(Flaw::RetiresBlindly), async |c: Arc<Cluster>| {
+            c.fill(5).await;
+            let (l, away, new, goes) = c.one_away().await;
+            c.fill(20).await;
+            let leader = c.leads().await.1;
+            // The one that goes is there and well: somebody moves it to another machine.
+            let known: Vec<u64> = c.stores().iter().map(|(_, s)| s.id()).collect();
+            leader.retire_members(&[c.id(goes)]).await.unwrap();
+            assert!(known.contains(&c.id(new)));
+            c.fill(30).await;
+            let (all, last) = (all_of(&leader), leader.snapshot().revision());
+            drop(leader);
+            c.crash(l);
+            c.start(away).await;
+            let end = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < end {
+                assert!(c.leader().is_none(), "seed {seed}: so there is nothing to repair");
+                sleep(Duration::from_millis(500)).await;
+            }
+            // `kermanich status` on both shows how far each is.
+            let at = |i: usize| c.slots.lock().unwrap()[i].store.as_ref().unwrap().reaches();
+            let says = c.slots.lock().unwrap()[new].store.as_ref().unwrap().unknown_to();
+            assert_eq!(says, [name(away)], "what `kermanich status` and `doctor` tell");
+            assert!(
+                at(new) > at(away),
+                "the one that knows most is easy to see: {:?} {:?}",
+                at(new),
+                at(away)
+            );
+            // All others are off for good, and it goes on alone.
+            c.replace(away, 201);
+            c.replace(l, 201);
+            c.kill(new);
+            let (disk, place) = {
+                let s = &c.slots.lock().unwrap()[new];
+                (s.disk.clone(), s.place.clone())
+            };
+            let o = Options { place, files: Arc::new(disk), ..c.options.clone() };
+            let r = crate::recover(Path::new(DIR), &o).unwrap();
+            assert!(r.last >= last, "seed {seed}: {r:?}, and {last} was confirmed");
+            drop(o);
+            c.start(new).await;
+            assert_eq!(c.leads().await.0, new);
+            assert_eq!(all_of(&c.leads().await.1), all, "seed {seed}: something that was confirmed is lost");
+            // And three again.
+            c.start(away).await;
+            c.start(l).await;
+            c.until(60, "three votes", |l| l.members().iter().filter(|m| m.voter).count() == 3).await;
+            c.fill(5).await;
+        });
+    }
+}
+#[test]
+fn nobody_goes_while_a_vote_is_away_that_has_not_got_the_newest_list() {
+    let never = std::cell::Cell::new(0);
+    for seed in 0..15 {
+        at_peace(seed, 4, async |c: Arc<Cluster>| {
+            let (mut l, away, new, mut goes) = c.one_away().await;
+            if seed % 2 == 1 {
+                // The one that leads now started after it went: `silent` in the list, and not `silent for`.
+                c.kill(goes);
+                c.start(goes).await;
+                sleep(Duration::from_secs(4)).await;
+                c.leads().await.1.hand_over().await.unwrap();
+                sleep(Duration::from_secs(4)).await;
+                assert_eq!(c.leads().await.0, goes);
+                (l, goes) = (goes, l);
+            }
+            c.fill(5).await;
+            let leader = c.leads().await.1;
+            let (gone, missing) = (c.id(goes), name(away));
+            let heard = leader.members().into_iter().find(|m| m.place.name == missing).unwrap().applied;
+            assert!(heard.is_none_or(|a| a.1 > Duration::from_secs(3)));
+            never.set(never.get() + u32::from(heard.is_none()));
+            let e = leader.retire_members(&[gone]).await.unwrap_err().to_string();
+            assert!(e.contains(&format!("{missing} votes and is silent")), "{e}");
+            assert!(e.ends_with(&format!("kermanich member retire {missing}")), "{e}");
+            assert_eq!(leader.members().iter().filter(|m| m.voter).count(), 3);
+            if seed % 3 == 0 {
+                // The one that is away may go: the new one takes its place.
+                let id = leader.members().iter().find(|m| m.place.name == missing).unwrap().id;
+                leader.retire_members(&[id]).await.unwrap();
+                c.crash(l);
+                assert_ne!(c.leads().await.0, l);
+                c.fill(5).await;
+                return;
+            }
+            // It comes back, and then the other one may go. After that any one may be lost.
+            c.start(away).await;
+            leader.retire_members(&[gone]).await.unwrap();
+            let lost = [l, away, new][fastrand::usize(0..3)];
+            c.crash(lost);
+            sleep(Duration::from_secs(10)).await;
+            assert_ne!(c.leads().await.0, lost);
+            c.fill(5).await;
+        });
+    }
+    assert!((1..15).contains(&never.get()), "both cases: {}", never.get());
+}
+/// Neither of them can be taken out alone, because the other one is away too.
+#[test]
+fn two_dead_of_five_go_in_one_order() {
+    for seed in 0..15 {
+        at_peace(seed, 5, async |c: Arc<Cluster>| {
+            let (l, leader) = c.leads().await;
+            let dead = [(l + 1) % 5, (l + 2) % 5];
+            let ids = dead.map(|i| c.id(i));
+            dead.iter().for_each(|i| c.crash(*i));
+            sleep(Duration::from_secs(4)).await;
+            // Nothing has changed since they went, so each of them has the newest list, but nobody hears them.
+            let e = leader.retire_members(&ids[..1]).await.unwrap_err().to_string();
+            assert!(e.contains("only 1, 3 or 5") || e.contains("kermanich member retire"), "{e}");
+            if seed % 2 == 0 {
+                // With one new machine, which waits for a second one then.
+                c.replace(dead[0], 200);
+                c.slots.lock().unwrap()[dead[0]].fresh = false;
+                c.start(dead[0]).await;
+                let new = place(dead[0], 200);
+                leader.add_member(c.id(dead[0]), new, &Program::this()).await.unwrap();
+                sleep(Duration::from_secs(4)).await;
+                let e = leader.retire_members(&ids[..1]).await.unwrap_err().to_string();
+                let both = dead.map(name).map(|n| format!(" {n}"));
+                assert!(both.iter().all(|n| e.split("retire").last().unwrap().contains(n)), "{e}");
+            }
+            leader.retire_members(&ids).await.unwrap();
+            let all = leader.members();
+            assert_eq!(all.iter().filter(|m| m.voter).count(), 3, "{all:?}");
+            assert!(all.iter().all(|m| !ids.contains(&m.id)));
+            c.fill(5).await;
+        });
+    }
 }

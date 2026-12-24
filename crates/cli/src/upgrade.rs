@@ -6,6 +6,7 @@
 //! The order is that of kubeadm: first what decides, then what carries out, so that an agent is never newer
 //! than the core. It goes over SSH like k0sctl, because the first upgrade starts from programs that know
 //! nothing about upgrades, and so that no program in the cluster may replace programs.
+mod care;
 mod order;
 mod site;
 
@@ -18,6 +19,7 @@ use crate::{
     show::clean,
     unexpected, usage,
 };
+use care::Care;
 use clap::{Args, Subcommand};
 use kermanich_model::Value;
 use kermanich_proto::{
@@ -28,9 +30,10 @@ use kermanich_proto::{
 };
 use kermanich_release::Version;
 use kermanich_setup::{
+    backup::Ready,
     bundle::{MANIFEST, Manifest},
     units::LIB,
-    upgrade::Part,
+    upgrade::{Awaits, Part},
 };
 use order::*;
 use site::TOOL;
@@ -53,6 +56,9 @@ pub struct Upgrade {
     /// Only say whether there is something newer, and whether this release was taken back.
     #[arg(long, conflicts_with_all = ["from", "version"])]
     check: bool,
+    /// Go on without a good backup of the installation. The reason goes into the audit log.
+    #[arg(long, value_name = "REASON")]
+    without_backup: Option<String>,
     #[command(flatten)]
     how: How,
     #[command(subcommand)]
@@ -105,6 +111,10 @@ pub enum MachineCommand {
     Back {
         part: String,
     },
+    /// What this machine is to get: name and id of the bundle, and in hex why there is no backup. Without them nothing.
+    Expect {
+        words: Vec<String>,
+    },
     HandOver,
     Raise {
         to: u32,
@@ -132,6 +142,15 @@ pub async fn machine(c: MachineCommand) -> Out {
             kermanich_setup::upgrade::replace(part(&p)?, &from, &origin, say).await?
         }
         MachineCommand::Back { part: p } => kermanich_setup::upgrade::back(part(&p)?, say).await?,
+        MachineCommand::Expect { words } => kermanich_setup::upgrade::expect(match &words[..] {
+            [] => None,
+            [name, id] => Some(Awaits { name: name.clone(), id: id.clone(), without_backup: None }),
+            [name, id, why] => {
+                let why = care::unhex(why).ok_or_else(|| usage("a reason in hex that is not empty"))?;
+                Some(Awaits { name: name.clone(), id: id.clone(), without_backup: Some(why) })
+            }
+            _ => return Err(usage("a name, an id and a reason, or nothing")),
+        })?,
         MachineCommand::HandOver => cluster(ClusterRequest::HandOver).await.map(|_| ())?,
         MachineCommand::Raise { to } => cluster(ClusterRequest::RaiseFormat { to }).await.map(|_| ())?,
         MachineCommand::Tidy => kermanich_setup::upgrade::tidy()?,
@@ -148,17 +167,19 @@ async fn core() -> Result<Core, Fault> {
     };
     let ClusterReply::Nodes(nodes) = cluster(ClusterRequest::Nodes).await? else { return Err(unexpected()) };
     let Reply::Status(status) = crate::ask(Request::Status, 10.0).await? else { return Err(unexpected()) };
-    let format = match cluster(ClusterRequest::Format).await {
-        Ok(ClusterReply::Format { now, .. }) => now,
+    let (format, behind) = match cluster(ClusterRequest::Format).await {
+        Ok(ClusterReply::Format { now, behind, .. }) => (now, behind),
         // The first release does not know the question.
-        Err(f) if f.code == "BadRequest" => 1,
+        Err(f) if f.code == "BadRequest" => (1, vec![]),
         Err(f) => return Err(f),
         Ok(_) => return Err(unexpected()),
     };
     let settled = status.get("settled").and_then(Value::as_bool) == Some(true);
-    Ok(Core { members, nodes, settled, format })
+    Ok(Core { members, nodes, settled, format, behind })
 }
 
+/// How long OpenBao may take to choose who leads. It was 13 s after all machines had restarted together.
+const LEADS: Duration = Duration::from_secs(60);
 fn stop(why: impl Into<String>) -> Fault {
     Fault::new("Upgrade", why)
 }
@@ -235,6 +256,9 @@ pub async fn run(u: Upgrade) -> Out {
             return Ok((format!("{}: release {} for {}\n", at.display(), m.program.name, m.cpu), 0));
         }
         Some(_) if !u.from.is_empty() => return Err(usage("--from is for the way forward only")),
+        Some(_) if u.without_backup.is_some() => {
+            return Err(usage("--without-backup is for the way forward only"));
+        }
         Some(UpgradeCommand::Back) => (Goal::Back, u.how, false),
         Some(UpgradeCommand::Finish) => (Goal::Back, u.how, true),
         None => {
@@ -265,7 +289,7 @@ pub async fn run(u: Upgrade) -> Out {
     for n in site.hosts.keys() {
         tool_there(&site, n, &goal, &programs.folders).await?;
     }
-    let all = site.look().await;
+    let mut all = look_first(&site, &goal, since).await;
     if finish {
         return finishes(&site, &all, since).await;
     }
@@ -273,13 +297,86 @@ pub async fn run(u: Upgrade) -> Out {
     if !no.is_empty() {
         return Err(stop(format!("this cannot begin:\n  {}", no.join("\n  "))));
     }
-    let start = Start::of(&all, &how.without)
-        .ok_or_else(|| stop("no core answers").fix("kermanich doctor, on a member"))?;
-    let plan = show_plan(&goal, &all);
-    if how.plan || left(&goal, &all).is_empty() {
+    let started = |all: &All| {
+        let no = || stop("no core answers").fix("kermanich doctor, on a member");
+        Start::of(all, &how.without).ok_or_else(no)
+    };
+    let mut start = started(&all)?;
+    if goal == Goal::Back && left(&goal, &all).is_empty() {
+        return Ok((nothing_from_before(&all).map_err(stop)?, 0));
+    }
+    let mut plan = show_plan(&goal, &all);
+    let nothing = left(&goal, &all).is_empty();
+    let care = match goal {
+        Goal::Forward(_) if !nothing => Some(Care::of(&goal, &all, u.without_backup.as_deref())?),
+        _ => None,
+    };
+    let mut backup = None;
+    if let Some(c) = &care {
+        if c.looks() {
+            backup = Some(care::look(&site, &all, false, since).await);
+        }
+        plan += &format!("\n{}\n", c.line(backup.as_ref()));
+    }
+    if how.plan {
         return Ok((plan, 0));
     }
-    agreed(&plan, how.yes)?;
+    // Nobody has to say yes to what cannot begin.
+    let mut needed = false;
+    if care == Some(Care::Backup) {
+        match backup {
+            Some(Err(f)) => return Err(care::no_backup(&f)),
+            Some(Ok(r)) => needed = !matches!(r, Ready::Good { .. }),
+            None => {}
+        }
+    }
+    if !nothing {
+        agreed(&plan, how.yes)?;
+    }
+    if needed {
+        let made = care::look(&site, &all, true, since).await.map_err(|f| care::no_backup(&f))?;
+        if let Ready::Good { name, .. } | Ready::Made { name, .. } = made {
+            tell(since, format!("the backup is good: {name}"));
+        }
+        // It took its time, and nobody has watched the machines meanwhile.
+        all = look_first(&site, &goal, since).await;
+        let no = reasons(&goal, &all, &how.without);
+        if !no.is_empty() {
+            return Err(stop(format!("this cannot begin any more:\n  {}", no.join("\n  "))));
+        }
+        start = started(&all)?;
+    }
+    let mut why = care::kept(&all);
+    if goal == Goal::Back && why.is_some() {
+        // The core from before does not know this. While the new one leads, it can still be written down.
+        let _ = noted(why.take(), since).await;
+    }
+    match &care {
+        Some(Care::Without(w)) => why = Some(w.clone()),
+        Some(Care::Backup | Care::Tests) => why = None,
+        _ => {}
+    }
+    if nothing {
+        why = noted(why, since).await;
+    }
+    let expects = |cpu: &str, why: &Option<String>| {
+        let m = goal.brings(cpu)?;
+        Some(Awaits { name: m.program.name.clone(), id: m.id(), without_backup: why.clone() })
+    };
+    for (n, s) in &all {
+        let Ok(s) = s else { continue };
+        let to = expects(&s.machine.cpu, &why);
+        // Somebody may have brought the same programs with `setup`. Then only an older note is wrong.
+        if s.machine.awaits == to || nothing && s.machine.awaits.is_none() {
+            continue;
+        }
+        expect(&site, n, to)
+            .await
+            .map_err(|e| stop(format!("{n}: {e}")).fix("run the same command again"))?;
+    }
+    if nothing {
+        return Ok((plan, 0));
+    }
     let done = go(&site, &goal, &start, &programs, since).await;
     let (said, next) = match goal {
         Goal::Forward(_) => (
@@ -293,11 +390,42 @@ pub async fn run(u: Upgrade) -> Out {
     };
     match done {
         Ok(()) => {
+            if why.is_some() && noted(why, since).await.is_none() {
+                // Without this the same command, given again, writes it once more.
+                for (n, s) in &all {
+                    let Ok(s) = s else { continue };
+                    if let Err(e) = expect(&site, n, expects(&s.machine.cpu, &None)).await {
+                        tell(since, format!("{n}: {e}"));
+                    }
+                }
+            }
             programs.done();
-            Ok((said.into(), 0))
+            let forward = matches!(goal, Goal::Forward(_));
+            Ok((said.to_owned() + &if forward { pages(&all) } else { String::new() }, 0))
         }
         Err(f) if f.fix.is_empty() => Err(f.fix(next)),
         Err(f) => Err(f),
+    }
+}
+async fn expect(site: &Site, n: &str, to: Option<Awaits>) -> Result<(), String> {
+    let words = to.map_or(String::new(), |a| {
+        let why = a.without_backup.map_or(String::new(), |w| format!(" {}", care::hex(&w)));
+        format!(" {} {}{why}", a.name, a.id)
+    });
+    site.tool(n, &format!("machine expect{words}"), 60).await.map(drop)
+}
+/// Writes into the audit log why it began without a good backup. Gives the reason back if the core did not take it.
+async fn noted(why: Option<String>, since: Instant) -> Option<String> {
+    let reason = why?;
+    match cluster(ClusterRequest::WithoutBackup { reason: reason.clone() }).await {
+        Ok(_) => None,
+        Err(f) => {
+            tell(
+                since,
+                format!("the audit log did not take why there was no good backup ({}): {reason}", f.text),
+            );
+            Some(reason)
+        }
     }
 }
 fn unreached(site: &Site, n: &str, e: &str) -> Fault {
@@ -320,6 +448,31 @@ async fn tool_there(site: &Site, n: &str, goal: &Goal, from: &[PathBuf]) -> Resu
     done.map_err(|e| stop(format!("{n}: {e}")))
 }
 
+/// Before anything is changed. After a restart OpenBao needs some seconds until one of them leads, and that is no fault.
+async fn look_first(site: &Arc<Site>, goal: &Goal, since: Instant) -> All {
+    let (begun, mut said) = (Instant::now(), false);
+    loop {
+        let all = site.look().await;
+        let cut = cut_off(&all);
+        if *goal == Goal::Back || cut.is_empty() || begun.elapsed() > LEADS {
+            return all;
+        }
+        if !said {
+            let who: Vec<&str> = cut.iter().map(|(n, _)| n.as_str()).collect();
+            let s = LEADS.as_secs();
+            tell(
+                since,
+                format!(
+                    "  waiting up to {s} s: the OpenBao of {} sees no member that leads. After a restart that is \
+                     normal for some seconds",
+                    who.join(", ")
+                ),
+            );
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 async fn go(
     site: &Arc<Site>,
     goal: &Goal,
@@ -407,6 +560,8 @@ async fn step(site: &Site, goal: &Goal, s: &Step, all: &All, from: &Programs) ->
     }
     if s.part == Part::Agent {
         files.extend(kermanich_setup::upgrade::gobgp_archives(&folder, cpu));
+        files.extend(kermanich_setup::upgrade::restic_program(&folder, cpu));
+        files.extend(Some(folder.join(kermanich_setup::PROXY)).filter(|f| f.is_file()));
     }
     files.push(folder.join(MANIFEST));
     for f in files {
@@ -463,8 +618,8 @@ async fn finishes(site: &Arc<Site>, all: &All, since: Instant) -> Out {
     let name = Program::this().name;
     if c.format < FORMAT {
         let plan = format!(
-            "All {} machines have release {name}. The store has format {}, and from now on format {FORMAT} may \
-             be written.\nTHIS ENDS THE WAY BACK: the programs from before will refuse to start on this store.\n",
+            "All {} machines, their agents and engines have programs of release {name} that read format {FORMAT}. The \
+             store has format {}, and from now on format {FORMAT} may be written.\nTHIS ENDS THE WAY BACK: the programs from before will refuse to start on this store.\n",
             all.len(),
             c.format
         );

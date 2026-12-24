@@ -1,0 +1,75 @@
+{
+  "cloud": {
+    "ceph": "shop-96",
+    "released": true,
+    "zone": "shop-95"
+  },
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000002n",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000002p",
+    "secret": "01jfk3v8m2000000000000002q",
+    "version": 88
+  },
+  "node": "01jfk3v8m2000000000000001t",
+  "order": 59,
+  "snapshots": [
+    89,
+    90
+  ],
+  "state": [
+    82,
+    "Ready"
+  ],
+  "text": "shop-83",
+  "trashed_at": 84,
+  "trim": {
+    "at": 91,
+    "back": 92,
+    "held": 93,
+    "text": "shop-94"
+  },
+  "volume": "01jfk3v8m2000000000000001s",
+  "want": {
+    "Image": {
+      "bytes": 69,
+      "filesystem": "shop-70",
+      "first": true,
+      "from": {
+        "at": 78,
+        "key": {
+          "namespace": "01jfk3v8m2000000000000002f",
+          "secret": "01jfk3v8m2000000000000002g",
+          "version": 81
+        },
+        "volume": "01jfk3v8m2000000000000002d"
+      },
+      "is": {
+        "cluster": "shop-60",
+        "login": {
+          "namespace": "01jfk3v8m20000000000000022",
+          "secret": "01jfk3v8m20000000000000023",
+          "version": 68
+        },
+        "monitors": [
+          "shop-61",
+          "shop-62"
+        ],
+        "pool": "shop-63",
+        "space": "shop-64",
+        "user": "shop-65"
+      },
+      "key": {
+        "namespace": "01jfk3v8m20000000000000027",
+        "secret": "01jfk3v8m20000000000000028",
+        "version": 73
+      },
+      "over": "Off",
+      "snapshots": {
+        "every": 74,
+        "keep": 75
+      },
+      "take": 76
+    }
+  }
+}

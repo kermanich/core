@@ -47,11 +47,14 @@ All of them stand below `spec`. How to read the table: [Kinds](index.md#how-to-r
 | `snapshots` | fields below |  | in place | Earlier states on the same disk, for mistakes. They are no backup, and go first when the disk is nearly full. |
 | `snapshots.every` | time, such as `30s` | **required** | in place | How often one is made, such as 1h. |
 | `snapshots.keep` | time, such as `30s` | **required** | in place. Less loses older snapshots, so a person signs | How long each one stays, such as 2d. |
-| `from` | text |  | in place | A snapshot to begin with, as in Volume/uploads@2026-12-21T10:00:00Z. Read once, when the disk is made. |
+| `backup` | fields below |  | in place | Copies of all files in the place of `kermanich backup setup`, for the day when the disk is gone. The content is as after a power cut, and a database has to survive that by itself. A `Postgres` has none yet (planned): use `pg_dump`. |
+| `backup.every` | time, such as `30s` | **required** | in place | How often one is made, such as 24h. At least 1h. A file that has changed is read from its beginning to its end, so large files that change need a large number here. |
+| `backup.keep` | time, such as `30s` | **required** | in place. Less loses older backups, so a person signs | How long each one stays, such as 30d. The last good one stays as long as the volume exists, and all of them this long after its delete. |
+| `from` | text |  | in place | What to begin with. A snapshot, as in Volume/uploads@2026-12-21T10:00:00Z, or a backup, as in Volume/uploads@backup/2026-12-21T10:00:00Z. Read once, when the disk is made. |
 
 ## Planned
 
-These names are kept for later. A file that uses one is refused: `maxSize`, `performance`, `encryption`, `backup`, `requires`, `provider`.
+These names are kept for later. A file that uses one is refused: `maxSize`, `performance`, `encryption`, `requires`, `provider`.
 
 ## Operations
 
@@ -59,6 +62,7 @@ These names are kept for later. A file that uses one is refused: `maxSize`, `per
 
 | Operation | What it loses |
 |---|---|
+| `backup-key` | the secrecy of its backups. Whoever has their password and reaches the place can read all of them, so a person signs |
 | `destroy` | everything on the disk and its snapshots, so a person signs |
 | `snapshot` | nothing |
 

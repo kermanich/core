@@ -9,6 +9,7 @@ pub mod bundle;
 pub mod disk;
 mod files;
 pub mod handing;
+pub mod keeper;
 pub mod leave;
 pub mod member;
 mod plain;
@@ -16,9 +17,10 @@ pub mod restore;
 pub mod uninstall;
 pub mod units;
 pub mod upgrade;
+pub mod volumes;
 
 use files::*;
-use kermanich_courier::bao::{Bao, Health};
+use kermanich_courier::bao::{Bao, Health, NO_LEADER};
 use kermanich_courier::bootstrap::{self, Birth, Config, wait_for};
 use kermanich_courier::login::{LoginKey, Session};
 use kermanich_gitsync::trust::{Source, protocol_of, read_sources};
@@ -63,6 +65,9 @@ const PROGRAMS: [&str; 7] = [
 pub(crate) const AWS: [&str; 3] = ["kermanich-broker-aws", "kermanich-engine-aws", kermanich_types::AWS];
 /// Images that come with a release, as an OCI layout. The agent looks here before it asks a registry.
 pub const IMAGES: &str = "images.tar";
+/// The image of the proxy, which we do not give out: `kermanich release get` fetches it from its makers. The agent looks
+/// here too. It checks every part, so this file has no checksum of its own.
+pub const PROXY: &str = "proxy.tar";
 /// What a folder with programs may lack. Everything else works without it.
 pub(crate) fn may_lack(name: &str) -> bool {
     name == IMAGES || AWS.contains(&name)
@@ -105,6 +110,8 @@ const USERS: [&str; 7] = [
     "openbao",
 ];
 pub const SOCKET: &str = "/run/openbao/bao.sock";
+/// Where members talk to its API. The port after it is for the copies of its data.
+pub(crate) const BAO_PORT: u16 = 8200;
 const UNITS: &str = "/etc/systemd/system";
 const ETC: &str = "/etc/kermanich";
 const SEAL: &str = "/etc/openbao/seal.key";
@@ -150,6 +157,8 @@ pub struct Options {
     pub store_disk: Option<PathBuf>,
     /// This machine gets no copies until a person opens it.
     pub no_programs: bool,
+    /// Only packages and programs, for an image from which machines are made. Nothing runs, and it has no name.
+    pub image: bool,
 }
 
 const DATA: &str = "/var/lib/kermanich";
@@ -214,6 +223,9 @@ pub async fn run(o: Options, say: &mut (dyn FnMut(String) + Send)) -> Done {
     if let Some(t) = s.o.join.clone() {
         return s.plain(&t).await;
     }
+    if s.o.image {
+        return s.image();
+    }
     if let Some(t) = &s.o.member {
         s.o.installation = Some(t.installation.clone());
         if s.o.kit.is_none() && !t.asks {
@@ -273,10 +285,19 @@ async fn newest_format() -> Done {
     use kermanich_proto::{client::Request, cluster::ClusterRequest, version::FORMAT};
     let q = Request::Cluster(ClusterRequest::RaiseFormat { to: FORMAT });
     let at = Path::new("/run/kermanich/client.sock");
-    match wire::call::<_, kermanich_proto::client::Reply>(at, &q).await {
-        Ok(_) => Ok(()),
-        Err(f) => Err(fault(format!("the new store does not take format {FORMAT}: {}", f.text))
-            .fix("kermanich upgrade finish")),
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let f = match wire::call::<_, kermanich_proto::client::Reply>(at, &q).await {
+            Ok(_) => return Ok(()),
+            Err(f) => f,
+        };
+        // The agent of this machine may still be greeting the core.
+        if f.code == "Refused" && tokio::time::Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        }
+        return Err(fault(format!("the new store does not take format {FORMAT}: {}", f.text))
+            .fix("kermanich upgrade finish"));
     }
 }
 
@@ -373,7 +394,7 @@ impl Setup<'_> {
             }
         }
         if let (true, Some(from)) = (missing.is_empty(), self.o.from.clone()) {
-            if self.o.join.is_none() {
+            if !self.only_runs_programs() {
                 copy.extend(AWS.into_iter().filter(|p| from.join(p).is_file()));
             }
             copy.extend([IMAGES].into_iter().filter(|p| from.join(p).is_file()));
@@ -386,7 +407,7 @@ impl Setup<'_> {
                         from.display(),
                         bundle::MANIFEST
                     ));
-                    let plain = self.o.join.is_some();
+                    let plain = self.only_runs_programs();
                     let names = if plain { self.wanted().to_vec() } else { [&PROGRAMS[..], &AWS].concat() };
                     let names = [&names[..], &[IMAGES]].concat();
                     bundle::Manifest::of(&from, Program::this(), &names)?
@@ -530,7 +551,8 @@ impl Setup<'_> {
             let o = Command::new("dpkg-query").args(["-W", "-f=${Status}", p]).output();
             !o.is_ok_and(|o| o.stdout == b"install ok installed")
         };
-        let tpm = Path::new("/dev/tpmrm0").exists().then_some(TPM_PACKAGE);
+        // Whoever makes an image does not know which of its machines will have one.
+        let tpm = (self.o.image || Path::new("/dev/tpmrm0").exists()).then_some(TPM_PACKAGE);
         let missing: Vec<&str> = self.packages_wanted().into_iter().chain(tpm).filter(there).collect();
         if missing.is_empty() {
             return Ok(());
@@ -622,7 +644,7 @@ impl Setup<'_> {
         }
         self.links()?;
         if let Some(from) = self.o.from.clone() {
-            upgrade::gobgp(&from)?;
+            upgrade::others(&from)?;
         }
         self.openbao_program()
     }
@@ -671,7 +693,7 @@ impl Setup<'_> {
                     "600",
                     "-o",
                 ];
-                command(Command::new("curl").args(args).arg(&to).arg(url))?;
+                command(Command::new("curl").arg("-q").args(args).arg(&to).arg(url))?;
                 to
             }
         };
@@ -774,6 +796,26 @@ impl Setup<'_> {
         command(Command::new("systemctl").arg("daemon-reload"))
     }
 
+    /// If a new member dies before OpenBao counts it, OpenBao can give the vote to it all the same, and then stay without a
+    /// majority although two of three run. So nobody goes on to the next machine before that. It is no fault if it takes
+    /// longer: others may be away.
+    async fn wait_for_the_vote(&mut self, key: &LoginKey, bao: &Bao) {
+        const LONG: Duration = Duration::from_secs(90);
+        let Some(node) = self.here.as_ref().map(|h| h.openbao.clone()) else { return };
+        let (begun, mut said) = (std::time::Instant::now(), false);
+        while !matches!(key.has_a_vote(bao, &node).await, Ok(true)) {
+            if begun.elapsed() > LONG {
+                let text = "OpenBao does not count this machine yet. Run this command once more before you take \
+                            another member away";
+                return (self.say)(text.into());
+            }
+            if !said {
+                (self.say)("OpenBao has everything, and waits a little before it counts this machine".into());
+                said = true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
     async fn openbao(&mut self) -> Done {
         let data = fs::read_dir("/var/lib/openbao/raft")
             .map_err(|e| fault(format!("/var/lib/openbao/raft: {e}")))?;
@@ -795,7 +837,7 @@ impl Setup<'_> {
             socket: SOCKET,
             socket_mode: "0660",
             socket_owner: ("openbao", "openbao"),
-            port: 8200,
+            port: BAO_PORT,
             audit: AUDIT,
             cluster: self.here.as_ref().map(member::Here::cluster),
         };
@@ -809,7 +851,10 @@ impl Setup<'_> {
             // It brings nothing of its own. The others send it everything, in encrypted form.
             wait_for(&bao, &[Health::Standby, Health::Active], 180).await?;
             let key = LoginKey::load(Path::new(LOGIN)).map_err(|e| fault(format!("{LOGIN}: {e}")))?;
-            return Session::new(key).token(&bao).await.map(|_| ());
+            let session = Session::new(key);
+            session.token(&bao).await?;
+            self.wait_for_the_vote(&session.key, &bao).await;
+            return Ok(());
         }
         let mut health =
             wait_for(&bao, &[Health::NotInitialized, Health::Active, Health::Standby], 60).await?;
@@ -954,7 +999,9 @@ impl Setup<'_> {
             "--now",
             "--quiet",
             "kermanich-audit.timer",
+            "kermanich-backup-login.timer",
             "kermanich-backup.timer",
+            "kermanich-volume-backups.timer",
             units::copies().0,
         ]))?;
         if Path::new(units::ACCOUNTS).is_file() {
@@ -972,7 +1019,7 @@ impl Setup<'_> {
             let off: Vec<&str> = wanted.filter(|u| !is_active(u)).collect();
             let quiet: Vec<_> =
                 sockets.iter().filter(|s| std::os::unix::net::UnixStream::connect(s).is_err()).collect();
-            let courier = if quiet.is_empty() { courier_health(&sockets[1]).await } else { Ok(()) };
+            let courier = if quiet.is_empty() { ask_courier(&sockets[1]).await } else { Ok(()) };
             let placed = match (&self.here, &self.o.member) {
                 (Some(h), None) if off.is_empty() && quiet.is_empty() => h.is_placed(&sockets[0]).await,
                 (Some(h), Some(_)) if off.is_empty() && quiet.is_empty() => h.is_heard(&sockets[0]).await,
@@ -988,6 +1035,14 @@ impl Setup<'_> {
                 return Ok(());
             }
             if Instant::now() > end {
+                // The others are away, and this machine must be able to go on without them, also while somebody repairs that.
+                if let (true, true, Err(f), Ok(())) = (off.is_empty(), quiet.is_empty(), &courier, &placed)
+                    && f.code == NO_LEADER
+                {
+                    mark_store()?;
+                    (self.say)(format!("Ready, but {}. Look at each member: kermanich doctor", f.text));
+                    return Ok(());
+                }
                 let what = match (off.first(), quiet.first(), courier, placed) {
                     (Some(u), ..) => format!("{u} does not stay up"),
                     (_, Some(s), ..) => format!("nobody answers at {}", s.display()),
@@ -1031,8 +1086,12 @@ fn gone(p: &str) -> Done {
             .map_err(|e| fault(e.to_string())),
     }
 }
-/// Whether the courier itself can use OpenBao: our own look at it is as root.
+/// That nobody leads is no fault of this machine.
 async fn courier_health(socket: &Path) -> Done {
+    ask_courier(socket).await.or_else(|f| if f.code == NO_LEADER { Ok(()) } else { Err(f) })
+}
+/// Whether the courier itself can use OpenBao: our own look at it is as root.
+async fn ask_courier(socket: &Path) -> Done {
     let ask = wire::call::<_, secrets::Reply>(socket, &secrets::Request::Health);
     match tokio::time::timeout(Duration::from_secs(5), ask).await {
         Ok(Ok(secrets::Reply::Health(r))) => r.map(|_| ()),
@@ -1090,6 +1149,22 @@ fn for_tests(name: &str, is: Option<Says>, wanted: bool) -> Result<bool, Fault> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who repairs a lost majority must not be stopped by our own setup or upgrade.
+    #[tokio::test]
+    async fn only_that_nobody_leads_is_no_fault_of_this_machine() {
+        let p = std::env::temp_dir().join(format!("kerm-courier-{}", std::process::id()));
+        for (code, passes) in [(NO_LEADER, true), ("OpenBao", false)] {
+            let _ = fs::remove_file(&p);
+            let door = tokio::net::UnixListener::bind(&p).unwrap();
+            let answer = tokio::spawn(wire::serve(door, move |_, _: secrets::Request, _| async move {
+                Ok::<_, Fault>(secrets::Reply::Health(Err(Fault::new(code, "x"))))
+            }));
+            assert_eq!(courier_health(&p).await.is_ok(), passes, "{code}");
+            answer.abort();
+        }
+        fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn a_lock_whose_file_was_removed_locks_nobody_out() {

@@ -73,3 +73,4 @@ How to read the table: [Kinds](index.md#how-to-read-a-page).
 | `identity.tokens[].audience` | text | **required** | Whoever checks it, such as sts.amazonaws.com. |
 | `identity.tokens[].file` | text | **required** | A name in /run/identity. |
 | `logins` | list: `Secret/name` |  | Logins for private registries, such as Secret/ghcr. |
+| `processors` | list: `amd64`, `arm64` |  | Its images exist only for these, so it runs only on machines that have one of them. kermanich fills this in for images of its own. Without it the core looks at no processor. |

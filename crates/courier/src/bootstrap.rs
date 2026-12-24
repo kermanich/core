@@ -170,12 +170,56 @@ pub fn trust_domain(installation: &str) -> String {
 }
 
 /// The last step. Afterwards only three of the five recovery shares can make a new root token.
-/// Everything that OpenBao has, as it is on its disk.
-pub async fn save(bao: &Bao, key: &crate::login::LoginKey, to: &mut std::fs::File) -> Result<(), Fault> {
-    let token = key.log_in(bao, "backup").await.map_err(|f| {
-        f.fix("an OpenBao from before backups does not know this role. It needs a new installation")
-    })?;
-    bao.download("sys/storage/raft/snapshot", &token, to).await
+/// Everything that OpenBao has, from the member that is active. A standby gives what it has itself, without a word, and
+/// that can be old: cut off from the others, it had none of 50 new secrets. Or it answers with a redirect
+/// (`alwaysRedirectPaths` in `internal/http/handler.go` of 2.7.4), which is not followed. `others` are the members that
+/// our own core knows. The login is made there too: our own one may hang, or be cut off, and then it refuses even that
+/// (307 on machines). So nothing goes to a member that does not say that it is the active one.
+pub async fn save(
+    here: &Bao,
+    others: &[Bao],
+    key: &crate::login::LoginKey,
+    to: &mut std::fs::File,
+) -> Result<(), Fault> {
+    use std::io::Seek;
+    const NONE: &str = "no member of OpenBao is the active one, as far as this machine can see";
+    let none = |more: String| odd(format!("{NONE}{more}")).fix("kermanich doctor on each member");
+    let mut why = none(String::new());
+    let begin = std::time::Instant::now();
+    // The active one may change in the middle. What came until then is thrown away.
+    while begin.elapsed() < std::time::Duration::from_secs(30) {
+        for bao in std::iter::once(here).chain(others) {
+            match bao.health().await {
+                Ok(Health::Active) => {}
+                Ok(_) => continue,
+                Err(f) => {
+                    why = none(format!(". One of them: {}", f.text));
+                    continue;
+                }
+            }
+            let token = match key.log_in(bao, "backup").await {
+                Ok(t) => t,
+                Err(f) if f.text.contains("could not be found") => {
+                    let from_before =
+                        "this OpenBao is from before there were backups. It needs a new installation";
+                    return Err(f.fix(from_before));
+                }
+                Err(f) => {
+                    why = f;
+                    continue;
+                }
+            };
+            to.set_len(0).and_then(|()| to.rewind()).map_err(|e| odd(format!("cannot be stored: {e}")))?;
+            match bao.download("sys/storage/raft/snapshot", &token, to).await {
+                // Another one may have taken over meanwhile, and know more.
+                Ok(()) if bao.health().await == Ok(Health::Active) => return Ok(()),
+                Ok(()) => why = odd("another member of OpenBao became the active one in the middle"),
+                Err(f) => why = f,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    Err(why)
 }
 /// Replaces everything in a new, empty OpenBao that has the same seal key. Its own tokens end with that.
 pub async fn restore(bao: &Bao, birth: &Birth, snapshot: Vec<u8>) -> Result<(), Fault> {

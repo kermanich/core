@@ -45,6 +45,8 @@ pub struct Release {
     /// The commit of each repository.
     pub commits: BTreeMap<String, String>,
     pub files: Vec<Entry>,
+    /// The image of the proxy that these programs use, by digest. It is not one of the files: its makers give it out.
+    pub proxy: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Withdrawn {
@@ -144,11 +146,16 @@ impl Release {
             }
             files.push(entry);
         }
+        let proxy = match l.many("proxy")[..] {
+            [] => None,
+            [i] if crate::image::parts(i).is_some() => Some(i.to_owned()),
+            ref all => return Err(l.bad(format!("`proxy {}`", all.join(", ")))),
+        };
         l.end()?;
         if files.is_empty() || commits.is_empty() {
             return Err(l.bad("no files, or no commits"));
         }
-        Ok(Release { version, made, compiler, commits, files })
+        Ok(Release { version, made, compiler, commits, files, proxy })
     }
     pub fn text(&self) -> String {
         let mut t = format!(
@@ -156,6 +163,7 @@ impl Release {
             self.version, self.made, self.compiler
         );
         self.commits.iter().for_each(|(r, c)| t += &format!("commit {r} {c}\n"));
+        self.proxy.iter().for_each(|p| t += &format!("proxy {p}\n"));
         self.files.iter().for_each(|f| t += &format!("file {} {} {}\n", f.sum, f.size, f.name));
         t
     }

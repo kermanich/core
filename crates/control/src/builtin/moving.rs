@@ -112,9 +112,6 @@ pub fn check(v: &View, o: &Object) -> Vec<(String, String)> {
             say("spec.announce", "is missing. Without `l2: {}` or `bgp` nobody finds the addresses".into());
         }
         (true, true) => say("spec.addresses", "is missing: there is nothing to announce".into()),
-        (true, false) if o.spec.get("nodes").is_some() => {
-            say("spec.nodes", "is only for `addresses`".into());
-        }
         _ => {}
     }
     if l2 && first_number(o) + all.len() > 256 {
@@ -176,6 +173,11 @@ fn out(m: &MachineRow, now: u64) -> bool {
     // One that only does not answer us may serve callers all the same. The others hear whether it does.
     m.blocked.is_some() || m.draining(now) || m.dead.is_some()
 }
+/// Whether the entry names this machine. Without labels it names all.
+pub fn fits(e: &Object, m: &MachineRow) -> bool {
+    let labels = e.spec.get("nodes.labels").and_then(Value::as_map).cloned().unwrap_or_default();
+    labels.iter().all(|(k, x)| m.labels.get(k).map(String::as_str) == x.as_text())
+}
 /// The same for all nodes.
 pub fn row(v: &View, now: u64) -> Moving {
     let Some(e) = entry(v) else {
@@ -184,10 +186,7 @@ pub fn row(v: &View, now: u64) -> Moving {
     let (all, bgp) = (addresses(&e), bgp(&e));
     let first = first_number(&e);
     let number = |i: usize| u8::try_from(first + i).unwrap_or(255);
-    let labels = e.spec.get("nodes.labels").and_then(Value::as_map).cloned().unwrap_or_default();
-    let fits = |m: &MachineRow| {
-        labels.iter().all(|(k, x)| m.labels.get(k).map(String::as_str) == x.as_text()) && !m.gone()
-    };
+    let fits = |m: &MachineRow| fits(&e, m) && !m.gone();
     // Only the networks that matter here, so that other cards of a machine change nothing.
     let six = all.iter().any(IpAddr::is_ipv6);
     let matters = |n: &(IpAddr, u8)| {

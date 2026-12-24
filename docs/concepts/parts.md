@@ -57,5 +57,5 @@ A **member** is a machine with a core. There are one, three or five. The others 
 |---|---|---|
 | `/var/lib/kermanich` on members | The store and OpenBao | The other members have the same. All gone: [restore](../operate/restore.md) |
 | `/var/lib/kermanich-node` on each machine | Copies, images, keys of the machine | The machine joins again as a new one |
-| The volume group of a machine | Your data in volumes | **Nobody else has it.** You need a backup of your own |
+| The volume group of a machine | Your data in volumes | **No other machine has it.** Set up a [backup](../operate/volume-backup.md) |
 | `/etc/kermanich` | Setting files, keys | [Setting files](../reference/settings.md) |

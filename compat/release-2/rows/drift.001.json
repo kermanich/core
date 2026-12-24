@@ -1,0 +1,58 @@
+{
+  "corrected": [
+    [
+      "shop-30",
+      31
+    ],
+    [
+      "shop-32",
+      33
+    ]
+  ],
+  "found": [
+    {
+      "by": "shop-20",
+      "correctable": true,
+      "found": {
+        "Bytes": [
+          17,
+          18
+        ]
+      },
+      "path": "shop-15",
+      "since": 19,
+      "wanted": {
+        "Text": "shop-16"
+      }
+    },
+    {
+      "by": "shop-29",
+      "correctable": true,
+      "found": "Null",
+      "path": "shop-21",
+      "since": 28,
+      "wanted": {
+        "List": [
+          {
+            "Map": {
+              "shop-22": {
+                "Unknown": {
+                  "until": "shop-23",
+                  "why": "shop-24"
+                }
+              }
+            }
+          },
+          {
+            "Secret": {
+              "key": "shop-27",
+              "secret": "01jfk3v8m2000000000000000s",
+              "version": 26
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "object": "01jfk3v8m2000000000000000e"
+}

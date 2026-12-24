@@ -89,6 +89,12 @@ fn judge(all: Vec<(String, Says)>) -> Mode {
     Mode::Unclear(all.into_iter().map(word).collect::<Vec<_>>().join(", "))
 }
 
+/// For tests of functions that take one.
+#[cfg(test)]
+pub fn for_tests() -> TestMode {
+    TestMode(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -58,7 +58,7 @@ mkdir -p /srv/role; echo the-role > /srv/role/index.html
 printf '[Service]\nExecStart=/usr/bin/python3 -I -m http.server -b 169.254.169.254 -d /srv/role 80\nRestart=always\n' > /etc/systemd/system/test-role.service
 for u in broker engine; do d=/etc/systemd/system/kermanich-\$u-aws.service.d; mkdir -p \$d; printf '[Service]\nEnvironment=KERMANICH_AWS_SIMULATION=http://127.0.0.1:7700\n' > \$d/test.conf; done
 systemctl daemon-reload; systemctl start test-aws test-role
-for n in \$(seq 60); do curl -s -o /dev/null http://127.0.0.1:7700/ && exit 0; sleep 0.5; done
+for n in \$(seq 60); do curl -q -s -o /dev/null http://127.0.0.1:7700/ && exit 0; sleep 0.5; done
 echo 'the simulated account does not answer' >&2; journalctl -u test-aws -n 5 --no-pager >&2; exit 1" || exit 1
 done
 
@@ -69,14 +69,16 @@ if [ -n "${OLD:-}" ]; then
     OLD=$(cd "$OLD" && pwd); send 1 "$OLD" /root/old || exit 1
     check "setup of the old release" setup 1 "/root/old/kermanich setup --from /root/old $FIRST"
     up="/root/from/kermanich upgrade --yes"
+    # This installation has no backup, and nothing in it is worth one.
+    forward="$up --from /root/from --unsigned --without-backup 'a test'"
     on 1 "/root/from/kermanich upgrade pack /root/from" >/dev/null
-    check "the plan of an upgrade" on 1 "$up --from /root/from --unsigned --plan >/dev/null"
-    check "upgrade to a release with them" setup 1 "$up --from /root/from --unsigned"
+    check "the plan of an upgrade" on 1 "$forward --plan >/dev/null"
+    check "upgrade to a release with them" setup 1 "$forward"
     check "the programs came, and are off" is "inactive inactive " active 1
     check "back to the old release" setup 1 "$up back"
     check "they are gone again" on 1 "! ls /usr/local/lib/kermanich/*aws* /etc/systemd/system/kermanich-*-aws.service 2>/dev/null"
     check "the old release is well" on 1 "kermanich status >/dev/null"
-    check "and forward again" setup 1 "$up --from /root/from --unsigned"
+    check "and forward again" setup 1 "$forward"
     check "the upgrade is finished" setup 1 "$up finish"
 else
     check "setup of the first member" setup 1 "/root/from/kermanich setup --from /root/from --unsigned $FIRST"
@@ -104,7 +106,7 @@ check "systemd finds no mistake in the units" on 1 "! systemd-analyze verify --m
 say "== connected, with a certificate that lives for an hour"
 access="kermanich cloud connect aws --account $ACCOUNT --region eu-central-1"
 # Every machine has a simulated account of its own, so the person applies the file in each.
-apply() { on "$1" "python3 -Ic 'import json,sys; print(json.dumps({\"region\":\"eu-central-1\",\"name\":\"$STACK\",\"file\":json.load(sys.stdin)}))' | curl -fsS --data-binary @- http://127.0.0.1:7700/_sim/stack" | grep -qx '{}'; }
+apply() { on "$1" "python3 -Ic 'import json,sys; print(json.dumps({\"region\":\"eu-central-1\",\"name\":\"$STACK\",\"file\":json.load(sys.stdin)}))' | curl -q -fsS --data-binary @- http://127.0.0.1:7700/_sim/stack" | grep -qx '{}'; }
 STACK=kermanich-e2e-access
 check "the plan of it changes nothing" on 1 "cd /root && $access --plan >/dev/null && [ ! -e /etc/kermanich/accounts.yaml ]"
 check "connect, reading only" on 1 "cd /root && $access --yes >/root/connect.log 2>&1 || { tail -5 /root/connect.log; false; }"
@@ -139,7 +141,7 @@ check "nobody else can read the key" no on 1 "for u in kermanich kermanich-aws k
 check "nobody but the core borrows" on 1 "for u in kermanich-aws kermanich-ui kermanich-postgres nobody; do g=\$(id -g \$u); setpriv --reuid \$u --regid \$g --init-groups /usr/local/lib/kermanich/kermanich doctor 2>/dev/null | grep -q 'gives us the role' && exit 1; done; exit 0"
 check "the engine cannot reach the core's door for people" no on 1 "setpriv --reuid kermanich-aws --regid kermanich-aws --init-groups kermanich status >/dev/null 2>&1"
 check "the engine asks before each call" on 1 "kermanich status aws | grep -q ' a second allowed, [1-9]'"
-role="curl -sS --max-time 3 http://169.254.169.254/ | grep -q the-role"
+role="curl -q -sS --max-time 3 http://169.254.169.254/ | grep -q the-role"
 check "the broker reaches the role of the machine" as_unit 1 kermanich-broker-aws "$role"
 for u in kermanich-core kermanich-engine-aws kermanich-engine-postgres kermanich-ui openbao; do check "$u does not" no as_unit 1 $u "$role 2>/dev/null"; done
 
@@ -167,7 +169,7 @@ signed_left() { sign; left; }
 check "and is gone after it" until_ok 180 is "orders" signed_left
 
 say "== from Terraform, and back"
-sim() { on 1 "curl -fsS --data-binary @- http://127.0.0.1:7700/_sim/$1"; }
+sim() { on 1 "curl -q -fsS --data-binary @- http://127.0.0.1:7700/_sim/$1"; }
 made() { printf '{"region":"eu-central-1","kind":"%s","model":%s}' "$1" "$2" | sim make | json 'd["id"]'; }
 net=$(made AWS::EC2::VPC '{"CidrBlock":"10.91.0.0/24"}') queue=$(made AWS::SQS::Queue '{"QueueName":"old-orders"}')
 made AWS::SQS::Queue '{"QueueName":"of-somebody-else"}' >/dev/null
@@ -178,8 +180,8 @@ check "import takes what is in the state" on 1 "cd /root && kermanich import aws
 check "and nothing else" on 1 "grep -rq old-orders /root/targets/old && ! grep -rq of-somebody-else /root/targets/old"
 check "the way out of Terraform and the way back are written" on 1 "cd /root && sh -n old-leave-terraform.sh && grep -q 'state rm' old-leave-terraform.sh && [ \$(grep -c '^import {' old-back-to-terraform.tf) = 2 ]"
 # Everything in the account, without tags.
-account() { on 1 "curl -fsS http://127.0.0.1:7700/_sim/objects" | json "json.dumps(sorted((o['kind'], o['id'], {k: v for k, v in o['model'].items() if k != 'Tags'}) for o in d if o['id'] in ('$net', '$queue')), sort_keys=True)"; }
-tags() { on 1 "curl -fsS http://127.0.0.1:7700/_sim/objects" | json "sum('kermanich:installation' in json.dumps(o['model'].get('Tags')) for o in d if o['id'] in ('$net', '$queue'))"; }
+account() { on 1 "curl -q -fsS http://127.0.0.1:7700/_sim/objects" | json "json.dumps(sorted((o['kind'], o['id'], {k: v for k, v in o['model'].items() if k != 'Tags'}) for o in d if o['id'] in ('$net', '$queue')), sort_keys=True)"; }
+tags() { on 1 "curl -q -fsS http://127.0.0.1:7700/_sim/objects" | json "sum('kermanich:installation' in json.dumps(o['model'].get('Tags')) for o in d if o['id'] in ('$net', '$queue'))"; }
 before=$(account)
 check "both are in the account before" is "2" json "len(d)" <<<"$before"
 # What says that nothing has changed proves something only if the step before it was done.
@@ -221,7 +223,7 @@ check "and its programs run" is "active active " active 2
 
 say "== a machine in AWS uses its own role"
 on 1 "systemctl stop test-aws; sed -i 's/--roles/--roles --machine-role kermanich-e2e-member/' /etc/systemd/system/test-aws.service; systemctl daemon-reload; systemctl start test-aws"
-check "the simulated account is there again, empty" until_ok 60 on 1 "curl -fsS -o /dev/null http://127.0.0.1:7700/_sim/now"
+check "the simulated account is there again, empty" until_ok 60 on 1 "curl -q -fsS -o /dev/null http://127.0.0.1:7700/_sim/now"
 # The shell needs the way to the simulation too: the command asks the broker on each member for the role.
 check "connect with the role of the machine" on 1 "cd /root && KERMANICH_AWS_SIMULATION=http://127.0.0.1:7700 $access --write --proof machine --without m2 --yes >/root/connect.log 2>&1 || { tail -5 /root/connect.log; false; }"
 on 1 "cat /root/$STACK.json" | apply 1

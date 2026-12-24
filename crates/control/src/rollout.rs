@@ -292,7 +292,7 @@ fn advance_without(row: &RolloutRow, f: &Facts, id: &Id, off: &[Rule]) -> (Rollo
 }
 
 impl Rejected {
-    fn hits(&self, w: &Known) -> bool {
+    pub fn hits(&self, w: &Known) -> bool {
         self.version == w.version || (!self.base.is_empty() && self.base == w.base)
     }
 }

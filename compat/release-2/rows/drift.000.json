@@ -1,0 +1,37 @@
+{
+  "corrected": [
+    [
+      "shop-10",
+      11
+    ],
+    [
+      "shop-12",
+      13
+    ]
+  ],
+  "found": [
+    {
+      "by": "shop-4",
+      "correctable": true,
+      "found": {
+        "Bool": true
+      },
+      "path": "shop-2",
+      "since": 3,
+      "wanted": "Null"
+    },
+    {
+      "by": "shop-9",
+      "correctable": true,
+      "found": {
+        "Decimal": "shop-7"
+      },
+      "path": "shop-5",
+      "since": 8,
+      "wanted": {
+        "Int": 6
+      }
+    }
+  ],
+  "object": "01jfk3v8m20000000000000001"
+}

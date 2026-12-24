@@ -32,7 +32,7 @@ OUT=$(cd "${1:?folder with the programs}" && pwd); shift
 export OUT NAME KERM_DOCS_FOLDER="$HERE/../../docs"
 ALL="try/first-service.md develop/check.md develop/look-inside.md develop/web.md develop/database.md develop/settings.md develop/volumes.md develop/jobs.md develop/change.md develop/health.md develop/packages.md aws/from-empty.md try/lose-a-server.md operate/approvals.md operate/add-machine.md \
     alerts/volumes-full.md operate/dead-disk.md alerts/disk-full.md operate/dead-machine.md operate/backup.md \
-    operate/lost-members.md operate/restore.md reference/known-faults.md"
+    operate/lost-members.md operate/restore.md"
 [ $# -gt 0 ] || set -- ${PAGES:-$ALL}
 MACHINES="m1 m2 m3 m4 m5"
 names=(host=); for m in $MACHINES; do names+=("$m=$(vm $m)" "a${m#m}=10.77.0.${m#m}"); done
@@ -69,7 +69,6 @@ prepare() { # the state in which a page begins, on new machines
         try/first-service.md) new m1 ;;
         try/lose-a-server.md) new m1 m2 m3 && page try/first-service.md ;;
         operate/add-machine.md) cluster m1 && new m5 ;;
-        operate/dead-disk.md) cluster m1 m2 m3 && page alerts/volumes-full.md ;;
         operate/dead-machine.md) cluster m1 m2 m3 && new m4 ;;
         operate/lost-members.md) cluster m1 m3 m4 ;;
         operate/restore.md) cluster m1 m2 m3 && page operate/backup.md ;;
@@ -92,7 +91,7 @@ for p in "$@"; do
     # The machines of the page before are right only when every page of the order ran on them, and went well.
     [[ $left = " $p "* ]] || whole=0
     left=${left#*" $p"}
-    case $p in reference/*) whole=0 ;; esac # it breaks a disk of its own
+    case $p in operate/dead-disk.md) whole=0 ;; esac # it makes a disk of its own
     if [ $whole = 0 ] && ! prepare "$p"; then result+=("not begun  $p"); continue; fi
     echo "== $p"
     if page "$p"; then result+=("good       $p"); else

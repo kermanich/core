@@ -5,7 +5,7 @@
 use crate::{
     gate::{DeleteCounts, PERMIT_MS, Pass, Permit},
     loads::Loads,
-    refs,
+    refs, words,
     world::World,
 };
 use kermanich_model::{Id, Object, PlanLine, State, Value};
@@ -14,6 +14,7 @@ use kermanich_proto::{
     approval::{Approver, Lost},
     change::{Asked, ClaimKind},
     client::AuditEntry,
+    disk::CopyIs,
     engine::{Call, Connection, DoneStep},
     node::{Assignment, Hello, Mount, Phase, Trimmed, VolumeIs, VolumeWant},
     secrets::VersionRef,
@@ -120,6 +121,9 @@ pub struct Work {
     /// Its delete began after the gate had let it. Releases before `leave.rs` began first and asked then.
     #[serde(default)]
     pub begun: bool,
+    /// Its parts have got their order, and it goes after them without its engine: `pool::goes_with_its_disks`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_disks: bool,
 }
 /// An order that has not begun.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +152,7 @@ impl Work {
             list: None,
             over: String::new(),
             begun: false,
+            with_disks: false,
         }
     }
     /// A new spec or a delete starts a new operation.
@@ -317,6 +322,13 @@ pub struct NamespaceRow {
     /// an ordinary change and must not choose another approver.
     #[serde(default)]
     pub formerly: Vec<String>,
+    /// The revision at which it was made, from the core. The ID comes from the files, so somebody can write the one
+    /// of a namespace that is gone. 0: made by a release before this one.
+    #[serde(default)]
+    pub made_at: u64,
+    /// The same in milliseconds, for people.
+    #[serde(default)]
+    pub since: u64,
 }
 row!(NamespaceRow, "namespaces", self => self.id.to_string());
 
@@ -494,6 +506,15 @@ pub struct VolumeRow {
     /// Only for a disk of the cloud or an image of Ceph. It can be on another machine later.
     #[serde(default)]
     pub cloud: Option<CloudDisk>,
+    /// Its machine opens it for nobody until this capture or reset is over.
+    #[serde(default)]
+    pub closed_for: Option<Id>,
+    /// What the machine says to that: nobody has it open.
+    #[serde(default)]
+    pub closed: Option<Id>,
+    /// Disks of a test environment, with their marks, as LVM on the machine names them.
+    #[serde(default)]
+    pub copies: Option<Vec<CopyIs>>,
 }
 /// Where a disk of the cloud or an image of Ceph can go, and whether its machine may use it now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -620,6 +641,8 @@ impl Snapshot for Empty {
 /// Whether the network of this installation is closed where no policy says anything. Absent: open, as in every
 /// installation from before this row.
 const NETWORK: (Table, &str) = ("meta", "network");
+/// Whether the first root for web pages signs without a word of a person. See `builtin/own.rs`.
+const FIRST_ROOT: (Table, &str) = ("meta", "first_root_signs");
 
 impl View {
     pub fn closed_by_default(&self) -> bool {
@@ -644,6 +667,10 @@ impl View {
     /// for it: new kinds of rows, and new words in old ones. New optional fields may be written at once.
     pub fn format(&self) -> u32 {
         kermanich_store::format_of(&*self.0)
+    }
+    /// Not if there were pages before there was such a root: people trust them by the roots of the machines.
+    pub fn first_root_signs(&self) -> bool {
+        self.plain(FIRST_ROOT.0, FIRST_ROOT.1).unwrap_or(false)
     }
     pub fn row<T: Row>(&self, key: &str) -> Option<T> {
         self.0.get(T::TABLE, key).map(|e| {
@@ -736,6 +763,10 @@ impl View {
         let p = format!("{}/{}/", o.namespace, o.label());
         self.ids(USED_BY, &p).iter().filter_map(|i| self.object(i)).collect()
     }
+    /// What `Tx::keep` has written.
+    pub fn kept<T: DeserializeOwned>(&self, of: &Id, name: &str) -> Option<T> {
+        self.plain(BLOBS, &format!("{of}/{name}"))
+    }
     pub fn work(&self, o: &Id) -> Work {
         self.row(o.as_str()).unwrap_or_else(|| Work::new(o.clone()))
     }
@@ -767,8 +798,9 @@ impl View {
     pub fn path(&self, namespace: &Id) -> String {
         self.namespace(namespace).map_or_else(|| "?".into(), |n| n.path)
     }
+    /// While an earlier one of this path still waits for a signature, the one that is in the files counts.
     pub fn namespace_at(&self, path: &str) -> Option<NamespaceRow> {
-        self.rows::<NamespaceRow>("").into_iter().find(|n| n.path == path)
+        self.rows::<NamespaceRow>("").into_iter().filter(|n| n.path == path).min_by_key(|n| n.leaving)
     }
     pub fn operations(&self, object: &Id) -> Vec<OpRow> {
         let ids = self.tails(OPERATIONS_OF, &format!("{object}/"));
@@ -907,6 +939,8 @@ pub struct Db {
     pub placing: Arc<tokio::sync::Semaphore>,
     /// What `installation.yaml` of this core says about tests.
     pub mode: kermanich_proto::mode::Says,
+    /// What this core has not done because the upgrade is not finished, for `status`.
+    late: Arc<Mutex<BTreeSet<String>>>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteError {
@@ -921,6 +955,9 @@ pub enum WriteError {
     Unclear(String),
     /// The store has stopped, and so must the program.
     Stopped(String),
+    /// Nothing was written: programs from before cannot read this word, and they may still come back. Whoever plans or
+    /// orders something looks at `View::format` first and says it in better words. This is for the place that forgot it.
+    TooNew(String),
 }
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -931,6 +968,11 @@ impl std::fmt::Display for WriteError {
             WriteError::NotLeader(why) => f.write_str(why),
             WriteError::Unclear(why) => write!(f, "nobody knows yet whether this was written: {why}"),
             WriteError::Stopped(why) => write!(f, "the store has stopped: {why}"),
+            WriteError::TooNew(word) => write!(
+                f,
+                "programs from before the upgrade cannot read `{word}`, and they can still come back, so it is not \
+                 written. Finish the upgrade first: `kermanich upgrade finish`"
+            ),
         }
     }
 }
@@ -943,6 +985,7 @@ impl From<WriteError> for Fault {
             WriteError::NotLeader(_) => "NotLeader",
             WriteError::Unclear(_) => "Unclear",
             WriteError::Stopped(_) => "StoreStopped",
+            WriteError::TooNew(_) => "UpgradeNotFinished",
         };
         Fault::new(code, e.to_string())
     }
@@ -958,6 +1001,7 @@ impl Db {
             loads: Arc::default(),
             placing: Arc::new(tokio::sync::Semaphore::new(16)),
             mode: Default::default(),
+            late: Arc::default(),
         }
     }
     pub fn with_mode(self, mode: kermanich_proto::mode::Says) -> Db {
@@ -988,6 +1032,10 @@ impl Db {
     }
     pub fn tx(&self, who: &str) -> Tx {
         Tx {
+            format: self.view().format(),
+            unknown: None,
+            #[cfg(test)]
+            sorts: vec![],
             conditions: BTreeMap::new(),
             writes: BTreeMap::new(),
             now: self.world.now(),
@@ -996,8 +1044,27 @@ impl Db {
             urgent: false,
         }
     }
-    /// Adds what a store from build 1 does not have yet. Run it before anything else looks.
+    /// Adds what a store from before does not have yet. Run it before anything else looks.
     pub async fn upgrade(&self) -> Result<(), WriteError> {
+        self.upgrade_build_1().await?;
+        loop {
+            let v = self.view();
+            // Until the upgrade is finished each machine signs for new pages too, so it is too early to say. `finish` calls
+            // this again.
+            if v.0.get(FIRST_ROOT.0, FIRST_ROOT.1).is_some() || crate::builtin::own::late(&v) {
+                return Ok(());
+            }
+            let mut tx = self.tx("core");
+            tx.urgent = true;
+            tx.require(FIRST_ROOT.0, FIRST_ROOT.1, 0);
+            tx.write(FIRST_ROOT.0, FIRST_ROOT.1, &v.of_kind("Route").is_empty());
+            match self.commit(tx).await {
+                Err(WriteError::Conflict(_)) => {}
+                r => return r.map(drop),
+            }
+        }
+    }
+    async fn upgrade_build_1(&self) -> Result<(), WriteError> {
         const FORMAT: (Table, &str, u32) = ("meta", "format", 2);
         loop {
             let v = self.view();
@@ -1026,8 +1093,29 @@ impl Db {
             }
         }
     }
+    /// The core leaves this for later, and `status` says so.
+    pub fn waits(&self, what: &str) {
+        let mut all = self.late.lock().unwrap();
+        if all.len() < 10 {
+            all.insert(what.to_owned());
+        }
+    }
+    pub fn late(&self) -> BTreeSet<String> {
+        self.late.lock().unwrap().clone()
+    }
     /// Writes everything or nothing. A batch without writes costs nothing.
     pub async fn commit(&self, tx: Tx) -> Result<u64, WriteError> {
+        if let Some(word) = tx.unknown {
+            self.waits(&word);
+            return Err(WriteError::TooNew(word));
+        }
+        // After the end of the upgrade no older program reads this any more.
+        #[cfg(test)]
+        for (k, sort) in tx.sorts.iter().filter(|_| self.view().format() < kermanich_proto::version::FORMAT) {
+            if let Some(Some(b)) = tx.writes.get(k) {
+                words::written(&k.table, b, sort);
+            }
+        }
         if tx.writes.is_empty() {
             return Ok(self.store.snapshot().revision());
         }
@@ -1057,6 +1145,12 @@ impl Db {
 
 /// A change with its audit entries and timers. It is written as a whole.
 pub struct Tx {
+    /// Of the store, as long as programs from before may come back (`words`).
+    format: u32,
+    /// The first word in it that those cannot read. Then none of it is written.
+    unknown: Option<String>,
+    #[cfg(test)]
+    sorts: Vec<(Key, BTreeSet<String>)>,
     /// 0 means: must not exist.
     conditions: BTreeMap<Key, u64>,
     writes: BTreeMap<Key, Option<Vec<u8>>>,
@@ -1082,7 +1176,13 @@ impl Tx {
         let now = self.now;
         self.write("meta", "alive", &now);
     }
+    /// Every row goes through here, so a word that is too new cannot be forgotten anywhere.
     fn write<T: Serialize>(&mut self, table: Table, key: &str, t: &T) {
+        if self.unknown.is_none() {
+            self.unknown = words::too_new(self.format, table, t);
+        }
+        #[cfg(test)]
+        self.sorts.push((Key::new(table, key), kermanich_proto::words::of(t)));
         self.writes.insert(Key::new(table, key), Some(encode(t)));
     }
     fn erase(&mut self, table: Table, key: &str) {
@@ -1163,6 +1263,9 @@ impl Tx {
     pub fn save(&mut self, old: Option<&Object>, new: &Object) {
         self.require(OBJECTS, new.id.as_str(), old.map_or(0, |o| o.revision));
         self.write(OBJECTS, new.id.as_str(), new);
+        if self.unknown.is_none() {
+            self.unknown = words::added(self.format, old, new);
+        }
         let (a, b) = (old.map(index).unwrap_or_default(), index(new));
         for (table, key) in a.difference(&b) {
             self.erase(table, key);
@@ -1257,6 +1360,10 @@ impl Tx {
             self.erase(RUN_KEYS, &format!("{}/{}", r.job, r.cause));
         }
         self.drop_row(r);
+    }
+    /// Lies beside an object and goes with it.
+    pub fn keep<T: Serialize>(&mut self, of: &Id, name: &str, t: &T) {
+        self.write(BLOBS, &format!("{of}/{name}"), t);
     }
     pub fn put_template(&mut self, workload: &Id, version: &str, a: &Assignment) {
         self.write(BLOBS, &format!("{workload}/{version}"), a);
@@ -1375,6 +1482,8 @@ pub fn touched(view: &View, t: &Touched) -> Vec<Id> {
             out
         }
         "runs" | "volumes" | "strays" | "rollouts" | "scales" | "promoted" | "certificates" => first(),
+        "closed" => crate::capture::concerned(view, &k.key),
+        "environments" | "takers" | "test_pools" => crate::pool::concerned(view, k.table.as_str(), &k.key),
         "operations_of" if t.deleted => first(),
         "operations" => view.row::<OpRow>(&k.key).map(|o| o.object).into_iter().collect(),
         // What waits for room may get some, and what ran there may have to move.

@@ -13,6 +13,7 @@ use crate::{
     engines::{Backend, Engines},
     gate::{Declared, Pass, Permit, Verdict, gate},
     leave::Now,
+    mode::TestMode,
     operations::finish,
     refs,
     world::{pause, sleep_ms},
@@ -204,13 +205,14 @@ pub fn subject(
     let used = refs::uses(&o.kind, &o.spec)
         .into_iter()
         .filter_map(|(_, r)| v.named(&o.namespace, &r).map(|u| (r, u)))
+        .chain(crate::origin::given(v, o))
         .collect();
     Subject {
         installation: installation.into(),
         namespace_path: v.path(&o.namespace),
         handle: work.handle.clone(),
         reading,
-        children: v.children(&o.id),
+        children: v.children(&o.id).into_iter().map(|c| crate::backup::told(v, c)).collect(),
         used,
         done: work.done.clone(),
         answers: answers(v, &o.id).into_iter().map(|(_, code, a)| (code, a)).collect(),
@@ -219,6 +221,7 @@ pub fn subject(
         cloud: cloud::of(v, o),
         machine: crate::builtin::aws::volume::machine(v, o)
             .or_else(|| crate::builtin::aws::group::machine(v, o)),
+        copied_from: crate::pool::copied_from(v, o),
         object: o.clone(),
     }
 }
@@ -233,10 +236,12 @@ fn answers(v: &View, id: &Id) -> Vec<(OpRow, String, String)> {
 }
 /// Asks the gate about one call of this object, as things are now.
 /// `cores`: the members of the core now. Empty: nobody can tell, and no machine goes without a signature.
+/// `trial`: proof that this is a test installation. Without it no disk goes without a signature.
 #[allow(clippy::too_many_arguments)]
 pub fn ask_gate(
     v: &View,
     cores: &[CoreAt],
+    trial: Option<&TestMode>,
     o: &Object,
     work: &Work,
     step: &str,
@@ -259,7 +264,10 @@ pub fn ask_gate(
     };
     let facts = facts.filter(|_| !v.operations(&o.id).iter().any(asked));
     let machine = facts.as_ref();
-    let d = Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves, machine };
+    let facts = crate::pool::disk::facts(v, trial, o, step);
+    let trial = facts.as_ref();
+    let d =
+        Declared { object: &o.id, state: o.state, step, effect, loss, plan, surprise, moves, machine, trial };
     // Counting reads every key of the target, and only a delete needs it.
     let counts =
         if effect == Effect::Delete { v.delete_counts(&target_key(o), now) } else { Default::default() };
@@ -267,7 +275,25 @@ pub fn ask_gate(
     // Somebody signed the loss as it was then. Another one needs another signature.
     let what = loses(loss, o);
     permits.iter_mut().filter(|p| p.step == step && !covers(p, &what)).for_each(|p| p.used = true);
-    gate(&d, &permits, counts, now)
+    let verdict = gate(&d, &permits, counts, now);
+    // The gate counts one hour. What was asked because there were many is still asked when that hour is over.
+    let asked = |op: &OpRow| {
+        let open = match op.kind {
+            OpKind::Permit { at: None } => true,
+            OpKind::Permit { at: Some(at) } => !op.used && !covers_now(at, now),
+            _ => false,
+        };
+        open && !op.operation && op.step == step && op.plan == plan && op.loses.is_empty()
+    };
+    match verdict {
+        Verdict::Go(_) if effect == Effect::Delete && !moves => {
+            match v.operations(&o.id).into_iter().find(asked) {
+                Some(op) => Verdict::NeedsPerson(op.reason),
+                None => verdict,
+            }
+        }
+        _ => verdict,
+    }
 }
 pub fn loses(loss: &Loss, o: &Object) -> Vec<String> {
     match loss {
@@ -283,12 +309,13 @@ fn covers(p: &Permit, now: &[String]) -> bool {
     let more = |(a, b): (&String, &String)| words(b).starts_with(&words(a));
     p.loses == now || (p.asked && p.loses.len() == now.len() && p.loses.iter().zip(now).all(more))
 }
-/// The same with identities, as a person signs it. No type can take a backup before that yet.
+/// The same with identities, as a person signs it. No type can take a backup before that yet. There can be older
+/// ones, so the words do not say that there is none.
 pub fn lost(loss: &Loss, o: &Object) -> Vec<Lost> {
     let what = match loss {
         Loss::Nothing => "nothing that can be named. The number of deletes is unusual".into(),
-        Loss::Named(w) => format!("{w}. There will be no backup"),
-        Loss::Data => "possibly all its data. There will be no backup".into(),
+        Loss::Named(w) => format!("{w}. No backup is made before that"),
+        Loss::Data => "possibly all its data. No backup is made before that".into(),
     };
     // Where it is now is filled in when somebody looks: see `operations::lost_now`.
     let namespace = String::new();
@@ -297,8 +324,15 @@ pub fn lost(loss: &Loss, o: &Object) -> Vec<Lost> {
 /// Lets a delete begin. Whether it may happen is decided by the gate, for every single step. A delete that a person has
 /// to permit first does not come here before that: see `leave.rs`.
 pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: bool) {
+    // Children follow their parent and are no surprise of their own.
+    if order_delete_alone(tx, v, old, plan, surprise) && old.owner.is_none() {
+        tx.count_delete(v, old);
+    }
+}
+/// The same for what belongs to no target, so that there is nothing to count. False: it was ordered before.
+pub fn order_delete_alone(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: bool) -> bool {
     if old.state == State::Retiring {
-        return;
+        return false;
     }
     let mut o = old.clone();
     o.state = State::Retiring;
@@ -313,11 +347,15 @@ pub fn order_delete(tx: &mut Tx, v: &View, old: &Object, plan: &str, surprise: b
     if let Some(d) = v.row::<DetachedRow>(o.id.as_str()) {
         tx.drop_row(d);
     }
-    // Children follow their parent and are no surprise of their own.
-    if o.owner.is_none() {
-        tx.count_delete(v, &o);
-    }
     tx.audit(Some(&o), "delete ordered", Value::map([("plan", plan.into())]));
+    true
+}
+/// What it did for an earlier plan does not count any more.
+pub fn begin(tx: &mut Tx, v: &View, id: &Id, plan: &str) {
+    let mut w = v.work(id);
+    w.restart(plan, false);
+    tx.put(w);
+    drop_stale(tx, v, id);
 }
 /// Forgets questions and pauses that belong to an earlier plan or have been answered.
 pub fn drop_stale(tx: &mut Tx, v: &View, id: &Id) {
@@ -438,7 +476,9 @@ impl Driver {
                         Ok(Pause::After(ms)) => Some(now + ms.max(1)),
                         Ok(Pause::Idle) => None,
                         Err(WriteError::Conflict(_)) => Some(now + 5 + self.db.world.below(50)),
-                        Err(WriteError::Full | WriteError::TooLarge(_)) => Some(now + 30_000),
+                        Err(WriteError::Full | WriteError::TooLarge(_) | WriteError::TooNew(_)) => {
+                            Some(now + 30_000)
+                        }
                         // Nothing is known about this write, so the next turn reads everything again.
                         Err(WriteError::Unclear(_)) => Some(now + 100 + self.db.world.below(400)),
                         Err(WriteError::NotLeader(why) | WriteError::Stopped(why)) => return why,
@@ -471,13 +511,28 @@ impl Driver {
 
     /// One step for one object.
     pub async fn turn(&self, id: &Id) -> Result<Pause, WriteError> {
-        let p = self.step(id).await?;
+        let p = match self.step(id).await {
+            Err(WriteError::TooNew(word)) => return self.not_yet(id, &word).await,
+            p => p?,
+        };
         // One that waits for others, and not for a person, looks now and then whether they are gone.
-        Ok(match (p, crate::leave::waits_for_others(&self.db.view(), id)) {
+        // And one that asks only because the mode was not clear for a moment. Nothing wakes it when it is clear again.
+        let v = self.db.view();
+        let unclear =
+            || v.object(id).is_some_and(|o| crate::pool::goes_with_its_disks(&v, &o, v.work(id).with_disks));
+        Ok(match (p, crate::leave::waits_for_others(&v, id) || unclear()) {
             (Pause::Idle, true) => Pause::After(30_000),
             (Pause::After(ms), true) => Pause::After(ms.min(30_000)),
             (p, _) => p,
         })
+    }
+    /// None of the last write is in the store, because older programs could not read a part of it. The object says so,
+    /// and is tried again slowly.
+    async fn not_yet(&self, id: &Id, word: &str) -> Result<Pause, WriteError> {
+        let Some(mut r) = Round::load(self.db.view(), id) else { return Ok(Pause::Idle) };
+        let text = format!("waits until the upgrade is finished: programs from before cannot read `{word}`");
+        r.ready(self.now(), Answer::No, "UpgradeNotFinished", &text, crate::words::FINISH);
+        self.keep(r, Pause::After(60_000)).await
     }
     async fn step(&self, id: &Id) -> Result<Pause, WriteError> {
         // In the line before anything is read from the store: what is seen there after hours would be
@@ -504,6 +559,13 @@ impl Driver {
             return Ok(Pause::Idle);
         };
         let now = self.now();
+        if crate::pool::goes_with_its_disks(&r.v, &r.o, r.work.with_disks)
+            && held(&r, now).is_none()
+            && self.is_test().await
+        {
+            r.work.with_disks = true;
+            return self.remove(r).await;
+        }
         if let Some(i) = r.v.row::<Intent>(id.as_str()) {
             return self.resume(r, i).await;
         }
@@ -524,12 +586,31 @@ impl Driver {
             return self.keep(r, Pause::Idle).await;
         }
         if let Some((until, why)) = held(&r, now) {
-            r.ready(now, Answer::No, "Held", &why, "wait, or end it with `kermanich cancel`");
+            r.ready(now, Answer::No, "Held", &why, HELD);
             return self.keep(r, Pause::After((until - now).min(60_000))).await;
         }
         if let Some(why) = self.waits(&r) {
             r.ready(now, Answer::No, "Waiting", &why, BY_ITSELF);
             return self.keep(r, Pause::After(60_000)).await;
+        }
+        if let Some((past, loss, why)) =
+            crate::past::asks(&r.v, &r.o).filter(|_| r.o.state == State::Wanted)
+        {
+            let step = crate::past::STEP;
+            let cores = self.engines.cores();
+            match ask_gate(&r.v, &cores, None, &r.o, &r.work, step, Effect::Change, &loss, now) {
+                Verdict::Go(_) => {
+                    let mut tx = r.tx(&self.db);
+                    crate::past::open(&r.v, &mut tx, &r.o, past);
+                    for op in r.v.operations(&r.o.id).into_iter().filter(|op| op.step == step) {
+                        finish(&mut tx, op, Phase::Done, "");
+                    }
+                    self.db.commit(tx).await?;
+                    return Ok(Pause::Now);
+                }
+                Verdict::NeedsPerson(_) => return self.needs_permit(r, step, &loss, &why).await,
+                Verdict::Never(_) => return Ok(Pause::After(300_000)),
+            }
         }
         let b = match self.engines.of(&r.o.kind) {
             Ok(b) => b.clone(),
@@ -774,9 +855,12 @@ impl Driver {
         let known = self.with(&o.id, |m| m.reading.clone());
         // Right before something is lost, only what is true now counts.
         let risky = !self.db.view().permits(&o.id).is_empty();
+        // A server that went away and came back may have come back empty: what was read before that is about the old one.
+        let turned = s.children.iter().filter_map(|c| c.condition("Ready")).map(|c| c.since).max();
         if let Some((v, at, r)) = known
             && !b.local
             && !risky
+            && turned.is_none_or(|t| at > t)
             && v == stamp
             && now < at + FRESH_MS
         {
@@ -881,9 +965,11 @@ impl Driver {
                 }
                 _ => continue,
             };
+            // A stray is nothing that a pool made.
             let gate = ask_gate(
                 &r.v,
                 &self.engines.cores(),
+                None,
                 &r.o,
                 &work,
                 &call.step,
@@ -945,6 +1031,13 @@ impl Driver {
                 OpKind::Question { code: code.into(), question: question.into(), answers, answer: None };
             let rev = used.map_or(0, |op| op.rev);
             add_op(&mut tx, r, rev, id, code, &Loss::Nothing, question, kind);
+        } else if let Some(mut op) = found
+            && let OpKind::Question { question: q, answers: a, .. } = &mut op.kind
+            && *a != answers
+        {
+            // Such as a backup that was found meanwhile. What a person reads has to be what they can answer.
+            (*q, *a, op.reason) = (question.into(), answers, question.into());
+            tx.put(op);
         }
         self.db.commit(tx).await?;
         Ok(None)
@@ -1023,7 +1116,9 @@ impl Driver {
                 };
                 let cores = self.engines.cores();
                 // It is a delete, whatever its first step does.
-                match ask_gate(v, &cores, &gone, &work, &f.step, Effect::Delete, &f.loss, now) {
+                let trial = self.trial(&gone, &f.step).await;
+                match ask_gate(v, &cores, trial.as_ref(), &gone, &work, &f.step, Effect::Delete, &f.loss, now)
+                {
                     Verdict::Go(_) if !work.over.is_empty() => {
                         r.also_the_object(&mut tx);
                         ask(&mut tx, v, o, &order, &f.step, &f.loss, &work.over)
@@ -1078,15 +1173,29 @@ impl Driver {
         Ok(Some(Pause::Now))
     }
 
+    /// Asks all places whether this is an installation for tests, for the few steps where that counts.
+    async fn trial(&self, o: &Object, step: &str) -> Option<TestMode> {
+        if !crate::pool::disk::is_ours(o, step) {
+            return None;
+        }
+        crate::mode::look(self.engines.context.get()?).await.needed().ok()
+    }
+    /// All places say so.
+    async fn is_test(&self) -> bool {
+        let Some(c) = self.engines.context.get() else { return false };
+        crate::mode::look(c).await.is_test()
+    }
     /// Gate, intent, call, outcome: the only way to act outside.
     async fn call(&self, mut r: Round, mut i: Intent, b: &Backend) -> Result<Pause, WriteError> {
         let mut now = self.now();
         let (step, loss) = (i.call.step.clone(), i.call.loss.clone());
         let mut place = None;
         let pass = loop {
+            let trial = self.trial(&r.o, &step).await;
             let pass = match ask_gate(
                 &r.v,
                 &self.engines.cores(),
+                trial.as_ref(),
                 &r.o,
                 &orders(&r, &i),
                 &step,
@@ -1097,7 +1206,13 @@ impl Driver {
                 Verdict::Go(p) => p,
                 #[cfg(test)]
                 _ if self.off(Protection::Gate) => crate::gate::no_gate(),
-                Verdict::NeedsPerson(why) => return self.needs_permit(r, &step, &loss, &why).await,
+                Verdict::NeedsPerson(why) => {
+                    let ours = crate::pool::disk::is_ours(&r.o, &step);
+                    let pause = self.needs_permit(r, &step, &loss, &why).await?;
+                    // What was missing may come back by itself, such as an OpenBao that has just begun again, and
+                    // nobody tells this object.
+                    return Ok(if ours { Pause::After(60_000) } else { pause });
+                }
                 Verdict::Never(why) => {
                     r.ready(now, Answer::No, "Refused", &format!("the step `{step}` is refused: {why}"), why);
                     return self.keep(r, Pause::After(300_000)).await;
@@ -1122,7 +1237,7 @@ impl Driver {
             r.v = self.db.view();
             now = self.now();
             if let Some((until, why)) = held(&r, now) {
-                r.ready(now, Answer::No, "Held", &why, "wait, or end it with `kermanich cancel`");
+                r.ready(now, Answer::No, "Held", &why, HELD);
                 return self.keep(r, Pause::After((until - now).min(60_000))).await;
             }
         };
@@ -1336,9 +1451,11 @@ impl Driver {
             Ok(i) => i,
             Err(f) => return self.trouble(r, &f, Answer::Unknown).await,
         };
+        let trial = self.trial(&r.o, &i.call.step).await;
         let verdict = ask_gate(
             &r.v,
             &self.engines.cores(),
+            trial.as_ref(),
             &r.o,
             &orders(&r, &i),
             &i.call.step,
@@ -1535,17 +1652,30 @@ impl Driver {
                     format!("the engine wants a {label} that is not valid: {}", all.join("; "))
                 }),
             };
-            let (spec, d) = match spec {
+            let (mut spec, d) = match spec {
                 Ok(x) => x,
                 Err(e) => return self.trouble(r, &Fault::new("BadChild", e), Answer::No).await,
             };
             wanted.insert(label.clone());
-            let Some(old) = r.v.named(&r.o.namespace, &label) else {
+            let old = r.v.named(&r.o.namespace, &label);
+            crate::words::without_hint(d, r.v.format(), old.as_ref(), &mut spec);
+            let Some(old) = old else {
                 let id = self.db.world.id();
                 let mut o = new_object(id, &c.kind, r.o.namespace.clone(), &c.name, spec, now);
                 o.owner = Some(r.o.id.clone());
                 o.origin = r.o.origin.clone();
                 o.origin.by = r.o.label();
+                if o.kind == "Secret"
+                    && let Some(e) = crate::pool::of_namespace(&r.v, &o.namespace)
+                {
+                    crate::pool::born(&e, &mut o);
+                }
+                match crate::past::key_for(&r.v, &r.o, &c.name).filter(|_| o.kind == "Secret") {
+                    // Never a new key in its place: nothing could be read with that.
+                    Some(Err(why)) => return self.trouble(r, &Fault::new("NotThere", why), Answer::No).await,
+                    Some(Ok(key)) => crate::courier::refer(&mut o, &key),
+                    None => {}
+                }
                 tx.save(None, &o);
                 let mut w = Work::new(o.id.clone());
                 w.restart(&r.work.plan, false);
@@ -1558,7 +1688,9 @@ impl Driver {
             if !owners.contains(&r.o.id) {
                 // Shared: the first parent made it, such as a server for several databases.
                 let shared = c.shared && !owners.is_empty();
-                let orphan = owners.is_empty() && old.origin.by == r.o.label();
+                // The key of a deleted database never becomes the one of the next: with it both would be lost.
+                let kept = crate::past::has_key(&r.v, &old.id);
+                let orphan = owners.is_empty() && old.origin.by == r.o.label() && !kept;
                 if !shared && !orphan {
                     let f = Fault::new("NameTaken", format!("{label} exists and belongs to someone else"));
                     return self.trouble(r, &f.fix(format!("rename {label}")), Answer::No).await;
@@ -1621,9 +1753,9 @@ impl Driver {
             }
             None => {
                 order_delete(tx, &r.v, c, &r.work.plan, r.work.surprise);
-                // When its parent stays, this is a delete of its own, and the limit for many counts it.
+                // When its parent stays, this is a delete of its own, and the limit for many counts it, once.
                 // Otherwise the delete of the parent was counted, and a person has seen that.
-                if r.o.state != State::Retiring {
+                if r.o.state != State::Retiring && c.state != State::Retiring {
                     tx.count_delete(&r.v, c);
                 }
             }
@@ -1636,6 +1768,7 @@ impl Driver {
         let pass = match ask_gate(
             &r.v,
             &self.engines.cores(),
+            None,
             &r.o,
             &r.work,
             "remove",
@@ -1658,6 +1791,9 @@ impl Driver {
             waiting = true;
         }
         if waiting {
+            if r.work.with_disks {
+                tx.put(r.work.clone());
+            }
             self.db.commit(tx).await?;
             return Ok(Pause::Now);
         }
@@ -1666,6 +1802,23 @@ impl Driver {
         }
         if let Some(v) = r.v.row::<VolumeRow>(r.o.id.as_str()) {
             tx.remove_volume(v, &pass);
+        }
+        crate::capture::removed(&r.v, &mut tx, &r.o, &pass);
+        // Only one that goes with its disks still has a call whose end nobody knows.
+        if let Some(i) = r.v.row::<Intent>(r.o.id.as_str()) {
+            tx.drop_row(i);
+        }
+        if let Err(why) = crate::past::keep(&r.v, &mut tx, &r.o) {
+            drop(tx);
+            let f = Fault::new(
+                "NotUnderstood",
+                format!("{why}. It stays, because without them nobody could bring it back"),
+            );
+            let f = f.fix("an engine of another release may have written it. Once all machines have the same release, it goes on by itself");
+            return self.trouble(r, &f, Answer::No).await;
+        }
+        if r.o.kind == "Secret" {
+            crate::past::key_gone(&r.v, &mut tx, &r.o);
         }
         for op in r.v.operations(&r.o.id) {
             let done = op.used || op.phase == Phase::Running;
@@ -1700,7 +1853,11 @@ fn running(r: &Round) -> Vec<OpRow> {
     r.v.operations(&r.o.id).into_iter().filter(mine).collect()
 }
 /// A claim that stops what would happen now: until when, and why.
+const HELD: &str = "wait, or end it: `kermanich cancel`, or for a capture `kermanich env drop`";
 fn held(r: &Round, now: u64) -> Option<(u64, String)> {
+    if let Some(why) = crate::capture::closed(&r.v, &r.o) {
+        return Some((now + 60_000, why));
+    }
     let goes = r.o.state == State::Retiring;
     // A `Service` keeps its copies by itself, and only its version stays.
     let changes = r.o.kind != "Service" && r.work.settled != 0 && r.work.settled != r.o.spec_version;

@@ -8,7 +8,7 @@ use kermanich_model::{Action, Value, units};
 use kermanich_proto::{
     Fault,
     client::{Plan, Reply, Request},
-    env::{ChangeView, EnvReply, EnvRequest, PatchOf, Patched, What},
+    env::{ChangeView, EnvReply, EnvRequest, PATCH_MAX_MS, PatchOf, Patched, What},
 };
 use serde_json::json;
 use std::{
@@ -77,10 +77,10 @@ impl Patch {
     }
 }
 
-/// `env.LOG\.LEVEL=debug`: a dot that belongs to a name has a `\` before it.
-fn field(text: &str) -> Result<(Vec<String>, Value), Fault> {
-    let bad = || usage(format!("`{text}`: write a path and a value, such as copies=3"));
-    let (path, value) = text.split_once('=').ok_or_else(bad)?;
+pub type Set = Vec<(Vec<String>, Value)>;
+
+/// `env.LOG\.LEVEL`: a dot that belongs to a name has a `\` before it.
+pub fn path_of(path: &str) -> Option<Vec<String>> {
     let mut parts = vec![String::new()];
     let mut letters = path.chars();
     while let Some(c) = letters.next() {
@@ -90,9 +90,12 @@ fn field(text: &str) -> Result<(Vec<String>, Value), Fault> {
             c => parts.last_mut().expect("never empty").push(c),
         }
     }
-    if parts.iter().any(String::is_empty) {
-        return Err(bad());
-    }
+    (!parts.iter().any(String::is_empty)).then_some(parts)
+}
+pub fn field(text: &str) -> Result<(Vec<String>, Value), Fault> {
+    let bad = || usage(format!("`{text}`: write a path and a value, such as copies=3"));
+    let (path, value) = text.split_once('=').ok_or_else(bad)?;
+    let parts = path_of(path).ok_or_else(bad)?;
     let docs = kermanich_file::parse("value", format!("value: {value}\n").as_bytes())
         .map_err(|e| usage(format!("`{text}`: {}", e.what)))?;
     // A line break in the value could bring a second key.
@@ -152,6 +155,17 @@ pub async fn run(c: Patch, json: bool, p: &Paint) -> Out {
             send(EnvRequest::Patch { what, for_ms, plan: c.plan }, c.plan, wait, json, p).await
         }
     }
+}
+/// For a program that has an environment: it stays until that is reset or given back.
+pub async fn lay(namespace: &str, label: &str, set: Set, wait: Duration) -> Result<(), Fault> {
+    let what = PatchOf::Fields { namespace: namespace.into(), label: label.into(), set };
+    let q = EnvRequest::Patch { what, for_ms: PATCH_MAX_MS, plan: false };
+    let Reply::Plan(x) = ask(Request::Env(q), 120.0).await? else { return Err(unexpected()) };
+    if let Some(w) = x.waits_for.first() {
+        let text = format!("the change of {label} waits for the signature {}", w.id);
+        return Err(Fault::new("WaitsForSignature", text).fix("kermanich approve"));
+    }
+    served(&x, wait).await
 }
 fn waiting(t: &str, dry: bool) -> Result<Duration, Fault> {
     let ms = if t == "0" { Some(0) } else { units::duration(t) };

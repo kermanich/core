@@ -1,0 +1,34 @@
+{
+  "cloud": {
+    "ceph": "shop-67",
+    "released": true,
+    "zone": "shop-66"
+  },
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000001r",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000001s",
+    "secret": "01jfk3v8m2000000000000001t",
+    "version": 59
+  },
+  "node": "01jfk3v8m2000000000000001k",
+  "order": 52,
+  "snapshots": [
+    60,
+    61
+  ],
+  "state": [
+    53,
+    "Destroyed"
+  ],
+  "text": "shop-54",
+  "trashed_at": 55,
+  "trim": {
+    "at": 62,
+    "back": 63,
+    "held": 64,
+    "text": "shop-65"
+  },
+  "volume": "01jfk3v8m2000000000000001j",
+  "want": "Destroyed"
+}

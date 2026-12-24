@@ -134,15 +134,21 @@ def main(sources, version, day, out):
     tools = dict(l.strip().split("=", 1) for l in open(os.path.join(HERE, "toolchain")) if re.match(r"^[A-Z]+=", l))
     add("openbao", tools["OPENBAO"], "MPL-2.0", "OpenBao a Series of LF Projects, LLC", "https://github.com/openbao/openbao", [], {"archive"})
     add("gobgp", tools["GOBGP"], "Apache-2.0", "The GoBGP authors", "https://github.com/osrg/gobgp", [], {"archive"})
+    restic = open(os.path.join(HERE, "licences/restic.txt"), encoding="utf-8").read().strip()
+    add("restic", tools["RESTIC"], "BSD-2-Clause", "Alexander Neumann and the restic authors", "https://github.com/restic/restic", [restic], {"archive"})
+    add("versitygw", tools["VERSITYGW"], "Apache-2.0", "Versity Software", "https://github.com/versity/versitygw", [], {"archive"})
     # `aws.types` is made from them.
     add("awscdk-service-spec", tools["SCHEMAS"][:12], "Apache-2.0", "Amazon.com, Inc. or its affiliates", "https://github.com/cdklabs/awscdk-service-spec",
         ["Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.\nLicensed under the Apache License, Version 2.0, whose text stands first here.\nChanged: kermanich reads the descriptions of types and writes them in a form of its own."], {"aws"})
 
     own = open(os.path.join(HERE, "../LICENSE"), encoding="utf-8").read().strip()
     t = f"kermanich {version}\n\nkermanich itself has the licence Apache-2.0, whose text stands first here. Its programs contain the parts of\nothers below. Where a part offers several licences, any of them may be chosen.\n\n"
-    t += "Two programs of others lie next to ours in the archive for servers, unmodified and as separate programs:\n"
+    t += "Three programs of others lie next to ours in the archive for servers, unmodified and as separate programs:\n"
     t += f"- OpenBao {tools['OPENBAO']}, MPL-2.0. Its source is openbao-{tools['OPENBAO']}-source.tar.gz in the same release.\n"
-    t += f"- GoBGP {tools['GOBGP']}, Apache-2.0: https://github.com/osrg/gobgp\nTheir licences are in their archives.\n\n"
+    t += f"- GoBGP {tools['GOBGP']}, Apache-2.0: https://github.com/osrg/gobgp\n"
+    t += f"- restic {tools['RESTIC']}, BSD-2-Clause: https://github.com/restic/restic. Its licence stands below.\n"
+    t += f"The Versity S3 Gateway {tools['VERSITYGW']}, Apache-2.0, for `kermanich backup-server`, is a file of its own for each processor in the same release: https://github.com/versity/versitygw\n"
+    t += "Where nothing else is said, the licence is in the archive of the program.\n\n"
     line = "=" * 100
     t += f"{line}\nkermanich\n{line}\n\n{own}\n\n"
     t += "All parts\n\n" + "".join(f"  {n} {v}: {l}\n" for n, v, l, *_ in parts) + "\n"

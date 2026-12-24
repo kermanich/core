@@ -8,7 +8,7 @@
 - **A repair** changes no message between programs and nothing on the disks.
 - **0.** in front means: this is early work. Names in files and commands can still change with a release. The notes of the release say it.
 
-`kermanich status` and `kermanich member list` show what runs where.
+`kermanich status`, `kermanich member list` and `kermanich node list` show what runs where.
 
 ## What works together
 
@@ -23,7 +23,7 @@ A program that is too far away is refused, and says so.
 
 ## The format on the disks
 
-Besides the release there is a second number, the **format** of what stands in the store. A new release goes on writing the old format until you say `kermanich upgrade finish`. So until then the old programs can come back, and after that they cannot. [Upgrade, and back](../operate/upgrade.md)
+Besides the release there is a second number, the **format** of what stands in the store. A new release goes on writing the old format until you say `kermanich upgrade finish`. So until then the old programs can come back, and after that they cannot. What only the new format can hold is refused until then. A new installation begins with the newest format. [Upgrade, and back](../operate/upgrade.md)
 
 ## Kinds
 
@@ -39,7 +39,7 @@ A field that stands below "Planned" on the page of a kind is refused, so that no
 |---|---|
 | System | Debian 13 |
 | Kernel | 6.12 or newer |
-| Processor | x86-64 or ARM64. Both can be mixed: a copy goes where its image fits |
+| Processor | x86-64 or ARM64. Both can be mixed, if every image exists for both: [why](known-faults.md#an-image-for-one-processor-only-in-a-mixed-installation) |
 | On your computer | The command line for macOS and Linux |
 
 ## These pages

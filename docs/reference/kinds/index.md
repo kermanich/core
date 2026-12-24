@@ -7,7 +7,7 @@ A kind is something you can describe in a file: a service, a disk, a database. E
 | Programs | [Service](Service.md), [StatefulService](StatefulService.md), [NodeService](NodeService.md), [Job](Job.md) |
 | Data | [Postgres](Postgres.md), [Volume](Volume.md), [Bucket](Bucket.md) |
 | Settings and secrets | [Config](Config.md), [Secret](Secret.md), [Identity](Identity.md) |
-| Network | [Route](Route.md), [Entry](Entry.md), [Domain](Domain.md), [NetworkPolicy](NetworkPolicy.md) |
+| Network | [Route](Route.md), [Entry](Entry.md), [Domain](Domain.md), [Authority](Authority.md), [Zone](Zone.md), [NetworkPolicy](NetworkPolicy.md) |
 | Watching | [Alert](Alert.md), [Telemetry](Telemetry.md) |
 | Machines | [NodeGroup](NodeGroup.md), [Upkeep](Upkeep.md) |
 | Changes over many places | [Workflow](Workflow.md), [TargetSet](TargetSet.md), [Promotion](Promotion.md) |

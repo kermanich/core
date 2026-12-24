@@ -42,9 +42,9 @@ fn set(is: Option<CephCluster>) -> ClusterRequest {
 fn waits(o: &OpRow) -> bool {
     matches!(&o.kind, OpKind::Permit { at: None } | OpKind::Question { answer: None, .. }) && o.ended == 0
 }
-struct Shop {
-    w: World4,
-    storage: Arc<Mutex<FakeCeph>>,
+pub struct Shop {
+    pub w: World4,
+    pub storage: Arc<Mutex<FakeCeph>>,
 }
 impl Shop {
     /// Machines with one storage, and a program with an image.
@@ -62,7 +62,7 @@ impl Shop {
         w.apply(&(LOGIN.to_owned() + DATA + program)).await;
         Shop { w, storage }
     }
-    async fn service(seed: u64, count: u8) -> Shop {
+    pub async fn service(seed: u64, count: u8) -> Shop {
         let s = Shop::new(seed, count, &program("Service", "app", "a", USES)).await;
         s.w.ready(200, "Service/app").await;
         assert_eq!(s.at(), s.w.on("Service/app")[0]);
@@ -114,6 +114,98 @@ fn a_drain_moves_the_image_and_nobody_is_shut_out() {
         assert_eq!((s.writes(), s.cuts()), (Some(s.at()), vec![]));
         assert_ne!(s.at(), i);
         s.w.fine();
+    });
+}
+fn drain(i: usize) -> ClusterRequest {
+    ClusterRequest::Drain { name: format!("n{}", i + 1), reason: "work".into(), for_ms: 36_000_000 }
+}
+/// Why the volume is not ready.
+fn why(s: &Shop) -> String {
+    s.w.object("Volume/data").conditions.iter().map(|c| format!("{} {}\n", c.reason, c.text)).collect()
+}
+/// A machine throws the key away with the image. If the secret store has lost it, the last one would go.
+#[test]
+fn an_image_does_not_leave_the_machine_with_the_last_key() {
+    paused(async {
+        let s = Shop::service(29, 3).await;
+        let (i, key) = (s.at(), s.row().key.unwrap());
+        let there = &s.w.m.courier.there;
+        assert!(there.lock().unwrap().remove(&key));
+        s.w.ask(drain(i)).await.unwrap();
+        sleep_ms(3_600_000).await;
+        assert_eq!((s.at(), s.writes(), s.row().cloud.unwrap().released), (i, Some(i), false));
+        assert!(why(&s).contains("KeyOnlyThere") && why(&s).contains("node undrain"), "{}", why(&s));
+        // As it says there, the program runs again where it was.
+        s.w.ask(ClusterRequest::Undrain { name: format!("n{}", i + 1) }).await.unwrap();
+        s.w.ready(600, "Service/app").await;
+        assert_eq!((s.at(), s.writes()), (i, Some(i)));
+        // With the key it goes like any other.
+        there.lock().unwrap().insert(key);
+        s.w.ask(drain(i)).await.unwrap();
+        s.w.until(600, "it runs elsewhere", || s.w.on("Service/app").iter().any(|n| *n != i)).await;
+        s.w.ready(200, "Service/app").await;
+        assert!(s.at() != i && s.writes() == Some(s.at()) && s.cuts().is_empty());
+        s.w.fine();
+    });
+}
+#[test]
+fn an_image_is_taken_from_the_machine_with_the_last_key_only_when_that_is_dead() {
+    paused(async {
+        let mut s = Shop::service(30, 4).await;
+        let (i, key) = (s.at(), s.row().key.unwrap());
+        assert!(s.w.m.courier.there.lock().unwrap().remove(&key));
+        s.w.unplug(i);
+        s.w.until(60, "lost", || s.w.state(i) == NodeState::Lost).await;
+        sleep_ms(3_600_000).await;
+        assert_eq!((s.at(), s.cuts()), (i, vec![]));
+        assert!(why(&s).contains("KeyOnlyThere"), "{}", why(&s));
+        s.w.plug(i);
+        s.w.ready(900, "Service/app").await;
+        assert_eq!((s.at(), s.writes()), (i, Some(i)));
+        // Its key is gone with it, so there is nothing left to wait for.
+        s.w.unplug(i);
+        s.w.until(60, "lost", || s.w.state(i) == NodeState::Lost).await;
+        s.dead(i).await;
+        s.w.until(900, "another machine has it", || s.at() != i).await;
+    });
+}
+#[test]
+fn an_image_waits_for_a_secret_store_that_does_not_answer() {
+    use std::sync::atomic::Ordering::SeqCst;
+    paused(async {
+        let mut s = Shop::service(31, 4).await;
+        let courier = s.w.m.courier.clone();
+        let silent = |s: &Shop, is: bool| {
+            let key = s.row().key.unwrap();
+            let mut there = courier.there.lock().unwrap();
+            if is {
+                there.remove(&key)
+            } else {
+                there.insert(key)
+            };
+            courier.standby.store(is, SeqCst);
+        };
+        let i = s.at();
+        silent(&s, true);
+        s.w.ask(drain(i)).await.unwrap();
+        sleep_ms(3_600_000).await;
+        assert_eq!((s.at(), s.row().cloud.unwrap().released), (i, false));
+        assert!(why(&s).contains("CannotTell") && why(&s).contains("kermanich doctor"), "{}", why(&s));
+        silent(&s, false);
+        s.w.until(900, "it runs elsewhere", || s.w.on("Service/app").iter().any(|n| *n != i)).await;
+        s.w.ready(200, "Service/app").await;
+
+        // The same for a machine that is lost.
+        let i = s.at();
+        silent(&s, true);
+        s.w.unplug(i);
+        s.w.until(60, "lost", || s.w.state(i) == NodeState::Lost).await;
+        sleep_ms(1_800_000).await;
+        assert_eq!((s.at(), s.cuts()), (i, vec![]));
+        silent(&s, false);
+        s.w.until(900, "another machine has it", || s.at() != i && s.writes() == Some(s.at())).await;
+        s.w.ready(200, "Service/app").await;
+        assert_eq!(s.cuts(), [TakeOver::ShutOut]);
     });
 }
 #[test]
@@ -253,6 +345,60 @@ fn an_image_is_kept_first_and_deleted_only_with_a_signature() {
         s.w.fine();
     });
 }
+/// The answer of a person makes one empty image. It makes no second one, also if the core never hears of the first.
+#[test]
+fn an_empty_image_takes_the_place_of_a_lost_one_only_once() {
+    paused(async {
+        let s = Shop::service(31, 3).await;
+        let volume = s.w.object("Volume/data").id;
+        let sized = |size: &str| {
+            let data = DATA.replace("1Gi", size);
+            LOGIN.to_owned() + &data + &program("Service", "app", "a", USES)
+        };
+        let asked = || {
+            let all = s.w.core().db.view().rows::<OpRow>("");
+            all.into_iter().find(|o| o.object == volume && waits(o)).map(|o| o.id.to_string())
+        };
+        let there = || s.storage.lock().unwrap().images.contains_key(&volume);
+        let lose = || drop(s.storage.lock().unwrap().images.remove(&volume));
+        let anew = || match s.row().want {
+            VolumeWant::Image { anew, .. } => anew,
+            x => panic!("{x:?}"),
+        };
+        lose();
+        s.w.apply(&sized("2Gi")).await;
+        s.w.until(600, "a question", || asked().is_some()).await;
+        assert!(!there() && anew().is_none());
+        let answer = Request::Answer { question: asked().unwrap(), choice: "create-empty".into() };
+        s.w.core().ask(answer).await.unwrap();
+        s.w.until(200, "an empty one", there).await;
+        s.w.ready(200, "Service/app").await;
+        let decision = anew().unwrap();
+        // The core never heard that it is there, as after a restore of its store. Then the image goes once more.
+        let mut r = s.row();
+        let VolumeWant::Image { first, .. } = &mut r.want else { panic!() };
+        assert!(!*first);
+        *first = true;
+        let db = &s.w.core().db;
+        let mut tx = db.tx("test");
+        tx.put(r);
+        db.commit(tx).await.unwrap();
+        lose();
+        s.w.apply(&sized("3Gi")).await;
+        s.w.until(600, "a question again", || asked().is_some()).await;
+        assert!(!there() && anew() == Some(decision.clone()));
+        let answer = Request::Answer { question: asked().unwrap(), choice: "look-again".into() };
+        s.w.core().ask(answer).await.unwrap();
+        sleep_ms(600_000).await;
+        assert!(!there() && asked().is_some(), "to look again makes nothing");
+        let answer = Request::Answer { question: asked().unwrap(), choice: "create-empty".into() };
+        s.w.core().ask(answer).await.unwrap();
+        s.w.until(200, "another empty one", there).await;
+        s.w.ready(200, "Service/app").await;
+        assert!(anew().is_some_and(|a| a != decision));
+        s.w.fine();
+    });
+}
 /// The core came back from a backup, and does not know that the image has moved since.
 #[test]
 fn an_image_with_a_later_order_is_taken_only_on_the_word_of_a_person() {
@@ -264,6 +410,31 @@ fn an_image_with_a_later_order_is_taken_only_on_the_word_of_a_person() {
         // Other monitors, so the machine gets a new order.
         let is = CephCluster { monitors: vec!["10.0.0.8".into()], ..cluster() };
         ceph(&s.w, set(Some(is))).await.unwrap();
+        // While a program here still believes that it has the disk, the machine cannot let go of it.
+        s.w.until(600, "a word about it", || s.w.why("Volume/data").contains("another machine has it")).await;
+        // The program seems well, so somebody has to be told while it still runs.
+        let taken = "volume:/x/Volume/data/taken";
+        let mut told = vec![];
+        for _ in 0..40 {
+            let Reply::Cluster(ClusterReply::Alerts(a)) =
+                s.w.core().ask(Request::Cluster(ClusterRequest::Alerts)).await.unwrap()
+            else {
+                panic!()
+            };
+            told = a.alerts.into_iter().filter(|a| a.ended == 0).map(|a| (a.name, a.urgent)).collect();
+            if !told.is_empty() {
+                break;
+            }
+            sleep_ms(15_000).await;
+        }
+        assert_eq!(told, [(taken.to_owned(), true)]);
+        assert_eq!(s.copies().len(), 1);
+        // The way out that the fault names.
+        let copies = |n: &str| {
+            let p = program("Service", "app", "a", &USES.replace("copies: 1", n));
+            LOGIN.to_owned() + DATA + &p
+        };
+        s.w.apply(&copies("copies: 0")).await;
         s.w.until(600, "a question", || s.w.why("Volume/data").contains("later order")).await;
         assert!(s.cuts().is_empty() && s.writes() == Some(other));
         let q = s.w.core().db.view();
@@ -273,6 +444,8 @@ fn an_image_with_a_later_order_is_taken_only_on_the_word_of_a_person() {
         s.w.until(200, "it is taken", || s.writes() == Some(s.at())).await;
         assert_eq!(s.cuts(), [TakeOver::ShutOut]);
         assert!(matches!(&s.row().want, VolumeWant::Image { is, .. } if is.monitors == ["10.0.0.8"]));
+        s.w.apply(&copies("copies: 1")).await;
+        s.w.ready(300, "Service/app").await;
     });
 }
 #[test]
@@ -366,7 +539,7 @@ fn numbered_copies_are_told_in_the_plan_what_their_disks_cannot_do() {
 }
 
 /// `data` with a rule, and more volumes after it.
-fn with(rule: &str, more: &str) -> String {
+pub fn with(rule: &str, more: &str) -> String {
     let data = DATA.replace("size: 1Gi", &format!("size: 1Gi{rule}"));
     LOGIN.to_owned() + &data + &program("Service", "app", "a", USES) + more
 }

@@ -2,11 +2,11 @@
 # An installation for tests, as a test engineer uses it (core/spec15-test-environments.md), on three virtual machines:
 #   run.sh <folder with the Linux programs, and images.tar from release/hello.sh>
 # m1 is set up with `--test`, m2 joins it, and m3 is a production installation. Then patches: laid, listed, covered, taken
-# back, ended by their time, over a restart of the core. And what must not go: any of it on m3, and on m1 as soon as one
+# back, ended by their time, over a restart of the core. Then a capture of a program that counts on a disk. And what must not go: any of it on m3, and on m1 as soon as one
 # of the places says something else.
 # VMs are clones of `kerm-base`, with 2 GiB each. `NAME` is the beginning of their names. KEEP=1 leaves them behind.
 set -uo pipefail
-OUT=$(cd "${1:?folder with the programs}" && pwd) NAME=${NAME:-kerm-testing} FAILED=0
+HERE=$(cd "$(dirname "$0")" && pwd) OUT=$(cd "${1:?folder with the programs}" && pwd) NAME=${NAME:-kerm-testing} FAILED=0
 HELLO=$(tar -xOf "$OUT/images.tar" index.json | grep -o 'sha256:[0-9a-f]*') || { echo "no images.tar in $OUT: release/hello.sh makes it" >&2; exit 1; }
 vm() { echo "$NAME-$1"; }
 on() { local i=$1; shift; limactl shell --workdir / "$(vm "$i")" -- sudo bash -c "$*" 2> >(grep --line-buffered -v 'level=' >&2); }
@@ -20,7 +20,7 @@ prints() { local i=$1 words=$2 o; shift 2; o=$(on "$i" "$* 2>&1"); grep -qF -- "
 mode() { on "$1" 'kermanich status --json' | json 'd.get("mode") or ""'; }
 is() { local want=$1 got; shift; got=$("$@"); [ "$got" = "$want" ] || { echo "it is \`$got\` and not \`$want\`"; return 1; }; }
 copies() { on 1 'kermanich get Service/hello --json' | json 'd["spec"]["copies"]'; }
-answers() { on 1 'curl -sS --fail -m 5 --resolve hello.example.com:80:127.0.0.1 http://hello.example.com/' | sed -n '1s/ from shop$//p'; }
+answers() { on 1 'curl -q -sS --fail -m 5 --resolve hello.example.com:80:127.0.0.1 http://hello.example.com/' | sed -n '1s/ from shop$//p'; }
 
 # Twenty requests, so that a second copy with something else is met.
 only() { local i; for i in $(seq 20); do is "$1" answers || return 1; done; }
@@ -67,34 +67,23 @@ check "it goes on as a machine, still for tests" until_ok 120 on 2 'grep -q "\"m
 check "all places agree" until_ok 60 is test mode 1
 
 say "== a patch"
+# The files of the shop, for an installation. The program that counts comes later.
 files() {
-    on "$1" "mkdir -p /root/shop && cat > /root/shop/target.yaml && cat > /root/shop/hello.yaml <<'Y'
-kind: Service
-name: hello
-spec:
-  copies: 1
-  ports: [{port: 80, to: http, protocol: http}]
-  pod:
-    containers:
-      main:
-        image: ghcr.io/kermanich/hello@$HELLO
-        env: {TEXT: Hello, NAME: shop}
-        user: 1000
-        ports: {http: 8080}
-        resources: {cpu: 50m, memory: 16Mi}
-        checks: {ready: {http: /health, every: 1s}}
-  rollout: {firstCopyFor: 5s, watch: 10s}
----
-kind: Route
-name: hello
-spec: {hosts: [hello.example.com], to: Service/hello, http: serve}
-Y" <<< "target: 01kczr4m7n2q9t5v8w3x6y1z0$2
-installation: $3
-namespace: /shop"
+    sed "s/DIGEST/$HELLO/" "$HERE/shop/hello.yaml" | on "$1" 'mkdir -p /root/shop && cat > /root/shop/hello.yaml' &&
+        sed -e "s/^installation: .*/installation: $3/" -e "s/^\(target: .*\).$/\1$2/" "$HERE/shop/target.yaml" | on "$1" 'cat > /root/shop/target.yaml'
 }
+# What the rest is about. If it is refused or does not come, nothing after it means anything.
+need() { local f=$FAILED; check "$@"; [ $FAILED = "$f" ] || { on 1 'kermanich status' | tail -20; end; }; }
+end() {
+    say "failed steps: $FAILED"
+    [ -n "${KEEP:-}" ] || for i in 1 2 3; do limactl delete -f "$(vm $i)" >/dev/null 2>&1; done
+    [ $FAILED = 0 ]; exit
+}
+applied() { on "$1" 'kermanich apply /root/shop >/root/applied 2>&1 || { cat /root/applied; false; }'; }
 files 1 a lab; files 3 b prod
-on 1 'kermanich apply /root/shop' >/dev/null; on 3 'kermanich apply /root/shop' >/dev/null
-check "the program runs" until_ok 300 is Hello answers
+need "the files are taken" applied 1
+need "and in production" applied 3
+need "the program runs" until_ok 300 is Hello answers
 check "a plan changes nothing" prints 1 "copies" 'kermanich patch Service/hello copies=2 --plan'
 check "nothing lies over it" prints 1 "no patches" kermanich patch list
 check "two copies for an hour" on 1 'kermanich patch Service/hello copies=2 --for 1h >/dev/null'
@@ -118,6 +107,35 @@ check "only they answer" only Mine
 check "and back" on 1 'kermanich patch drop >/dev/null'
 check "the files of before fit exactly" until_ok 60 on 1 'kermanich plan /root/shop'
 
+say "== a capture"
+# m2 goes away at the end, and a disk on it would hold it back.
+check "m2 gets nothing new" on 1 'kermanich node drain m2 --why "it goes away" --wait'
+on 1 'cat > /root/shop/counter.yaml' < "$HERE/shop/counter.yaml"
+need "a program that counts is taken" applied 1
+runs() { on 1 'kermanich get Service/counter --json' | json 'any(c["name"] == "Ready" and c["answer"] == "Yes" for c in d["conditions"])' | grep -qx True; }
+begins() { on 1 'kermanich logs Service/counter' | sed -n 's/.*begins with \([0-9]*\)$/\1/p' | tail -1; }
+# The copy lies where the program and its disk are.
+held() { for i in 1 2; do on $i 'lvs --noheadings -o lv_name'; done | grep -c 'cap-'; }
+went_on() { [ "$(begins)" -gt 0 ]; }
+need "it counts on a disk" until_ok 300 runs
+sleep 5
+check "a plan says what stops" prints 1 "These stop, in this order" kermanich env capture /shop --name seeded --plan
+check "and makes nothing" is 0 held
+check "production makes none" refused 3 "only in one for tests" kermanich env capture /shop --name seeded
+need "a capture" on 1 'kermanich env capture /shop --name seeded >/root/capture.log 2>&1 || { cat /root/capture.log; false; }'
+check "it is complete" prints 1 "seeded in /shop: complete" kermanich env captures
+need "the disk is there twice" is 1 held
+check "the program runs again" until_ok 120 runs
+check "and goes on where it was" until_ok 30 went_on
+check "the name is taken" refused 1 "already" kermanich env capture /shop --name seeded
+on 1 "ssh-keygen -q -t ed25519 -N '' -f /root/approver; kermanich approver add root /root/approver.pub --software" >/dev/null
+check "to let it go needs a signature" prints 1 "waits for a signature" kermanich env drop seeded --namespace /shop
+sleep 10
+need "without one it stays" is 1 held
+sign() { local o; for o in $(on 1 'kermanich status' | grep -o 'kermanich approve op-[a-z0-9]*' | awk '{print $3}' | sort -u); do on 1 "kermanich approve $o --yes --key /root/approver" >/dev/null; done; is 0 held; }
+check "with one it goes" until_ok 60 sign
+check "the program did not notice" runs
+
 say "== where it must not work"
 check "production takes no patch" refused 3 "only in one for tests" kermanich patch Service/hello copies=2
 check "nor one that is only planned" refused 3 "only in one for tests" kermanich patch Service/hello copies=2 --plan
@@ -136,6 +154,11 @@ until_ok 60 on 3 'kermanich status'
 check "a word in a file makes no installation for tests" refused 3 "counts as production" kermanich patch Service/hello copies=2
 on 3 'cp /root/installation.yaml /etc/kermanich/; systemctl restart kermanich-core kermanich-node'
 
-say "failed steps: $FAILED"
-[ -n "${KEEP:-}" ] || for i in 1 2 3; do limactl delete -f "$(vm $i)" >/dev/null 2>&1; done
-[ $FAILED = 0 ]
+say "== off a machine that was a member once"
+check "m1 forgets it" until_ok 200 on 1 'kermanich node remove m2'
+check "uninstall works there" on 2 'cp /usr/local/lib/kermanich/kermanich /root/kermanich; /root/kermanich uninstall --yes >/root/uninstall.log 2>&1 || { tail -20 /root/uninstall.log; false; }'
+check "nothing of ours runs or lies there" on 2 '! ls -d /usr/local/lib/kermanich /var/lib/kermanich* /var/lib/openbao /etc/kermanich /etc/systemd/system/*kermanich* /run/kermanich* 2>/dev/null && ! pgrep -a kermanich && ! systemctl list-units --all --plain --no-legend "kermanich*" "openbao*" | grep .'
+check "the installation goes on without it" until_ok 60 on 1 'kermanich node list --json | grep -q "\"m1\"" && ! kermanich node list --json | grep -q "\"m2\""'
+check "and the program that counts still runs" until_ok 200 runs
+
+end

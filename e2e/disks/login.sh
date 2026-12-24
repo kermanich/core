@@ -11,7 +11,7 @@ login() {
     done
     local image; image=$($BIN/kerm-e2e image $BIN/shop); PRIVATE=${image/5555/5556}
     secret() { printf 'kind: Secret\nname: images\nspec:\n  registry: %s\n  source: {import: {keys: [username, password]}}\n  access: [{to: Service/web, role: pull}]\n' "$1"; }
-    check "login: the registry refuses without" no curl -sf http://127.0.0.1:5556/v2/
+    check "login: the registry refuses without" no curl -q -sf http://127.0.0.1:5556/v2/
 
     secret ghcr.io/acme > $WORK/targets/t/images.yaml
     service web "$PRIVATE" "    logins: [Secret/images]" > $WORK/targets/t/web.yaml

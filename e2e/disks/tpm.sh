@@ -22,7 +22,7 @@ tpm_machine() {
     { apt-get -qq update; apt-get -qqy install git crun cryptsetup-bin nftables conntrack iproute2 lvm2 thin-provisioning-tools \
         e2fsprogs wireguard-tools tpm2-tools swtpm swtpm-tools; } >/dev/null 2>&1
     truncate -s 2G /var/lib/disk.img
-    vgcreate -q disks "$(losetup --find --show /var/lib/disk.img)" >/dev/null
+    vgcreate -q disks "$(losetup --find --show --direct-io=on /var/lib/disk.img)" >/dev/null
     mkdir -p /etc/kermanich
     printf 'plainHttpRegistries: ["127.0.0.1:5555"]\nvolumeGroup: disks\naddress: %s\n' "$(ip -4 -o addr show | grep -o '10\.77\.0\.[0-9]*' | head -1)" > /etc/kermanich/node.yaml
     printf '[Service]\nExecStart=%s registry %s\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' \

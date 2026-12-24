@@ -32,13 +32,13 @@ spec:
   certificate:
     from: acme
     authority: Authority/letsencrypt
-    proof: http                 # the default. `dns` needs a Zone
+    # zone: Zone/example        # through DNS (4). Without it: through port 80 (3)
 ```
 
 - **A `Route` needs nothing new.** It gets the certificates of the `Domain` objects in its namespace that fit its hosts, as today. `Route.tls` stays refused, with a message that says to write a `Domain`. Two places for one thing would need a rule for which one counts.
-- **`visibility: public` without a class:** the person makes the address record, or a `Zone` does. The status says which address the name should lead to and which one it leads to now.
+- **`visibility: public` without a class:** the person makes the address record. The status says which address the name should lead to. Which one it leads to now is only said when port 80 gives a wrong answer. (planned: a `Zone` that writes the address too)
 - **`authority: letsencrypt` and `letsencrypt-staging`** as text go on working for `class: aws`.
-- **Refused in the plan:** `agreeToTerms` that is not `true`, an address without `https`, `proof: http` for a wildcard, `proof: dns` without a `Zone` that covers the name, a name that another `Domain` has.
+- **Refused in the plan:** `agreeToTerms` that is not `true`, an address without `https`, a wildcard without a `zone`, a name that another `Domain` has.
 
 | Field of `Authority` | Default | Meaning |
 |---|---|---|
@@ -46,7 +46,7 @@ spec:
 | `acme.rehearse` | none | Its test service. Asked first, see 5 |
 | `acme.agreeToTerms` | `false` | Has to be `true`. The status shows the address of the terms that the service names |
 | `acme.trust` | the usual roots | `Config/…` with the root of a service inside the company |
-| `acme.binding` | none | For services that want an account of theirs: `keyId`, and `key: Secret/…` |
+| `acme.binding` | none | For services that want an account of theirs: `keyId`, and `key: Secret/…` (planned) |
 
 **An address in a file means that the core calls it.** Until now the services were fixed in the program for that reason. Alerts already call addresses that people write. Here it is `https` only, no redirect is followed, and an answer has at most 1 MiB, as `crates/acme` does it today. An `Authority` changes like any other object, through the plan.
 
@@ -71,13 +71,16 @@ spec:
   rfc2136: {server: "192.0.2.53:53", key: kermanich-proof, secret: Secret/dns-key}
   # or
   cloudflare: {zone: 0123456789abcdef0123456789abcdef, token: Secret/dns-token}
-  use: proof                    # only records for proofs. `all`: address records of Domains too (planned)
+  # planned: `all` writes address records of Domains too
+  use: proof
 ```
 
 - **The record:** one more TXT at `_acme-challenge.<name>`. Values of others stay, because `example.com` and `*.example.com` are proved at the same name. Later exactly our own value is deleted.
 - **When the service is told to look:** when every name server of the zone, asked directly, has the value. After 10 minutes this counts as a failure and says which server does not have it.
 - **A `CNAME` at `_acme-challenge.<name>` is followed.** So the token can belong to a zone that holds proofs and nothing else. That is the least right there is with Cloudflare, and the way we recommend.
-- **Other namespaces** use a `Zone` after `kermanich share zone`, as for internal names. That is also how a certificate for `*.example.com` serves routes of several teams.
+- **No record is forgotten.** It is noted before it is written, and taken away when nobody needs it, also after a restart in the middle. When a `Domain` goes and the name server does not answer, we try five times and then let go: an old proof harms nobody. A `Zone` that goes waits for its records, and its Secret waits for the `Zone`.
+- **Only TCP,** and "done" counts only with a good signature under the answer.
+- **Other namespaces** use a `Zone` after `kermanich share zone`, as for internal names. That is also how a certificate for `*.example.com` serves routes of several teams. (planned: today a `Zone` is for its own namespace)
 
 **Who has the login of the DNS service, and what it may do**
 
@@ -96,7 +99,7 @@ What Let's Encrypt allows today: 5 failed proofs for a name in an hour, 5 certif
 
 - **A rehearsal.** With `rehearse`, a new name is first proved to the test service. Only when that worked is the real one asked. After a failure at the real one, the next try begins with the test service again. A renewal needs no rehearsal, unless it has failed.
 - **After a failure:** 5 minutes, then twice as long each time, up to 12 hours, as today. `Retry-After` of the service counts if it is longer.
-- **For one name:** at most 3 certificates in 7 days, whatever the reason. The next one needs `kermanich operate Domain/<name> renew`, which says how many are left.
+- **For one name:** at most 3 certificates in 7 days, whatever the reason. The next one needs `kermanich operate Domain/<name> renew`, which says how many are left. (planned: today the name waits until the 7 days are over)
 - **For one installation:** at most 10 new orders in an hour. A hundred new names take ten hours, and the status of each says when its turn comes.
 - **Counted in the store**, so a restart, a new leader or a restore from a backup does not begin at zero.
 - **A restore on empty machines** has the keys and chains from the backup and asks for nothing.
@@ -107,7 +110,7 @@ What Let's Encrypt allows today: 5 failed proofs for a name in an hour, 5 certif
 - **Otherwise** when a third of the life is left, earlier by up to a tenth of the life, at random for each name. That is 30 to 39 days before the end of 90, and about 2 days before the end of 6.
 - **What the service says is not believed for ever.** When a fifth of the life is left, we renew whatever the window says.
 - **The old certificate stays in use** until the machine has the new one in its proxy. The old key is deleted a day later.
-- **The alert `certificate:<namespace>/<domain>`:** when two ninths of the life are left and there is no new one, that is 20 of 90 days. Urgent at a tenth. It says the last answer of the service, when the next try is, and what a person can do. For certificates that people bring: 30 days, urgent at 7.
+- **The alert `certificate:<namespace>/<domain>`:** a day after the renewal was due and there is no new one, that is about 30 of 90 days before the end (an eighteenth of the life, if that is less than a day). Urgent at a tenth. It says the last answer of the service, when the next try is, and what a person can do. For certificates that people bring: 30 days, urgent at 7. For what the common root has signed it is `certificate:<namespace>/Route/<name>`, with the same times. Such a page is served no more from an hour before its end if nobody can sign, and at once if its names lie outside of the root that signs now: then each machine signs its own, in the same change of the proxy.
 - **After the end** the proxy goes on with the old certificate. A warning in the browser is better than no answer, and callers that check are safe either way.
 
 ## 7. A certificate that you bring yourself
@@ -128,27 +131,30 @@ For names without any of this, the installation signs, and no longer each machin
 - **One root in OpenBao,** and not the authority for identities that is there already: a program that trusts identities must not trust web pages, and the other way round. Its key is a secret that only the courier reads. The courier signs, and refuses to put this key into any envelope or to give it to an engine. It is in the backup.
 - **Why not a second `pki` of OpenBao,** which would never show the key even to the courier: making one needs the root token, and setup destroys that. An installation from before would need three of its five recovery shares for it. The courier can read the keys of all web certificates anyway.
 - **The core orders these certificates from the courier** like those of others. They live 90 days. Machines get only certificates and their keys, and never a key that can sign.
-- **`kermanich authority root`** prints the root, its fingerprint, and how to install it on macOS, Windows, Linux, iOS and Android. The console offers the same file.
+- **`kermanich authority root`** prints the root, and `kermanich authority` its fingerprint. The guide says how to install it. The console offers the same file (planned).
+- **A route does not wait for it.** It is served first, with a certificate that the machine signs itself, and signed for then. When nobody can sign, it stays so, the status of the route says why, and it is tried again after 1 minute, then twice as long each time, up to 4 hours.
 - **Without the core** a machine goes on with what it has. A new name waits. Today a machine can sign for a new route only after the core has told it of the route, so nothing is lost.
-- **Limits of the root:** whoever installs it trusts it for every name in the world. `kermanich authority root --only example.com,internal` makes one that browsers accept only below these names (`nameConstraints`, RFC 5280). It cannot be changed later, only replaced. This is a question for the owner, see 11.
-- **Replacing it:** the new root is shown and lies beside the old one for as long as a person wants. Signing with it begins when the person says so.
-- **The way there:** after the upgrade the certificates of the machines are replaced one after the other. `/var/lib/kermanich-node/edge-ca.pem` stays, and holds the root of the installation from then on. Whoever has installed the root of a machine has to install the new one once. The upgrade says so before it begins.
+- **Limits of the root:** whoever installs it trusts it for every name in the world. `kermanich authority new --only example.com --only internal` makes one that browsers accept only below these names (`nameConstraints`, RFC 5280). It cannot be changed later, only replaced. This is a question for the owner, see 11.
+- **Replacing it:** `kermanich authority new` makes the next root, which lies beside the old one. Signing with it begins when a person says so: `kermanich authority use 2`. To take an old one away for ever is not built yet (planned).
+- **The way there:** after that the certificates of the machines are replaced one after the other. `/var/lib/kermanich-node/edge-ca.pem` stays, and holds the root of the installation from then on, with that of the machine behind it if the machine has signed anything. Whoever has installed the root of a machine has to install the new one once.
+- **Nothing changes before a person says so.** Until `kermanich upgrade finish` there is no such root: the programs from before can still come back, and they know neither the tables `authorities` and `pages` nor their keys. If there are routes at that moment (`meta/first_root_signs`, decided once), the first root is made and handed out, but it signs nothing. Pages stay as they were until `kermanich authority use 1`. So there is time to install it, and nobody sees a warning. The plan of the upgrade and `doctor` of the new release say this before, `doctor` and the route until it is done.
+- **And back:** the agent from before finds its own root in the file and its key where it was. If it has never signed, `kermanich upgrade back` takes the file away, and it writes its own with the first page.
 
 ## 9. Which machine has which private key
 
-Today every machine gets the key of every public name, because every machine has a proxy.
+Before this was built, every machine had the key of every public name, because every machine has a proxy. Built is B.
 
 | Choice | For | Against |
 |---|---|---|
-| **A.** All machines, all keys (today) | Nothing to think about. Any machine can take over any address | One stolen machine opens all names, also those that it never served |
+| **A.** All machines, all keys (as before) | Nothing to think about. Any machine can take over any address | One stolen machine opens all names, also those that it never served |
 | **B.** Only the machines that serve the name (**recommended**) | A machine that only runs programs has no key at all | The machines of an entry have to be named, or else it is the same as A |
 | **C.** No machine. The courier signs each new connection | A stolen machine has nothing | Every new connection waits for the courier, and without it there are none. Cloudflare sells this as "Keyless SSL" |
 
-**B, in detail.** The machines of a name are those that `Entry.nodes` chooses. The courier gives a key to nobody else: it goes by the list that the core has written down, as for every Secret. A machine that is new in the list gets the key before an address may come to it. One that leaves the list deletes it. A machine that is not in the list and is asked for the name answers with the certificate of the installation.
+**B, in detail.** The machines of a name are those that `Entry.nodes` chooses. The courier gives a key to nobody else: it goes by the list that the core has written down, as for every Secret. A machine that is new in the list gets the key before an address may come to it. One that leaves the list deletes it. A machine that is not in the list and is asked for the name answers with a certificate that it signs itself, and that nobody trusts. `Entry.nodes` can be set without `addresses` for this. With a load balancer of a cloud in front every machine is one of the entry.
 
-**On the machine** the key lies in its envelope, which only the key of this machine opens, sealed in the TPM where there is one. Opened it is only in memory (`/run`), for the proxy. So a disk that was stolen or thrown away gives nobody a key. Today it is a file that only root can read.
+**On the machine** the key lies in its envelope, which only the key of this machine opens, sealed in the TPM where there is one. Opened it is only in memory (`/run`), for the proxy. So a disk that was stolen or thrown away gives nobody a key. Only the key of a certificate that the machine signs itself is still a file on the disk that root can read. Nobody outside trusts that one.
 
-**When a machine was stolen:** `kermanich node remove` says which names it had keys for, and offers to replace them. The new key counts at once, but the old certificate is valid until its end, unless it is revoked. We ask the service to revoke it (RFC 8555, 7.6). Browsers look at that rarely, and that is the reason to have short lives.
+**When a machine was stolen** (planned): `kermanich node remove` says which names it had keys for, and offers to replace them. The new key counts at once, but the old certificate is valid until its end, unless it is revoked. We ask the service to revoke it (RFC 8555, 7.6). Browsers look at that rarely, and that is the reason to have short lives.
 
 ## 10. In which order it is built, and how it is tested
 
@@ -178,6 +184,8 @@ Today every machine gets the key of every public name, because every machine has
 - One renewal with `replaces`. With the profile `shortlived` that takes days and not months.
 
 The first runs go to the test service of Let's Encrypt.
+
+**What was run on machines** (`e2e/upgrade/run.sh`, 23 December 2026, 57 checks, none failed): four virtual machines, three of them members, upgraded with one machine off, back, and forward again. Callers opened the page on three machines about 730 times each, and no call failed. The common root was switched on by hand and was enough for all four. In that run it was switched on before `kermanich upgrade finish`. Since then the core refuses that, and the new order (first `finish`, then the root) has only tests with simulated machines so far. The simulated service gave one certificate by HTTP-01, and its question on port 80 was answered by the proxy of the third machine. Not run on machines: DNS-01, a renewal, an address that moves during an order, and a certificate that a person brings.
 
 ## 11. Questions for the owner
 

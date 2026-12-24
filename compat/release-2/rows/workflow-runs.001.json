@@ -1,0 +1,93 @@
+{
+  "asked": {
+    "by": "shop-74",
+    "from": "Commit",
+    "reason": "shop-75"
+  },
+  "ended": 77,
+  "id": "shop-37",
+  "inputs": {
+    "shop-70": "shop-71",
+    "shop-72": "shop-73"
+  },
+  "label": "shop-40",
+  "namespace": "01jfk3v8m20000000000000017",
+  "now": {
+    "shop-57": {
+      "deadline": 60,
+      "ended": 59,
+      "phase": "Done",
+      "result": "shop-61",
+      "since": 62,
+      "started": 58
+    },
+    "shop-63": {
+      "deadline": 66,
+      "ended": 65,
+      "phase": "Failed",
+      "result": "shop-67",
+      "since": 68,
+      "started": 64
+    }
+  },
+  "object": "01jfk3v8m20000000000000016",
+  "phase": "Unknown",
+  "started": 76,
+  "steps": [
+    {
+      "after": [
+        "shop-42",
+        "shop-43"
+      ],
+      "deadline_ms": 44,
+      "go_on": true,
+      "id": "shop-41",
+      "what": {
+        "Check": {
+          "at": "Null",
+          "for_ms": "Null",
+          "health": {
+            "List": [
+              {
+                "Map": {
+                  "shop-47": {
+                    "Unknown": {
+                      "until": "shop-48",
+                      "why": "shop-49"
+                    }
+                  }
+                }
+              },
+              {
+                "Secret": {
+                  "key": "shop-52",
+                  "secret": "01jfk3v8m2000000000000001j",
+                  "version": 51
+                }
+              }
+            ]
+          },
+          "targets": {
+            "Bytes": [
+              45,
+              46
+            ]
+          }
+        }
+      }
+    },
+    {
+      "after": [
+        "shop-54",
+        "shop-55"
+      ],
+      "deadline_ms": 56,
+      "go_on": true,
+      "id": "shop-53",
+      "what": {
+        "Wait": "Null"
+      }
+    }
+  ],
+  "text": "shop-69"
+}

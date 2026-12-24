@@ -8,6 +8,7 @@ publish.workspace = true
 kermanich-backup.workspace = true
 kermanich-courier.workspace = true
 kermanich-file.workspace = true
+kermanich-gate.workspace = true
 kermanich-gitsync.workspace = true
 kermanich-model.workspace = true
 kermanich-proto.workspace = true

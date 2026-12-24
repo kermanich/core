@@ -5,9 +5,9 @@
 //! A record is never emptied: while nobody knows where the name leads, the last answer stays. The engine
 //! compares before it writes, does not take over a record that somebody else has made, and puts every
 //! deletion before the gate. Those limits are the brake.
-use super::{certificate, child, have, is_class, not_ready, part, retire};
+use super::{child, have, is_class, not_ready, part, retire};
 use crate::{
-    builtin::{domain::Seen, next, retiring, set, wait},
+    builtin::{certificate, domain::Seen, next, retiring, set, wait},
     db::View,
 };
 use kermanich_model::{Object, State, Value};
@@ -42,11 +42,6 @@ pub fn check(v: &View, o: &Object) -> Vec<(String, String)> {
     if o.spec.get("visibility").and_then(Value::as_text) != Some("public") {
         say("spec.visibility", "has to be public for the class aws".into());
     }
-    let agreed = o.spec.get("certificate.agreeToTerms").and_then(Value::as_bool) == Some(true);
-    if o.spec.get("certificate").is_some() && !agreed {
-        let who = certificate::authority(o).unwrap_or("this authority");
-        say("spec.certificate.agreeToTerms", format!("has to be true: {who} asks you to accept its terms"));
-    }
     let n = crate::builtin::domain::name(o);
     let other = |x: &Object| {
         x.id != o.id
@@ -65,11 +60,12 @@ pub fn check(v: &View, o: &Object) -> Vec<(String, String)> {
 pub fn leads(o: &Object, to: Option<&Object>) -> Option<(String, String)> {
     let public = o.spec.get("visibility").and_then(Value::as_text) == Some("public");
     let (at, text) = match to {
-        _ if !is_class(o) && public => {
-            ("spec.class", "is required for a public name. aws is the only one so far")
-        }
-        _ if !is_class(o) && o.spec.get("certificate").is_some() => {
-            ("spec.certificate", "is only for public names. Our proxies sign the others themselves")
+        _ if !is_class(o) && !public && o.spec.get("certificate").is_some() => (
+            "spec.certificate",
+            "is only for public names. The installation signs the others itself: kermanich authority",
+        ),
+        Some(t) if !is_class(o) && public && t.kind != "Entry" => {
+            ("spec.to", "has to be an Entry: callers from outside arrive there, and a Route leads them on")
         }
         Some(t) if is_class(o) && (t.kind != "Entry" || !is_class(t)) => {
             ("spec.to", "has to be an Entry of the class aws, because others have no public address yet")
@@ -117,10 +113,10 @@ pub fn parts(o: &Object, installation: &str, to: &Lead, proof: Option<&str>) -> 
 
 pub fn decide(s: &Subject, seen: &Seen) -> Next {
     let o = &s.object;
-    let row = seen.certificate.as_ref();
+    let row = seen.certificate.row.as_ref();
     if retiring(s) {
         let step = match retire(s) {
-            Step::Gone => certificate::end(row).unwrap_or(Step::Gone),
+            Step::Gone => certificate::end(row, s.now).unwrap_or(Step::Gone),
             step => step,
         };
         return next(s, step);
@@ -151,19 +147,9 @@ pub fn decide(s: &Subject, seen: &Seen) -> Next {
                     m.shown = Some((p, s.now));
                 }
                 let shown = m.shown.as_ref().filter(|x| m.proof.as_ref() == Some(&x.0)).map(|x| x.1);
-                match certificate::next(o, row, s.now, shown) {
+                match certificate::next(o, &seen.certificate, s.now, shown) {
                     Ok(step) => step,
-                    // Without a certificate nobody can use the name, so it is not ready.
-                    Err(at)
-                        if certificate::authority(o).is_some() && row.is_none_or(|r| r.good.is_none()) =>
-                    {
-                        let why = row.and_then(|r| r.failed.as_ref()).map_or("", |f| &f.why);
-                        let why = format!("has no certificate yet. {why}");
-                        wait(at.saturating_sub(s.now) / 1000 + 1, why.trim_end())
-                    }
-                    Err(at) => Step::Settled {
-                        recheck_seconds: (at.saturating_sub(s.now) / 1000).clamp(1, 300) as u32,
-                    },
+                    Err(x) => certificate::rest(o, row, s.now, x),
                 }
             }
         }
@@ -173,7 +159,7 @@ pub fn decide(s: &Subject, seen: &Seen) -> Next {
         set(&mut n.status, "address", Value::text(l.address.as_str()));
     }
     set(&mut n.status, "warning", missing);
-    set(&mut n.status, "certificate", certificate::status(o, row, s.now));
+    set(&mut n.status, "certificate", certificate::status(&seen.certificate, s.now));
     n.engine_state = Value::from_typed(&m).expect("plain data");
     n
 }

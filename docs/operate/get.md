@@ -4,7 +4,7 @@ How to get the programs onto your computer or a server, and how to see what the 
 
 > **No release is published yet (planned), so the addresses on this page do not work today.** Until then [build the programs](https://github.com/kermanich/core#build-it-from-source).
 >
-> The part for a server ran on 2026-12-22 on new virtual machines with Debian 13 and a 64-bit Intel or AMD processor, with releases that we made for the test. Nobody has tried it on ARM, and nobody has tried Homebrew.
+> The part for a server ran on 2026-12-23 on new virtual machines with Debian 13 and a 64-bit Intel or AMD processor, with releases that we made for the test. Nobody has tried it on ARM, and nobody has tried Homebrew.
 
 Every way checks a signature. The key is in the installer and in the programs, so the place where a file comes from need not be trusted.
 

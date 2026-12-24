@@ -2,7 +2,7 @@
 
 What to buy, how to connect it, and what to decide before the first installation. The numbers are what kermanich needs. Your own programs come on top.
 
-> **Missing for production on your own servers today:** certificates that browsers trust, and copies of a Postgres database on several machines. Both are (planned). [Before real users come](go-live.md) has the whole list.
+> **Missing for production on your own servers today:** copies of a Postgres database on several machines (planned). [Before real users come](go-live.md) has the whole list.
 
 ## How many machines
 
@@ -35,6 +35,15 @@ Plan so much room that everything still fits when one machine is gone. With thre
 - **A management controller** (BMC with Redfish), so that a lost machine can be switched off without a walk. So far that was tested with simulated controllers only.
 - **A TPM 2.0**, so that the keys of a machine open nothing on another one.
 - **Two power supplies** on different circuits, and a UPS that Network UPS Tools knows.
+
+## Both kinds of processors
+
+The simplest is one kind for all machines. x86-64 (`amd64`) and ARM64 (`arm64`) can be mixed, but nobody has run such an installation yet. If you want it:
+
+- **Every image has to exist for both.** kermanich does not look for which processors your image was made. A copy can be put on a machine where it cannot run: [how to avoid that](../reference/known-faults.md#an-image-for-one-processor-only-in-a-mixed-installation).
+- **Our PostgreSQL for production (planned) will exist for `amd64` only.** The core puts it only on such machines. So have enough of them for all copies of the database, also when one is gone.
+- `kermanich node list` shows the processor of each machine.
+- An upgrade needs [the programs for both](upgrade.md#2-see-what-would-happen).
 
 ## Mirror or not
 

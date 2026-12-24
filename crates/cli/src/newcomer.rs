@@ -25,7 +25,7 @@ async fn asking() -> Result<Vec<AskingView>, Fault> {
     }
 }
 /// There may be an election, and the next leader answers a moment later.
-fn passes(f: &Fault) -> bool {
+pub fn passes(f: &Fault) -> bool {
     ["Interrupted", "NotLeader", "NoLeader", "Timeout", "Unreachable"].contains(&f.code.as_str())
 }
 /// What `member list` says about machines that are not in yet. Never the code: a person has to read it from the

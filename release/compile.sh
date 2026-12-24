@@ -94,6 +94,15 @@ if [ $os = linux ]; then
     cp "$src/core/LICENSE" "$out/own/licences/LICENSE"
     cp "$out/own/papers"/kermanich-*-licences.txt "$out/own/licences/LICENCES.txt"
     HELLO=$("$out/own/kermanich-postgres-image" hello "$(cat "$src/version")" "$out/own/licences" "$out/own" "${hello[@]}")
+    # Ours for databases goes into the same file. Only for amd64, because nobody has looked at packages for the other one.
+    if [ -d "$src/postgres-parts" ]; then
+        build "$(triple linux amd64 musl)" own/amd64 postgres kermanich-postgres-agent
+        p=$src/postgres-parts
+        POSTGRES=$("$out/own/kermanich-postgres-image" postgres "$(cat "$src/version")" "$POSTGRES_BASE" "$out/own/licences" "$out/own" \
+            amd64 "$p/manifest-amd64.json" "$p/config-amd64.json" "$out/own/amd64/kermanich-postgres-agent" "$p/packages-amd64")
+        [[ "$POSTGRES" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest of the image for databases: $POSTGRES" >&2; exit 1; }
+        export "KERMANICH_POSTGRES=docker.io/library/postgres@$POSTGRES"; echo "$POSTGRES" > "$out/postgres"
+    fi
     for cpu in $CPUS; do install -D -m 644 "$out/own/images-$cpu.tar" "$out/server-linux-$cpu/images.tar"; done
     rm -r "$out/own"; echo "$HELLO" > "$out/hello"
 fi

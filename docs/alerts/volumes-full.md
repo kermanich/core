@@ -12,9 +12,12 @@ All volumes of a machine share one pool. Each takes from it what it really uses.
 
 What happens by itself, by how much of the pool is used:
 
-- from 70 %: the room of deleted files is collected at once and then at most every half hour, not only once a week. There are no new snapshots.
-- from 80 %: the oldest snapshots go.
+- from 70 %: the room of deleted files is collected at once and then at most every half hour, not only once a week. There are no new snapshots, and no new test environments.
+- from 80 %: test environments that nobody has go, and then the oldest snapshots.
+- from 85 %: the test environment that somebody took first ends, one at a time.
 - from 90 %: no new volumes are made there.
+
+Test environments exist only in an [installation for tests](../reference/kinds/TestPool.md).
 
 If the alert says that snapshots hold room that no volume has any more, it comes back when they go, and not before.
 
@@ -105,6 +108,8 @@ lvextend -l +95%FREE <group>/pool
 ```
 
 **Without a `volumeGroup`** the volumes lie in a file of at most 50 GiB. That is for trying things out, and it cannot grow.
+
+**In an installation for tests,** `kermanich env captures` shows what captures hold. One that was given up is of no use, and `kermanich env drop <name> --namespace <path>` deletes all its parts with one signature.
 
 **Or make room.** A deleted volume keeps its place for 7 days, or as long as its `keepAfterDelete` says. `kermanich operate Volume/<name> destroy` gives it back at once, with a signature.
 

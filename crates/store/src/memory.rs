@@ -59,11 +59,18 @@ impl MemoryStore {
     /// One that the release `format` made. Without this it is one of the first release.
     pub fn of_format(format: u32) -> MemoryStore {
         let s = MemoryStore::default();
-        let mut i = s.0.lock().unwrap();
+        s.raise(format);
+        s
+    }
+    /// As the end of an upgrade does it.
+    pub fn raise(&self, format: u32) {
+        let mut i = self.0.lock().unwrap();
         let e = Entry { revision: 0, value: format.to_le_bytes().as_slice().into() };
         Arc::make_mut(&mut i.data).put(Key::new(crate::state::OWN, crate::state::FORMAT), e);
-        drop(i);
-        s
+    }
+    /// As `kermanich upgrade finish` does it.
+    pub async fn raise_format(&self, to: u32) -> Result<u64, CommitError> {
+        self.commit(crate::disk::raises_format(to, 0)).await
     }
 }
 

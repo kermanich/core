@@ -51,7 +51,11 @@ fn docs_with_commands_are_run_by_the_end_to_end_test() {
     let run = std::fs::read_to_string(folder().join("../e2e/docs/run.sh")).unwrap().replace("\\\n", "");
     let list = run.lines().find(|l| l.starts_with("ALL=")).expect("the list of pages");
     let with = site().pages.into_iter().filter(|(_, p)| !p.steps.is_empty());
-    let bad: Vec<String> = with.map(|p| p.0).filter(|f| !list.contains(f.as_str())).collect();
+    // These need more than that script has: a class of databases that is not open yet, and a machine outside.
+    let others = [("operate/backup-server.md", "postgres/e2e/two-machines/run.sh")];
+    let elsewhere = |f: &str| others.iter().any(|o| o.0 == f);
+    let bad: Vec<String> =
+        with.map(|p| p.0).filter(|f| !list.contains(f.as_str()) && !elsewhere(f)).collect();
     assert!(bad.is_empty(), "e2e/docs/run.sh does not run {bad:?}");
 }
 /// A line `---` in a hidden step ends its commands, also in the middle of a file that it writes.
@@ -153,6 +157,21 @@ fn beside(file: &str) -> Option<String> {
         eprintln!("NOT CHECKED: {file} is not here");
     }
     t
+}
+#[test]
+fn docs_name_what_happens_as_the_disk_for_volumes_fills_up() {
+    let Some(code) = beside("sdk/crates/proto/src/disk.rs") else { return };
+    let page = std::fs::read_to_string(folder().join("alerts/volumes-full.md")).unwrap();
+    for (from, text) in [
+        ("CROWDED", "the room of deleted files"),
+        ("NEARLY_FULL", "test environments that nobody has"),
+        ("FULL", "the test environment that somebody took first"),
+        ("CLOSED", "no new volumes"),
+    ] {
+        let at = code.split(&format!("pub const {from}: u8 = ")).nth(1).and_then(|t| t.split(';').next());
+        let line = format!("- from {} %: {text}", at.expect("a number"));
+        assert!(page.contains(&line), "alerts/volumes-full.md does not say `{line}`");
+    }
 }
 #[test]
 fn docs_name_the_ports_of_the_code() {

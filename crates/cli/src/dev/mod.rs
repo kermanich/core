@@ -584,7 +584,7 @@ async fn facts(f: &Path) -> Result<(serde_json::Value, serde_json::Value), Fault
     // A VM that stands still says nothing, and one that sleeps is not woken up for this.
     let there = match here["asleep"].is_string() {
         true => serde_json::Value::Null,
-        false => door::text(&run, "facts").await.map(json).unwrap_or_default(),
+        false => door::text(&run, "here facts").await.map(json).unwrap_or_default(),
     };
     Ok((here, there))
 }
@@ -644,12 +644,6 @@ async fn words(f: &Path) -> Result<String, Fault> {
             o.push(format!(
                 "addresses: http at port {a}, https at port {b}, every name that ends with .localhost"
             ));
-            // The VM does not know that its ports have other numbers here.
-            if b != 443 {
-                o.push(format!(
-                    "  open https with its port. A redirect from http leads to 443 and not to {b}"
-                ));
-            }
             if cfg!(target_os = "linux") {
                 o.push(
                     "  80 and 443 would work after: sudo sysctl net.ipv4.ip_unprivileged_port_start=80"
@@ -663,6 +657,7 @@ async fn words(f: &Path) -> Result<String, Fault> {
     let used = |v: &serde_json::Value| gib(n(&v["size"]).saturating_sub(n(&v["free"])));
     if there.is_object() {
         o.push(format!("memory: {} in use, {} at most", used(&there["memory"]), gib(s.memory)));
+        o.extend(rest(&here["rest"]).filter(|_| cfg!(target_os = "macos")));
         o.push(format!(
             "disk: {} on this computer. In the VM {} of {} in use, and {} of images",
             gib(takes(f)),
@@ -679,6 +674,23 @@ async fn words(f: &Path) -> Result<String, Fault> {
         false => "certificates: a browser warns. `kermanich dev trust` changes that".into(),
     });
     Ok(o.join("\n"))
+}
+
+/// When it goes to sleep, or why it does not.
+fn rest(r: &serde_json::Value) -> Option<String> {
+    if let Some(why) = r["sleepless"].as_str() {
+        return Some(format!("  it does not give memory back, because {why}"));
+    }
+    let (after, idle) = (r["after"].as_u64()?, r["idle"].as_u64()?);
+    Some(match r["open"].as_u64()? {
+        0 => {
+            let left = after.saturating_sub(idle);
+            let left = if left < 60 { format!("{left} s") } else { format!("{} min", left.div_ceil(60)) };
+            format!("  it gives all of it back in {left}, if nobody uses it")
+        }
+        1 => "  it stays awake, because one connection to it is open".into(),
+        n => format!("  it stays awake, because {n} connections to it are open"),
+    })
 }
 
 /// What concerns the files of a target.

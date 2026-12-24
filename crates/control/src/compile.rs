@@ -106,7 +106,7 @@ struct Given {
     /// Goes into the version, so that a new version of the used object makes a new version here.
     stamp: Value,
 }
-fn secret_keys(o: &Object) -> BTreeMap<String, Value> {
+pub fn secret_keys(o: &Object) -> BTreeMap<String, Value> {
     let version = courier::version(o);
     let src = o.spec.get("source");
     let generated =
@@ -264,10 +264,9 @@ pub fn compile(v: &View, o: &Object, installation: &str) -> Result<Compiled, Blo
     let mut stamps = vec![o.spec.get("pod").cloned().unwrap_or_default()];
     type Extra = (Vec<(String, EnvValue)>, Vec<node::File>);
     let mut extra: BTreeMap<String, Extra> = BTreeMap::new();
-    let ns_of = |id: &Id| v.object(id).map(|s| s.namespace);
     let mut secret_ref = |secret: &Id, version: u64| -> Result<VersionRef, Blocked> {
-        let Some(namespace) = ns_of(secret) else { return wait("a secret it needs does not exist") };
-        let what = VersionRef { namespace, secret: secret.clone(), version };
+        let Some(o) = v.object(secret) else { return wait("a secret it needs does not exist") };
+        let what = crate::builtin::secret::what(&o, version);
         secrets.insert(what.clone());
         Ok(what)
     };

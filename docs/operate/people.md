@@ -7,7 +7,8 @@ After the setup, everybody who is root on a member, or in the group `kermanich` 
 | Role | May |
 |---|---|
 | `viewer` | Look |
-| `developer` | Change what runs |
+| `tester` | Look, take [environments for tests](../develop/test.md), and do everything in one as long as they have it |
+| `developer` | Change what runs, and what a `tester` may |
 | `operator` | Drain machines, answer questions |
 | `owner` | Give roles, run commands in programs |
 
@@ -43,7 +44,7 @@ Until there is a role or a share, every namespace may use every name in a `Domai
 **If you forgot it,** nothing is deleted, and the missing share brings all back within some minutes. Until then:
 
 - `kermanich get Domain` says `this namespace has no share of the zone: kermanich share zone`. Programs inside get no answer for an internal name.
-- The certificate of a public name with `class: aws` is not renewed.
+- A certificate from an authority is not renewed. The old one stays in use, and after its end browsers warn. You get an [alert](../alerts/certificate.md) weeks before, if you have alerts set up.
 - Nothing is changed in the account any more. `kermanich why` then says `this target only observes` and advises `manage: true`. **That advice is wrong here:** the share is missing.
 - `kermanich plan` and `kermanich apply` refuse such a target, and name the share that is missing.
 
@@ -111,7 +112,22 @@ Google has no groups. With a provider that has them, add `--groups groups`, and 
 
 On another computer they use `kermanich signin`, with the code from there at the console.
 
-**When somebody leaves:** `kermanich person block ann` signs them out everywhere at once. Blocking them at the provider alone counts only when their session ends, after at most 12 hours. Look for their keys too: `kermanich key list`.
+## When somebody leaves
+
+**`kermanich person block` alone is not enough:** it ends only what came through your sign-in provider. With a key, or with a login on a member, they still get in, and an `owner` could lift the block: [Known faults](../reference/known-faults.md#somebody-who-is-blocked-still-gets-in-with-their-key). So do all of this, in this order, as root on a member:
+
+1. **Their logins on the members.** Whoever is root there may do everything, and can add a key. Close the login of each member, and take them out of the group `kermanich`.
+2. **Their keys.** `kermanich key list` shows each key, whose it is, and who added it under `BY`. Remove theirs, and also those that they added and nobody else knows: `kermanich key remove <fingerprint>`. What is open with it ends within some seconds.
+3. **Their roles.** `kermanich role list` shows them. Take away each one, with its namespace: `kermanich role revoke ann -n /shop`. If theirs is the last role of all, give yourself one first: without any role the whole group `kermanich` may do everything again.
+4. **Their sign-in.** `kermanich person block ann` signs them out at the console and on every computer that they allowed there, and ends what they had through a group of the provider. If it says `nobody is called ann`, they never came through the provider, and there is nobody to block yet. Then take them out of every group there that has a role here.
+5. **Their signature.** If they are in `kermanich approver list`: `kermanich approver remove ann`. It waits for signatures.
+6. **Look once more** at `kermanich key list` and `kermanich role list`. Until step 4 an `owner` could still have changed something there.
+
+Did they have the [key for the worst day](#the-key-for-the-worst-day) in their hands? It stands in `kermanich key list` as `administrator`, and may do everything. Make a new one, and remove the old one.
+
+Leave them blocked, and do not run `kermanich person remove`. Somebody who is removed can come in again if your provider still has them in a group with a role.
+
+Blocking them only at the provider counts when their session ends, after at most 12 hours, and does nothing about keys.
 
 ## The key for the worst day
 

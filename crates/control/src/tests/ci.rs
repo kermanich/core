@@ -29,6 +29,7 @@ fn rule() -> Rule {
         environment: None,
         protected: false,
         namespaces: vec!["/shop".into()],
+        role: Role::Planner,
     }
 }
 async fn ask(c: &Core, who: &str, q: Request) -> Result<Said, Fault> {
@@ -205,6 +206,16 @@ fn strangers_and_other_jobs_stay_out() {
         }
         sleep_ms(MINUTE).await;
         w.job(json!({})).await.unwrap();
+        // A job that holds something for hours is not forgotten when others come.
+        let long = w.job(json!({})).await.unwrap();
+        let v = w.core().db.view();
+        let j = v.row::<JobRow>(&long.fingerprint()).unwrap();
+        let mut tx = w.core().db.tx("test");
+        tx.put(JobRow { until: j.until + 180 * MINUTE, ..j });
+        w.core().db.commit(tx).await.unwrap();
+        sleep_ms(70 * MINUTE).await;
+        w.job(json!({})).await.unwrap();
+        assert!(w.who(&long).is_some());
         // It is away: who is known plans on, and the known keys go on for an hour.
         w.forge.s.lock().unwrap().down = true;
         w.job(json!({})).await.unwrap();
@@ -300,6 +311,7 @@ fn rules_that_let_in_too_much_are_refused() {
         let some = |t: &str| Some(t.to_owned());
         for (bad, why) in [
             (Rule { event: None, branch: None, protected: true, ..r() }, "every job"),
+            (Rule { role: Role::Developer, ..r() }, "a planner or a tester"),
             (Rule { event: some("pull_request_target"), ..r() }, "never let in"),
             (Rule { branch: some("release/*"), ..r() }, "There is no `*`"),
             (Rule { environment: some(""), ..r() }, "as a whole"),

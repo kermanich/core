@@ -2,7 +2,9 @@
 //! around it that can be killed between any two writes.
 mod alerts;
 mod archive;
+mod backups;
 mod before;
+mod capture;
 mod ceph;
 mod changes;
 mod ci;
@@ -18,10 +20,14 @@ mod locked;
 mod look;
 mod mode;
 mod moving;
+mod names;
 mod newcomers;
 mod node;
+mod origin;
+mod own;
 mod patch;
 mod people;
+mod pool;
 pub mod power;
 mod promotion;
 mod quiet;
@@ -32,10 +38,12 @@ mod shop;
 pub mod signin;
 mod starter;
 mod tokens;
+mod unfinished;
 mod updates;
 mod upkeep;
 mod ups;
 mod waits;
+mod words;
 mod zones;
 
 use crate::{
@@ -72,6 +80,12 @@ use std::{
     },
 };
 use tokio::{sync::mpsc, task::JoinSet};
+
+/// Of the store of a test. `compat/run.sh` lets all of them run on one that programs from before may still get back.
+pub fn format() -> u32 {
+    let said = std::env::var("KERM_TEST_FORMAT").ok().map(|f| f.parse().unwrap());
+    said.unwrap_or(kermanich_proto::version::FORMAT)
+}
 
 pub const START: u64 = 1_770_000_000_000;
 
@@ -127,13 +141,25 @@ pub struct FakeCourier {
     /// Keys for tokens: version, and when it was made.
     pub keys: Mutex<Vec<(u32, u64)>>,
     pub now: AtomicU64,
+    /// It cannot make or use keys.
+    pub shut: AtomicBool,
+    /// For certificates.
+    pub clock: Option<World>,
+    /// Real ones, because an authority checks what they sign.
+    pub pairs: Mutex<BTreeMap<secrets::VersionRef, secrets::Hidden>>,
     pub values: Mutex<Vec<Vec<u8>>>,
+    /// What a person has stored.
+    pub stored: Mutex<BTreeMap<secrets::VersionRef, Vec<(String, secrets::Hidden)>>>,
+    /// Which version was made from which.
+    pub copied: Mutex<BTreeMap<secrets::VersionRef, secrets::VersionRef>>,
     /// What `Use` answers, by secret.
     pub used: Mutex<BTreeMap<Id, Vec<(String, secrets::Hidden)>>>,
     /// What OpenBao says about tests. `None`: it does not answer.
     pub mode: Mutex<Option<Says>>,
     /// OpenBao is not the active one here, so it never says for sure that something is gone.
-    pub standby: std::sync::atomic::AtomicBool,
+    pub standby: AtomicBool,
+    /// The store, for the table from which the real one decides.
+    pub store: Mutex<Option<Db>>,
 }
 impl Default for FakeCourier {
     fn default() -> FakeCourier {
@@ -141,11 +167,17 @@ impl Default for FakeCourier {
         FakeCourier {
             there: Mutex::default(),
             values: Mutex::default(),
+            stored: Mutex::default(),
             used: Mutex::default(),
+            copied: Mutex::default(),
             keys,
             now: AtomicU64::new(0),
+            shut: AtomicBool::new(false),
+            clock: None,
+            pairs: Mutex::default(),
             mode: Mutex::new(Some(Says::Production)),
-            standby: Default::default(),
+            standby: AtomicBool::new(false),
+            store: Mutex::default(),
         }
     }
 }
@@ -180,11 +212,34 @@ impl Courier for FakeCourier {
                     secrets::Reply::Ok
                 }
                 secrets::Request::Store { what, keys } => {
-                    there.insert(what);
+                    there.insert(what.clone());
                     self.values.lock().unwrap().extend(keys.iter().map(|k| k.1.reveal().to_vec()));
+                    self.stored.lock().unwrap().insert(what, keys);
                     secrets::Reply::Ok
                 }
-                secrets::Request::Forget { what, .. } => {
+                secrets::Request::Copy { from, to } => {
+                    if !there.contains(&from) {
+                        return Err(Fault::new("NotStored", "it has no value"));
+                    }
+                    there.insert(to.clone());
+                    self.copied.lock().unwrap().insert(to, from);
+                    secrets::Reply::Ok
+                }
+                secrets::Request::Forget { what, permit } => {
+                    if permit.is_empty() {
+                        return Err(Fault::new("Refused", "deleting a version needs a permit"));
+                    }
+                    // As the real one does it: nothing goes that somebody may still have.
+                    if let Some(db) = &*self.store.lock().unwrap() {
+                        let p = crate::courier::placements(&db.view());
+                        let of_copies = p.copies.iter().flat_map(|c| &c.secrets);
+                        if let Some(v) =
+                            of_copies.chain(p.uses.iter().map(|u| &u.1)).find(|v| what.contains(v))
+                        {
+                            let text = format!("version {} of {} is still in use", v.version, v.secret);
+                            return Err(Fault::new("InUse", text));
+                        }
+                    }
                     there.retain(|x| !what.contains(x));
                     secrets::Reply::Ok
                 }
@@ -203,13 +258,61 @@ impl Courier for FakeCourier {
                     drop(k);
                     self.keys()
                 }
+                // The value says which one it is.
+                secrets::Request::Show { what } => match there.contains(&what) {
+                    true => secrets::Reply::Values(vec![(
+                        "word".into(),
+                        secrets::Hidden::new(what.secret.to_string().into_bytes()),
+                    )]),
+                    false => return Err(Fault::new("NotStored", "it has no value")),
+                },
                 secrets::Request::Use { what, .. } => {
                     let used = self.used.lock().unwrap();
-                    secrets::Reply::Values(used.get(&what.secret).cloned().unwrap_or_default())
+                    let stored = || self.stored.lock().unwrap().get(&what).cloned();
+                    secrets::Reply::Values(
+                        used.get(&what.secret).cloned().or_else(stored).unwrap_or_default(),
+                    )
                 }
                 secrets::Request::DropTokenKeys { before } => {
                     self.keys.lock().unwrap().retain(|k| k.0 >= before);
                     self.keys()
+                }
+                _ if self.shut.load(Relaxed) => return Err(Fault::new("Sealed", "OpenBao is sealed")),
+                secrets::Request::KeyPair { what, purpose } => {
+                    let mut pairs = self.pairs.lock().unwrap();
+                    let new = || kermanich_courier::keys::fresh(purpose).unwrap().remove(0).1;
+                    let key = pairs.entry(what.clone()).or_insert_with(new);
+                    there.insert(what);
+                    secrets::Reply::Public(kermanich_courier::keys::public(key)?)
+                }
+                secrets::Request::CheckPage { what, name, .. } => {
+                    let now = std::time::Duration::from_millis(self.clock.as_ref().map_or(0, World::now));
+                    let stored = self.stored.lock().unwrap();
+                    secrets::Reply::Page(kermanich_courier::brought::check(&stored[&what], &name, now)?)
+                }
+                secrets::Request::Mac { what, algorithm, text, .. } => {
+                    let stored = self.stored.lock().unwrap();
+                    secrets::Reply::Mac(kermanich_courier::keys::mac(&stored[&what], &algorithm, &text)?)
+                }
+                secrets::Request::SignAs { what, text } => {
+                    let pairs = self.pairs.lock().unwrap();
+                    secrets::Reply::Signature(kermanich_courier::keys::sign(&pairs[&what], &text)?)
+                }
+                secrets::Request::SigningRequest { what, name } => {
+                    let pairs = self.pairs.lock().unwrap();
+                    secrets::Reply::SigningRequest(kermanich_courier::keys::request(&pairs[&what], &name)?)
+                }
+                secrets::Request::PageAuthority { what, only, .. } => {
+                    let root = format!("root {}\n", what.version);
+                    there.insert(what);
+                    secrets::Reply::PageAuthority { root, only }
+                }
+                secrets::Request::SignPage { authority, what, hosts, days } => {
+                    assert!(there.contains(&authority) && there.contains(&what), "a key is missing");
+                    let from = self.clock.as_ref().map_or(0, World::now);
+                    let chain = format!("{} by {}", hosts.join(" "), authority.version);
+                    let until = from + u64::from(days) * 86_400_000;
+                    secrets::Reply::Issued(secrets::Issued { chain, from, until })
                 }
                 secrets::Request::Mode => match self.mode.lock().unwrap().clone() {
                     Some(s) => secrets::Reply::Mode(s),
@@ -247,6 +350,7 @@ pub struct Machine {
     pub controllers: Arc<power::Controllers>,
     pub sources: Arc<FakeSources>,
     pub installation: String,
+    pub authorities: crate::builtin::certificate::Authorities,
     /// State repository and the repositories with pins.
     pub others: Option<Others>,
     pub off: Vec<Protection>,
@@ -276,12 +380,14 @@ impl Core {
 }
 impl Machine {
     pub fn new(seed: u64) -> Machine {
+        let world = World::simulated(START, seed);
+        let courier = FakeCourier { clock: Some(world.clone()), ..FakeCourier::default() };
         Machine {
-            store: MemoryStore::of_format(kermanich_proto::version::FORMAT),
-            world: World::simulated(START, seed),
+            store: MemoryStore::of_format(format()),
+            world,
             engines: vec![],
             remote: None,
-            courier: Arc::default(),
+            courier: Arc::new(courier),
             published: Arc::default(),
             outward: Arc::default(),
             crew: Arc::default(),
@@ -289,6 +395,7 @@ impl Machine {
             controllers: Arc::default(),
             sources: Arc::default(),
             installation: "e2e".into(),
+            authorities: Default::default(),
             others: None,
             off: vec![],
             commits: Arc::default(),
@@ -321,12 +428,14 @@ impl Machine {
         });
         let db = Db::new(fuse.clone(), self.world.clone()).with_mode(self.says.clone());
         let (nodes, wakes) = Nodes::new();
+        *self.courier.store.lock().unwrap() =
+            Some(Db::new(fuse.store.clone(), self.world.clone()).with_mode(self.says.clone()));
         let c = Context {
             db: db.clone(),
             installation: self.installation.clone(),
             nodes: nodes.clone(),
             courier: self.courier.clone(),
-            authorities: Default::default(),
+            authorities: self.authorities.clone(),
             up_since: self.world.now(),
         };
         let mut engines = Engines::default();
@@ -348,6 +457,7 @@ impl Machine {
         tasks.spawn(async move { drop(d.run(wakes).await) });
         tasks.spawn(crate::clock::run(c.clone()));
         tasks.spawn(crate::patch::run(planner.clone()));
+        tasks.spawn(crate::histories::run(c.clone()));
         let alone = self.others.is_none();
         let promoter = Arc::new(Promoter::new(c.clone(), syncer.clone(), exchange, pins, alone));
         tasks.spawn(crate::clock::run_workflows(c.clone(), Some(promoter.clone())));

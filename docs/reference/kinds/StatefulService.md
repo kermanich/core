@@ -52,6 +52,9 @@ All of them stand below `spec`. How to read the table: [Kinds](index.md#how-to-r
 | `volumes.*.snapshots` | fields below |  | in place | As in a Volume, for the disk of each copy. |
 | `volumes.*.snapshots.every` | time, such as `30s` | **required** | in place | How often one is made, such as 1h. |
 | `volumes.*.snapshots.keep` | time, such as `30s` | **required** | in place. Less loses older snapshots, so a person signs | How long each one stays, such as 2d. |
+| `volumes.*.backup` | fields below |  | in place | As in a Volume, for the disk of each copy. |
+| `volumes.*.backup.every` | time, such as `30s` | **required** | in place | How often one is made, such as 24h. At least 1h. |
+| `volumes.*.backup.keep` | time, such as `30s` | **required** | in place. Less loses older backups, so a person signs | How long each one stays, such as 30d. |
 | `maxDown` | number, 1 to 1000 | `1` | in place | Copies that may be down at a time, whatever the reason. |
 | `start` | `together`, `oneByOne` | `together` | in place | Order of the very first start. After a power cut all start together. |
 | `spread` | `machine`, `zone` |  | in place | Where the disks of new copies should lie apart, `machine` if nothing is said. Disks that are there stay. |

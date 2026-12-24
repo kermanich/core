@@ -4,13 +4,16 @@ use crate::{
     driver::BY_ITSELF,
     refs,
 };
-use kermanich_model::{Answer, Id, Object, State};
+use kermanich_model::{Answer, Id, Object, State, Value};
 use kermanich_proto::client::WhyLine;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn why(v: &View, o: &Object, now: u64) -> Vec<WhyLine> {
     let mut out = Vec::new();
     explain(v, o, now, &mut out, &mut BTreeSet::new());
+    if out.is_empty() {
+        out.extend(watched(o, now));
+    }
     if out.is_empty() {
         out.push(WhyLine {
             what: o.label(),
@@ -19,6 +22,42 @@ pub fn why(v: &View, o: &Object, now: u64) -> Vec<WhyLine> {
         });
     }
     out
+}
+/// Ends the watch of the version that runs, so that the next one begins. Its end makes that version the one to go
+/// back to, so whoever repairs a bad one may not hear of `skip` alone.
+pub fn ends_the_watch(o: &Object) -> String {
+    let o = o.label();
+    format!(
+        "if it is good, `kermanich rollout skip {o} --reason …` ends the watch now. If it is bad, \
+         `kermanich rollout back {o} --reason …`"
+    )
+}
+/// A change that waits because the version before is still watched, and what ends that.
+pub fn after_the_watch(o: &Object, now: u64) -> Option<(String, String)> {
+    let line = watched(o, now)?;
+    o.status.get("rollout")?.get("follows")?;
+    Some((line.cause, line.next))
+}
+/// All copies run the new version, and it can still go back by itself. A newer one waits for the end of that.
+fn watched(o: &Object, now: u64) -> Option<WhyLine> {
+    let r = o.status.get("rollout")?;
+    let text = |k: &str| r.get(k).and_then(Value::as_text);
+    let to: String = text("to")?.chars().take(8).collect();
+    let since = u64::try_from(r.get("since")?.as_int()?).ok()?;
+    let follows = text("follows").map_or(String::new(), |f| {
+        format!(". Version {} waits for that and follows afterwards", f.chars().take(8).collect::<String>())
+    });
+    let (is, all) = (now.saturating_sub(since), crate::builtin::service::watch_ms(o));
+    // With few requests, or after a restart of the core, it takes longer.
+    let left = match all.saturating_sub(is) {
+        0 => "longer than planned".into(),
+        ms => format!("about {} left", duration(ms)),
+    };
+    matches!(text("stage"), Some("Watch" | "After")).then(|| WhyLine {
+        what: o.label(),
+        cause: format!("version {to} runs everywhere and is watched (for {}, {left}){follows}", duration(is)),
+        next: format!("nothing to do. Or {}", ends_the_watch(o)),
+    })
 }
 fn explain(v: &View, o: &Object, now: u64, out: &mut Vec<WhyLine>, seen: &mut BTreeSet<Id>) {
     if !seen.insert(o.id.clone()) {

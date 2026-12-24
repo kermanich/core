@@ -172,6 +172,8 @@ ups: rack1@10.0.0.5:3493
 | `key` | The public half of the recovery key, and a secret that shows where a backup comes from |
 | `mark` | For a folder: how it is known again. So nobody writes into an empty folder when the disk is not mounted |
 
+`backup-old.yaml` beside it has the same fields for the place from before. It is there after a restore, and after a `backup setup` with another bucket. kermanich only reads there. `kermanich backup forget-old` removes it.
+
 ## /etc/kermanich/audit.yaml
 
 How long the record of who did what is kept. After a change: `systemctl restart kermanich-core`, one member after the other.

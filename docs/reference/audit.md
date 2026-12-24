@@ -33,13 +33,16 @@ The console shows the same under "Activity", for everything.
 | People and keys | `signed in`, `signed in with a key`, `role granted`, `role taken away`, `key added`, `key taken away`, `sign-in provider set`, `person accepted`, `person came by a group`, `computer allowed`, `share given`, `share taken away` |
 | CI | `CI allowed to plan`, `rule for CI removed`, `job of CI signed in` |
 | Machines | `node is <state>`, `node accepted`, `a machine of a group could not join`, `node closed`, `node opened`, `node removed`, `labels changed`, `drain`, `drain ended`, `confirmed dead`, `the key of a node was replaced`, `the key of a node was replaced on its machine`, `a token was used twice` |
-| Members | `a member joins`, `a member is taken out`, `newer format allowed` |
+| Members | `a member joins`, `a member is taken out`, `newer format allowed`, `upgraded without a good backup`, `lead ordered to a member` (`member hand-over --to`, written before it moves, so it says nothing about how that ended) |
 | Power | `power control`, `the order to switch a machine off`, `a lost machine is being switched off`, `a machine is switched off`, `a machine is switched on`, `power low` |
 | Updates | `update begins`, `update ends`, `update skipped`, `updates stopped` |
 | Alerts | `alert`, `alert is over`, `alerts are quiet`, `alerts are told again`, `test of the alerts` |
+| Certificates of pages | `authority made`, `authority used`: the common root of the installation |
+| Captures | `capture ordered`, with its disks and what was left out; `captured` |
+| Test environments | `taken`, `lease ended`, `kept`, `unfit`, with the reason; `secret shown`, with its key |
 | Storage | `a Ceph cluster for volumes`, `a Ceph cluster is forgotten` |
 | Limits | `limit changed` |
-| Backup | `restored`, `released after a restore` |
+| Backup | `restored`, `released after a restore`, `a member goes on alone`, with its name, the secrets that are missing on it and the reason, `old backups go`, with the volume and the first letters of each backup, `backups of an earlier namespace given to it`, with both IDs, when the old one was made and deleted, the volumes, the deleted databases, how many backups, how large, the oldest and the newest, who may read them now, and the reason, `a deleted database can be brought back`, with its ID and the moments that its backups reach, `may read a deleted database`, with who signed that, `one key of a deleted database is gone` and `a deleted database can never be brought back`, both with the database, when it was deleted, the moments and who signed, `the password of its backups is given out`, with the member that asked, `all of its backups are read` |
 | The log itself | `older audit entries are only in files` |
 
 A few more come from single controllers and are sentences of their own. Programs should not depend on the words: they are for people, and may change with a release.

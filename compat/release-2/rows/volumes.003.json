@@ -1,0 +1,46 @@
+{
+  "cloud": {
+    "ceph": "shop-91",
+    "released": true,
+    "zone": "shop-90"
+  },
+  "encrypted": true,
+  "holder": "01jfk3v8m2000000000000002g",
+  "key": {
+    "namespace": "01jfk3v8m2000000000000002h",
+    "secret": "01jfk3v8m2000000000000002j",
+    "version": 83
+  },
+  "node": "01jfk3v8m20000000000000025",
+  "order": 70,
+  "snapshots": [
+    84,
+    85
+  ],
+  "state": [
+    77,
+    "Missing"
+  ],
+  "text": "shop-78",
+  "trashed_at": 79,
+  "trim": {
+    "at": 86,
+    "back": 87,
+    "held": 88,
+    "text": "shop-89"
+  },
+  "volume": "01jfk3v8m20000000000000024",
+  "want": {
+    "Attached": {
+      "bytes": 72,
+      "disk": "shop-71",
+      "filesystem": "shop-73",
+      "first": true,
+      "key": {
+        "namespace": "01jfk3v8m2000000000000002a",
+        "secret": "01jfk3v8m2000000000000002b",
+        "version": 76
+      }
+    }
+  }
+}

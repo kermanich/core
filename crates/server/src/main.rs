@@ -5,6 +5,7 @@ mod files;
 mod github;
 mod leader;
 mod members;
+mod openbao;
 mod others;
 use doors::Doors;
 use kermanich_control::{
@@ -146,6 +147,7 @@ async fn run() -> Result<(), String> {
     tokio::spawn(give_memory_back(store.clone()));
     tokio::spawn(archive::keep_writing(Arc::new(store.clone()), at.archive.clone()));
     tokio::spawn(leader::keep_placements(store.clone(), at.clone()));
+    tokio::spawn(openbao::keep_telling(store.clone(), at.run.join("courier.sock")));
     let end = tokio::select! {
         why = leader::reign(&store, &at, crown) => Err(why),
         why = all.clone().sockets(client, node) => Err(why),

@@ -148,6 +148,10 @@ pub async fn start_as(
         if v.copy(&copy_id(&p.token, 0)).is_some() {
             return Ok(()); // This very call has worked before.
         }
+        // A capture can have begun since this step was decided.
+        if let Some(why) = crate::capture::closed(v, o) {
+            return Err(refused("Held", why));
+        }
         if let Some(n) = slot.as_ref().map(|s| s.number)
             && v.copies(&o.id).iter().any(|c| !c.is_over() && c.slot.as_ref().is_some_and(|s| s.number == n))
         {
@@ -175,6 +179,9 @@ pub async fn start_as(
             let Some(d) = v.row::<VolumeRow>(id.as_str()) else {
                 return Err(refused("VolumeMissing", "a volume it needs does not exist yet"));
             };
+            if d.closed_for.is_some() {
+                return Err(refused("DiskClosed", "a disk it needs is being captured"));
+            }
             if d.cloud.as_ref().is_some_and(|c| c.released) {
                 return Err(refused("DiskMoves", "a disk it needs is on its way to another machine"));
             }

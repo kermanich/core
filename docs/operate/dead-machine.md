@@ -156,15 +156,16 @@ kermanich answer <question>
 
 | What it was | What you can do |
 |---|---|
-| `Volume` | `kermanich answer <question> create-empty` makes a new, **empty** disk on another machine, and kermanich never attaches the old one again, even if the old machine comes back. Then bring your data back from your own copy |
-| `StatefulService` | `kermanich operate StatefulService/<name> replace` gives the lost numbers up for good. New numbers start with empty disks, and your program copies its data from the others, if it can do that |
-| `Postgres` | Its one server was there. The database asks as well. `recreate` makes an **empty** one, and you load your last dump. Copies on several machines are (planned) |
+| `Volume` with a [backup](volume-backup.md) | `kermanich answer <question> from-backup` brings it back on another machine, with the files of its last backup. The question says from when that is |
+| `Volume` without one | `kermanich answer <question> create-empty` makes a new, **empty** disk on another machine, and kermanich never attaches the old one again, even if the old machine comes back. Then bring your data back from your own copy |
+| `StatefulService` | If other copies have the data: `kermanich operate StatefulService/<name> replace` gives the lost numbers up for good. New numbers start with empty disks, and your program copies its data from the others, if it can do that. If all copies are lost and their volumes have a backup, answer `from-backup` for each |
+| `Postgres` | Its one server was there. The database asks as well. `recreate` makes an **empty** one, and you load your last dump. With `backup.to` (planned: the class for it is not open yet) `from-backup` [brings it back](backup-server.md#if-the-disks-are-lost). Copies on several machines are (planned) |
 
 **Nothing here is urgent.** Until you answer, nothing is lost, and there is no limit in time: if the old machine starts again with its disk, the question goes away and the program goes on with its data. So leave it open as long as you may still get the server or its disk to work.
 
-After `create-empty` the old content still lies on the old disk, and nothing deletes it. But only a person can read it, [by hand and with the recovery keys](https://github.com/kermanich/node/blob/main/spec7.md#2-encrypted-volumes).
+Afterwards the old content still lies on the old disk, and nothing deletes it. But only a person can read it, [by hand and with the recovery keys](https://github.com/kermanich/node/blob/main/spec7.md#2-encrypted-volumes).
 
-> A [backup of the installation](backup.md) holds what shall run, all secrets and all settings. It does **not** hold what is in databases and volumes. Copy those yourself.
+> A [backup of the installation](backup.md) holds what shall run, all secrets and all settings. It does **not** hold what is in databases and volumes. A volume with `backup:` has [its own](volume-backup.md#3-bring-it-back). Copy the rest yourself.
 
 ```sh m1
 kermanich answer <question> create-empty
@@ -178,7 +179,7 @@ If `m2` was a member of the store, add the new one as a member, as in [Survive t
 
 > **Add first, retire then.** The new member only listens at first and does not count, so it can break nothing. `retire` then exchanges the two in one step. The other way round is refused.
 >
-> **Take nobody out while another member that votes is `not heard` or `silent for … s`** in `kermanich member list`. All others have to be `up to date`, or it can end with [an installation that nobody leads](../reference/known-faults.md#two-members-are-up-and-nobody-leads). **And wait at least a minute after the new member has joined.** It counts for the secrets only some seconds later, and the list does not show that.
+> **`retire` is refused while another member that votes is away,** and names it. A member trusts only those that it knows, and one that is off learns nothing of new ones. Bring it back first, or take it out. If two of five are dead, name both in one order: `kermanich member retire m4 m5`.
 >
 > Until that is done there is no reserve: **if one of the two remaining members fails as well, nothing can be changed** until one of the old ones is back. Programs go on running, but nobody replaces what fails. So do this step soon, and do not restart the other two meanwhile. If the new machine fails, nothing is lost.
 
@@ -212,7 +213,7 @@ Ready
 kermanich member accept m4 <code4>
 -->
 
-Wait at least a minute after `m4` has said `Ready`. `retire` refuses as long as the store of the new member has not caught up, but it does not look at the secrets. Repeat it until it works:
+`retire` refuses as long as the new member has not caught up. Repeat it until it works:
 
 ```sh m1 until=5m
 kermanich member retire m2

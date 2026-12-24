@@ -17,7 +17,7 @@ A person installs kermanich with one command and can check who made it. A projec
 
 | File | For | Content |
 |---|---|---|
-| `kermanich-<v>-linux-{amd64,arm64}.tar.gz` | servers with Debian 13 | all programs, `manifest.json`, OpenBao and GoBGP as their makers published them. Also the broker and the engine for AWS and `aws.types`, all three or none. `setup` installs them, and they are off until an account is connected. And `images.tar`, below |
+| `kermanich-<v>-linux-{amd64,arm64}.tar.gz` | servers with Debian 13 | all programs, `manifest.json`, OpenBao, GoBGP and restic as their makers published them (restic unpacked). Also the broker and the engine for AWS and `aws.types`, all three or none. `setup` installs them, and they are off until an account is connected. And `images.tar`, below |
 | `kermanich-cli-<v>-linux-{amd64,arm64}.tar.gz` | any Linux, CI, containers | `kermanich`, linked statically |
 | `kermanich-cli-<v>-macos-{arm64,amd64}.tar.gz` | Macs | `kermanich` |
 | `kermanich-<v>.spdx.json` | everybody | list of parts (SBOM): each crate with version, checksum, licence and where it came from |
@@ -26,6 +26,8 @@ A person installs kermanich with one command and can check who made it. A projec
 | `release.txt`, `release.txt.sig` | the check | below |
 
 `release.txt` names the version, the commit of each repository, the compiler, and name, size and SHA-256 of every other file, one on each line. **This is the only file that is signed.** Whoever trusts it can check all others. It is plain lines, so that the installer, a shell script, reads the same file as the programs. A line that is not known makes the whole file bad.
+
+**One line names something that is not ours to give out:** `proxy docker.io/envoyproxy/envoy@sha256:…`, the image that the agents of this release use for a `Route`. `assemble.py` takes it from the agents themselves, and stops if they do not name exactly one.
 
 **`images.tar`** holds the image that `kermanich init` names, `ghcr.io/kermanich/hello`, for the processor of the archive: one static program (`postgres/src/bin/kermanich-hello.rs`) and the licences, nothing else. It answers with its name, its copy, its version and the request, never with its environment, and counts its visits in a database or on a volume if it has one. So a new project needs no registry of others, and works without the internet. The agent looks for every part of an image in this file first, by its digest, and asks the registry for what is missing. It checks the digest here too: a damaged file is as if it were not there. Both processors have one name, the digest of the index, and the index in each archive is the same; the image of the other processor is named in it and is not there. `compile.sh` makes the image first and builds `kermanich` with its name, and `assemble.py` stops if a program names another one. The image at ghcr.io is (planned) for the first release.
 
@@ -54,6 +56,8 @@ A person installs kermanich with one command and can check who made it. A projec
 | Order and owners in archives, compression | `assemble.py`, run in the container too, because another zlib packs differently |
 
 **What is shown and what is not.** Built twice from nothing on arm64 Linux with all paths emptied between: 12 of 12 files equal. The two programs for macOS (arm64, amd64), built twice on one Mac with the compiled files deleted between: equal. Two different Macs have not been compared. The archives of these programs, packed twice: 8 of 8 files equal, with stand-ins for OpenBao and GoBGP. In the container on amd64, built twice for amd64 and arm64 with everything emptied between (2026-12-22, state of 11:50, one machine): all 24 programs equal, in 1121 and 1330 seconds with other work beside them. A second, different machine has not built them yet; the build on GitHub will be the first. Programs for arm64 are started on an arm64 machine by `release/starts.sh`, because the machine that builds them cannot. `release/check-keys.py` stops a release that holds the test key, or that says `-dev`.
+
+**Nothing for tests goes out.** Before the signature `check-keys.py` opens every archive and every image in it. Each file has to be on a list. No program of ours may name a source file of a simulator, an example or a test: Rust writes these names into a program for the case that it panics, so a simulator shows also when a wrong `features` in a `Cargo.toml` has put it into one of our programs. A test looks for modules behind such a feature that the check would not find.
 
 **Order of a release.** Each step looks whether the one before is done, and stops otherwise.
 1. `release/check.sh`: versions agree, tests and `compat/run.sh` have passed, all six repositories are clean.
@@ -168,7 +172,14 @@ It can be cut off and repeated: before the first step it writes down what was al
 
 `sh install.sh --remove` takes a laptop's command line off, and leaves the key in `~/.config/kermanich`, with the command that deletes it. On a server it stops and names `kermanich uninstall`.
 
-**Without internet.** `kermanich release get 0.3.0 --for linux-arm64 --to <folder>` on any computer checks and stores everything, OpenBao and GoBGP included. `--debian` for the Debian packages that `setup` needs is (planned): until then they come from a mirror in that network. Carry it over, then `./kermanich setup --from <folder>`.
+**Without internet.** `kermanich release get 0.3.0 --for linux-arm64 --to <folder>` on any computer checks and stores everything, OpenBao, GoBGP and restic included. It also fetches the image of the proxy into `proxy-linux-<cpu>.tar`, an OCI layout that the agent reads as it reads `images.tar`.
+
+- **We do not pass that image on** (agreed on 2026-12-22). It has packages of Debian inside, and Envoy has many libraries built in, each with its own licence. So it goes from its makers to the computer of the user.
+- **Nobody in between can change it:** the signed `release.txt` has the digest of the index, that one names the manifests, they name every other part, and each is compared when it is fetched, when `setup` or `upgrade` takes it, and when the agent unpacks it. So `--registry`, for a mirror, may be anybody, also without TLS. One that wants a login is (planned).
+- **Docker Hub limits what one address may fetch.** Then the command ends with 1 and says that the folder has everything else. The parts that came stay in `proxy.part`, and the next try goes on with them.
+- *Prior art:* k3s v1.37.4 gives out all its images as a file beside the release (`scripts/airgap/image-list.txt`, `k3s-airgap-images-<cpu>.tar`). We do not. The way to talk to a registry is the one of the OCI distribution specification, with the tickets of Docker's token authentication.
+
+`--debian` for the Debian packages that `setup` needs is (planned): until then they come from a mirror in that network. Carry it over, then `./kermanich setup --from <folder>`.
 
 **The test** of this section is `e2e/release/run.sh <work folder>`: it puts this tree into repositories of its own, with keys made for the test, a commit and a tag for each of two versions, builds both the way of a real release, and installs, upgrades, refuses and uninstalls on two virtual machines. With `BUILT=<folder of an earlier run>` it builds nothing and begins with the machines. One BAD does not end it: only what needs that step is left out, and what the machine said then is kept in `<work folder>/failed`. `TRY=1` builds faster, for one processor and with what an earlier build has left, to see whether a repair helps. `assemble.sh` takes such a build only with `TRY=1`, so it cannot become a release. `core/release/test-installer.sh` tries the installer alone, in a second.
 

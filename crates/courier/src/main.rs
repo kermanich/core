@@ -72,6 +72,9 @@ async fn run() -> Result<(), String> {
         audit: Audit::open(&audit, 64 << 20).map_err(at(&audit))?,
         placements: core.join("placements.cbor"),
         nodes,
+        login: path("KERMANICH_BACKUP_LOGIN", "/run/kermanich-backup/login"),
+        old_login: path("KERMANICH_BACKUP_OLD_LOGIN", "/run/kermanich-backup/old-login"),
+        said: Default::default(),
     });
     if user_id("kermanich").is_none() {
         eprintln!("courier: there is no user `kermanich`, so the core cannot ask anything");

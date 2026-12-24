@@ -14,6 +14,7 @@ use kermanich_proto::{
     look::Question,
     node::CoreAt,
     tls::PublicKey,
+    version::FORMAT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +116,16 @@ fn login(who: &str) -> &str {
     [" (ui)", BY_KEY, BY_PROVIDER].iter().find_map(|s| who.strip_suffix(s)).unwrap_or(who)
 }
 
+/// The same person at the computer, with a key and in the console. A name at the sign-in provider is another one: who
+/// has it there is not for us to say.
+pub fn same(a: &str, b: &str) -> bool {
+    let person = |w: &str| -> String {
+        let w = w.strip_suffix(" (ui)").unwrap_or(w);
+        w.strip_suffix(BY_KEY).unwrap_or(w).to_owned()
+    };
+    person(a) == person(b)
+}
+
 /// What one person may do.
 #[derive(PartialEq)]
 pub struct Rights(Option<Vec<GrantRow>>);
@@ -124,8 +135,8 @@ impl Rights {
         if is_administrator(who) {
             return Rights(None);
         }
-        if let Some(rule) = who.strip_suffix(BY_JOB) {
-            return Rights(Some(crate::ci::rights(v, rule)));
+        if who.ends_with(BY_JOB) {
+            return Rights(Some(crate::ci::rights(v, who)));
         }
         // Only what an owner or a group gives. That there are no roles yet opens nothing.
         if let Some(name) = who.strip_suffix(BY_PROVIDER) {
@@ -186,12 +197,19 @@ impl Rights {
     }
 }
 
+/// Everybody with this role there. Empty: there are no roles yet.
+pub fn who_may(v: &View, role: Role, namespace: &str) -> Vec<String> {
+    let all = v.rows::<GrantRow>("").into_iter();
+    let its = all.filter(|g| g.role >= role && covers(&g.namespace, namespace));
+    its.map(|g| g.person).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
 /// Whether somebody may send files. The console asks for others, who are checked afterwards.
 pub fn sends_files(v: &View, who: &str) -> bool {
     who == "kermanich-ui"
         || Rights::of(v, who)
             .0
-            .is_none_or(|l| l.iter().any(|g| g.role >= Role::Developer || g.role == Role::Planner))
+            .is_none_or(|l| l.iter().any(|g| g.role >= Role::Tester || g.role == Role::Planner))
 }
 
 /// What a request needs. `None`: whoever answers it looks itself, because the place is inside the files,
@@ -268,12 +286,16 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
         Request::Cluster(ClusterRequest::SetLimit { namespace, .. }) => {
             (Owner, crate::limits::above(namespace).into())
         }
+        // The place may take money for it.
+        Request::Cluster(ClusterRequest::CheckBackups { namespace, .. }) => (Operator, namespace.clone()),
         Request::Cluster(q) => match q {
             // It shows a token, and no person asks.
             ClusterRequest::JoinMember(_)
             | ClusterRequest::AskMember(_)
             | ClusterRequest::StillMember { .. } => return None,
-            ClusterRequest::Limits { .. } | ClusterRequest::SetLimit { .. } => unreachable!("above"),
+            ClusterRequest::Limits { .. }
+            | ClusterRequest::SetLimit { .. }
+            | ClusterRequest::CheckBackups { .. } => unreachable!("above"),
             ClusterRequest::Nodes
             | ClusterRequest::Alerts
             | ClusterRequest::Health
@@ -281,6 +303,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::Power
             | ClusterRequest::Ceph
             | ClusterRequest::Issuer
+            | ClusterRequest::Authorities
             | ClusterRequest::Members
             | ClusterRequest::Asking
             | ClusterRequest::AboutNode { .. }
@@ -299,7 +322,8 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::StopUpdates { .. }
             | ClusterRequest::CheckPower { .. }
             | ClusterRequest::SwitchOn { .. }
-            | ClusterRequest::HandOver => (Operator, root()),
+            | ClusterRequest::HandOver
+            | ClusterRequest::HandOverTo { .. } => (Operator, root()),
             ClusterRequest::AddNode { .. }
             | ClusterRequest::ReplaceKey { .. }
             | ClusterRequest::AcceptNode { .. }
@@ -311,6 +335,7 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::AddMember { .. }
             | ClusterRequest::AcceptMember { .. }
             | ClusterRequest::RetireMember { .. }
+            | ClusterRequest::RetireMembers { .. }
             | ClusterRequest::RaiseFormat { .. }
             | ClusterRequest::Grant { .. }
             | ClusterRequest::Ungrant { .. }
@@ -321,9 +346,18 @@ fn needs(v: &View, q: &Request) -> Option<(Role, String)> {
             | ClusterRequest::SaveStore
             | ClusterRequest::SetIssuer { .. }
             | ClusterRequest::NewIssuerKey
+            | ClusterRequest::NewAuthority { .. }
+            | ClusterRequest::UseAuthority { .. }
             | ClusterRequest::UseIssuerKey { .. }
             | ClusterRequest::DropIssuerKeys { .. }
             | ClusterRequest::BackedUp(_)
+            | ClusterRequest::WentAlone { .. }
+            | ClusterRequest::WithoutBackup { .. }
+            | ClusterRequest::BackupChore { .. }
+            | ClusterRequest::BackupChoreDone(_)
+            | ClusterRequest::BackupKeys { .. }
+            | ClusterRequest::BackupsIn { .. }
+            | ClusterRequest::AdoptBackups { .. }
             | ClusterRequest::People
             | ClusterRequest::CiRules
             | ClusterRequest::CiAllow(_)
@@ -357,9 +391,34 @@ pub fn check(v: &View, who: &str, q: &Request) -> Result<(), Fault> {
         }
         return namespaces.iter().try_for_each(|n| rights.need(Role::Developer, n));
     }
+    if let Some(namespace) = inside(q)
+        && let Some(e) = crate::pool::at(v, namespace)
+    {
+        // Whoever has it may do everything there. For others it is not enough that they may change the shop: the test of
+        // somebody would meet what they did, or the pool would hand it out.
+        match crate::pool::held(v, who, &e.path) {
+            Ok(_) if e.is_of(who) => return Ok(()),
+            Ok(_) => {}
+            Err(f) => rights.need(Role::Operator, namespace).map_err(|_| f)?,
+        }
+    }
     match needs(v, q) {
         Some((role, namespace)) => rights.need(role, &namespace),
         None => Ok(()),
+    }
+}
+
+/// The namespace of a request that acts on what runs there, or shows a secret.
+fn inside(q: &Request) -> Option<&str> {
+    match q {
+        Request::Exec { namespace, .. }
+        | Request::Connect { namespace, .. }
+        | Request::Run { namespace, .. }
+        | Request::StartWorkflow { namespace, .. }
+        | Request::SetSecret { namespace, .. }
+        | Request::Operate { namespace, .. }
+        | Request::Rollout { namespace, .. } => Some(namespace),
+        _ => None,
     }
 }
 
@@ -414,10 +473,12 @@ async fn change(db: &Db, cores: Vec<CoreAt>, who: &str, q: &ClusterRequest) -> R
                     );
                     return Err(f.fix("do it as root"));
                 }
-                if *role == Role::Planner && v.format() < 2 {
+                if (*role == Role::Planner && v.format() < 2)
+                    || (*role == Role::Tester && v.format() < FORMAT)
+                {
                     return Err(Fault::new(
                         "UpgradeNotFinished",
-                        "older cores do not know the role `planner`",
+                        format!("older cores do not know the role `{}`", role.name()),
                     )
                     .fix("kermanich upgrade finish"));
                 }

@@ -87,4 +87,4 @@ Before the machine does anything else, [take kermanich off it](uninstall.md). If
 - **It shall keep the store too:** on a member `kermanich member add m5`, and on `m5` the command that it prints. It stays the same machine, and its programs go on.
 - **It shall not any more:** `kermanich member leave` on that machine. It leaves only when another member has said that this one is out, and goes on running programs.
 
-Both are tested with real cores, but not on machines yet.
+Both ran on virtual machines on 23 December 2026.

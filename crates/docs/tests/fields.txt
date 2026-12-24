@@ -13,6 +13,10 @@ Alert.minRequests | core/crates/control/src/alerts.rs | "minRequests" |
 Alert.next | core/crates/control/src/alerts.rs | spec.get("next") | core/crates/control/src/tests/alerts.rs::an_own_rule_in_the_files
 Alert.urgent | core/crates/control/src/alerts.rs | "urgent" |
 Alert.window | core/crates/control/src/alerts.rs | time("window") |
+Authority.acme.directory | core/crates/control/src/builtin/certificate.rs | "acme.directory" | core/crates/control/src/tests/names.rs::from_nothing_to_a_certificate_while_the_address_moves
+Authority.acme.rehearse | core/crates/control/src/builtin/certificate.rs | "acme.rehearse" | core/crates/control/src/tests/names.rs::from_nothing_to_a_certificate_while_the_address_moves
+Authority.acme.agreeToTerms | core/crates/control/src/builtin/certificate.rs | "acme.agreeToTerms" | core/crates/control/src/tests/names.rs::what_cannot_work_is_refused_in_the_plan
+Authority.acme.trust | core/crates/control/src/builtin/certificate.rs | "acme.trust" |
 Bucket.abortUploadsAfter | core/crates/control/src/builtin/aws/bucket.rs | days("abortUploadsAfter") |
 Bucket.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
 Bucket.versions.keep | core/crates/control/src/builtin/aws/bucket.rs | days("versions.keep") | aws/crates/trial/tests/bucket.rs::never_public_always_with_versions_and_never_emptied
@@ -30,13 +34,15 @@ Config.files.*.data | core/crates/control/src/builtin/config.rs | f.get("data") 
 Config.files.*.text | core/crates/control/src/compile.rs | f.get("text") |
 Config.values | core/crates/control/src/builtin/config.rs | "values" | core/crates/control/src/tests/shop.rs::the_shop_from_a_commit
 Domain.aws.zone | core/crates/control/src/builtin/aws/domain.rs | "aws.zone" |
-Domain.certificate.agreeToTerms | core/crates/control/src/builtin/aws/domain.rs | "certificate.agreeToTerms" |
-Domain.certificate.authority | core/crates/control/src/builtin/aws/certificate.rs | "certificate.authority" |
-Domain.certificate.from | core/crates/control/src/builtin/aws/certificate.rs | "certificate.from" |
-Domain.class | core/crates/control/src/builtin/aws/domain.rs | spec.class |
+Domain.certificate.agreeToTerms | core/crates/control/src/builtin/certificate.rs | "certificate.agreeToTerms" | core/crates/control/src/tests/names.rs::what_cannot_work_is_refused_in_the_plan
+Domain.certificate.authority | core/crates/control/src/builtin/certificate.rs | "certificate.authority" | core/crates/control/src/tests/names.rs::from_nothing_to_a_certificate_while_the_address_moves
+Domain.certificate.from | core/crates/control/src/builtin/certificate.rs | "certificate.from" | core/crates/control/src/tests/names.rs::a_certificate_that_a_person_brings
+Domain.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") | aws/crates/trial/tests/domain.rs::from_an_empty_account_to_a_shop_and_back
 Domain.dnsName | core/crates/control/src/builtin/domain.rs | "dnsName" | aws/crates/trial/tests/domain.rs::from_an_empty_account_to_a_shop_and_back
 Domain.to | core/crates/control/src/builtin/domain.rs | "to" |
 Domain.visibility | core/crates/control/src/builtin/aws/domain.rs | "visibility" | aws/crates/trial/tests/domain.rs::mistakes_are_found_in_the_plan
+Domain.certificate.zone | core/crates/control/src/builtin/certificate.rs | "certificate.zone" | core/crates/control/src/tests/names.rs::a_wildcard_through_a_record_that_does_not_stay
+Domain.certificate.secret | core/crates/control/src/builtin/certificate.rs | "certificate.secret" | core/crates/control/src/tests/names.rs::a_certificate_that_a_person_brings
 Entry.allow | core/crates/control/src/routes.rs | texts(entry, "allow") |
 Entry.addresses | core/crates/control/src/builtin/moving.rs | "addresses" | core/crates/control/src/tests/moving.rs::every_machine_gets_the_same_list
 Entry.announce.bgp.asn | core/crates/control/src/builtin/moving.rs | "asn" | core/crates/control/src/tests/moving.rs::routers_hear_of_every_machine
@@ -131,8 +137,17 @@ Pod.identity.certificate | core/crates/control/src/compile.rs | pod.identity.cer
 Pod.identity.tokens[].audience | core/crates/control/src/compile.rs | t.audience.clone() | core/crates/control/src/tests/tokens.rs::a_copy_gets_tokens_only_for_the_audiences_of_its_files
 Pod.identity.tokens[].file | core/crates/control/src/compile.rs | t.file.clone() |
 Pod.logins | core/crates/control/src/compile.rs | pod.logins | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Pod.processors | core/crates/control/src/loads.rs | "pod.processors" | core/crates/control/src/loads.rs::only_a_machine_that_the_image_exists_for
 Postgres.access[].role | core/crates/control/src/refs.rs | a.get("role") | core/crates/control/src/tests/shop.rs::a_program_gets_the_roles_of_its_entries
 Postgres.access[].to | core/crates/control/src/refs.rs | a.get("to") | core/crates/control/src/tests/contract.rs::shared_children_and_their_secrets
+Postgres.backup.days | postgres/src/names.rs | "backup.days" |
+Postgres.backup.to.bucket | postgres/src/names.rs | word("bucket") |
+Postgres.backup.to.endpoint | postgres/src/names.rs | word("endpoint") |
+Postgres.backup.to.folder | postgres/src/names.rs | word("folder") |
+Postgres.backup.to.login | postgres/src/names.rs | "login" |
+Postgres.backup.to.port | postgres/src/names.rs | word("port") |
+Postgres.backup.to.reader | postgres/src/names.rs | "reader" |
+Postgres.backup.to.region | postgres/src/names.rs | word("region") |
 Postgres.class | postgres/src/names.rs | "class" |
 Postgres.extensions | postgres/src/decide.rs | "extensions" |
 Postgres.external.adminSecret | postgres/src/names.rs | text("adminSecret") | postgres/tests/postgres.rs::an_external_server
@@ -141,6 +156,8 @@ Postgres.external.database | postgres/src/names.rs | "external.database" | postg
 Postgres.external.host | postgres/src/names.rs | text("host") | postgres/tests/postgres.rs::an_external_server
 Postgres.external.port | postgres/src/names.rs | "external.port" | postgres/tests/postgres.rs::an_external_server
 Postgres.external.tls | postgres/src/names.rs | text("tls") | postgres/tests/postgres.rs::an_external_server
+Postgres.from | postgres/src/names.rs | "from" | postgres/src/decide.rs::a_database_begins_with_the_backup_of_another_one
+Postgres.movedTo | postgres/src/names.rs | "movedTo" | postgres/src/decide.rs::the_old_one_is_closed_only_for_one_that_copies_it
 Postgres.version | postgres/src/names.rs | "version" |
 Promotion.deadline | core/crates/control/src/promote.rs | time("deadline" |
 Promotion.follow | core/crates/control/src/promote.rs | "follow" |
@@ -159,6 +176,7 @@ Secret.access[].to | core/crates/control/src/refs.rs | a.get("to") | core/crates
 Secret.keepFor | core/crates/control/src/builtin/secret.rs | "keepFor" | postgres/src/names.rs::the_administrators_password_stays_as_long_as_the_disk
 Secret.keepVersions | no effect
 Secret.loginAt | core/crates/control/src/compile.rs | "loginAt" | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
+Secret.loses | core/crates/control/src/builtin/secret.rs | "loses" | core/crates/control/src/tests/contract.rs::only_secrets_that_cannot_come_back_need_a_person
 Secret.onLoss | core/crates/control/src/builtin/secret.rs | "onLoss" | core/crates/control/src/tests/contract.rs::only_secrets_that_cannot_come_back_need_a_person
 Secret.registry | core/crates/control/src/compile.rs | "registry" | core/crates/control/src/tests/shop.rs::a_login_for_a_private_registry
 Secret.source.generate.keys.*.base64 | core/crates/control/src/builtin/secret.rs | "base64" |
@@ -202,6 +220,8 @@ StatefulService.ports[].to | core/crates/control/src/traffic.rs | text(p, "to") 
 StatefulService.spread | core/crates/control/src/loads.rs | "spread" | core/crates/control/src/tests/zones.rs::copies_go_to_different_zones_first
 StatefulService.start | core/crates/control/src/builtin/stateful.rs | "start" | core/crates/control/src/tests/cluster.rs::numbered_copies_change_one_after_the_other
 StatefulService.uses | sdk/crates/types/src/pod.rs | "uses" |
+StatefulService.volumes.*.backup.every | core/crates/control/src/builtin/stateful.rs | "backup" | core/crates/control/src/tests/backups.rs::every_disk_of_a_stateful_service_has_a_history
+StatefulService.volumes.*.backup.keep | core/crates/control/src/builtin/stateful.rs | "backup" | core/crates/control/src/tests/backups.rs::every_disk_of_a_stateful_service_has_a_history
 StatefulService.volumes.*.ceph.cluster | core/crates/control/src/builtin/stateful.rs | "ceph" |
 StatefulService.volumes.*.class | core/crates/control/src/builtin/stateful.rs | "class" |
 StatefulService.volumes.*.container | core/crates/control/src/builtin/stateful.rs | text("container") |
@@ -267,6 +287,13 @@ Telemetry.alsoSend[].protocol | core/crates/control/src/traffic.rs | p.get("prot
 Telemetry.alsoSend[].signals | one value
 Telemetry.alsoSend[].to | core/crates/control/src/traffic.rs | p.get("to") |
 Telemetry.traces.sample | core/crates/control/src/traffic.rs | "traces.sample" |
+TestPool.capture | core/crates/control/src/pool/mod.rs | text("capture") | core/crates/control/src/tests/pool.rs::an_environment_is_as_new_for_everybody_who_takes_it
+TestPool.hosts | core/crates/control/src/pool/mod.rs | text("hosts") | core/crates/control/src/tests/pool.rs::routes_get_names_of_their_own_and_schedules_are_off
+TestPool.longest | core/crates/control/src/pool/mod.rs | text("longest") | core/crates/control/src/tests/pool.rs::whoever_waits_gets_the_next_one_and_a_lease_has_an_end
+TestPool.most | core/crates/control/src/pool/mod.rs | n("most", 4) | core/crates/control/src/tests/pool.rs::whoever_waits_gets_the_next_one_and_a_lease_has_an_end
+TestPool.of | core/crates/control/src/pool/mod.rs | text("of") |
+TestPool.ready | core/crates/control/src/pool/mod.rs | n("ready", 1) | core/crates/control/src/tests/pool.rs::an_environment_is_as_new_for_everybody_who_takes_it
+TestPool.schedules | core/crates/control/src/pool/mod.rs | "schedules" | core/crates/control/src/tests/pool.rs::routes_get_names_of_their_own_and_schedules_are_off
 Upkeep.health.close | core/crates/control/src/upkeep/mod.rs | h.get("close") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
 Upkeep.health.drain.correctedErrors | core/crates/control/src/upkeep/mod.rs | d.get("correctedErrors") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
 Upkeep.health.drain.disk | core/crates/control/src/upkeep/mod.rs | d.get("disk") | core/crates/control/src/tests/upkeep.rs::a_machine_is_closed_and_emptied_as_declared
@@ -286,6 +313,8 @@ Uses.ref | core/crates/control/src/compile.rs | u.to |
 Volume.aws.iops | core/crates/control/src/builtin/aws/volume.rs | aws("iops") |
 Volume.aws.throughput | core/crates/control/src/builtin/aws/volume.rs | aws("throughput") |
 Volume.aws.type | core/crates/control/src/builtin/aws/volume.rs | aws("type") |
+Volume.backup.every | core/crates/control/src/histories.rs | ms("every") | core/crates/control/src/tests/backups.rs::one_each_day_and_old_ones_go
+Volume.backup.keep | core/crates/control/src/histories.rs | ms("keep") | core/crates/control/src/tests/backups.rs::one_each_day_and_old_ones_go
 Volume.ceph.cluster | core/crates/control/src/builtin/ceph.rs | "ceph.cluster" |
 Volume.class | core/crates/control/src/builtin/aws/mod.rs | o.spec.get("class") |
 Volume.filesystem | core/crates/control/src/builtin/volume.rs | "filesystem" |
@@ -300,3 +329,10 @@ Volume.snapshots.keep | core/crates/control/src/builtin/volume.rs | seconds("kee
 Workflow.inputs.*.default | sdk/crates/types/src/workflow.rs | w.get("default") |
 Workflow.inputs.*.type | sdk/crates/types/src/workflow.rs | w.get("type") |
 Workflow.steps | sdk/crates/types/src/workflow.rs | "steps" |
+Zone.dnsName | core/crates/control/src/builtin/zone.rs | "dnsName" | core/crates/control/src/tests/names.rs::a_wildcard_through_a_record_that_does_not_stay
+Zone.rfc2136.server | core/crates/control/src/builtin/zone.rs | "rfc2136.server" | core/crates/control/src/tests/names.rs::a_zone_that_cannot_work_is_refused_in_the_plan
+Zone.rfc2136.key | core/crates/control/src/builtin/zone.rs | "rfc2136.key" | core/crates/control/src/tests/names.rs::a_wildcard_through_a_record_that_does_not_stay
+Zone.rfc2136.algorithm | core/crates/control/src/builtin/zone.rs | "rfc2136.algorithm" |
+Zone.rfc2136.secret | core/crates/control/src/builtin/zone.rs | "rfc2136.secret" | core/crates/control/src/tests/names.rs::a_name_server_that_refuses_or_is_gone
+Zone.cloudflare.zone | core/crates/control/src/builtin/zone.rs | "cloudflare.zone" | core/crates/control/src/tests/names.rs::a_wildcard_through_cloudflare
+Zone.cloudflare.token | core/crates/control/src/builtin/zone.rs | "cloudflare.token" | core/crates/control/src/tests/names.rs::a_wildcard_through_cloudflare

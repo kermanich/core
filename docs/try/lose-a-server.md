@@ -119,7 +119,7 @@ kermanich get Service/hello
 ```
 
 ```out
-Service/hello in /web: ready
+Service/hello in /hello: ready
 …
 ```
 
@@ -132,6 +132,7 @@ curl -sS --fail --resolve hello.example.com:80:<a3> \
 
 ```out
 Good evening from …
+…
 ```
 
 The copies move to the new servers one by one, and only while everything is calm. That takes a few minutes. Go on when all three servers have one:
@@ -139,7 +140,7 @@ The copies move to the new servers one by one, and only while everything is calm
 ```sh m1 until=15m
 for i in $(seq 20); do
   curl -sS --fail --max-time 5 --resolve hello.example.com:80:<a2> http://hello.example.com/
-done | sort | uniq -c
+done | grep ' from ' | sort | uniq -c
 ```
 
 ```out
@@ -173,7 +174,7 @@ After 30 seconds without a sign, `m3` counts as lost. Its copy starts again on o
 ```sh m1 until=1m
 for i in $(seq 20); do
   curl -sS --fail --max-time 5 --resolve hello.example.com:80:<a2> http://hello.example.com/
-done | sort | uniq -c
+done | grep ' from ' | sort | uniq -c
 ```
 
 ```out

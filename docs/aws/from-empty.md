@@ -70,8 +70,8 @@ Take the [recovery keys](../operate/install.md#4-take-the-recovery-keys-away) aw
 ## More room later
 
 - **A stronger or a fourth member** comes from you and not from kermanich, because it must never be able to delete one.
-- **Machines that only run programs** can come from a [NodeGroup](../reference/kinds/NodeGroup.md). You need an image with the programs of kermanich in it, and make it yourself: a guide for that is (planned). A change of the group counts for new machines only. With `aws.role` in the group its machines join by themselves. That has run only with a simulated AWS. Without it a person has to accept each one.
+- **Machines that only run programs** can come from a [NodeGroup](../reference/kinds/NodeGroup.md). They need [an image with kermanich in it](image.md), which you make yourself. A change of the group counts for new machines only. With `aws.role` in the group its machines join by themselves. That has run only with a simulated AWS. Without it a person has to accept each one.
 - **A machine of a group that vanishes from the account** is not replaced by itself. Its programs start on other machines as after any loss. kermanich finds within a day that the instance is gone, and then asks whether to make a new, empty one (`kermanich status`).
-- **Disks that follow a program** to another machine of the same zone: [Volume](../reference/kinds/Volume.md) with `class: aws`.
+- **Disks that follow a program** to another machine of the same zone: [Volume](../reference/kinds/Volume.md) with `class: aws`. They need a NodeGroup with at least two machines in one zone. The first machines never get such disks: kermanich may not touch them, and each stands in a zone of its own. The plan says so. On the first machines use a volume without `class`, with a [backup](../reference/kinds/Volume.md).
 
 Then go through [Before real users come](../operate/go-live.md).

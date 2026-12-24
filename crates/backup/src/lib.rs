@@ -1,16 +1,19 @@
 //! Where backups of an installation lie, which of them stay, and what one looks like.
 pub mod file;
 mod s3;
+pub mod versions;
 use kermanich_model::{Id, Value};
 use kermanich_proto::Fault;
 pub use s3::Direct as Repository;
 use s3::{Direct, S3};
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
+use zeroize::Zeroizing;
 
 pub(crate) fn bad(what: impl Into<String>) -> Fault {
     Fault::new("Backup", what)
@@ -22,6 +25,88 @@ pub enum Credentials {
     File(PathBuf),
     /// The role of a machine in AWS. Nothing is stored.
     Machine,
+    Given(Keys),
+}
+/// What signs requests to a bucket.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keys {
+    pub id: String,
+    pub secret: Zeroizing<String>,
+    /// Only with keys that run out by themselves.
+    pub session: String,
+}
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Keys({}, hidden)", self.id)
+    }
+}
+/// The place and its login, and nothing else of `backup.yaml`: whoever signs requests for machines needs no more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub to: String,
+    pub region: String,
+    pub endpoint: Option<String>,
+    /// PEM.
+    #[serde(default)]
+    pub ca: Option<String>,
+    pub keys: Keys,
+}
+impl Login {
+    /// `None`: the place is a folder, and nobody signs anything for that.
+    pub async fn of(c: &Config) -> Result<Option<Login>, Fault> {
+        if !c.to.starts_with("s3://") {
+            return Ok(None);
+        }
+        let keys = s3::login(&c.credentials).await?;
+        let (to, region, endpoint) = (c.to.clone(), c.region.clone(), c.endpoint.clone());
+        Ok(Some(Login { to, region, endpoint, ca: c.authority()?, keys }))
+    }
+    /// The repository of restic number `number` of one volume. The number changes when its history begins anew.
+    pub fn volume(&self, installation: &str, volume: &Id, number: u32) -> Result<Direct, Fault> {
+        let given = Credentials::Given(self.keys.clone());
+        let b =
+            bucket(&self.to, &self.region, &self.endpoint, self.ca.clone(), &given)?.ok_or_else(no_bucket)?;
+        Ok(b.volume(installation, volume, number))
+    }
+}
+fn no_bucket() -> Fault {
+    bad("backups of volumes need a bucket. A folder is not enough").fix("kermanich backup setup --to s3://…")
+}
+struct Bucket {
+    s3: S3,
+    /// Empty, or with a slash at the end.
+    prefix: String,
+}
+impl Bucket {
+    fn volume(self, installation: &str, volume: &Id, number: u32) -> Direct {
+        Direct { s3: self.s3, at: format!("{}{installation}/volumes/{volume}/{number}/", self.prefix) }
+    }
+}
+/// `None`: it is a folder.
+fn bucket(
+    to: &str,
+    region: &str,
+    endpoint: &Option<String>,
+    ca: Option<String>,
+    credentials: &Credentials,
+) -> Result<Option<Bucket>, Fault> {
+    let Some(rest) = to.strip_prefix("s3://") else { return Ok(None) };
+    let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+    let plain = |s: &str, more: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
+    if bucket.len() < 3 || !plain(bucket, "-.") || !plain(prefix, "-._/") {
+        return Err(bad(format!("`{to}` is no address of a bucket: s3://<bucket>/<prefix>")));
+    }
+    let prefix = prefix.trim_matches('/');
+    let prefix = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
+    let s3 = S3 {
+        bucket: bucket.into(),
+        region: region.into(),
+        endpoint: endpoint.clone(),
+        ca,
+        credentials: credentials.clone(),
+    };
+    s3.check()?;
+    Ok(Some(Bucket { s3, prefix }))
 }
 /// `/etc/kermanich/backup.yaml`. The same on every member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +115,12 @@ pub struct Config {
     pub to: String,
     pub region: String,
     pub endpoint: Option<String>,
+    /// A file with the only authority (PEM) for the certificate of `endpoint`. `None`: those that this machine trusts.
+    pub ca: Option<PathBuf>,
     pub credentials: Credentials,
+    /// A file with a second login, for a server that keeps hidden versions until a check was good: it writes there that a check was good, and nothing
+    /// else uses it. Without that note the server never lets a hidden version go.
+    pub reader: Option<PathBuf>,
     /// Public half of the recovery key and the key of origin, which is secret.
     pub key: file::WriterKey,
     /// For a folder: what is written in its file `.kermanich-backups`. A disk that is not mounted, or
@@ -38,6 +128,14 @@ pub struct Config {
     pub mark: Option<String>,
 }
 const MARK: &str = ".kermanich-backups";
+/// What a server that hides old versions has to know about a repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// Everything that the backups need. `since`: the oldest one that can be restored.
+    Whole { since: u64 },
+    /// Nothing, and that is right: its last backup was given up.
+    Gone,
+}
 impl Config {
     pub fn read(name: &str, text: &[u8]) -> Result<Config, Fault> {
         let docs = kermanich_file::parse(name, text).map_err(|e| bad(e.to_string()))?;
@@ -50,7 +148,9 @@ impl Config {
             to: need("to")?,
             region: get("region").unwrap_or_else(|| "us-east-1".into()),
             endpoint: get("endpoint"),
+            ca: get("ca").map(PathBuf::from),
             credentials: get("credentials").map_or(Credentials::Machine, |p| Credentials::File(p.into())),
+            reader: get("reader").map(PathBuf::from),
             key: file::WriterKey::read(&need("key")?)?,
             mark: get("mark"),
         };
@@ -71,6 +171,12 @@ impl Config {
         if let Some(e) = &self.endpoint {
             t += &format!("endpoint: {}\n", q(e));
         }
+        if let Some(p) = &self.ca {
+            t += &format!("ca: {}\n", q(&p.display().to_string()));
+        }
+        if let Some(p) = &self.reader {
+            t += &format!("reader: {}\n", q(&p.display().to_string()));
+        }
         if let Some(m) = &self.mark {
             t += &format!("mark: {}\n", q(m));
         }
@@ -79,24 +185,22 @@ impl Config {
         }
         t
     }
+    /// Read each time. A file that is missing is an error: without it another authority would be believed.
+    fn authority(&self) -> Result<Option<String>, Fault> {
+        let Some(p) = &self.ca else { return Ok(None) };
+        let t = fs::read_to_string(p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
+        s3::authority(&t).map_err(|e| bad(format!("{}: {}", p.display(), e.text)))?;
+        Ok(Some(t))
+    }
+    fn bucket(&self) -> Result<Option<Bucket>, Fault> {
+        if !self.to.starts_with("s3://") {
+            return Ok(None);
+        }
+        bucket(&self.to, &self.region, &self.endpoint, self.authority()?, &self.credentials)
+    }
     pub fn place(&self, installation: &str) -> Result<Place, Fault> {
-        if let Some(rest) = self.to.strip_prefix("s3://") {
-            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-            let plain =
-                |s: &str, more: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c));
-            if bucket.len() < 3 || !plain(bucket, "-.") || !plain(prefix, "-._/") {
-                return Err(bad(format!("`{}` is no address of a bucket: s3://<bucket>/<prefix>", self.to)));
-            }
-            let prefix = prefix.trim_matches('/');
-            let at = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
-            let s3 = S3 {
-                bucket: bucket.into(),
-                region: self.region.clone(),
-                endpoint: self.endpoint.clone(),
-                credentials: self.credentials.clone(),
-            };
-            s3.check()?;
-            return Ok(Place { to: To::S3(s3), mark: None, at: format!("{at}{installation}/") });
+        if let Some(b) = self.bucket()? {
+            return Ok(Place { to: To::S3(b.s3), mark: None, at: format!("{}{installation}/", b.prefix) });
         }
         let p = Path::new(&self.to);
         if !p.is_absolute() {
@@ -105,15 +209,59 @@ impl Config {
         }
         Ok(Place { to: To::Folder(p.join(installation)), mark: self.mark.clone(), at: String::new() })
     }
-    /// The repository of restic number `number` of one volume. The number changes when its history begins anew.
+    /// As [`Login::volume`], for whoever has the whole file.
     pub fn volume(&self, installation: &str, volume: &Id, number: u32) -> Result<Direct, Fault> {
-        match self.place(installation)? {
-            Place { to: To::S3(s3), at, .. } => {
-                Ok(Direct { s3, at: format!("{at}volumes/{volume}/{number}/") })
+        let b = self.bucket()?.ok_or_else(no_bucket)?;
+        Ok(b.volume(installation, volume, number))
+    }
+    /// Writes what was found in one repository, for the server that keeps it. `at`: nothing is said about later changes.
+    /// `false`: there is no login for that.
+    pub async fn note(
+        &self,
+        installation: &str,
+        (volume, number): (&Id, u32),
+        at: u64,
+        found: Note,
+        of: &str,
+    ) -> Result<bool, Fault> {
+        let Some(login) = &self.reader else { return Ok(false) };
+        let with = Config { credentials: Credentials::File(login.clone()), ..self.clone() };
+        let d = with.volume(installation, volume, number)?;
+        let note = match found {
+            Note::Whole { since } => serde_json::json!({"at": at, "since": since, "of": of}),
+            Note::Gone => serde_json::json!({"at": at, "gone": true, "of": of}),
+        };
+        let note = note.to_string().into_bytes();
+        let key = format!("good/{}", d.at.trim_end_matches('/'));
+        let part = |at: u64, n: usize| Ok(note[at as usize..at as usize + n].to_vec());
+        d.s3.put(&key, note.len() as u64, part).await.map(|()| true)
+    }
+    /// The same place in the words of the ordinary restic.
+    pub fn for_restic(&self, installation: &str, volume: &Id, number: u32) -> Result<String, Fault> {
+        let at = self.volume(installation, volume, number)?;
+        let host = at.s3.endpoint.clone();
+        let host = host.unwrap_or_else(|| format!("https://s3.{}.amazonaws.com", at.s3.region));
+        Ok(format!("s3:{host}/{}/{}", at.s3.bucket, at.at.trim_end_matches('/')))
+    }
+    /// Do both mean the same bucket and prefix, or the same folder? However many slashes a person wrote.
+    pub fn is_at(&self, to: &str) -> bool {
+        let parts = |s: &str| s.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        parts(&self.to) == parts(to)
+    }
+    /// The same with the mark that is there, to be written down. Changes nothing in the place. `None`: a folder without
+    /// one, so nobody made backups in it by themselves.
+    pub fn known(mut self) -> Result<Option<Config>, Fault> {
+        if !self.to.starts_with("s3://") {
+            let p = Path::new(&self.to).join(MARK);
+            match fs::read_to_string(&p) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                t => self.mark = Some(t.map_err(|e| bad(format!("{}: {e}", p.display())))?.trim().to_owned()),
             }
-            _ => Err(bad("backups of volumes need a bucket. A folder is not enough")
-                .fix("kermanich backup setup --to s3://…")),
+            if self.mark.as_ref().is_some_and(String::is_empty) {
+                return Ok(None);
+            }
         }
+        Ok(Some(self))
     }
     /// Reads the mark of a folder, or makes one. Nothing for a bucket.
     pub fn marked(mut self) -> Result<Config, Fault> {
@@ -166,6 +314,10 @@ pub fn name_of(time: u64, revision: u64) -> String {
 pub fn clock(time: u64) -> String {
     let t = jiff::Timestamp::from_millisecond(time as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
     t.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+/// Milliseconds since 1970, of a time as other programs write it: `2026-12-22T14:20:00+01:00`.
+pub fn millis(text: &str) -> Option<u64> {
+    u64::try_from(text.parse::<jiff::Timestamp>().ok()?.as_millisecond()).ok()
 }
 /// `None`: not ours, so nobody touches it.
 fn parse(name: &str, size: u64) -> Option<Found> {
@@ -289,7 +441,7 @@ pub fn newest(all: &[Found]) -> Result<Option<&Found>, Fault> {
     match all.iter().rfind(|f| f.revision > last.revision) {
         None => Ok(Some(last)),
         Some(f) => Err(bad(format!("{} is the newest by its time, but {} holds more", last.name, f.name))
-            .fix("a clock was wrong once. Choose one by its name")),
+            .fix("either a clock was wrong once, or two installations write to this place, as after a restore. Choose one by its name")),
     }
 }
 
@@ -376,6 +528,8 @@ mod tests {
             to: to.display().to_string(),
             region: "x".into(),
             endpoint: None,
+            ca: None,
+            reader: None,
             credentials: Credentials::Machine,
             key: file::RecoveryKey::fresh().unwrap().writer(),
             mark: None,
@@ -390,8 +544,11 @@ mod tests {
         fs::write(&src, b"hello").unwrap();
         let f = fs::File::open(&src).unwrap();
         assert!(c.place("shop").unwrap().put(&name_of(1000, 1), &f).await.is_err(), "not set up");
+        assert_eq!(c.clone().known().unwrap(), None);
+        assert!(fs::read_dir(&d).unwrap().next().is_none(), "nothing is made there");
         let c = c.marked().unwrap();
         assert_eq!(c.clone().marked().unwrap(), c, "the second member finds the same mark");
+        assert_eq!(config(&d).known().unwrap().unwrap().mark, c.mark);
         assert_eq!(Config::read("x", c.text().as_bytes()).unwrap(), c);
         let p = c.place("shop").unwrap();
         assert!(p.list().await.unwrap().is_empty());
@@ -441,6 +598,8 @@ mod tests {
             to: "s3://kerm-test/a/b".into(),
             region: "eu-central-1".into(),
             endpoint: Some(e),
+            ca: None,
+            reader: None,
             credentials: Credentials::File(keys.into()),
             key: file::RecoveryKey::fresh().unwrap().writer(),
             mark: None,

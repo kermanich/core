@@ -10,12 +10,14 @@ use kermanich_proto::{
 };
 use std::{
     fs,
+    net::SocketAddr,
     path::PathBuf,
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UnixListener},
+    task::JoinSet,
 };
 
 #[derive(Args)]
@@ -40,6 +42,34 @@ pub struct Connect {
 enum Near {
     Port(TcpListener),
     Socket(UnixListener),
+}
+
+/// A free port of this computer that leads there, for as long as `all` lives.
+pub async fn lead(
+    namespace: &str,
+    label: &str,
+    port: Option<u16>,
+    all: &mut JoinSet<()>,
+) -> Result<SocketAddr, Fault> {
+    let q =
+        |look| Request::Connect { namespace: namespace.into(), label: label.into(), port, copy: None, look };
+    // Whether there is such a port and one may use it. Better now than in the middle of a test.
+    ask(q(true), SHORT).await?;
+    let bad = |e: std::io::Error| usage(format!("no free port: {e}"));
+    let l = TcpListener::bind(("127.0.0.1", 0)).await.map_err(bad)?;
+    let at = l.local_addr().map_err(bad)?;
+    let q = q(false);
+    all.spawn(async move {
+        let mut open = JoinSet::new();
+        loop {
+            match l.accept().await {
+                Ok((s, _)) => drop(open.spawn(one(s, q.clone()))),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+            while open.try_join_next().is_some() {}
+        }
+    });
+    Ok(at)
 }
 
 pub async fn run(c: Connect) -> Out {

@@ -5,7 +5,8 @@
 # One group of machines after the other: m1, m2, m3 with two such members; m4, m5 with one; m6, m7, m8 without the
 # fault. Each is broken off half-way, goes back, and then goes to its end. With the third folder its `kermanich` tries
 # first, to show what it does. ONLY="2 3" runs only these groups.
-# VMs are clones of `kerm-base` with 2 GiB each. `NAME` is the beginning of their names. KEEP=1 leaves them.
+# VMs are clones of `kerm-base` with 2 GiB each. `NAME` is the beginning of their names. KEEP=1 leaves them. Otherwise they go at the end,
+# also when it fails or is stopped.
 set -uo pipefail
 OUT=$(cd "${1:?folder with the programs}" && pwd) OLD=$(cd "${2:?folder with release 1}" && pwd) FIRST=${3:-}
 NAME=${NAME:-kerm-stuck} FAILED=0 LAST=$(mktemp) ALL="1 2 3 4 5 6 7 8" A=1
@@ -30,7 +31,16 @@ accept() {
         sleep 2
     done; return 1
 }
-end() { say "failed steps: $FAILED"; [ -n "${KEEP:-}" ] || for i in $ALL; do limactl delete -f "$(vm $i)" >/dev/null 2>&1; done; exit $((FAILED > 0)); }
+end() { say "failed steps: $FAILED"; exit $((FAILED > 0)); }
+clean() {
+    trap '' INT TERM HUP EXIT
+    kill $(jobs -p) 2>/dev/null
+    rm -f "$LAST"
+    [ -n "${KEEP:-}" ] || for i in $ALL; do limactl delete -f "$(vm $i)" >/dev/null 2>&1; done
+}
+trap clean EXIT
+trap 'say "stopped"; exit 143' TERM HUP
+trap 'say "stopped"; exit 130' INT
 
 machines() {
     local i
@@ -126,14 +136,14 @@ Y
     AT=$(for i in "$@"; do echo "--at m$i=10.77.0.$i"; done | xargs)
 }
 settled() { on $A 'kermanich status --json' | grep -q '"settled": *true'; }
-# upgrade <folder> <more>
-upgrade() { local f=$1; shift; on $A "$f/kermanich upgrade --from $f --unsigned --ssh 'ssh -o StrictHostKeyChecking=accept-new' $AT $* >/root/said 2>&1"; }
+# upgrade <folder> <more>. The new programs want a good backup first, which is not what this is about.
+upgrade() { local f=$1 b=; shift; [ $f != /root/from ] || b=--without-backup=test; on $A "$f/kermanich upgrade --from $f $b --unsigned --ssh 'ssh -o StrictHostKeyChecking=accept-new' $AT $* >/root/said 2>&1"; }
 have() { local from=$1 i want; shift; want=$(cat "$from/kermanich-core" "$from/kermanich-node" | sha256sum); for i in "$@"; do [ "$(programs $i)" = "$want" ] || { echo "m$i has others"; return 1; }; done; }
 as_it_was() { have "$OLD" "$@"; }
 all_new() { have "$OUT" "$@"; }
 # breaks_off <steps>: the upgrade begins, and is killed after so many steps, as by a person or a lost connection
 breaks_off() {
-    on $A ": > /root/said; systemd-run --quiet --collect --unit half bash -c 'exec /root/from/kermanich upgrade --from /root/from --unsigned --yes --ssh \"ssh -o StrictHostKeyChecking=accept-new\" $AT > /root/said 2>&1'
+    on $A ": > /root/said; systemd-run --quiet --collect --unit half bash -c 'exec /root/from/kermanich upgrade --from /root/from --without-backup=test --unsigned --yes --ssh \"ssh -o StrictHostKeyChecking=accept-new\" $AT > /root/said 2>&1'
 for n in \$(seq 1500); do [ \$(grep -c '  in place' /root/said) -ge $1 ] && break; systemctl is-active -q half || break; sleep 0.2; done
 systemctl kill -s KILL half; sleep 1; [ \$(grep -c '  in place' /root/said) = $1 ]"
 }

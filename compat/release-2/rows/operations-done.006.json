@@ -1,0 +1,74 @@
+{
+  "op": {
+    "asked": {
+      "by": "shop-59",
+      "from": "Person",
+      "reason": "shop-60"
+    },
+    "created": 58,
+    "ended": 68,
+    "id": "shop-48",
+    "input": {
+      "List": [
+        {
+          "Map": {
+            "shop-61": {
+              "Unknown": {
+                "until": "shop-62",
+                "why": "shop-63"
+              }
+            },
+            "shop-64": {
+              "Secret": {
+                "key": "shop-67",
+                "secret": "01jfk3v8m20000000000000021",
+                "version": 66
+              }
+            }
+          }
+        },
+        "Null"
+      ]
+    },
+    "kind": {
+      "Claim": {
+        "kind": "Scale",
+        "until": 57,
+        "value": 56
+      }
+    },
+    "label": "shop-50",
+    "loses": [
+      "shop-53",
+      "shop-54"
+    ],
+    "lost": [
+      {
+        "kind": "shop-72",
+        "name": "shop-73",
+        "namespace": "shop-71",
+        "object": "01jfk3v8m20000000000000026",
+        "what": "shop-74"
+      },
+      {
+        "kind": "shop-77",
+        "name": "shop-78",
+        "namespace": "shop-76",
+        "object": "01jfk3v8m2000000000000002b",
+        "what": "shop-79"
+      }
+    ],
+    "object": "01jfk3v8m2000000000000001h",
+    "operation": true,
+    "phase": "Cancelled",
+    "plan": "shop-52",
+    "reason": "shop-55",
+    "result": "shop-69",
+    "signed_by": [
+      "shop-80",
+      "shop-81"
+    ],
+    "step": "shop-51",
+    "used": true
+  }
+}

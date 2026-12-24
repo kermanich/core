@@ -1,5 +1,6 @@
 # Runs for every pull request, also from a fork: it can read public code and nothing else, and there are no secrets here.
 # The same on your machine, with the repositories side by side: core/release/check.sh core
+# Here its parts run at the same time, each on a machine of its own.
 name: test
 on:
   pull_request:
@@ -16,6 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [lint, tests, control]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -36,7 +38,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             core/target
-          key: ${{ matrix.runner }}-${{ hashFiles('core/release/toolchain', 'core/Cargo.lock') }}
-      # Tests of `kermanich completion` pass over a shell that is not here. pwsh is on these machines already.
-      - run: sudo apt-get -q update && sudo apt-get -q install -y --no-install-recommends fish zsh
+          key: ${{ matrix.runner }}-${{ matrix.part }}-${{ hashFiles('core/release/toolchain', 'core/Cargo.lock') }}
+      # Tests of `kermanich completion` pass over a shell that is not here, unless KERMANICH_TEST_SHELLS names it. The
+      # last line shows in the log whether pwsh was there.
+      - run: |
+          sudo apt-get -q update && sudo apt-get -q install -y --no-install-recommends fish zsh
+          for s in bash zsh fish pwsh; do command -v "$s" || echo "NOT TESTED: $s is not on this machine"; done
       - run: core/release/check.sh core
+        env:
+          PART: ${{ matrix.part }}
+          KERMANICH_TEST_SHELLS: bash zsh fish

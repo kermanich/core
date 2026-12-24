@@ -475,6 +475,30 @@ async fn snapshots_clean_up_and_keep_the_audit() {
     assert!(matches!(e, OpenError::Damaged { .. }), "{e}");
 }
 
+/// Nothing was written yet, so only the state and one snapshot say who the members are.
+#[tokio::test]
+async fn a_young_member_that_lost_both_copies_says_so() {
+    let dir = Dir::new("young");
+    DiskStore::open(&dir, small()).await.unwrap().close().await;
+    let snaps = numbered(&dir.join("snapshots"), "snap").unwrap();
+    assert_eq!(snaps.iter().map(|s| s.0).collect::<Vec<_>>(), [0]);
+    // The power went before the state file was safe: it is whole, and nothing is in it.
+    std::fs::remove_file(dir.join("state.redb")).unwrap();
+    drop(crate::state::Redb::open(&Disk, &dir.join("state.redb"), 1 << 20).unwrap());
+    DiskStore::open(&dir, small()).await.unwrap().close().await;
+    // One of the two is enough.
+    std::fs::remove_file(dir.join("state.redb")).unwrap();
+    DiskStore::open(&dir, small()).await.unwrap().close().await;
+    std::fs::write(&snaps[0].1, b"x").unwrap();
+    DiskStore::open(&dir, small()).await.unwrap().close().await;
+    std::fs::remove_file(dir.join("state.redb")).unwrap();
+    for (_, p) in numbered(&dir.join("snapshots"), "snap").unwrap() {
+        std::fs::write(&p, b"x").unwrap();
+    }
+    let e = DiskStore::open(&dir, small()).await.err().unwrap();
+    assert!(matches!(e, OpenError::Damaged { .. }), "{e}");
+    assert!(e.to_string().contains("remove this one, empty its folder and add it again"), "{e}");
+}
 #[tokio::test]
 async fn a_state_that_differs_is_found_and_built_again() {
     let dir = Dir::new("sums");
@@ -546,6 +570,9 @@ async fn one_goes_on_alone_under_another_history() {
     s.close().await;
     let r = recover(&dir, &small()).unwrap();
     assert!(r.last >= last && r.gone.is_empty() && r.time > 0, "{r:?}");
+    let all = content(&dir, &small(), |s| (s.scan("a", "", None, usize::MAX).len(), s.get("a", "7")));
+    let (many, one) = all.unwrap();
+    assert!(many == 400 && &*one.unwrap().value == b"v", "read without starting it");
     let s = DiskStore::open(&dir, small()).await.unwrap();
     assert!(s.id() != id && s.history() != history);
     assert_eq!(s.snapshot().scan("a", "", None, usize::MAX).len(), 400);
@@ -587,6 +614,36 @@ async fn a_snapshot_becomes_another_store() {
     let bad = test.join("bad.snap");
     std::fs::write(&bad, b).unwrap();
     assert!(prove(&bad, &Dir::new("refill-bad")).is_err());
+}
+
+/// A member took over the state of another one and ended before it gave up its own log, and then the snapshot of that
+/// state cannot be read. An older one is still there. It does not reach the state, so a new one has to be made.
+#[tokio::test]
+async fn an_older_snapshot_is_not_taken_for_one_of_the_state() {
+    let dir = Dir::new("older-snapshot");
+    let o = || Options { snapshot_records: 1 << 40, ..small() };
+    let s = DiskStore::open(&dir, o()).await.unwrap();
+    for i in 0..100 {
+        s.commit(batch(vec![put("a", &i.to_string(), b"v")])).await.unwrap();
+    }
+    let revision = s.snapshot().revision();
+    s.close().await;
+    let snapshots = || numbered(&dir.join("snapshots"), "snap").unwrap();
+    assert_eq!(snapshots().iter().map(|x| x.0).collect::<Vec<_>>(), [0]);
+    for (_, path) in numbered(&dir.join("log"), "seg").unwrap() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let files: Arc<dyn Files> = Arc::new(Disk);
+    let mut m = crate::member::MemberFile::load(&files, &dir).unwrap().unwrap();
+    m.save(crate::member::Member { installed: revision, ..m.now.clone() }).unwrap();
+    for n in 0..2 {
+        let s = DiskStore::open(&dir, o()).await.unwrap();
+        assert!(snapshots().last().unwrap().0 >= revision, "{:?}", snapshots());
+        assert_eq!(s.snapshot().scan("a", "", None, usize::MAX).len(), 100 + n);
+        s.commit(batch(vec![put("a", &format!("new{n}"), b"v")])).await.unwrap();
+        s.content().unwrap();
+        s.close().await;
+    }
 }
 
 /// Backups save by themselves, so the store never has many records that are in no snapshot.
@@ -641,6 +698,12 @@ async fn a_snapshot_that_cannot_be_written_stops_nothing() {
     s.commit(batch(vec![put("a", "x", b"on")])).await.unwrap();
 }
 
+/// The log loses its beginning only when a snapshot is complete. A store that is killed every 0.2 seconds hardly gets
+/// there while its state grows. With files of 8 KB it then had more than the 1024 that a test may open. The real ones
+/// have 64 MiB, and the core may open 65536.
+fn often_killed() -> Options {
+    Options { file_bytes: 200_000, ..small() }
+}
 /// Not a test of its own: `killed_at_random_moments` runs it as another process and kills it.
 #[test]
 #[ignore]
@@ -648,7 +711,7 @@ fn child_that_writes() {
     let Some(dir) = std::env::var_os("KERM_STORE_CHILD") else { return };
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let s = DiskStore::open(Path::new(&dir), small()).await.unwrap();
+        let s = DiskStore::open(Path::new(&dir), often_killed()).await.unwrap();
         println!("\nopen {}", s.snapshot().revision());
         for task in 0..8 {
             let s = s.clone();
@@ -705,7 +768,7 @@ fn killed_at_random_moments() {
         if round % 5 == 4 {
             let _ = std::fs::remove_file(dir.join("state.redb"));
         }
-        let s = rt.block_on(DiskStore::open(&dir, small())).unwrap();
+        let s = rt.block_on(DiskStore::open(&dir, often_killed())).unwrap();
         let v = s.snapshot();
         assert!(v.revision() >= last);
         for (t, want) in confirmed.iter().enumerate() {
@@ -720,6 +783,84 @@ fn killed_at_random_moments() {
     }
     assert!(total > 100, "the children did nearly nothing: {total}");
     println!("{rounds} kills, {total} confirmed batches, none lost");
+}
+
+/// While the same things are written again and again, the store has the same few files open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_writes_has_few_files_open() {
+    let dir = Dir::new("few-files");
+    let s = DiskStore::open(&dir, small()).await.unwrap();
+    let open = || {
+        let all = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+        all.filter(|f| std::fs::read_link(f.path()).is_ok_and(|to| to.starts_with(&*dir))).count()
+    };
+    let mut most = 0;
+    for n in 0..20_000 {
+        s.commit(batch(vec![put("a", &(n % 100).to_string(), &[7; 50])])).await.unwrap();
+        if n % 100 == 0 {
+            most = most.max(open());
+        }
+    }
+    // The log alone was written in more than 200 files.
+    assert!(most < 60, "{most} files are open");
+    s.close().await;
+}
+/// Not a test of its own: `without_a_file_to_write_the_store_stops_and_loses_nothing` runs it with few files.
+#[test]
+#[ignore]
+fn child_that_runs_out() {
+    let Some(dir) = std::env::var_os("KERM_STORE_CHILD") else { return };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        println!();
+        // Without snapshots the log takes one file after the other.
+        let o = Options { snapshot_records: 1 << 40, snapshot_bytes: 1 << 40, ..small() };
+        let s = match DiskStore::open(Path::new(&dir), o).await {
+            Ok(s) => s,
+            Err(e) => return println!("closed {e}"),
+        };
+        for n in s.snapshot().scan("a", "", None, usize::MAX).len().. {
+            if let Err(e) = s.commit(batch(vec![put("a", &format!("{n:08}"), &[7; 200])])).await {
+                assert!(s.commit(batch(vec![put("a", "later", b"")])).await.is_err());
+                assert!(s.stopped().is_some(), "the core has to see it and end");
+                return println!("stopped {e}");
+            }
+            println!("ok {n}");
+        }
+    });
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn without_a_file_to_write_the_store_stops_and_loses_nothing() {
+    let dir = Dir::new("no-files");
+    let mut sure = 0;
+    for (limit, end) in [(60, "stopped"), (60, "closed"), (100, "stopped")] {
+        let run = format!(
+            "ulimit -n {limit}; exec \"$0\" --exact tests::child_that_runs_out --ignored --nocapture"
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &run])
+            .arg(std::env::current_exe().unwrap())
+            .env("KERM_STORE_CHILD", &*dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let said =
+            text.lines().find(|l| l.starts_with(end)).unwrap_or_else(|| panic!("limit {limit}: {text}"));
+        assert!(said.contains("Too many open files"), "{said}");
+        sure += text.lines().filter(|l| l.starts_with("ok ")).count();
+    }
+    assert!(sure > 1000, "{sure}");
+    // With enough files it is all there, and it goes on.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let s = DiskStore::open(&dir, small()).await.unwrap();
+        assert_eq!(s.snapshot().scan("a", "", None, usize::MAX).len(), sure);
+        s.content().unwrap();
+        s.commit(batch(vec![put("a", "more", b"")])).await.unwrap();
+        s.close().await;
+    });
 }
 
 /// Everything in a folder, to see that nothing was touched.
@@ -758,7 +899,7 @@ async fn a_newer_format_stops_a_program_that_cannot_read_it() {
         key: kermanich_proto::tls::PublicKey([1; 32]),
     };
     let no = s.add_member(7, place, &Program::default()).await.unwrap_err();
-    assert!(no.to_string().contains("format 2"), "{no}");
+    assert!(no.to_string().contains(&format!("format {FORMAT}")), "{no}");
     s.close().await;
 
     // The same folder, as if a later release had allowed the next format.

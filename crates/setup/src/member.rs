@@ -35,7 +35,28 @@ pub struct Here {
     /// Where OpenBao found the others when it was new. Empty on the first machine.
     pub friends: Vec<Ipv4Addr>,
 }
-async fn all(core: &Path) -> Result<Vec<MemberView>, Fault> {
+/// Members whose OpenBao takes no connection from here. `None`: only root can know who they are.
+pub fn silent() -> Option<Vec<Ipv4Addr>> {
+    let here = Here::read().ok()??;
+    let all = std::fs::read("/var/lib/kermanich-node/cores").ok()?;
+    let all: Vec<kermanich_proto::join::CoreAt> = serde_json::from_slice(&all).ok()?;
+    Some(without_answer(all.iter().map(|c| c.address.ip()), here.address, PORT, Duration::from_secs(1)))
+}
+/// Where OpenBao members talk to each other.
+const PORT: u16 = 8201;
+fn without_answer(
+    all: impl Iterator<Item = std::net::IpAddr>,
+    here: Ipv4Addr,
+    port: u16,
+    limit: Duration,
+) -> Vec<Ipv4Addr> {
+    let others = all.filter_map(|a| match a {
+        std::net::IpAddr::V4(a) if a != here => Some(a),
+        _ => None,
+    });
+    others.filter(|a| std::net::TcpStream::connect_timeout(&(*a, port).into(), limit).is_err()).collect()
+}
+pub(crate) async fn all(core: &Path) -> Result<Vec<MemberView>, Fault> {
     use kermanich_proto::{
         client::{Reply, Request},
         cluster::{ClusterReply, ClusterRequest},
@@ -143,6 +164,9 @@ pub(crate) struct Kit {
     /// `backup.yaml`, so that backups go on when this member leads.
     #[serde(default)]
     backup: String,
+    /// `backup-old.yaml`.
+    #[serde(default)]
+    old_backup: String,
     /// `sources.yaml` and others. The member that leads goes by its own, so all need the same.
     #[serde(default)]
     files: BTreeMap<String, String>,
@@ -223,7 +247,8 @@ pub fn pack() -> Result<Zeroizing<Vec<u8>>, Fault> {
         certificate: text(CERTIFICATE)?,
         key: Zeroizing::new(text(KEY)?),
         state: Zeroizing::new(read(STATE)?),
-        backup: crate::backup::config()?.map_or_else(String::new, |c| c.text().to_string()),
+        backup: crate::backup::config()?.map_or_else(String::new, |c| c.text()),
+        old_backup: crate::backup::before()?.map_or_else(String::new, |c| c.text()),
     };
     if kit.state.len() != 32 {
         return Err(crate::fault(format!("{STATE} is damaged")));
@@ -380,6 +405,9 @@ impl Setup<'_> {
                 if !kit.backup.is_empty() {
                     write(Path::new(crate::backup::CONFIG), kit.backup.as_bytes(), "root", "root", 0o600)?;
                 }
+                if !kit.old_backup.is_empty() {
+                    write(Path::new(crate::backup::OLD), kit.old_backup.as_bytes(), "root", "root", 0o600)?;
+                }
                 for (p, content, user) in [
                     (SEAL, &kit.seal[..], "openbao"),
                     (KEY, kit.key.as_bytes(), "openbao"),
@@ -455,6 +483,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_member_is_silent_when_nobody_listens_there() {
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = door.local_addr().unwrap().port();
+        let at = |a: &str| a.parse::<IpAddr>().unwrap();
+        let look = |here: Ipv4Addr| {
+            without_answer([at("127.0.0.1"), at("::1")].into_iter(), here, port, Duration::from_secs(1))
+        };
+        let other = Ipv4Addr::new(192, 0, 2, 1);
+        assert!(look(other).is_empty(), "it answers");
+        drop(door);
+        assert_eq!(look(other), [Ipv4Addr::LOCALHOST]);
+        assert!(look(Ipv4Addr::LOCALHOST).is_empty(), "nobody asks itself");
+    }
+
+    #[test]
     fn a_first_machine_is_ready_when_it_is_a_node() {
         assert!(is_there(Some(1), true) && is_there(Some(3), false));
         assert!(!is_there(Some(0), true) && !is_there(Some(0), false));
@@ -471,6 +514,7 @@ mod tests {
             votes: true,
             applied: None,
             program: None,
+            secrets: None,
         };
         assert!(alone_without_address(&[]) && alone_without_address(&[at("local")]));
         assert!(!alone_without_address(&[at("192.0.2.1:14611")]));

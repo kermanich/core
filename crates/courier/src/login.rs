@@ -1,5 +1,5 @@
 //! Logging in to OpenBao with a signed note that is valid for one minute.
-use crate::bao::{Bao, odd};
+use crate::bao::{Bao, Health, nobody_leads, odd};
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use kermanich_proto::{Fault, secrets::Hidden};
@@ -62,11 +62,42 @@ impl LoginKey {
         }
         let q = json!({"role": role, "jwt": self.note(role)});
         let a = bao.json("POST", "auth/hosts/login", None, &q).await?;
+        // The first login of a role is for the one that leads. A standby that cannot reach it answers in one of these ways
+        // (`forwardRequest` in `internal/http/handler.go` of 2.7.4), and that says nothing about the key.
+        if a.status == 307 || a.complaint().contains("active cluster node not found") {
+            return Err(nobody_leads());
+        }
         if !a.ok() {
             return Err(odd(format!("OpenBao refused the login as `{role}`: {}", a.complaint())));
         }
         let o: Outer = a.read()?;
         Ok(Hidden::new(o.auth.client_token.as_bytes().to_vec()))
+    }
+    /// One that is cut off, or that has lost its majority, still calls itself a good standby. `sys/leader` does not help:
+    /// it goes on naming the last leader, from its own disk (`RaftLock.Value`, `internal/physical/raft/raft.go` of 2.7.4).
+    pub async fn somebody_leads(&self, bao: &Bao, health: Health) -> Result<(), Fault> {
+        let ask = async {
+            let token = self.log_in(bao, "members").await?;
+            bao.servers(&token).await
+        };
+        let Ok(all) = tokio::time::timeout(Duration::from_secs(3), ask).await else {
+            // A standby passes on what it cannot do itself, and waits long when a firewall swallows that without a word.
+            return Err(match health {
+                Health::Standby => nobody_leads(),
+                _ => odd("OpenBao does not answer a login within 3 s")
+                    .fix("kermanich doctor. A full disk for its audit files has this effect"),
+            });
+        };
+        match all?.iter().any(|s| s["leader"] == true) {
+            true => Ok(()),
+            false => Err(nobody_leads()),
+        }
+    }
+    /// Whether OpenBao counts the member with this name (`node_id`). A new one first gets everything, and its vote only
+    /// after it has been well for a while.
+    pub async fn has_a_vote(&self, bao: &Bao, node: &str) -> Result<bool, Fault> {
+        let all = bao.servers(&self.log_in(bao, "members").await?).await?;
+        Ok(all.iter().any(|s| s["node_id"] == node && s["voter"] == true))
     }
 }
 

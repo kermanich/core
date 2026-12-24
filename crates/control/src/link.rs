@@ -16,11 +16,12 @@ use crate::{
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
+    backup::{BACKS_UP, BackupOrder},
     network::{List, NetworkState},
     node::{
         CopyState, CoreAt, Edge, FromNode, Held, Hello, JoinAnswer, JoinRequest, MOVES, Moving, PROTOCOL,
         PROTOCOL_MAX, Phase, Pulse, SPEAKS_BGP, Services, SessionEvent, SessionOrder, ToNode, Trimmed,
-        VolumeOrder, VolumeState,
+        VolumeOrder, VolumeState, WAYS_OUT,
     },
     numbers::ProxyState,
     tls::PublicKey,
@@ -47,7 +48,7 @@ pub const FIRST: Duration = Duration::from_secs(10);
 pub struct Nodes {
     live: Mutex<BTreeMap<Id, Live>>,
     /// Objects that a driver should look at again.
-    wake: mpsc::UnboundedSender<Id>,
+    pub(crate) wake: mpsc::UnboundedSender<Id>,
     pub usage: Mutex<History>,
     pub health: Mutex<Book>,
     /// When each node was heard last, also those that are not connected now.
@@ -81,6 +82,8 @@ pub struct Live {
     boot: String,
     pub name: String,
     out: mpsc::Sender<ToNode>,
+    /// The program of its agent.
+    program: Program,
     pub pulse: Pulse,
     /// Copies that the node has and the core does not know. They are left alone.
     pub strays: Vec<Id>,
@@ -222,7 +225,10 @@ impl Nodes {
     /// An order that may get lost: whoever gives it does so again until it is done.
     pub fn care(&self, node: &Id, order: kermanich_proto::care::CareOrder) {
         if let Some(l) = self.live.lock().unwrap().get(node) {
-            let _ = l.out.try_send(ToNode::Care(order));
+            let m = ToNode::Care(order);
+            if readable(&l.program, &l.name, &m) {
+                let _ = l.out.try_send(m);
+            }
         }
     }
     fn with<T>(&self, node: &Id, connection: u64, f: impl FnOnce(&mut Live) -> T) -> Option<T> {
@@ -239,6 +245,12 @@ impl Nodes {
         let refused = live.values().find_map(|l| l.refused.clone());
         (served.map(|s| s.get(id).cloned().unwrap_or_default()), refused)
     }
+    /// Whether the proxy of this machine answers for a token of an authority. `None`: it does not speak to us.
+    pub fn proves(&self, node: &Id, token: &str) -> Option<bool> {
+        let live = self.live.lock().unwrap();
+        let l = live.get(node)?;
+        Some(l.served.as_ref().is_some_and(|s| s.contains_key(&traffic::proof(token))))
+    }
     /// A node that goes on with older rules for the network, and why.
     pub fn behind(&self) -> Option<String> {
         let live = self.live.lock().unwrap();
@@ -251,9 +263,13 @@ impl Nodes {
         let full = |(id, l): (&Id, &Live)| {
             let p = l.pulse.pool?;
             let free = p.bytes.saturating_sub(p.promised).saturating_sub(coming(id));
-            (bytes > free || p.used >= 90).then(|| id.clone())
+            (bytes > free || p.used >= kermanich_proto::disk::CLOSED).then(|| id.clone())
         };
         live.iter().filter_map(full).collect()
+    }
+    /// What this node said last about its disk for volumes. It looks every 100 s, so what was just made is not in it.
+    pub fn pool(&self, node: &Id) -> Option<kermanich_proto::node::Pool> {
+        self.live.lock().unwrap().get(node)?.pulse.pool
     }
     /// How full the disk for volumes of this node is, in percent.
     pub fn pool_used(&self, node: &Id) -> Option<u8> {
@@ -275,19 +291,25 @@ impl Nodes {
     ) -> Option<mpsc::Receiver<SessionEvent>> {
         // Room for a full window, what confirms input, and the end.
         let (tx, rx) = mpsc::channel(600);
+        let m = ToNode::Session { session: session.clone(), order };
         let out = {
             let mut live = self.live.lock().unwrap();
             let l = live.get_mut(node)?;
+            if !readable(&l.program, &l.name, &m) {
+                return None;
+            }
             l.sessions.insert(session.clone(), tx);
             l.out.clone()
         };
-        out.send(ToNode::Session { session: session.clone(), order }).await.ok()?;
+        out.send(m).await.ok()?;
         Some(rx)
     }
     pub async fn order(&self, node: &Id, session: &Id, order: SessionOrder) {
-        let out = self.live.lock().unwrap().get(node).map(|l| l.out.clone());
+        let m = ToNode::Session { session: session.clone(), order };
+        let live = |l: &Live| readable(&l.program, &l.name, &m).then(|| l.out.clone());
+        let out = self.live.lock().unwrap().get(node).and_then(live);
         if let Some(out) = out {
-            let _ = out.send(ToNode::Session { session: session.clone(), order }).await;
+            let _ = out.send(m).await;
         }
     }
     pub fn close(&self, node: &Id, session: &Id) {
@@ -318,6 +340,8 @@ pub struct Links {
 /// What this connection has sent, so that nothing is sent twice.
 struct Conversation {
     links: Links,
+    program: Program,
+    name: String,
     node: Id,
     connection: u64,
     out: mpsc::Sender<ToNode>,
@@ -327,11 +351,18 @@ struct Conversation {
     /// For copies that have to stop: the picture of services that no longer has them, and since when.
     drained: BTreeMap<Id, (u64, Instant)>,
     volumes: BTreeMap<Id, u64>,
+    /// Its agent makes backups of volumes.
+    backs_up: bool,
+    /// Orders for them that were sent, each by its run.
+    backups: BTreeMap<Id, BackupOrder>,
     services: Option<Services>,
-    edge: Option<Edge>,
+    /// With all certificates, and whether it was sent with them.
+    edge: Option<(Edge, bool)>,
     /// Its agent can take over addresses.
     moves: bool,
     speaks: bool,
+    /// It opens ways out by name. Another one would not see the list, and then miss that its state differs.
+    ways_out: bool,
     moving: Option<Moving>,
     network: Option<NetworkState>,
     /// When it is sent again after a refusal, and how often that was done.
@@ -471,6 +502,7 @@ impl Links {
             history: self.history.clone(),
             program: Program::this(),
             format: self.db.view().format(),
+            identity: self.db.view().identity().unwrap_or_default(),
         };
         link.out.send(welcome).await.map_err(gone)?;
         let held = match link.inn.recv().await {
@@ -492,6 +524,7 @@ impl Links {
                 boot: hello.boot.clone(),
                 name: hello.name.clone(),
                 out: link.out.clone(),
+                program: hello.program.clone(),
                 pulse: Pulse::default(),
                 strays,
                 sent_edges: vec![],
@@ -519,9 +552,13 @@ impl Links {
         };
         let moves = hello.features.iter().any(|f| f == MOVES);
         let speaks = hello.features.iter().any(|f| f == SPEAKS_BGP);
+        let ways_out = hello.features.iter().any(|f| f == WAYS_OUT);
+        let backs_up = hello.features.iter().any(|f| f == BACKS_UP);
         let proven = self.db.view().row::<MachineRow>(node.as_str()).map(|m| m.key);
         let mut c = Conversation {
             links: self.clone(),
+            program: hello.program.clone(),
+            name: hello.name.clone(),
             node: node.clone(),
             connection,
             out: link.out.clone(),
@@ -529,10 +566,13 @@ impl Links {
             stopped: BTreeSet::new(),
             drained: BTreeMap::new(),
             volumes: BTreeMap::new(),
+            backs_up,
+            backups: BTreeMap::new(),
             services: None,
             edge: None,
             moves,
             speaks,
+            ways_out,
             moving: None,
             network: None,
             network_again: None,
@@ -652,6 +692,15 @@ impl Links {
     }
 }
 
+/// An agent ends the connection at a word that it does not know, and then does nothing at all any more. Whoever plans
+/// such an order asks for the feature first, so this is only for a place that forgot it.
+fn readable(by: &Program, name: &str, m: &ToNode) -> bool {
+    let word = crate::words::unreadable(by, "to-node", m);
+    if let Some(w) = &word {
+        eprintln!("core: {name} is not told `{w}`: its agent reads formats up to {}", by.format);
+    }
+    word.is_none()
+}
 const OVER: &str = "it counts as over, and others may have its place";
 /// 30 s, then longer up to 8 minutes. The node itself tries sooner.
 fn again_after(n: u32) -> Duration {
@@ -659,6 +708,10 @@ fn again_after(n: u32) -> Duration {
 }
 impl Conversation {
     async fn send(&self, m: ToNode) -> Result<(), Over> {
+        // `kermanich upgrade` brings a new agent, and its first question gets all of it again.
+        if !readable(&self.program, &self.name, &m) {
+            return Ok(());
+        }
         self.out.send(m).await.map_err(gone)
     }
     async fn picture(&self) -> Arc<Picture> {
@@ -677,7 +730,7 @@ impl Conversation {
         let new = Arc::new(Picture {
             at: Instant::now(),
             copies,
-            network: network::picture(&v, installation, self.links.db.world.now()),
+            network: network::picture(&v, &self.links.nodes.cores(), installation, self.links.db.world.now()),
             services: traffic::services(&v, installation),
             edge: traffic::edge(&v),
             moving: crate::builtin::moving::row(&v, self.links.db.world.now()),
@@ -701,8 +754,21 @@ impl Conversation {
             if self.volumes.get(&r.volume).is_none_or(|sent| *sent < r.order) {
                 let Some(want) = crate::builtin::volume::order(v, &r) else { continue };
                 self.volumes.insert(r.volume.clone(), r.order);
-                let o = VolumeOrder { volume: r.volume, revision: r.order, want };
+                let o = VolumeOrder { volume: r.volume, revision: r.order, want, closed_for: r.closed_for };
                 self.send(ToNode::Volume(o)).await?;
+            }
+        }
+        if self.backs_up {
+            for o in crate::histories::orders(v, &self.node) {
+                let run = match &o {
+                    BackupOrder::Make { run, .. } | BackupOrder::Stop { run } | BackupOrder::Test { run } => {
+                        run.clone()
+                    }
+                };
+                if self.backups.get(&run) != Some(&o) {
+                    self.backups.insert(run, o.clone());
+                    self.send(ToNode::Backup(o)).await?;
+                }
             }
         }
         let mine: &[CopyRow] = p.copies.get(&self.node).map_or(&[], Vec::as_slice);
@@ -719,7 +785,8 @@ impl Conversation {
         // The way to a copy is open before anybody is told to call it.
         self.network(&p.network).await?;
         self.services(&p.services, v.revision()).await?;
-        self.edge(&p.edge).await?;
+        let keys = v.row::<MachineRow>(self.node.as_str()).is_some_and(|m| traffic::may_have_keys(v, &m));
+        self.edge(&p.edge, keys).await?;
         self.moving(&p.moving).await?;
 
         // Out of the traffic first, then the order to stop.
@@ -802,6 +869,9 @@ impl Conversation {
             return Ok(());
         }
         let mut new = network::for_node(all.clone(), &self.node);
+        if !self.ways_out {
+            new.ways_out.clear();
+        }
         if let Some((at, n)) = self.network_again.filter(|a| a.0 <= Instant::now()) {
             // It refused the last one. Nothing has to change here for its reason to pass.
             self.network = None;
@@ -822,16 +892,22 @@ impl Conversation {
         })
         .await
     }
-    async fn edge(&mut self, new: &Edge) -> Result<(), Over> {
-        let same = self.edge.as_ref().is_some_and(|e| {
+    async fn edge(&mut self, new: &Edge, keys: bool) -> Result<(), Over> {
+        let same = self.edge.as_ref().is_some_and(|(e, with)| {
             // All but the revision.
-            *e == Edge { revision: e.revision, ..new.clone() }
+            *with == keys && *e == Edge { revision: e.revision, ..new.clone() }
         });
         if !same {
-            let d = (new.revision, traffic::digests(&new.hosts));
+            // Of the whole picture, so that all machines mean the same with it.
+            let d = (new.revision, traffic::in_force(new));
             self.links.nodes.with(&self.node, self.connection, |l| l.sent_edges.push(d));
-            self.edge = Some(new.clone());
-            self.send(ToNode::Edge(new.clone())).await?;
+            self.edge = Some((new.clone(), keys));
+            let mut new = new.clone();
+            if !keys {
+                new.hosts.iter_mut().for_each(|h| h.certificates.clear());
+                new.proofs.clear();
+            }
+            self.send(ToNode::Edge(new)).await?;
         }
         Ok(())
     }
@@ -855,6 +931,42 @@ impl Conversation {
         match m {
             FromNode::Copy(s) => self.copy(s).await.map(|_| false),
             FromNode::Volume(s) => self.volume(s).await.map(|_| false),
+            FromNode::Filling { volume, revision, waits } => {
+                let node = &self.node;
+                let change = self.links.change(|v, tx| {
+                    let Some(r) = v.row::<VolumeRow>(volume.as_str()) else { return };
+                    let over = r.state.is_some_and(|(order, _)| order >= revision);
+                    if r.node == *node
+                        && r.order == revision
+                        && !over
+                        && r.want.backup().is_some()
+                        && r.text != waits
+                    {
+                        tx.put(VolumeRow { text: waits.clone(), ..r });
+                    }
+                });
+                change.await.map(|_| false)
+            }
+            FromNode::Backup(s) => {
+                let node = &self.node;
+                self.links.change(|v, tx| crate::histories::said(v, tx, node, &s)).await?;
+                // It is written down, or nobody waits for it. So the machine can forget it.
+                self.backups.remove(&s.run);
+                self.send(ToNode::Backup(BackupOrder::Stop { run: s.run })).await.map(|_| false)
+            }
+            FromNode::BackupMoves { run, moves } => {
+                let node = &self.node;
+                self.links
+                    .change(|v, tx| crate::histories::moves(v, tx, node, &run, &moves))
+                    .await
+                    .map(|_| false)
+            }
+            FromNode::BackupTested(s) => {
+                let node = &self.node;
+                self.links.change(|v, tx| crate::histories::tested(v, tx, node, &s)).await?;
+                self.backups.remove(&s.run);
+                Ok(false)
+            }
             FromNode::Pulse(mut p) => {
                 let v = self.links.db.view();
                 p.copies.retain(|c| v.copy(&c.copy).is_some_and(|r| r.node == self.node));
@@ -1026,6 +1138,11 @@ impl Conversation {
                 let mut r = old.clone();
                 reported(&mut r, s.revision, s.state, &s.text);
                 r.encrypted = s.encrypted.or(r.encrypted);
+                // Only what it says to the last order. Before that it may have been closed for another one.
+                r.closed =
+                    s.closed.clone().filter(|c| s.revision == r.order && r.closed_for.as_ref() == Some(c));
+                // The gate reads these, so what was said to an earlier order does not count.
+                r.copies = s.copies.clone().filter(|_| s.revision == r.order);
                 r.snapshots = s.snapshots.clone().unwrap_or(r.snapshots);
                 // A disk that came to another machine was not trimmed there yet.
                 let at = |t: &Option<Trimmed>| t.as_ref().map_or(0, |t| t.at);

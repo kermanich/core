@@ -2,11 +2,12 @@
 //! adds one adds an example of it, and then it is in this test.
 use super::{cluster::World4, shop::Postgres, *};
 use crate::{
-    db::{CopyRow, OpKind, OpRow},
+    db::{CopyRow, OpKind, OpRow, Work},
+    gate::Verdict,
     world::sleep_ms,
 };
 use kermanich_model::{Object, State};
-use kermanich_proto::{node::MovingHere, secrets::Hidden};
+use kermanich_proto::{engine::Effect, node::MovingHere, secrets::Hidden};
 
 const HEAD: &str = "target: 01k9x3m7q2v8r4t6w0y1z5abcd\ninstallation: e2e\nnamespace: /shop\n\
                     aws: {account: \"123456789012\", region: eu-north-1}\n";
@@ -22,8 +23,9 @@ fn everything() -> Tree {
 }
 /// Files that name nothing at all are refused already.
 const REST: &str = "kind: Config\nname: rest\nspec: {values: {A: b}}\n";
+/// For tests, because only there every kind exists. What waits is the same in production.
 async fn world(seed: u64) -> World4 {
-    let mut m = Machine::new(seed);
+    let mut m = Machine::for_tests(seed).await;
     m.engines = vec![("postgres", Arc::new(Postgres::default()))];
     World4::of(m, 3).await
 }
@@ -98,13 +100,17 @@ fn an_empty_repository_stops_nothing_until_somebody_signs() {
             |k: &&String| kinds.contains(*k) || ["Database", "Network", "Shelf"].contains(&k.as_str());
         let forgotten: Vec<_> = kermanich_types::all().keys().filter(|k| !known(k)).collect();
         assert!(forgotten.is_empty(), "no example in definitions/examples.yaml: {forgotten:?}");
-        let keys = vec![("url".into(), Hidden::new("https://chat.example.com/x".into()))];
-        let chat = all(&w).into_iter().find(|o| o.label() == "Secret/chat").unwrap().id;
-        w.m.courier.used.lock().unwrap().insert(chat, keys.clone());
-        w.core()
-            .ask(Request::SetSecret { namespace: "/shop".into(), name: "chat".into(), keys })
-            .await
-            .unwrap();
+        // What a person supplies: the address of a chat, and the key of a name server.
+        for (name, key) in [("chat", "url"), ("dns-key", "key")] {
+            let keys = vec![(key.into(), Hidden::new("https://chat.example.com/x".into()))];
+            let label = format!("Secret/{name}");
+            let id = all(&w).into_iter().find(|o| o.label() == label).unwrap().id;
+            w.m.courier.used.lock().unwrap().insert(id, keys.clone());
+            w.core()
+                .ask(Request::SetSecret { namespace: "/shop".into(), name: name.into(), keys })
+                .await
+                .unwrap();
+        }
         let has = MovingHere {
             address: "10.0.0.80".parse().unwrap(),
             holds: true,
@@ -113,11 +119,14 @@ fn an_empty_repository_stops_nothing_until_somebody_signs() {
             but: String::new(),
         };
         w.nodes[0].0.state.lock().unwrap().has = vec![has];
-        sleep_ms(20 * 60_000).await;
+        // Not on the full minute, when a run of the schedule begins.
+        sleep_ms(20 * 60_000 + 10_000).await;
         for o in all(&w).iter().filter(|o| !o.is_ready()) {
-            // The add-on for AWS is not here.
+            // The add-on for AWS is not here, and nobody has captured anything.
             let why = o.condition("Ready").map(|c| c.text.clone()).unwrap_or_default();
-            assert!(why.contains("may not create AWS::"), "{}: {why}", o.label());
+            let known =
+                why.contains("may not create AWS::") || o.kind == "TestPool" && why.contains("seeded");
+            assert!(known, "{}: {why}", o.label());
         }
         let before = at_work(&w);
         let runs = || w.nodes.iter().map(|n| n.0.see(|s| s.done("Job/report"))).sum::<usize>();
@@ -465,4 +474,121 @@ fn a_question_and_its_end_never_miss_each_other() {
         crate::driver::drop_stale(&mut tx, &other, &id);
         assert!(db.commit(tx).await.is_err(), "it has not seen the question");
     });
+}
+
+/// A delete that is taken back while a part of the object waits for its own permit, for every kind that has parts. Each
+/// part is wanted again with its parent, whatever its class does about it, and no question is left over that somebody
+/// could still sign. A new kind is here as soon as its example has parts.
+#[test]
+fn parts_come_back_with_their_parent() {
+    paused(async {
+        let w = world(8).await;
+        w.core().apply(&everything(), "t").await.unwrap();
+        sleep_ms(20 * 60_000).await;
+        let db = &w.core().db;
+        let parts = |label: &str| -> Vec<Object> {
+            let v = db.view();
+            let parent = all(&w).into_iter().find(|o| o.label() == label).unwrap();
+            v.children(&parent.id).into_iter().filter(|p| v.owners(p).len() == 1).collect()
+        };
+        let ids = |list: &[Object]| list.iter().map(|o| (o.label(), o.id.clone())).collect::<BTreeSet<_>>();
+        let parents: Vec<Object> = all(&w).into_iter().filter(|o| !parts(&o.label()).is_empty()).collect();
+        let kinds: BTreeSet<&str> = parents.iter().map(|o| o.kind.as_str()).collect();
+        assert!(kinds.contains("Postgres") && kinds.contains("StatefulService"), "{kinds:?}");
+        // Whatever the class would do in which order: each part in turn waits while the parent goes.
+        for label in parents.iter().map(Object::label) {
+            let had = parts(&label);
+            for part in &had {
+                order(&w, &label, None).await;
+                order(&w, &part.label(), Some("delete")).await;
+                assert_eq!(asked(&w).len(), 1);
+                w.core().apply(&everything(), "t").await.unwrap();
+                // In the same write, and not only when the class has looked.
+                let now = db.view().object(&part.id).unwrap();
+                assert_eq!(now.state, State::Wanted, "{} of {label}", part.label());
+                assert!(asked(&w).is_empty(), "{label}: {:?}", asked(&w));
+                sleep_ms(5 * 60_000).await;
+                assert!(asked(&w).is_empty(), "{label}: {:?}", asked(&w));
+                assert_eq!(ids(&parts(&label)), ids(&had), "{label}: the same parts as before");
+                assert!(parts(&label).iter().all(|p| p.state == State::Wanted && p.is_ready()), "{label}");
+            }
+        }
+        // As the classes really do it. A disk can outlive its program, and then it waits alone.
+        let mut waited = BTreeSet::new();
+        for label in parents.iter().map(Object::label) {
+            let had = parts(&label);
+            order(&w, &label, None).await;
+            sleep_ms(20 * 60_000).await;
+            let of = |op: &OpRow| had.iter().find(|p| p.id == op.object);
+            let open: Vec<Object> = asked(&w).iter().filter_map(of).cloned().collect();
+            waited.extend(open.iter().map(Object::label));
+            w.core().apply(&everything(), "t").await.unwrap();
+            sleep_ms(20 * 60_000).await;
+            assert!(asked(&w).is_empty(), "{label}: {:?}", asked(&w));
+            let now = ids(&parts(&label));
+            assert!(ids(&open).is_subset(&now), "{label}: {open:?} {now:?}");
+            assert_eq!(now.len(), had.len(), "{label}");
+            assert!(parts(&label).iter().all(|p| p.state == State::Wanted && p.is_ready()), "{label}");
+        }
+        assert!(!waited.is_empty(), "no part ever waited, so the second half shows nothing");
+    });
+}
+/// The same rule once a delete has begun: a later step that was asked because of the number stays asked, also when the
+/// permit for it has run out.
+#[test]
+fn a_step_that_was_asked_stays_asked() {
+    paused(async {
+        let (mut w, _) = small(9).await;
+        let db = w.core().db.clone();
+        w.core = None;
+        let o = db.view().named(&target_id(), "Config/words").unwrap();
+        let look = |now: u64| {
+            let v = db.view();
+            let work = Work { plan: "many".into(), ..v.work(&o.id) };
+            let o = Object { state: State::Retiring, ..o.clone() };
+            let no = kermanich_model::Loss::Nothing;
+            crate::driver::ask_gate(&v, &[], None, &o, &work, "remove", Effect::Delete, &no, now)
+        };
+        let now = db.world.now();
+        assert!(matches!(look(now), Verdict::Go(_)), "nobody has asked");
+        let order = crate::db::Leave { plan: "many".into(), surprise: false };
+        let write = async |at: Option<u64>| {
+            let v = db.view();
+            let mut tx = db.tx("root");
+            match v.operations(&o.id).pop() {
+                None => crate::driver::ask(
+                    &mut tx,
+                    &v,
+                    &o,
+                    &order,
+                    "remove",
+                    &kermanich_model::Loss::Nothing,
+                    "too many",
+                ),
+                Some(op) => tx.put(OpRow { kind: OpKind::Permit { at }, ..op }),
+            }
+            db.commit(tx).await.unwrap();
+        };
+        let hour = crate::gate::PERMIT_MS;
+        write(None).await;
+        for later in [0, 2 * hour, 100 * hour] {
+            assert_eq!(look(now + later), Verdict::NeedsPerson("too many".into()));
+        }
+        write(Some(now)).await;
+        assert!(matches!(look(now + hour - 1), Verdict::Go(_)), "permitted");
+        assert_eq!(look(now + 2 * hour), Verdict::NeedsPerson("too many".into()), "it has run out");
+    });
+}
+/// Its delete, as if somebody had permitted it. `asks`: it waits for a permit for this step.
+async fn order(w: &World4, label: &str, asks: Option<&str>) {
+    let db = &w.core().db;
+    let v = db.view();
+    let o = all(w).into_iter().find(|o| o.label() == label).unwrap();
+    let mut tx = db.tx("root");
+    crate::driver::order_delete(&mut tx, &v, &o, "alone", false);
+    if let Some(step) = asks {
+        let order = crate::db::Leave { plan: "alone".into(), surprise: false };
+        crate::driver::ask(&mut tx, &v, &o, &order, step, &kermanich_model::Loss::Nothing, "a test");
+    }
+    db.commit(tx).await.unwrap();
 }

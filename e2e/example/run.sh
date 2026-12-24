@@ -63,7 +63,7 @@ try)
         planned() { gh api --paginate "repos/$repo/issues/$p/comments" --jq '.[] | select(.user.type == "Bot") | .body' | grep -q 'kermanich'; }
         until_ 600 "the installation has written its plan" planned || true
     fi
-    answer() { $server <<< 'curl -sS --fail -m 10 --resolve hello.example.com:80:127.0.0.1 http://hello.example.com/'; }
+    answer() { $server <<< 'curl -q -sS --fail -m 10 --resolve hello.example.com:80:127.0.0.1 http://hello.example.com/'; }
     if [ -n "$server" ]; then
         old=$(answer) && good "before: $old" || no "the server does not answer before the change"
         [[ "$old" != *"$word"* ]] || no "it runs before it was merged"

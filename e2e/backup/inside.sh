@@ -67,6 +67,7 @@ after() {
     sleep 60; k status; k get -n /shop
     check "a new order is stored" until_ok 120 web /orders -d after
     mkdir -p /srv/backups2
+    check "the folder that it came from is refused" bash -c "kermanich backup setup --to /srv/backups --same-disk --key-file /root/recovery3 2>&1 | grep -q 'another installation may still write'"
     k backup setup --to /srv/backups2 --same-disk --key-file /root/recovery2; check "backups go on" [ $? = 0 ]
 }
 $what

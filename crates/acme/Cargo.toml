@@ -23,9 +23,13 @@ serde_json.workspace = true
 time = { version = "0.3", default-features = false, optional = true }
 tokio.workspace = true
 tokio-rustls.workspace = true
+zeroize.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 time = { version = "0.3", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
+[[example]]
+name = "acme-sim"
+required-features = ["sim"]
 [lints]
 workspace = true

@@ -4,7 +4,7 @@ How to check the signature of a release with tools that are not ours, and what t
 
 > **No release is published yet (planned), so there is nothing to check today.** Until then [build the programs](https://github.com/kermanich/core#build-it-from-source).
 >
-> That the installer and `upgrade` refuse a changed program and a list with a strange signature was tried on virtual machines. The commands on this page, by hand, nobody has tried.
+> That the installer and `upgrade` refuse a changed program and a list with a strange signature was tried on virtual machines. The two commands of step 3 ran on 2026-12-23 on a virtual machine with Debian 13, with a release that we made for the test. Nobody has tried `gh attestation verify`, or got the key from the published page.
 
 The installer, `setup` and `upgrade` do this each time. By hand you need `ssh-keygen` and `sha256sum`.
 

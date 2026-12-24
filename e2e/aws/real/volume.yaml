@@ -1,0 +1,18 @@
+# A disk of EBS and the program that writes to it. volume.sh moves both.
+kind: Volume
+name: notes
+spec: {class: aws, size: 1Gi, keepAfterDelete: 1m}
+---
+kind: Service
+name: notes
+spec:
+  copies: 1
+  pod:
+    containers:
+      main:
+        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        user: 1000
+        command: [sleep, "1000000"]
+        resources: {cpu: 50m, memory: 32Mi}
+  uses:
+    - {ref: Volume/notes, at: /data}

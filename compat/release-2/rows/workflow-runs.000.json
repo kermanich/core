@@ -1,0 +1,78 @@
+{
+  "asked": {
+    "by": "shop-33",
+    "from": "Person",
+    "reason": "shop-34"
+  },
+  "ended": 36,
+  "id": "shop-1",
+  "inputs": {
+    "shop-29": "shop-30",
+    "shop-31": "shop-32"
+  },
+  "label": "shop-4",
+  "namespace": "01jfk3v8m20000000000000003",
+  "now": {
+    "shop-16": {
+      "deadline": 19,
+      "ended": 18,
+      "phase": "Planned",
+      "result": "shop-20",
+      "since": 21,
+      "started": 17
+    },
+    "shop-22": {
+      "deadline": 25,
+      "ended": 24,
+      "phase": "WaitsForPerson",
+      "result": "shop-26",
+      "since": 27,
+      "started": 23
+    }
+  },
+  "object": "01jfk3v8m20000000000000002",
+  "phase": "Running",
+  "started": 35,
+  "steps": [
+    {
+      "after": [
+        "shop-6",
+        "shop-7"
+      ],
+      "deadline_ms": 8,
+      "go_on": true,
+      "id": "shop-5",
+      "what": {
+        "RaisePin": {
+          "group": {
+            "Bool": true
+          },
+          "targets": "Null",
+          "to": {
+            "Int": 9
+          }
+        }
+      }
+    },
+    {
+      "after": [
+        "shop-11",
+        "shop-12"
+      ],
+      "deadline_ms": 13,
+      "go_on": true,
+      "id": "shop-10",
+      "what": {
+        "Operation": {
+          "name": {
+            "Text": "shop-15"
+          },
+          "on": {
+            "Decimal": "shop-14"
+          }
+        }
+      }
+    }
+  ],
+  "text": "shop-28"
+}

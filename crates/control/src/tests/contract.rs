@@ -16,7 +16,7 @@ use kermanich_proto::{node::VolumeWant, secrets::VersionRef, wire};
 use kermanich_sim::{Cloud, Fate, Faults};
 use std::{sync::atomic::AtomicU32, time::Duration};
 
-fn one(kind: &str) -> Tree {
+pub fn one(kind: &str) -> Tree {
     let target = format!("target: {TARGET}\ninstallation: e2e\nnamespace: /shop\n");
     let x = format!("kind: {kind}\nname: x\nspec: {{}}\n");
     Tree::from([("t/target.yaml".into(), target.into()), ("t/x.yaml".into(), x.into())])
@@ -43,6 +43,7 @@ impl Engine for Asks {
             child_kinds: vec![],
             needs_network: false,
             in_cloud: false,
+            program: kermanich_proto::version::Program::this(),
         }
     }
     fn check(&self, _: &Object) -> Vec<Fault> {
@@ -359,7 +360,7 @@ fn only_secrets_that_cannot_come_back_need_a_person() {
             );
         }
         let mut with = t.clone();
-        for (name, more) in [("keep", ""), ("again", "  onLoss: reissue\n")] {
+        for (name, more) in [("keep", "  loses: ten backups\n"), ("again", "  onLoss: reissue\n")] {
             let text = format!(
                 "kind: Secret\nname: {name}\nspec:\n  source: {{generate: {{keys: {{k: {{password: 20}}}}}}}}\n{more}"
             );
@@ -371,7 +372,8 @@ fn only_secrets_that_cannot_come_back_need_a_person() {
         let plan = c.apply(&t, "t").await.unwrap();
         let loss = |l: &str| plan.lines.iter().find(|x| x.object == l).unwrap().loss.clone();
         assert_eq!(loss("Secret/again"), Loss::Nothing);
-        assert!(loss("Secret/keep").is_loss());
+        let Loss::Named(what) = loss("Secret/keep") else { panic!("{plan:?}") };
+        assert_eq!(what, "the secret value, and with it ten backups");
         let waits: Vec<&str> = plan.waits_for.iter().map(|w| w.object.as_str()).collect();
         assert_eq!(waits, ["Secret/keep"]);
         sleep_ms(60_000).await;
@@ -622,6 +624,7 @@ fn snapshots_and_a_volume_from_one() {
         s.node.state.lock().unwrap().snapshots.insert(id, vec![1000]);
         let (namespace, label) = ("/shop".into(), "Volume/uploads".into());
         s.core().ask(Request::Operate { namespace, label, operation: "snapshot".into() }).await.unwrap();
+        s.until(60, "the core knows of both", async || row(&s, "Volume/uploads").snapshots.len() == 2).await;
         s.settles(60).await;
         edit(&mut s.files, SHOP, "keep: 3d", "keep: 1d");
         s.commit().await.unwrap();
@@ -667,7 +670,10 @@ fn operations_that_lose_data_need_a_person() {
             s.core().ask(Request::Operate { namespace, label, operation }).await
         };
         let f = operate(&s, "Postgres/orders", "zap").await.unwrap_err();
-        assert!(f.code == "UnknownOperation" && f.text.contains("adopt, rotate"), "{f:?}");
+        assert!(
+            f.code == "UnknownOperation" && f.text.contains("adopt, new-backup-key, rotate, update"),
+            "{f:?}"
+        );
         assert_eq!(operate(&s, "Volume/uploads", "destroy").await.unwrap_err().code, "NotNow");
 
         assert!(
@@ -765,7 +771,7 @@ fn an_engine_that_cannot_list() {
     });
 }
 
-/// Cores of the release before do not know `Telemetry`, so it waits for `kermanich upgrade finish`.
+/// Cores of the release before do not know these kinds, so they wait for `kermanich upgrade finish`.
 #[test]
 fn telemetry_waits_for_the_end_of_an_upgrade() {
     paused(async {
@@ -775,6 +781,15 @@ fn telemetry_waits_for_the_end_of_an_upgrade() {
         let c = m.run();
         let refused = c.apply(&one("Telemetry"), "t").await.map(|_| ()).unwrap_err();
         assert!(format!("{refused:?}").contains("finish the upgrade first"), "{refused:?}");
+        let authority = "acme: {directory: \"https://acme.example.com/directory\", agreeToTerms: true}";
+        let zone = "dnsName: example.com, rfc2136: {server: \"192.0.2.53:53\", key: k, secret: Secret/k}";
+        for (kind, spec) in [("Authority", authority), ("Zone", zone)] {
+            let mut files = one(kind);
+            let text = format!("kind: {kind}\nname: x\nspec: {{{spec}}}\n");
+            files.insert("t/x.yaml".into(), text.into());
+            let refused = c.apply(&files, "t").await.map(|_| ()).unwrap_err();
+            assert!(format!("{refused:?}").contains("finish the upgrade first"), "{refused:?}");
+        }
         let key = kermanich_store::Key::new("_raft", "format");
         let to = kermanich_store::Write::Put(key, 2u32.to_le_bytes().to_vec());
         m.store.commit(kermanich_store::Batch { writes: vec![to], ..Default::default() }).await.unwrap();

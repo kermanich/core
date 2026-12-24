@@ -8,6 +8,7 @@ With `--json` every command prints data instead of text. Errors go to standard e
 |---|---|
 | [setup](#kermanich-setup) | Install everything on this empty Debian 13 machine. |
 | [backup](#kermanich-backup) | Backups of the installation, encrypted, outside of its machines. |
+| [backup-server](#kermanich-backup-server) | A machine outside of the installation that keeps its backups. |
 | [release](#kermanich-release) | Releases of kermanich: list them, get one, check one. |
 | [upgrade](#kermanich-upgrade) | Go to a new release, one machine after the other. |
 | [uninstall](#kermanich-uninstall) | Take kermanich off this machine. |
@@ -21,6 +22,7 @@ With `--json` every command prints data instead of text. Errors go to standard e
 | [plan](#kermanich-plan) | Show what local files would change. Changes nothing. |
 | [apply](#kermanich-apply) | Apply local files, without Git. |
 | [patch](#kermanich-patch) | Change what runs for a while, in an installation for tests. |
+| [env](#kermanich-env) | Hold what the disks of a namespace have at one moment, for tests. |
 | [sync](#kermanich-sync) | Fetch the repositories now, instead of within 30 seconds. |
 | [get](#kermanich-get) | List objects, or show one. |
 | [explain](#kermanich-explain) | Describe a kind or one of its fields, such as Service.rollout. |
@@ -52,6 +54,7 @@ With `--json` every command prints data instead of text. Errors go to standard e
 | [updates](#kermanich-updates) | Security updates of the machines, one after the other. |
 | [alert](#kermanich-alert) | What needs a person now, who is told, and whether that works. |
 | [identity](#kermanich-identity) | The key that signs what programs show to outsiders. |
+| [authority](#kermanich-authority) | Who signs the certificates that no public authority signs. |
 | [key](#kermanich-key) | Use kermanich from another machine, with a key. |
 | [ci](#kermanich-ci) | Jobs of GitHub Actions or GitLab CI that may plan here. |
 | [signin](#kermanich-signin) | Sign in from this computer, with a code at the console. |
@@ -88,13 +91,17 @@ kermanich setup [options]
 | `--backup <BACKUP>` |  | Which backup, from `kermanich backup list`. Without it the newest. |
 | `--region <REGION>` | `us-east-1` | Region of the bucket. |
 | `--endpoint <ENDPOINT>` |  | Another service that speaks S3: https://\<host>. |
+| `--ca <CA>` |  | File with the authority (PEM) that signed the certificate of --endpoint. Then no other one is believed. |
 | `--credentials <CREDENTIALS>` |  | File with `aws_access_key_id = …` and `aws_secret_access_key = …`. Without it the role of this machine in AWS counts. |
+| `--reader-credentials <READER_CREDENTIALS>` |  | File with a second login for the place, in the same form. Only for a server that keeps hidden backups until their check was good, as `kermanich backup-server` does: with this login the weekly check writes down there that it was. |
 | `--store-disk <DEVICE>` |  | Empty disk for the store and OpenBao alone, such as /dev/vdb. It is formatted. Also later, for an installation that is in use: the core is off while its files are copied. |
 | `--no-programs` |  | A new machine that only keeps the store. Later: `kermanich node close` and `open`. |
+| `--image` |  | Make this machine ready to be an image, for the machines of a NodeGroup: only packages and programs. Nothing runs here, and it gets no name and no keys. |
 
 ```text
 kermanich setup --installation home --source https://git.example.com/shop.git
 kermanich setup --join <token>
+kermanich setup --image
 ```
 
 ## kermanich backup
@@ -114,7 +121,9 @@ kermanich backup setup --to <TO> [options]
 | `--to <TO>` | **required** | s3://\<bucket>/\<prefix>, or a folder on a disk of another machine. |
 | `--region <REGION>` | `us-east-1` | Region of the bucket. |
 | `--endpoint <ENDPOINT>` |  | Another service that speaks S3: https://\<host>. |
+| `--ca <CA>` |  | File with the authority (PEM) that signed the certificate of --endpoint. Then no other one is believed. |
 | `--credentials <CREDENTIALS>` |  | File with `aws_access_key_id = …` and `aws_secret_access_key = …`. Without it the role of this machine in AWS counts. |
+| `--reader-credentials <READER_CREDENTIALS>` |  | File with a second login for the place, in the same form. Only for a server that keeps hidden backups until their check was good, as `kermanich backup-server` does: with this login the weekly check writes down there that it was. |
 | `--same-key` |  | There is a recovery key already: ask for it, instead of making a new one. |
 | `--same-disk` |  | Also into a folder on the disk of the installation itself, which is lost with it. |
 | `--key-file <KEY_FILE>` |  | Write the new recovery key into this file instead of showing it. Take the file away from here. |
@@ -153,18 +162,72 @@ kermanich backup list
 
 ### kermanich backup check
 
-Open a backup with the recovery key and restore its store for trial. Changes nothing.
+Open a backup with the recovery key and restore its store for trial. Changes nothing.  With a volume: the member that leads reads everything that is in the place for it, once. That can take hours, and the place may take money for it.
 
 ```text
-kermanich backup check [NAME]
+kermanich backup check [NAME] [options]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `[NAME]` |  | Without it the newest. |
+| `[NAME]` |  | Without it the newest. Or a volume, such as Volume/uploads. |
+| `-n, --namespace <NAMESPACE>` |  | Of the volume, such as /shop. Or the variable `KERMANICH_NAMESPACE`. |
 
 ```text
 kermanich backup check
+kermanich backup check Volume/uploads -n /shop
+```
+
+### kermanich backup key
+
+Write down everything that brings the files of a volume back without kermanich.  A new folder with the password, and with the lines for the ordinary restic. The first time it asks for a signature, and works for an hour after that. As root on a member. Whoever has the folder can read the backups, so keep it with the recovery key.
+
+```text
+kermanich backup key <OBJECT> --to <TO> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<OBJECT>` | **required** | Such as Volume/uploads. |
+| `-n, --namespace <NAMESPACE>` |  | Such as /shop. Not needed when the name is unique. Or the variable `KERMANICH_NAMESPACE`. |
+| `--to <TO>` | **required** | The new folder. |
+
+```text
+kermanich backup key Volume/uploads -n /shop --to /root/uploads-backup
+```
+
+### kermanich backup adopt
+
+A namespace was deleted and is there again: it may read the backups of the volumes and databases that it had before.
+
+```text
+kermanich backup adopt <NAMESPACE> --why <WHY> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAMESPACE>` | **required** | As in /shop. It has to exist. |
+| `--old <OLD>` |  | The ID of the old one, if several had this name. Without it they are listed, and nothing happens. |
+| `--why <WHY>` | **required** | How you know that they belong to it. |
+
+```text
+kermanich backup adopt /shop --why "the same team made it again"
+```
+
+### kermanich backup forget-old
+
+The place from before is not read any more: after a restore, or after `backup setup` with another place.  Until then backups of volumes come back from there as well, and nothing is written there. First it says which volumes have backups there. On every member. The backups themselves stay, and so does the file with the login.
+
+```text
+kermanich backup forget-old [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--yes` |  | Also when volumes have backups there. Nobody can bring those back from here any more. |
+
+```text
+kermanich backup forget-old
 ```
 
 ### kermanich backup release
@@ -182,6 +245,160 @@ kermanich backup release --why <WHY> [options]
 
 ```text
 kermanich backup release --why "both are unplugged" --dead m1,m2
+```
+
+## kermanich backup-server
+
+A machine outside of the installation that keeps its backups.
+
+### kermanich backup-server setup
+
+Make this machine a place for backups. It can be repeated.  Installs the Versity S3 Gateway, which speaks S3, with a certificate of its own. It keeps every version of every file, and no login can remove one.
+
+```text
+kermanich backup-server setup --name <NAMES> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--at <AT>` | `/srv/backups` | Folder on a local disk that is meant for backups. Without `--disk` it has to be there. |
+| `--disk <DISK>` |  | An empty disk, such as /dev/sdb. It gets a file system and is mounted at the folder. One that a backup server has used before keeps everything. |
+| `--name <NAMES>` | **required** | How the other machines reach this one, such as backup.example.com. Can be repeated. |
+| `--port <PORT>` | `7443` | Where it listens, with TLS. |
+| `--from <FROM>` |  | Folder with a release (`kermanich release get --backup-server`), or with the archive of the S3 program. Without it that is downloaded: from our release, or by a program that you built from its makers. |
+| `--mirror <ADDRESS>` |  | Get it from this address instead, as for `kermanich setup`. Or the variable `KERMANICH_MIRROR`. |
+| `--new-disk` |  | The disk with the backups is lost, and this one is empty. |
+
+```text
+kermanich backup-server setup --disk /dev/sdb --name backup.example.com
+```
+
+### kermanich backup-server add
+
+Make a folder for one database or one installation, with two logins.
+
+```text
+kermanich backup-server add <NAME> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | Small letters, digits and `-`. |
+| `--days <DAYS>` | `14` | So many days its backups have to reach back before an old version goes. |
+| `--limit <LIMIT>` |  | So much room it may take with all old versions, such as 200Gi. Above it only this login has to stop. |
+
+```text
+kermanich backup-server add orders --limit 200Gi --days 14
+```
+
+### kermanich backup-server stop
+
+Let a login write nothing more, for example when somebody has stolen it. Reading goes on.
+
+```text
+kermanich backup-server stop <NAME>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | As it was given to `add`. |
+
+```text
+kermanich backup-server stop orders
+```
+
+### kermanich backup-server start
+
+Let a login write again.
+
+```text
+kermanich backup-server start <NAME>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | As it was given to `add`. |
+
+```text
+kermanich backup-server start orders
+```
+
+### kermanich backup-server remove
+
+Remove a folder with all versions and both logins. It is gone after 7 days.  Without `--confirm` it only tells what would go, and who wrote there in the last day. Until it is gone, `backup-server keep` takes it back.
+
+```text
+kermanich backup-server remove <NAME> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | As it was given to `add`. |
+| `--path <PATH>` |  | Only what lies below this path, such as the backups of one database that is not needed any more. |
+| `--confirm <CONFIRM>` |  | What the command named without this. |
+| `--now` |  | Gone at once, for whoever needs the room. Nothing brings it back. |
+
+```text
+kermanich backup-server remove orders
+kermanich backup-server remove orders --confirm orders
+```
+
+### kermanich backup-server keep
+
+Take a removal back.
+
+```text
+kermanich backup-server keep <NAME> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | As it was given to `add`. |
+| `--path <PATH>` |  | As it was given to `remove`. |
+
+```text
+kermanich backup-server keep orders
+```
+
+### kermanich backup-server login
+
+Give a login a new secret and write it into a pipe. The one before ends.
+
+```text
+kermanich backup-server login <NAME> <WHICH>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | As it was given to `add`. |
+| `<WHICH>` | **required** | Which of both logins. One of `write`, `read`. |
+
+```text
+kermanich backup-server login orders write
+```
+
+### kermanich backup-server status
+
+How full the disk is, and what was removed.
+
+```text
+kermanich backup-server status
+```
+
+```text
+kermanich backup-server status
+```
+
+### kermanich backup-server clean
+
+Look at everything now and remove versions that nobody needs. A timer does it every day.
+
+```text
+kermanich backup-server clean
+```
+
+```text
+kermanich backup-server clean
 ```
 
 ## kermanich release
@@ -218,11 +435,14 @@ kermanich release get [VERSION] --to <TO> [options]
 | `--for <KIND>` |  | Kind of machine: linux-amd64 or linux-arm64. Can be repeated. Without it both. One of `linux-amd64`, `linux-arm64`. |
 | `--to <TO>` | **required** | Folder in which a folder `v<version>` is made. |
 | `--cli <KIND>` |  | Also the command line alone, for this kind: linux-amd64, linux-arm64, macos-amd64 or macos-arm64. Can be repeated. |
+| `--backup-server` |  | Also the S3 server that `kermanich backup-server setup` installs, for the same kinds of machines. |
 | `--mirror <ADDRESS>` |  | Address of a copy of the releases, instead of the one at GitHub. Or the variable `KERMANICH_MIRROR`. |
+| `--registry <ADDRESS>` |  | Fetch the image of the proxy (Envoy) here instead of Docker Hub, such as registry.example.com/docker-hub. It need not be trusted: every part is checked. One that wants a login does not work yet (planned). Or the variable `KERMANICH_REGISTRY`. |
 
 ```text
 kermanich release get --to releases
 kermanich release get 0.2.0 --for linux-amd64 --to releases
+kermanich release get --to releases --registry registry.example.com/docker-hub
 ```
 
 ### kermanich release check
@@ -256,6 +476,7 @@ kermanich upgrade [options]
 | `--mirror <ADDRESS>` |  | Get releases from this address instead, which has `index.txt` and folders such as `v0.3.1`. It need not be trusted: signatures are checked in any case. Or the variable `KERMANICH_MIRROR`. |
 | `--unsigned` |  | The programs in --from were built by you, and nobody has signed them. |
 | `--check` |  | Only say whether there is something newer, and whether this release was taken back. |
+| `--without-backup <REASON>` |  | Go on without a good backup of the installation. The reason goes into the audit log. |
 | `--plan` |  | Only show what would be done. |
 | `--yes` |  | Do not ask. |
 | `--ssh <SSH>` | `ssh` | Program and options that reach a machine. |
@@ -693,6 +914,191 @@ kermanich patch drop
 kermanich patch drop 3 --namespace /shop
 ```
 
+## kermanich env
+
+Hold what the disks of a namespace have at one moment, for tests.
+
+### kermanich env capture
+
+Hold what the disks of a namespace have at one moment.  All programs there stop, those that use something before what they use, and start again as soon as the copies are made. The command waits for that. If it is broken off, the capture goes on. Exit code: 0 it is there, 1 it was given up; with `--plan` 2, because there is something to do.
+
+```text
+kermanich env capture <NAMESPACE> --name <NAME> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAMESPACE>` | **required** | Such as /test/shop. The namespaces below it belong to it. |
+| `--name <NAME>` | **required** | Name of the machine. |
+| `--without <OBJECT>` |  | Leave the data of this one out, such as Volume/photos. Can be repeated. |
+| `--plan` |  | Only show what it would hold, and what stops for it. |
+
+```text
+kermanich env capture /test/shop --name seeded --plan
+kermanich env capture /test/shop --name seeded --without Volume/photos
+```
+
+### kermanich env captures
+
+The captures, how far they are and what they hold.
+
+```text
+kermanich env captures [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-n, --namespace <NAMESPACE>` |  | Such as /shop. Or the variable `KERMANICH_NAMESPACE`. |
+
+```text
+kermanich env captures
+kermanich env captures --json
+```
+
+### kermanich env drop
+
+Delete a capture, or an environment that somebody kept. The disks go only with a signature.
+
+```text
+kermanich env drop <NAME> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NAME>` | **required** | Of a capture, from `kermanich env captures`. Or the path of a kept environment, such as /test/shop-3. |
+| `-n, --namespace <NAMESPACE>` |  | Of the capture. Or the variable `KERMANICH_NAMESPACE`. |
+
+```text
+kermanich env drop seeded --namespace /test/shop
+kermanich env drop /test/shop-3
+```
+
+### kermanich env take
+
+Get an environment for yourself. Prints its namespace, and nothing else.  If none is free, it waits. Whoever has the fewest is next, then whoever has waited longest.
+
+```text
+kermanich env take <POOL> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<POOL>` | **required** | Name of the pool. |
+| `-n, --namespace <NAMESPACE>` |  | Of the pool. Not needed when the name is unique. Or the variable `KERMANICH_NAMESPACE`. |
+| `--for <TIME>` |  | How long you have it, such as 30m. Default: 1h, or the longest time of the pool. |
+| `--wait <TIME>` | `10m` | How long to wait for a free one. 0: not at all. |
+
+```text
+kermanich env take shop
+kermanich env take shop --for 30m --wait 0
+```
+
+### kermanich env run
+
+Run a command with an environment of its own, and give it back whatever happens.  The command finds the environment in KERMANICH_ENV and KERMANICH_NAMESPACE, so `kermanich` in it needs no namespace. Its exit code is that of this command. It is given back also after Ctrl-C, and 10 minutes after this computer was lost.
+
+```text
+kermanich env run <POOL> <COMMAND> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<POOL>` | **required** | Name of the pool. |
+| `-n, --namespace <NAMESPACE>` |  | Of the pool. Not needed when the name is unique. Or the variable `KERMANICH_NAMESPACE`. |
+| `--patch <OBJECT:PATH=VALUE>` |  | Lay a change over it first, such as Service/payments:image=ghcr.io/acme/payments@sha256:…. Can be repeated. |
+| `--connect <OBJECT>` |  | Lead a free port of this computer to an object there, such as Service/web, or Service/web:8080 if it has several ports. The command finds host and port in KERMANICH_SERVICE_WEB. Can be repeated. |
+| `--wait <TIME>` | `10m` | How long to wait for a free environment, and for the changes to serve. 0: not at all. |
+| `<COMMAND>` | **required** | The command and its arguments. |
+
+```text
+kermanich env run shop --connect Service/web -- npm test
+kermanich env run shop --patch Service/web:copies=2 -- ./test.sh
+```
+
+### kermanich env give
+
+Give an environment back. Everything that was done in it goes.
+
+```text
+kermanich env give <ENVIRONMENT>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<ENVIRONMENT>` | **required** | Its namespace, such as /test/shop-3. Or the variable `KERMANICH_ENV`. |
+
+```text
+kermanich env give /test/shop-3
+```
+
+### kermanich env renew
+
+Have it for longer, counted from now.
+
+```text
+kermanich env renew <ENVIRONMENT> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<ENVIRONMENT>` | **required** | Its namespace, such as /test/shop-3. Or the variable `KERMANICH_ENV`. |
+| `--for <TIME>` |  | Default: 1h. Never more in all than the longest time of the pool. |
+
+```text
+kermanich env renew /test/shop-3 --for 1h
+```
+
+### kermanich env reset
+
+Back to how it was when you took it: disks, files and patches. You keep it.
+
+```text
+kermanich env reset <ENVIRONMENT> [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<ENVIRONMENT>` | **required** | Its namespace, such as /test/shop-3. Or the variable `KERMANICH_ENV`. |
+| `--wait <TIME>` | `10m` | How long to wait until it can be used again. 0: not at all. |
+
+```text
+kermanich env reset /test/shop-3
+```
+
+### kermanich env keep
+
+Take it out of the pool for ever, for example to look at a fault. From then on deleting its data needs a signature.
+
+```text
+kermanich env keep <ENVIRONMENT> --why <WHY>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<ENVIRONMENT>` | **required** | Its namespace, such as /test/shop-3. Or the variable `KERMANICH_ENV`. |
+| `--why <WHY>` | **required** | The reason, for whoever reads the history later. |
+
+```text
+kermanich env keep /test/shop-3 --why "bug 812"
+```
+
+### kermanich env list
+
+The pools with their environments, who has them and until when.
+
+```text
+kermanich env list [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-n, --namespace <NAMESPACE>` |  | Only below this one. Or the variable `KERMANICH_NAMESPACE`. |
+
+```text
+kermanich env list
+kermanich env list --json
+```
+
 ## kermanich sync
 
 Fetch the repositories now, instead of within 30 seconds.
@@ -879,22 +1285,25 @@ Values that a person supplies.
 
 ### kermanich secret set
 
-Store a new version. Values are typed at a hidden prompt, or one comes from standard input.
+Store a new version. Values are typed at a hidden prompt, or one comes from standard input, or each from a file.
 
 ```text
-kermanich secret set <OBJECT> --key <KEYS> [options]
+kermanich secret set <OBJECT> [options]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `<OBJECT>` | **required** | Such as Service/shop. |
 | `-n, --namespace <NAMESPACE>` |  | Namespace, such as /shop. Not needed when the name is unique. Or the variable `KERMANICH_NAMESPACE`. |
-| `--key <KEYS>` | **required** | Name of a value in the Secret. Can be repeated. |
+| `--key <KEYS>` |  | Name of a value in the Secret. Can be repeated. |
+| `--file <KEY=PATH>` |  | The value of a key is this file, such as tls.crt=shop.crt. More than one is possible. |
+| `--map` |  | Standard input is one JSON object with a text for each key, as `backup-server login` writes it. |
 | `--exact` |  | Keep a line break at the end of the input. |
 
 ```text
 kermanich secret set Secret/shop --key password
 kermanich secret set Secret/shop --key password < password.txt
+kermanich secret set Secret/shop-tls --file tls.crt=shop.crt --file tls.key=shop.key
 ```
 
 ## kermanich approve
@@ -1634,7 +2043,7 @@ kermanich member leave
 
 ### kermanich member alone
 
-Run on the last member, as root, after the majority is lost FOR GOOD: it goes on alone, with its secrets. What only the others had is lost.
+Run on the last member, as root, after the majority is lost FOR GOOD: it goes on alone, with its secrets. What only the others had is lost. First it tries that on a copy, and stops if a secret is missing here.
 
 ```text
 kermanich member alone [options]
@@ -1643,6 +2052,7 @@ kermanich member alone [options]
 | Option | Default | Meaning |
 |---|---|---|
 | `--yes` |  | Do not ask. |
+| `--without-secrets <REASON>` |  | Go on although secrets are missing here, or nobody can tell. Say why: it goes into the audit log. The disks of the others may be the last ones that have them. |
 
 ```text
 kermanich member alone
@@ -1666,18 +2076,19 @@ kermanich member kit kit
 
 ### kermanich member retire
 
-Take a member out for good.
+Take members out for good. Refused while another one that votes is away: bring that one back first, or name it too.
 
 ```text
-kermanich member retire <NAME>
+kermanich member retire <NAMES>
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `<NAME>` | **required** | Name of the machine. |
+| `<NAMES>` | **required** | Name of the machine. Several that are lost go in one order. |
 
 ```text
 kermanich member retire m2
+kermanich member retire m4 m5
 ```
 
 ### kermanich member check
@@ -1694,14 +2105,21 @@ kermanich member check
 
 ### kermanich member hand-over
 
-Let another member lead, before work on this machine.
+Let another member lead, before work on this machine, or a certain one. For a moment nobody takes orders. Programs go on.
 
 ```text
-kermanich member hand-over
+kermanich member hand-over [options]
 ```
 
+| Option | Default | Meaning |
+|---|---|---|
+| `--to <MEMBER>` |  | This member and no other. It needs a vote and everything that the others have. If it does not take over in time, the old one leads again. |
+| `--plan` |  | Only say whether it could. |
+
 ```text
 kermanich member hand-over
+kermanich member hand-over --to m2 --plan
+kermanich member hand-over --to m2
 ```
 
 ## kermanich role
@@ -1731,7 +2149,7 @@ kermanich role grant <PERSON> <ROLE> [options]
 | Option | Default | Meaning |
 |---|---|---|
 | `<PERSON>` | **required** | Name of a person, or `group:` and a name of the provider. |
-| `<ROLE>` | **required** | planner (plans files and sees nothing else, for CI), viewer, developer (changes what runs), operator (permits, drains) or owner (roles, exec). |
+| `<ROLE>` | **required** | planner (plans files and sees nothing else, for CI), viewer, tester (takes environments, and does everything in its own), developer (changes what runs), operator (permits, drains) or owner (roles, exec). |
 | `-n, --namespace <NAMESPACE>` | `/` | In this one, and in everything below it. |
 
 ```text
@@ -2070,6 +2488,72 @@ kermanich identity drop-keys [options]
 kermanich identity drop-keys
 ```
 
+## kermanich authority
+
+Who signs the certificates that no public authority signs.  It also prints the root that browsers need.
+
+### kermanich authority list
+
+All of them. The same as without a word.
+
+```text
+kermanich authority list
+```
+
+```text
+kermanich authority list
+```
+
+### kermanich authority root
+
+Print the root that people install in their browsers and systems. It is no secret.
+
+```text
+kermanich authority root [NUMBER]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `[NUMBER]` |  | Not the one that signs, but this one. |
+
+```text
+kermanich authority root
+kermanich authority root 2
+```
+
+### kermanich authority new
+
+Make the next one. It signs nothing until `use`, so that people can install it first.
+
+```text
+kermanich authority new [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--only <NAME>` |  | It counts only for this name and those below it, such as example.com. More than one is possible. |
+
+```text
+kermanich authority new
+kermanich authority new --only example.com
+```
+
+### kermanich authority use
+
+Sign with this one from now on. Every page gets a new certificate within about ten minutes.
+
+```text
+kermanich authority use <NUMBER>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `<NUMBER>` | **required** | Its number, as `kermanich authority` shows it. |
+
+```text
+kermanich authority use 2
+```
+
 ## kermanich key
 
 Use kermanich from another machine, with a key.  Nobody needs a login on the machines of the installation.
@@ -2169,7 +2653,7 @@ Jobs of GitHub Actions or GitLab CI that may plan here.  They keep no key there,
 
 ### kermanich ci allow
 
-Let jobs of one repository plan here. Every condition has to be met, and at least one of event, branch and environment is needed. Prints what goes into the files of the job.
+Let jobs of one repository plan or test here. Every condition has to be met, and at least one of event, branch and environment is needed. Prints what goes into the files of the job.
 
 ```text
 kermanich ci allow <NAME> -n, --namespace <NAMESPACES> [options]
@@ -2186,7 +2670,8 @@ kermanich ci allow <NAME> -n, --namespace <NAMESPACES> [options]
 | `--branch <BRANCH>` |  | The whole name. For a pull request: the branch that it wants to go into. |
 | `--environment <ENVIRONMENT>` |  | Only jobs of this environment, such as production. |
 | `--protected` |  | Only for branches that are protected there. |
-| `-n, --namespace <NAMESPACES>` | **required** | Where files may be planned, with everything below it. Can be repeated. |
+| `-n, --namespace <NAMESPACES>` | **required** | Where files may be planned, or environments taken, with everything below it. Can be repeated. |
+| `--role <ROLE>` | `planner` | planner: it plans files, and sees nothing else. tester: it takes environments from the pools there, and may do everything in one as long as it has it. Only in installations for tests. One of `planner`, `tester`. |
 
 ```text
 kermanich ci allow shop --github acme/shop --event pull_request --branch main --namespace /shop
@@ -2194,7 +2679,7 @@ kermanich ci allow shop --github acme/shop --event pull_request --branch main --
 
 ### kermanich ci list
 
-Which jobs may plan here, and when one came last.
+Which jobs may plan or test here, and when one came last.
 
 ```text
 kermanich ci list
@@ -2222,7 +2707,7 @@ kermanich ci forget shop
 
 ### kermanich ci login
 
-In a job: get in with the token that GitHub or GitLab gives to it. After it `kermanich plan` works.
+In a job: get in with the token that GitHub or GitLab gives to it. After it `kermanich plan` works, or `kermanich env run`.
 
 ```text
 kermanich ci login --server <SERVER> --rule <RULE>
@@ -2458,7 +2943,7 @@ kermanich id
 
 ## kermanich dev
 
-An installation of your own, in a small VM on this computer.  The same files work as in production. Only the class of some objects differs, such as `class: dev` for a database. Linux with KVM. A Mac with macOS 13 or later is written and has not run a VM yet (planned).
+An installation of your own, in a small VM on this computer.  The same files work as in production. Only the class of some objects differs, such as `class: dev` for a database. For Linux with KVM, or macOS 13 or later (tried on one Mac with an Apple processor).
 
 ### kermanich dev up
 
@@ -2583,7 +3068,7 @@ kermanich dev remove
 
 ## kermanich completion
 
-Print what completes commands in bash, zsh, fish or PowerShell.  It completes commands, options, kinds and fields, and names of objects from the installation. The scripts for bash and zsh are tested. Those for fish and PowerShell have not run yet.
+Print what completes commands in bash, zsh, fish or PowerShell.  It completes commands, options, kinds and fields, and names of objects from the installation. The scripts for bash, zsh and fish are tested. The one for PowerShell may not have run yet.
 
 ```text
 kermanich completion <SHELL>

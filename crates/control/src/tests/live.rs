@@ -157,6 +157,7 @@ async fn answer(
             votes: true,
             applied: Some((api.db().view().revision() - u64::from(i != lead), 120)),
             program: None,
+            secrets: None,
         };
         Ok(Reply::Cluster(ClusterReply::Members(MEMBERS.iter().enumerate().map(one).collect())))
     };
@@ -165,6 +166,14 @@ async fn answer(
         Request::Cluster(ClusterRequest::HandOver) => {
             leads.store((lead as u64 + 1) % 3, Relaxed);
             return members();
+        }
+        Request::Cluster(ClusterRequest::HandOverTo { name, plan }) => {
+            let to = MEMBERS.iter().position(|m| m == name).unwrap_or(lead);
+            if !plan {
+                leads.store(to as u64, Relaxed);
+            }
+            let (before, now) = (MEMBERS[lead].into(), MEMBERS[to].into());
+            return Ok(Reply::Cluster(ClusterReply::Lead { before, now }));
         }
         _ => {}
     }

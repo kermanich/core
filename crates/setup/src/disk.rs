@@ -155,6 +155,85 @@ WantedBy=multi-user.target
     std::iter::once((DISK, disk)).chain(PARTS.map(part)).collect()
 }
 
+/// The name of the file system on the disk of a backup server. ext4 takes 16 signs.
+const BACKUPS: &str = "kermanich-backup";
+const FSTAB: &str = "/etc/fstab";
+/// Without `nofail` a dead disk would keep the whole machine from starting, and nobody could log in.
+const OPTIONS: &str = "ext4 noatime,nosuid,nodev,noexec,nofail 0 2";
+
+/// For `backup-server setup --disk`: an empty disk gets a file system, and one that such a server has made before
+/// is only mounted. Anything else is refused.
+pub(crate) fn for_backups(device: &str, at: &Path, new_disk: bool) -> Result<Option<String>, Fault> {
+    let path = at.to_str().unwrap_or("");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/-_.".contains(c);
+    if !path.starts_with('/') || path.len() < 2 || path.ends_with('/') || !path.chars().all(plain) {
+        return Err(fault(format!("{path}: --at has to be a full path of letters, digits and - _ .")));
+    }
+    let ours = |d: &str| -> Result<Option<String>, Fault> {
+        let Some(found) = signature(d)? else { return Ok(None) };
+        let is = value(&found, "TYPE") == Some("ext4") && value(&found, "LABEL") == Some(BACKUPS);
+        Ok(value(&found, "UUID").filter(|_| is).map(str::to_owned))
+    };
+    let old = ours(device)?;
+    if mounted(path)? {
+        let (_, from) = output("findmnt", &["--noheadings", "--output", "UUID", "--mountpoint", path])?;
+        return match old {
+            Some(id) if id == from => Ok(None),
+            _ => Err(fault(format!("another disk is mounted at {path}. Nothing was changed"))),
+        };
+    }
+    // What lies there now would be hidden behind the disk.
+    make_folder(at, "root", "root", 0o755)?;
+    if fs::read_dir(at).map_err(|e| fault(format!("{path}: {e}")))?.next().is_some() {
+        return Err(fault(format!("{path} is not empty, and the disk would hide what is in it"))
+            .fix("take another folder"));
+    }
+    let mut table = String::from_utf8(read_if_there(Path::new(FSTAB))?.unwrap_or_default())
+        .map_err(|_| fault(format!("{FSTAB} is no text")))?;
+    let same = |l: &str| l.split_whitespace().nth(1) == Some(path) && !l.trim_start().starts_with('#');
+    // The disk before this one. Its line would mount nothing, or the wrong one. Said before the new one gets a
+    // file system, because after that it would look like one with backups.
+    if let Some(l) = table.lines().find(|l| same(l))
+        && !new_disk
+        && !old.as_ref().is_some_and(|id| l.contains(id.as_str()))
+    {
+        return Err(fault(format!("{FSTAB} names another disk for {path}: {l}. Nothing was changed"))
+            .fix("mount that one. If it is lost and this one shall take its place, add --new-disk"));
+    }
+    let new = old.is_none();
+    let id = match old {
+        Some(id) => id,
+        None => {
+            must_be_empty(device)?;
+            command(Command::new("mkfs.ext4").args(["-q", "-L", BACKUPS, device]))?;
+            ours(device)?.ok_or_else(|| fault(format!("{device}: the new file system cannot be found")))?
+        }
+    };
+    match table.lines().find(|l| same(l)) {
+        Some(l) if l.contains(&id) => {}
+        Some(l) => {
+            let new = format!("UUID={id} {path} {OPTIONS}");
+            let text = table.replace(l, &new);
+            write(Path::new(FSTAB), text.as_bytes(), "root", "root", 0o644)?;
+        }
+        None => {
+            if !table.is_empty() && !table.ends_with('\n') {
+                table.push('\n');
+            }
+            table += &format!("UUID={id} {path} {OPTIONS}\n");
+            write(Path::new(FSTAB), table.as_bytes(), "root", "root", 0o644)?;
+        }
+    }
+    command(Command::new("systemctl").arg("daemon-reload"))?;
+    command(Command::new("mount").arg(path))?;
+    Ok(Some(match new {
+        true => format!("{device} was empty and got a file system. It is mounted at {path}"),
+        false => format!(
+            "{device} has backups from before. It is mounted at {path}, and nothing on it was changed"
+        ),
+    }))
+}
+
 /// For `uninstall`: the store goes from its disk, and the disk is free again. Its file system stays.
 pub(crate) fn empty(say: &mut dyn FnMut(String)) -> Done {
     let Some(r) = record()? else { return Ok(()) };

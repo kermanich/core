@@ -104,7 +104,7 @@ done
 on 1 'kermanich sync' >/dev/null
 for a in $A $SIX; do check "the router has $a from three machines" until_ok 240 ways $a 3; done
 for i in 3 4 5; do check "m$i runs GoBGP as nobody else" on $i 'p=$(pgrep -x gobgpd) && grep -q "^Uid:.61179" /proc/$p/status'; done
-check "a call over IPv6" until_ok 20 on 1 "curl -fsS --max-time 2 -o /dev/null -H 'Host: shop.test' 'http://[$SIX]/ready'"
+check "a call over IPv6" until_ok 20 on 1 "curl -q -fsS --max-time 2 -o /dev/null -H 'Host: shop.test' 'http://[$SIX]/ready'"
 check "status names all three" until_ok 60 eval 'on 1 "kermanich get Entry/public -n /shop --output json" | grep -q "\"$A\": \"m3, m4, m5\""'
 on 1 "systemctl reset-failed caller 2>/dev/null; systemd-run -q --unit caller python3 -I /root/calls.py $A"
 sleep 3
@@ -135,7 +135,7 @@ if [ -n "${CUTS:-}" ]; then
 fi
 
 # ---- a machine loses its power ----
-measure "power cut of m5" 2500 12 limactl stop -f "$(vm 5)"
+measure "power cut of m5" 1500 12 limactl stop -f "$(vm 5)"
 check "the router sends callers to the two others" ways $A 2
 measure "m5 comes back" 500 5 start 5
 check "m5 is ready" until_ok 300 state m5 ready
@@ -163,7 +163,7 @@ check "all three again" until_ok 60 ways $A 3
 
 # ---- no core ----
 measure "every core stops" 0 15 off
-measure "power cut of m5, without a core" 2500 12 limactl stop -f "$(vm 5)"
+measure "power cut of m5, without a core" 1500 12 limactl stop -f "$(vm 5)"
 measure "the agent of m4 starts again, without a core" 500 15 on 4 'systemctl restart kermanich-node'
 check "m4 announces the address again" until_ok 60 ways $A 2
 start 5; cores

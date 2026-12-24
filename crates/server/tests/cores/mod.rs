@@ -11,6 +11,7 @@ use kermanich_proto::{
     cluster::{ClusterReply, ClusterRequest, MemberView},
     node::{FromNode, Hello, PROTOCOL_MAX, ToNode},
     tls::{PublicKey, SecretKey},
+    version::Program,
     wire::{self, Link},
 };
 use std::{
@@ -18,7 +19,10 @@ use std::{
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
@@ -180,10 +184,37 @@ pub async fn one_of(root: &str, program: Option<&PathBuf>) -> Core {
     let sock = a.dir.join("run/node.sock");
     until("a leader", 20, async || !a.members().await.is_empty()).await;
     let mut link: Link<FromNode, ToNode> = Link::new(tokio::net::UnixStream::connect(&sock).await.unwrap());
-    link.out.send(FromNode::Hello(hello("n1", 0, None))).await.unwrap();
+    // The agent is as old as the core.
+    let mut h = hello("n1", 0, None);
+    h.program = program.map_or_else(Program::this, |_| Program::default());
+    link.out.send(FromNode::Hello(h)).await.unwrap();
     welcome(&mut link).await;
+    // The end of the greeting: what it holds.
+    link.out.send(FromNode::Holding(vec![])).await.unwrap();
     until("the first write", 20, async || a.write(1).await.is_ok()).await;
     a
+}
+/// `kermanich upgrade` has replaced the agent of `n1`, and it says hello again.
+pub async fn new_agent(all: &[Core]) {
+    until("the new agent of n1 is known", 30, async || {
+        let c = &all[leader(all).await];
+        let Ok(ClusterReply::Nodes(n)) = c.cluster(ClusterRequest::Nodes).await else { return false };
+        if n[0].program == Program::this() {
+            return true;
+        }
+        let Ok(s) = tokio::net::UnixStream::connect(c.dir.join("run/node.sock")).await else { return false };
+        let mut link: Link<FromNode, ToNode> = Link::new(s);
+        let mut h = hello("n1", 0, None);
+        (h.node, h.program) = (Id::parse(&n[0].id).unwrap(), Program::this());
+        let _ = link.out.send(FromNode::Hello(h)).await;
+        // Whoever does not lead says so.
+        let _ = timeout(Duration::from_secs(2), link.inn.recv()).await;
+        // Its list of copies is a part of the greeting.
+        let _ = link.out.send(FromNode::Holding(vec![])).await;
+        sleep(Duration::from_millis(200)).await;
+        false
+    })
+    .await;
 }
 pub fn key_of(c: &Core) -> PublicKey {
     SecretKey::load_or_create(&c.dir.join("data/member.key")).unwrap().public()
@@ -217,4 +248,72 @@ pub async fn three_of(root: &str, program: Option<&PathBuf>) -> Vec<Core> {
     let c = grow_of(&a, 3, root, program).await;
     until("three voters", 90, async || a.members().await.iter().filter(|m| m.votes).count() == 3).await;
     vec![a, b, c]
+}
+
+pub async fn whole(all: &[Core]) {
+    until("all members are up to date", 40, async || {
+        for c in all {
+            let m = c.members().await;
+            let newest = m.iter().filter_map(|m| m.applied).map(|a| a.0).max().unwrap_or_default();
+            let fit = |a: (u64, u64)| a.1 < 2000 && a.0 + 100 >= newest;
+            if m.len() != all.len() || !m.iter().all(|m| m.votes && m.applied.is_some_and(fit)) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+}
+
+/// Writes without a pause, and knows what was confirmed.
+pub struct Load {
+    over: Arc<AtomicBool>,
+    confirmed: Arc<AtomicU64>,
+    /// Milliseconds: the longest time without a confirmed write.
+    gap: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Load {
+    pub fn on(all: &[Core]) -> Load {
+        let (over, confirmed, gap) = <(Arc<AtomicBool>, Arc<AtomicU64>, Arc<AtomicU64>)>::default();
+        let (o, c, g) = (over.clone(), confirmed.clone(), gap.clone());
+        let doors: Vec<Core> = all.iter().map(Core::door).collect();
+        let task = tokio::spawn(async move {
+            let (mut n, mut last) = (1000, Instant::now());
+            while !o.load(SeqCst) {
+                n += 1;
+                let d = &doors[n as usize % doors.len()];
+                if d.write(n).await.is_ok() {
+                    c.store(n, SeqCst);
+                    g.fetch_max(last.elapsed().as_millis() as u64, SeqCst);
+                    last = Instant::now();
+                } else {
+                    // A socket that is gone answers at once, and a loop that never waits cannot be ended.
+                    sleep(Duration::from_millis(2)).await;
+                }
+                let known = c.load(SeqCst);
+                if let Some(got) = doors[(n as usize + 1) % doors.len()].confirmed().await {
+                    assert!(got >= known, "{got} after {known} was confirmed");
+                }
+            }
+        });
+        Load { over, confirmed, gap, task }
+    }
+    pub async fn end(self) -> (u64, u64) {
+        self.over.store(true, SeqCst);
+        self.task.await.unwrap();
+        (self.confirmed.load(SeqCst), self.gap.load(SeqCst))
+    }
+}
+/// Its place in `all`.
+pub async fn leader(all: &[Core]) -> usize {
+    loop {
+        for c in all {
+            // The list of a member has an order of its own.
+            if let Some(l) = c.members().await.into_iter().find(|m| m.leads) {
+                return all.iter().position(|c| c.name == l.name).unwrap();
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }

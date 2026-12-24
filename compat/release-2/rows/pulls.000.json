@@ -1,0 +1,68 @@
+{
+  "branch": "shop-4",
+  "head": "shop-3",
+  "merged": "shop-39",
+  "merged_at": 40,
+  "number": 2,
+  "planned_at": 6,
+  "repository": "shop-1",
+  "since": 5,
+  "targets": [
+    {
+      "broken": [
+        "shop-9",
+        "shop-10"
+      ],
+      "counts": {
+        "shop-13": 14,
+        "shop-15": 16
+      },
+      "folder": "shop-7",
+      "happened": [
+        "shop-21",
+        "shop-22"
+      ],
+      "hash": "shop-8",
+      "lines": [
+        "shop-11",
+        "shop-12"
+      ],
+      "loses": [
+        "shop-17",
+        "shop-18"
+      ],
+      "risky": [
+        "shop-19",
+        "shop-20"
+      ]
+    },
+    {
+      "broken": [
+        "shop-25",
+        "shop-26"
+      ],
+      "counts": {
+        "shop-29": 30,
+        "shop-31": 32
+      },
+      "folder": "shop-23",
+      "happened": [
+        "shop-37",
+        "shop-38"
+      ],
+      "hash": "shop-24",
+      "lines": [
+        "shop-27",
+        "shop-28"
+      ],
+      "loses": [
+        "shop-33",
+        "shop-34"
+      ],
+      "risky": [
+        "shop-35",
+        "shop-36"
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 //! `Route` and `Entry`: what the proxy of a node serves to the outside. And `Telemetry`: where it sends
 //! what it saw.
-use super::{Context, Controller, aws, moving, next, one_role, refused, retiring, set, wait};
+use super::{Context, Controller, aws, moving, next, one_role, own, refused, retiring, set, wait};
 use crate::routes;
 use kermanich_model::{State, Value};
 use kermanich_proto::{
@@ -18,6 +18,8 @@ pub struct Seen {
     /// Hash of what it serves now. `None`: no node is connected, so nobody knows.
     served: Option<String>,
     refused: Option<String>,
+    /// What this installation signs for it.
+    own: own::Need,
 }
 impl Controller for Routes {
     const KIND: &'static str = "Route";
@@ -27,13 +29,14 @@ impl Controller for Routes {
             let v = c.db.view();
             let digest = routes::digest(&v, &s.object);
             let (served, refused) = c.nodes.route(s.object.id.as_str());
-            Ok(Seen { digest, served, refused })
+            let own = own::look(&v, &s.object, s.now);
+            Ok(Seen { digest, served, refused, own })
         })
     }
     fn next(&self, s: &Subject, seen: Seen) -> Next {
         if retiring(s) {
             // Once the object is gone the next picture for the proxy no longer has it.
-            return next(s, Step::Gone);
+            return next(s, own::end(&seen.own).unwrap_or(Step::Gone));
         }
         let before = s.object.status.get("served").and_then(Value::as_text);
         let digest = match seen.digest {
@@ -42,6 +45,7 @@ impl Controller for Routes {
         };
         // What was served before a restart is believed until a node says something else.
         let served = seen.served.as_deref().or(before);
+        let settled = served == Some(digest.as_str());
         let step = match seen.refused {
             Some(why) if served != Some(digest.as_str()) => Step::Failed(
                 Fault::new(
@@ -50,18 +54,25 @@ impl Controller for Routes {
                 )
                 .fix("correct the route and commit"),
             ),
-            _ if served == Some(digest.as_str()) => Step::Settled { recheck_seconds: 600 },
+            // The page comes first. It is there already, with a certificate that each machine signs itself.
+            _ if settled => match own::next(&seen.own) {
+                Ok(step) => step,
+                Err(at) => {
+                    let left = at.saturating_sub(s.now) / 1000;
+                    Step::Settled { recheck_seconds: left.clamp(1, 600) as u32 }
+                }
+            },
             _ => wait(60, "waits until the proxy serves it"),
         };
-        let settled = matches!(step, Step::Settled { .. });
         let mut n = next(s, step);
         if settled {
             set(&mut n.status, "served", digest.into());
         }
+        set(&mut n.status, "certificate", own::status(&seen.own));
         n
     }
-    fn act<'a>(&'a self, _: &'a Context, _: &'a Perform) -> BoxFuture<'a, Outcome> {
-        Box::pin(async { refused("Bug", "a Route has no steps") })
+    fn act<'a>(&'a self, c: &'a Context, p: &'a Perform) -> BoxFuture<'a, Outcome> {
+        Box::pin(own::act(c, p))
     }
 }
 

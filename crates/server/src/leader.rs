@@ -306,6 +306,10 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                 );
                 tokio::select! {
                     () = released(&db) => eprintln!("core: released"),
+                    () = async {
+                        kermanich_control::backup::look_for_secrets(&db, &*p.context.courier).await;
+                        std::future::pending::<()>().await
+                    } => {}
                     () = tell_cores(store, &p.crown) => {}
                     _ = leading.wait_for(|l| l.me != Some(term)) => {}
                 }
@@ -327,6 +331,7 @@ pub async fn reign(store: &DiskStore, at: &Places, crown: watch::Sender<Option<A
                 () = p.crown.api.alerts.run() => {}
                 () = p.crown.api.upkeep.run() => {}
                 () = p.crown.api.power.run() => {}
+                () = kermanich_control::histories::run(p.context.clone()) => {}
                 () = clock::run(p.context.clone()) => {}
                 () = kermanich_control::patch::run(p.crown.api.planner.clone()) => {}
                 () = clock::run_workflows(p.context.clone(), p.promoter.clone()) => {}

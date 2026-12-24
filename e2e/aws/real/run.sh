@@ -1,8 +1,8 @@
 #!/bin/bash
 # What only a real account can prove (../../../spec7-aws.md, section 9), the cheapest first. IT COSTS MONEY.
 #   ACCOUNT=<its 12 digits> ./run.sh <folder with the Linux programs for arm64 and aws.types> [stages]
-# Stages: files machine objects terraform group wayin database. Without any: files. README.md says what each one costs.
-# `machine` comes by itself before the later ones. At the end everything goes, also after a mistake or Ctrl-C.
+# Stages: files machine objects terraform group volume wayin database. Without any: files. README.md says what each one costs.
+# `machine` comes by itself before the later ones, and `group` before `volume`. At the end everything goes, also after a mistake or Ctrl-C.
 #
 # Needs here: `aws` with a login that has administrator rights in ACCOUNT, `ssh`, `python3`, `curl`.
 #   KERMANICH=<program>  `kermanich` for this machine, if it is not in the PATH
@@ -38,6 +38,9 @@ on() { if [ -n "${OUTSIDE:-}" ]; then ssh -o ConnectTimeout=10 "$OUTSIDE" "sudo 
 person() { local c; c=$(grep -o 'aws cloudformation deploy .*' "$1" | head -1); [ -n "$c" ] || { echo "it printed no command"; return 1; }; (cd "$WORK" && eval "$c ${2:-}"); }
 output() { aws cloudformation describe-stacks --stack-name "$START" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
 machines() { aws ec2 describe-instances --filters "Name=tag:kermanich:$1,Values=$RUN" 'Name=instance-state-name,Values=pending,running,stopping,stopped' --query 'Reservations[].Instances[].InstanceId' --output text; }
+# The disks of the namespace /volume. Those that machines start from have the mark of another target.
+ebs() { local t; t=$(on 'cat /root/volume.id') && [ -n "$t" ] || return 1; aws ec2 describe-volumes --filters "Name=tag:kermanich:target,Values=$t" --query 'Volumes[].VolumeId' --output text; }
+power() { if [ "$1" = off ]; then aws ec2 stop-instances --instance-ids "$2" && aws ec2 wait instance-stopped --instance-ids "$2"; else aws ec2 start-instances --instance-ids "$2" && aws ec2 wait instance-running --instance-ids "$2"; fi; }
 images() { aws ec2 describe-images --owners self --filters "Name=tag:kermanich:start,Values=$RUN" --query 'Images[].[ImageId, BlockDeviceMappings[0].Ebs.SnapshotId]' --output text; }
 # Only AWS's own word that there is none counts. Any other error means that it may be there.
 no_stack() { local e; e=$(aws cloudformation describe-stacks --stack-name "$1" 2>&1 >/dev/null) && return 1; grep -q 'does not exist' <<<"$e"; }
@@ -45,14 +48,17 @@ no_stack() { local e; e=$(aws cloudformation describe-stacks --stack-name "$1" 2
 none() { local x; x=$("$@") || return 1; [ -z "$x" ] || [ "$x" = None ] || { echo "$x"; return 1; }; }
 
 [ "$(aws sts get-caller-identity --query Account --output text)" = "$ACCOUNT" ] || { echo "the login is not for the account ACCOUNT"; exit 1; }
+has volume && ! has group && STAGES="$STAGES group "
 for s in objects terraform group wayin database; do has $s && ! has machine && STAGES="$STAGES machine "; done
-need=20; for s in "machine 40" "objects 40" "terraform 30" "group 40" "wayin 40" "database 60"; do has "${s% *}" && need=$((need + ${s#* })); done
+need=20; for s in "machine 40" "objects 40" "terraform 30" "group 40" "volume 60" "wayin 40" "database 60"; do has "${s% *}" && need=$((need + ${s#* })); done
 # The last hour is for watch.sh, if the run cannot take away its things itself.
 room=$(($(left_minutes) - 60))
 [ $room -ge $need ] || { echo "that can take $need minutes, and until an hour before $UNTIL there are only $room"; exit 1; }
 EMPTY=${EMPTY:+$(cd "$EMPTY" && pwd)}
 [ "$STAGES" = " files " ] || [ -n "${OUTSIDE:-}" ] || [ -x "$EMPTY/kermanich-aws-empty" ] || { echo "EMPTY: the folder with kermanich-aws-empty for this computer. Without it nobody could clean up after a run that hangs"; exit 1; }
 say "$RUN, stages:$STAGES"
+
+. "$HERE/volume.sh"
 
 # ---- the end, always ----
 target() { on "kermanich id > /root/$1.id; mkdir -p /root/targets/$1; printf 'target: %s\ninstallation: $RUN\nnamespace: /$1\naws: {account: \"$ACCOUNT\", region: $REGION, manage: ${2:-true}}\n' \$(cat /root/$1.id) > /root/targets/$1/target.yaml"; }
@@ -144,7 +150,7 @@ if [ -n "${OUTSIDE:-}" ]; then
 fi
 
 ssh-keygen -q -t ed25519 -N '' -f "$WORK/key"
-me=$(curl -fsS https://checkip.amazonaws.com)
+me=$(curl -q -fsS https://checkip.amazonaws.com)
 "$K" cloud start aws --installation "$RUN" --region "$REGION" --members 1 --trial --ssh-key "$WORK/key.pub" --ssh-from "$me/32" --file "$WORK/start.yaml" > "$WORK/start.log" || exit 1
 
 if has files; then
@@ -231,8 +237,8 @@ if has group; then
     at=$(aws ec2 describe-instances --instance-ids "$BUILDER" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
     there() { ssh "${SSH[@]}" "admin@$at" "$@"; }
     check "it answers" until_ok 300 there true
-    # Only what a machine of a group needs. The packages of Debian come at its first start.
-    put() { tar -C "$OUT" -c kermanich kermanich-node kermanich-hold | there "sudo mkdir -p /usr/local/lib/kermanich && sudo tar -x --no-same-owner -C /usr/local/lib/kermanich && sudo ln -sf /usr/local/lib/kermanich/kermanich /usr/local/bin/kermanich && kermanich --version && sudo cloud-init clean --logs --machine-id && sync"; }
+    # As docs/aws/image.md says it.
+    put() { tar -C "$OUT" -c $(cd "$OUT" && ls -d kermanich* gobgp* restic* images.tar proxy.tar manifest.json 2>/dev/null) | there "mkdir kermanich && tar -x -C kermanich && sudo kermanich/kermanich setup --image --from kermanich --unsigned && rm -r kermanich && sudo cloud-init clean --logs --machine-id && sync"; }
     check "our programs are on it" put
     IMAGE=$(aws ec2 create-image --instance-id "$BUILDER" --name "kermanich-$RUN" \
         --tag-specifications "ResourceType=image,Tags=[{Key=kermanich:start,Value=$RUN}]" "ResourceType=snapshot,Tags=[{Key=kermanich:start,Value=$RUN}]" --query ImageId --output text)
@@ -249,6 +255,10 @@ if has group; then
     check "both joined by themselves" until_ok 1200 of_group 2
     check "and the group is ready" until_ok 300 ready /group
     check "the same files again change nothing" on "kermanich plan /root/targets/group"
+    if has volume; then
+        say "== volume: a disk of EBS that follows its program between these two machines, less than 0.05 dollars"
+        volume_moves
+    fi
     size 1; apply group >/dev/null
     check "one goes without a signature" until_ok 1200 count 1
     check "and the other one works" of_group 1
@@ -264,9 +274,9 @@ if has wayin; then
     check "it is applied" apply wayin
     check "and ready" until_ok 1500 ready /wayin
     address=$(on "kermanich get Entry/public -n /wayin --json" | json 'd["status"]["address"]')
-    answers() { curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "http://$address/" | grep -q '[1-5][0-9][0-9]'; }
+    answers() { curl -q -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "http://$address/" | grep -q '[1-5][0-9][0-9]'; }
     check "our proxy answers through it" until_ok 600 answers
-    [ -z "$name" ] || check "and under its name, with a certificate of the test authority" until_ok 600 says "issuer:.*staging" curl -sSk --max-time 5 -v "https://$NAME/"
+    [ -z "$name" ] || check "and under its name, with a certificate of the test authority" until_ok 600 says "issuer:.*staging" curl -q -sSk --max-time 5 -v "https://$NAME/"
 fi
 
 if has database; then

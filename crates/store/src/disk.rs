@@ -12,6 +12,7 @@ use crate::saved::{self, Known, SaveError};
 use crate::state::{FORMAT, HISTORY, MEMBERS, OWN, Redb, State, Step, TERM, View, check, whole};
 use crate::*;
 use kermanich_proto::{
+    cluster::Beside,
     tls::PublicKey,
     version::{self, Program},
 };
@@ -181,6 +182,8 @@ pub struct MemberState {
     /// this one started.
     pub applied: Option<(u64, Duration)>,
     pub program: Option<Program>,
+    /// `None`: it has not said it in the last seconds. What it said before may not be true any more.
+    pub beside: Option<Beside>,
 }
 
 struct Told {
@@ -213,13 +216,16 @@ pub struct Shared {
     newest: Mutex<Option<(Meta, SnapFile)>>,
     unsaved: Mutex<Unsaved>,
     pub digests: Mutex<VecDeque<(u64, u128)>>,
+    /// What this member tells the others about the OpenBao beside it.
+    pub beside: Mutex<Option<Beside>>,
     /// The last record at which the others had the same content.
     pub agreed: AtomicU64,
     stopped: OnceLock<String>,
     pub wake: tokio::sync::Notify,
     /// Another member was asked to take over. It does not wait until our lease has ended, so this one must
-    /// not say that it leads, at least until that message can no longer arrive.
-    pub quiet_until: Mutex<Option<Instant>>,
+    /// not say that it leads, at least until that message can no longer arrive. Only in the term of that order: once
+    /// there was another vote, nobody can win with it any more.
+    pub quiet_until: Mutex<Option<(Instant, u64)>>,
     log: OnceLock<LogStore>,
     /// Two snapshots must not use the same folder at once.
     saving: tokio::sync::Mutex<()>,
@@ -585,7 +591,8 @@ impl Shared {
         let digests = self.digests.lock().unwrap().iter().copied().collect();
         let places = members.nodes().map(|(_, p)| p.clone()).collect();
         let (applied, room) = (self.view().revision(), self.room());
-        Status { id: self.id, applied, room, digests, places, program: self.o.program.clone() }
+        let beside = self.beside.lock().unwrap().clone();
+        Status { id: self.id, applied, room, digests, places, program: self.o.program.clone(), beside }
     }
     /// This member applied something differently. The next start goes back to where all were equal.
     pub fn differs(&self, at: u64) {
@@ -823,6 +830,11 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
         Err("it is missing".to_owned())
     } else {
         Redb::open(files, &d.state, o.cache).and_then(|s| match s.revision() {
+            // A new member applies record 0 (who the members are), saves it as a snapshot and gives it up in the log.
+            // All that can happen before the state file is safe, and then an empty one looks like one at record 0.
+            _ if purged.is_some() && Known::of(&*s.view()?).term.is_none() => {
+                Err("it does not say who the members are".into())
+            }
             r if !reaches(r) || first.is_some_and(|f| f > r + 1 && floor == 0) => {
                 Err("it is older than the log".into())
             }
@@ -894,8 +906,20 @@ fn read_files(d: &Dirs, o: &Options) -> Result<Opened, LogError> {
 
     let view = state.view().map_err(state_io)?;
     let known = Known::of(&*view);
+    // Number 0 counts too: it says who the members are, and stands only in the state and in snapshots.
+    if known.term.is_none() && member.now.purged.is_some() {
+        let what =
+            "the state file and every snapshot are damaged or missing, and the log does not have this record";
+        return Err(LogError::Damaged { path: d.root.clone(), at: 0, record: floor, what: what.into() });
+    }
+    // What the log does not have, a snapshot must have. When the log ends before the state, which came from another
+    // member, openraft gives up the log up to the state (`get_initial_state`, `storage/helper.rs` of 0.10.2).
+    let gone = match log.records.ends().1.map_or(0, |l| l.1) < view.revision() {
+        true => view.revision(),
+        false => member.now.purged.map_or(0, |p| p.1),
+    };
     let newest = match snapshots.last() {
-        Some((n, p)) if *n >= member.now.purged.map_or(0, |p| p.1) => {
+        Some((n, p)) if *n >= gone => {
             let (_, known) = saved::head(files, p).map_err(|e| io_at(p)(other(e)))?;
             // A snapshot of build 1 says nothing about members.
             (known.term.is_some())
@@ -1056,6 +1080,7 @@ impl DiskStore {
             friends: m.friends,
             newest: Mutex::new(newest),
             digests: Mutex::default(),
+            beside: Mutex::default(),
             agreed: AtomicU64::new(0),
             stopped: OnceLock::new(),
             wake: tokio::sync::Notify::new(),
@@ -1246,7 +1271,11 @@ async fn watch_leader(raft: Raft, shared: Arc<Shared>, tell: watch::Sender<Leadi
             let leads = m.state == ServerState::Leader
                 && m.current_leader == Some(shared.id)
                 && shared.stopped().is_none()
-                && shared.quiet_until.lock().unwrap().is_none_or(|t| t < Instant::now());
+                && shared
+                    .quiet_until
+                    .lock()
+                    .unwrap()
+                    .is_none_or(|(t, term)| term != m.current_term || t < Instant::now());
             let heard = m.membership_config.voter_ids().eq([shared.id])
                 || m.last_quorum_acked.is_some_and(|t| t.elapsed() < LEASE);
             // Records of its own term are applied, so everything from earlier terms is too.
@@ -1271,8 +1300,12 @@ async fn watch_leader(raft: Raft, shared: Arc<Shared>, tell: watch::Sender<Leadi
                 if shared.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                // Nobody asked for it, so something is badly wrong.
-                shared.stop("the part that talks to the other members ended".into());
+                // Nobody asked for it, so something is badly wrong. Its last words say what.
+                let why = match &metrics.borrow_watched().running_state {
+                    Err(e) => format!(": {e}"),
+                    Ok(()) => String::new(),
+                };
+                shared.stop(format!("the part that talks to the other members ended{why}"));
                 return;
             },
             () = stop => {}

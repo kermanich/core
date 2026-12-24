@@ -96,6 +96,9 @@ impl World {
             audit: Audit::open(&dir.join("audit.log"), 1 << 20).unwrap(),
             placements: dir.join("placements.cbor"),
             nodes: dir.join("nodes"),
+            login: dir.join("login.json"),
+            old_login: dir.join("old-login.json"),
+            said: Default::default(),
         });
         Some(World { dir, bao: child, c })
     }
@@ -294,6 +297,12 @@ async fn versions_never_change_and_go_only_where_they_may() {
     assert!(matches!(w.core(Request::Exists { what: version(3) }).await, Ok(Reply::Exists(false))));
     assert!(matches!(w.core(Request::Exists { what: version(2) }).await, Ok(Reply::Exists(true))));
 
+    // A capture gets values of its own. In production nothing is copied, whoever asks.
+    let copy_it = |from: u64, to: u64| Request::Copy { from: version(from), to: version(to) };
+    assert_eq!(code(w.core(copy_it(2, 20)).await), "NotAllowed");
+    assert_eq!(code(w.core(Request::Show { what: version(2) }).await), "NotAllowed");
+    assert!(matches!(w.core(Request::Exists { what: version(20) }).await, Ok(Reply::Exists(false))));
+
     // OpenBao restarts: it unlocks itself, and the session goes on.
     assert!(matches!(w.core(Request::Health).await, Ok(Reply::Health(Ok(_)))));
     w.bao.kill().unwrap();
@@ -346,6 +355,9 @@ async fn nothing_is_delivered_without_an_audit_line() {
         audit: Audit::open(&w.dir.join("nodes/audit.log"), 0).unwrap(),
         placements: w.dir.join("placements.cbor"),
         nodes: w.dir.join("nodes"),
+        login: w.dir.join("login.json"),
+        old_login: w.dir.join("old-login.json"),
+        said: Default::default(),
     };
     let ask = || c.answer(Caller::Engine, 502, Request::Use { what: version(1), for_object: id(9) });
     for _ in 0..12 {
@@ -395,7 +407,7 @@ async fn certificates_name_the_workload_of_the_table() {
         audiences: vec![],
         workload: String::new(),
     };
-    w.place(&Placements { revision: 1, copies: vec![placed.clone()], uses: vec![], tokens: None });
+    w.place(&Placements { revision: 1, copies: vec![placed.clone()], ..Placements::default() });
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     // It claims to be somebody else, in every way that a request can.
     let mut p = rcgen::CertificateParams::new(vec!["orders.example.com".into()]).unwrap();
@@ -424,10 +436,13 @@ async fn certificates_name_the_workload_of_the_table() {
     assert_eq!(code(w.core(ask(&id(99))).await), "NotAllowed");
     assert_eq!(code(w.c.answer(Caller::Engine, 600, ask(&node)).await), "NotAllowed");
     placed.identity = None;
-    w.place(&Placements { revision: 2, copies: vec![placed], uses: vec![], tokens: None });
+    w.place(&Placements { revision: 2, copies: vec![placed], ..Placements::default() });
     assert_eq!(code(w.c.answer(Caller::Root, 0, ask(&node)).await), "NotAllowed");
     // The only member cannot be removed, and an address that nobody has is no mistake.
-    assert!(matches!(w.core(Request::RetireMember { address: "10.0.0.9".into() }).await, Ok(Reply::Ok)));
+    assert!(matches!(
+        w.core(Request::RetireMember { address: "10.0.0.9".into(), up: Some(vec![]) }).await,
+        Ok(Reply::Ok)
+    ));
 }
 
 /// The broker of AWS shows a certificate there. AWS trusts one name of this authority, so nobody else may get it.
@@ -481,7 +496,7 @@ async fn another_openbao_takes_over_a_snapshot() {
     assert!(a.c.bao.call("POST", "secrets/data/x", Some(&token), body).await.unwrap().ok());
     let path = a.dir.join("bao.snap");
     let mut f = std::fs::File::create(&path).unwrap();
-    save(&a.c.bao, &a.c.session.key, &mut f).await.unwrap();
+    save(&a.c.bao, &[], &a.c.session.key, &mut f).await.unwrap();
     let snapshot = std::fs::read(&path).unwrap();
     assert!(!snapshot.windows(7).any(|w| w == b"a value") && snapshot.len() > 1000);
     assert!(a.c.bao.download("sys/storage/raft/snapshot", &token, &mut f).await.is_err(), "not the courier");
@@ -609,6 +624,72 @@ async fn keys_of_certificates_stay_in_openbao() {
     assert_eq!(code(w.core(forget).await), "InUse");
 }
 
+#[tokio::test]
+async fn the_authority_signs_and_its_key_stays() {
+    use hpke::Deserializable as _;
+    let Some(w) = World::new("pages").await else { return };
+    let make = |n, only: &[&str]| Request::PageAuthority {
+        what: version(n),
+        name: "test 1".into(),
+        only: only.iter().map(|x| x.to_string()).collect(),
+    };
+    let root = async |n, only: &[&str]| match w.core(make(n, only)).await {
+        Ok(Reply::PageAuthority { root, only }) => (root, only),
+        r => panic!("{r:?}"),
+    };
+    let both = tokio::join!(root(1, &["example.com"]), root(1, &["example.com"]));
+    assert_eq!(both.0, both.1);
+    // What was made counts, not what is asked later.
+    assert_eq!(root(1, &[]).await, (both.0.0.clone(), vec!["example.com".to_owned()]));
+    assert_ne!(root(2, &[]).await.0, both.0.0);
+
+    let page = |authority, what, hosts: &[&str]| Request::SignPage {
+        authority: version(authority),
+        what: version(what),
+        hosts: hosts.iter().map(|x| x.to_string()).collect(),
+        days: 90,
+    };
+    w.core(Request::KeyPair { what: version(3), purpose: KeyUse::Certificate }).await.unwrap();
+    let Ok(Reply::Issued(i)) = w.core(page(1, 3, &["shop.example.com"])).await else { panic!("not signed") };
+    assert!(i.chain.starts_with("-----BEGIN CERTIFICATE-----") && i.until > i.from);
+    assert_eq!(code(w.core(page(1, 3, &[])).await), "BadRequest");
+    for wrong in [page(3, 3, &["a.example.com"]), page(1, 2, &["a.example.com"])] {
+        assert_eq!(code(w.core(wrong).await), "NotAllowed");
+    }
+    assert_eq!(code(w.core(page(1, 9, &["a.example.com"])).await), "NotStored");
+    for who in [Caller::Root, Caller::Engine, Caller::Nobody] {
+        for q in [make(4, &[]), page(1, 3, &["a.example.com"])] {
+            assert_eq!(code(w.c.answer(who, 1, q).await), "NotAllowed");
+        }
+    }
+
+    // Even if the core lists it for a machine and for an engine: not the key of the authority.
+    let node = id(20);
+    let key = hpke::Serializable::to_bytes(&<hpke::kem::X25519HkdfSha256 as hpke::Kem>::sk_to_pk(
+        &<hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(&[7; 32]).unwrap(),
+    ));
+    let q = Request::NodeKey { node: node.clone(), public: key.to_vec(), identity: None };
+    w.c.answer(Caller::Root, 0, q).await.unwrap();
+    let placed = |n: u64| PlacedCopy {
+        copy: id(n.into()),
+        node: node.clone(),
+        secrets: vec![version(n)],
+        identity: None,
+        audiences: vec![],
+        workload: String::new(),
+    };
+    w.place(&Placements {
+        copies: vec![placed(1), placed(3)],
+        uses: vec![(id(1), version(1))],
+        ..Placements::default()
+    });
+    let envelope = |n| Request::Envelope { copy: id(n), node: node.clone() };
+    assert!(matches!(w.c.answer(Caller::Root, 0, envelope(3)).await, Ok(Reply::Envelope(_))));
+    assert_eq!(code(w.c.answer(Caller::Root, 0, envelope(1)).await), "NotAllowed");
+    let used = Request::Use { what: version(1), for_object: id(1) };
+    assert_eq!(code(w.c.answer(Caller::Engine, 1, used).await), "NotAllowed");
+}
+
 /// Who may have which token, and what it says. An independent library reads it when
 /// `KERMANICH_TEST_PYTHON` is a Python with PyJWT and cryptography.
 #[tokio::test]
@@ -633,6 +714,7 @@ async fn tokens_say_who_a_copy_is_and_keys_change() {
         }],
         uses: vec![],
         tokens: key.map(|key| TokenIssuer { address: at.into(), key }),
+        ..Placements::default()
     };
     let good = "sts.amazonaws.com";
     assert_eq!(code(ask(&copy, &node, good).await), "NoPlacements");
@@ -734,6 +816,46 @@ async fn tokens_say_who_a_copy_is_and_keys_change() {
     search(&w.dir, second.jwt.reveal());
 }
 
+/// A capture has values of its own: they stay when the first ones go, and the answer never holds one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_is_copied_only_for_tests() {
+    let Some(mut w) = World::of("mc", true).await else { return };
+    let to = |n| VersionRef { namespace: id(1), secret: id(3), version: n };
+    let copy_it = |from, n| Request::Copy { from: version(from), to: to(n) };
+    let keys = vec![("password".into(), Recipe::Password(40))];
+    w.core(Request::Generate { what: version(1), keys }).await.unwrap();
+    assert_eq!(code(w.core(copy_it(2, 2)).await), "NotStored");
+    for who in [Caller::Engine, Caller::Root, Caller::Nobody] {
+        assert_eq!(code(w.c.answer(who, 600, copy_it(1, 1)).await), "NotAllowed");
+    }
+    assert!(matches!(w.core(copy_it(1, 1)).await, Ok(Reply::Ok)));
+    let uses = vec![(id(9), version(1)), (id(9), to(1))];
+    w.place(&Placements { uses, ..Placements::default() });
+    let read = async |what| values(w.core(Request::Use { what, for_object: id(9) }).await);
+    let first = read(version(1)).await;
+    assert!(first == read(to(1)).await);
+    // Whoever has an environment may see what is in it. The core looks at who that is, and only it may ask.
+    let show = || Request::Show { what: to(1) };
+    assert!(first == values(w.core(show()).await));
+    for who in [Caller::Engine, Caller::Root, Caller::Nobody] {
+        assert_eq!(code(w.c.answer(who, 600, show()).await), "NotAllowed");
+    }
+    // The first one goes. Asking again for the same copy changes nothing.
+    w.place(&Placements::default());
+    w.core(Request::Forget { what: vec![version(1)], permit: "op-1".into() }).await.unwrap();
+    assert!(matches!(w.core(copy_it(1, 1)).await, Ok(Reply::Ok)));
+    w.place(&Placements { uses: vec![(id(9), to(1))], ..Placements::default() });
+    assert!(first == read(to(1)).await);
+    let log = std::fs::read_to_string(w.dir.join("audit.log")).unwrap();
+    assert_eq!(log.lines().filter(|l| l.contains("\"Copy\"")).count(), 1, "{log}");
+    assert_eq!(log.lines().filter(|l| l.contains("\"Show\"")).count(), 1, "{log}");
+    search(&w.dir, first[0].1.reveal());
+    // One place says something else, so it counts as production.
+    Arc::get_mut(&mut w.c).unwrap().file = Says::Production;
+    assert_eq!(code(w.core(copy_it(1, 2)).await), "NotAllowed");
+    assert_eq!(code(w.core(show()).await), "NotAllowed");
+}
+
 /// OpenBao says for ever what setup has said once, and the courier cannot change it.
 #[tokio::test(flavor = "multi_thread")]
 async fn openbao_keeps_whether_this_is_for_tests() {
@@ -771,6 +893,8 @@ struct Front {
     late: AtomicUsize,
     /// So many writes of a version are done, and their answer is lost.
     lost: AtomicUsize,
+    /// So many snapshots break off after a half, as when the active member goes.
+    cut: AtomicUsize,
 }
 impl Front {
     fn takes(n: &AtomicUsize) -> bool {
@@ -808,6 +932,9 @@ impl Front {
         s.read_to_end(&mut a).await?;
         if version("POST") && Front::takes(&self.lost) {
             return Ok(());
+        }
+        if head.starts_with(b"GET /v1/sys/storage/raft/snapshot") && Front::takes(&self.cut) {
+            a.truncate(a.len() / 2);
         }
         c.write_all(&a).await
     }
@@ -923,6 +1050,9 @@ impl Three {
                 session: Session::new(LoginKey::load(&dir.join("login.key")).unwrap()),
                 audit: Audit::open(&own.join("audit.log"), 1 << 20).unwrap(),
                 placements: own.join("placements.cbor"),
+                login: own.join("login.json"),
+                old_login: own.join("old-login.json"),
+                said: Default::default(),
                 nodes: own.join("nodes"),
             }));
         }
@@ -943,6 +1073,74 @@ impl Three {
     async fn core(&self, member: usize, q: Request) -> Result<Reply, Fault> {
         self.c[member].answer(Caller::Core, 501, q).await
     }
+    /// With several groups at once on a busy machine, the lead may have moved since the start.
+    async fn active(&self) -> usize {
+        for _ in 0..100 {
+            for n in 0..3 {
+                if Bao::new(self.dir.join(format!("{n}/bao.sock"))).health().await == Ok(Health::Active) {
+                    return n;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("nobody is active")
+    }
+    /// A new member first gets everything, and its vote only some time later. A test that ends one before that can take the
+    /// majority with it: OpenBao may then give the vote to one that has just died.
+    async fn all_vote(&self) {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        for (n, c) in self.c.iter().enumerate() {
+            while !matches!(c.session.key.has_a_vote(&c.bao, &format!("{}", n + 1)).await, Ok(true)) {
+                assert!(std::time::Instant::now() < end, "{n} has no vote");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    /// So many of these versions come back from a snapshot, in a new OpenBao.
+    async fn count(&self, snapshot: &[u8], versions: std::ops::RangeInclusive<u64>) -> usize {
+        let dir = self.dir.join("again");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let me = std::fs::metadata(&dir).unwrap();
+        let p = |n: &str| dir.join(n).display().to_string();
+        let shared = |n: &str| self.dir.join(n).display().to_string();
+        let text = Config {
+            folder: &p("data"),
+            seal_key: &shared("seal.key"),
+            socket: &p("bao.sock"),
+            socket_mode: "0660",
+            socket_owner: (&me.uid().to_string(), &me.gid().to_string()),
+            port,
+            audit: [&shared("audit1.log"), &shared("audit2.log")],
+            cluster: None,
+        };
+        std::fs::write(dir.join("bao.hcl"), text.text()).unwrap();
+        let mut child = start(&dir);
+        let bao = Bao::new(dir.join("bao.sock"));
+        wait_for(&bao, &[Health::NotInitialized], 20).await.unwrap();
+        let birth = initialize(&bao).await.unwrap();
+        wait_for(&bao, &[Health::Active], 30).await.unwrap();
+        restore(&bao, &birth, snapshot.to_vec()).await.unwrap();
+        let key = LoginKey::load(&self.dir.join("login.key")).unwrap();
+        let mut token = Err(Fault::new("", ""));
+        for _ in 0..150 {
+            token = key.log_in(&bao, "courier").await;
+            if token.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let (token, mut found) = (token.unwrap(), 0);
+        for n in versions {
+            let path = format!("secrets/data/{}/{}/{n}", id(1), id(2));
+            let a = bao.call("GET", &path, Some(&token), Hidden::new(vec![])).await.unwrap();
+            assert!(a.ok() || a.status == 404, "{n}: {}", a.complaint());
+            found += a.ok() as usize;
+        }
+        let _ = (child.kill(), child.wait());
+        found
+    }
     /// The value, which must be the same at all of these members.
     async fn value(&self, members: &[usize], n: u64) -> Vec<u8> {
         let mut all = vec![];
@@ -959,6 +1157,91 @@ fn public(r: Result<Reply, Fault>) -> Result<String, Fault> {
 }
 
 /// Three real OpenBao. The core may lead where OpenBao is only a standby, for instance after an upgrade.
+/// `sys/health` of this one says all the time that it is a standby and well.
+async fn without_a_leader(w: &Three, member: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = w.core(member, Request::Health).await;
+        if matches!(&r, Ok(Reply::Health(Err(f))) if f.code == "NoLeader") {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{r:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let bao = Bao::new(w.dir.join(format!("{member}/bao.sock")));
+    assert_eq!(bao.health().await, Ok(Health::Standby));
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn without_its_majority_an_openbao_says_so() {
+    let Some(mut w) = Three::new("alone").await else { return };
+    w.all_vote().await;
+    for n in 0..3 {
+        assert!(matches!(w.core(n, Request::Health).await, Ok(Reply::Health(Ok(_)))), "{n}");
+    }
+    // The one that stays was active: it has to notice that nobody follows any more.
+    let stays = w.active().await;
+    let others: Vec<usize> = (0..3).filter(|n| *n != stays).collect();
+    for n in &others {
+        w.bao[*n].kill().unwrap();
+        w.bao[*n].wait().unwrap();
+    }
+    without_a_leader(&w, stays).await;
+    w.bao[others[0]] = start(&w.dir.join(others[0].to_string()));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !matches!(w.core(stays, Request::Health).await, Ok(Reply::Health(Ok(_)))) {
+        assert!(std::time::Instant::now() < end, "two of three are a majority again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+/// Needs root and a network of its own: `unshare -n`, with `lo` up.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_openbao_that_is_cut_off_says_so() {
+    if std::env::var_os("KERMANICH_TEST_CUT").is_none() {
+        return println!("skipped: set KERMANICH_TEST_CUT in a network of its own");
+    }
+    let Some(w) = Three::new("cut").await else { return };
+    w.all_vote().await;
+    let nft = |rules: String| {
+        let file = w.dir.join("rules");
+        std::fs::write(&file, rules).unwrap();
+        assert!(Command::new("nft").arg("-f").arg(&file).status().unwrap().success());
+    };
+    let first = w.active().await;
+    // Not member 0: its address is the one from which every connection on `lo` starts, so all three would be apart.
+    let one = if first == 1 { 2 } else { 1 };
+    let table = "add table ip apart\nadd chain ip apart out { type filter hook output priority 0; }\n";
+    // Nobody reaches this one, and it reaches the others: a login works there, and only raft knows better.
+    let Ok(Reply::Standing(lead)) = w.core(first, Request::Standing).await else { panic!("{first}") };
+    nft(format!("{table}add rule ip apart out ip daddr 127.0.0.{} drop\n", one + 1));
+    without_a_leader(&w, one).await;
+    for n in 0..3 {
+        // Nothing was stored since, so it lacks nothing yet. It only gets nothing any more.
+        let r = w.core(n, Request::Standing).await;
+        let well = |s: &kermanich_proto::secrets::Standing| s.led == (n != one) && s.applied >= lead.applied;
+        assert!(matches!(&r, Ok(Reply::Standing(s)) if well(s)), "{n}: {lead:?} {r:?}");
+    }
+    for n in (0..3).filter(|n| *n != one) {
+        assert!(matches!(w.core(n, Request::Health).await, Ok(Reply::Health(Ok(_)))), "{n}");
+    }
+    // Nobody reaches anybody, and nobody is told so: what a standby passes on hangs.
+    nft("flush chain ip apart out\nadd rule ip apart out ip daddr 127.0.0.0/8 drop\n".into());
+    without_a_leader(&w, first).await;
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        for n in 0..3 {
+            let r = w.core(n, Request::Health).await;
+            assert!(matches!(&r, Ok(Reply::Health(Err(f))) if f.code == "NoLeader"), "{n}: {r:?}");
+        }
+    }
+    nft("delete table ip apart\n".into());
+    for n in 0..3 {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !matches!(w.core(n, Request::Health).await, Ok(Reply::Health(Ok(_)))) {
+            assert!(std::time::Instant::now() < end, "{n} is well again");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standby_makes_what_is_new_and_replaces_nothing() {
     let Some(mut w) = Three::new("three").await else { return };
@@ -981,6 +1264,22 @@ async fn a_standby_makes_what_is_new_and_replaces_nothing() {
     for m in all {
         assert_eq!(public(w.core(m, pair(2)).await).unwrap(), key);
     }
+
+    // The authority for pages, made and used through a standby.
+    let authority = |only: &[&str]| Request::PageAuthority {
+        what: version(3),
+        name: "one".into(),
+        only: only.iter().map(|x| x.to_string()).collect(),
+    };
+    let root = public(w.core(1, authority(&["example.com"])).await).unwrap();
+    for m in all {
+        w.front[m].late.store(1, Ordering::SeqCst);
+        assert_eq!(public(w.core(m, authority(&[])).await).unwrap(), root);
+    }
+    w.front.iter().for_each(|f| f.late.store(0, Ordering::SeqCst));
+    let hosts = vec!["shop.example.com".into()];
+    let sign = Request::SignPage { authority: version(3), what: version(2), hosts, days: 90 };
+    w.core(2, sign).await.unwrap();
 
     // It is there, and this standby does not know it yet: refused, and the value that is there counts.
     w.front[2].late.store(1, Ordering::SeqCst);
@@ -1092,4 +1391,262 @@ async fn a_standby_makes_what_is_new_and_replaces_nothing() {
         };
         assert_eq!(back, *key, "version {n}");
     }
+}
+
+/// The cores compare these numbers: whoever has as much as the active one has every secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_one_says_how_far_it_is_and_no_majority_is_given_away() {
+    let Some(mut w) = Three::new("standing").await else { return };
+    let standing = async |w: &Three, n: usize| match w.core(n, Request::Standing).await.unwrap() {
+        Reply::Standing(s) => s,
+        r => panic!("{r:?}"),
+    };
+    let lead = w.active().await;
+    let (one, two) = ((lead + 1) % 3, (lead + 2) % 3);
+    w.all_vote().await;
+    let before = standing(&w, lead).await;
+    assert!(before.active && before.led && before.applied > 0, "{before:?}");
+    let keys = vec![("password".into(), Recipe::Password(40))];
+    w.core(lead, Request::Generate { what: version(1), keys }).await.unwrap();
+    let after = standing(&w, lead).await;
+    assert!(after.applied > before.applied, "{before:?} {after:?}");
+    for n in [one, two] {
+        let mut s = standing(&w, n).await;
+        for _ in 0..50 {
+            if s.applied >= after.applied {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s = standing(&w, n).await;
+        }
+        assert!(!s.active && s.led && s.votes.is_empty() && s.applied >= after.applied, "{s:?} {after:?}");
+    }
+    // To look costs nothing, or the numbers would never stand still.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let still = standing(&w, lead).await.applied;
+    for _ in 0..5 {
+        standing(&w, lead).await;
+    }
+    assert_eq!(standing(&w, lead).await.applied, still);
+
+    // One is off. If the other one went now, the active one would be alone among two votes.
+    let _ = w.bao[one].kill();
+    let _ = w.bao[one].wait();
+    assert!(w.core(one, Request::Standing).await.is_err(), "silent is not the same as empty");
+    let at = |n: usize| format!("127.0.0.{}", n + 1);
+    let retire = |n: usize| Request::RetireMember { address: at(n), up: Some(vec![at(lead), at(two)]) };
+    let f = w.core(lead, retire(two)).await.unwrap_err();
+    assert!(f.code == "Refused" && f.text.contains(&format!("{} does not answer", at(one))), "{f:?}");
+    assert_eq!(standing(&w, lead).await.votes.len(), 3);
+    w.core(lead, retire(one)).await.unwrap();
+    let left = standing(&w, lead).await.votes;
+    assert!(left.len() == 2 && !left.contains(&at(one)), "{left:?}");
+    w.core(two, Request::Exists { what: version(1) }).await.unwrap();
+}
+/// Copies get certificates and tokens on every machine, also right after the courier there has started: its first
+/// login goes to a standby that may not have heard of it yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_get_certificates_and_tokens_through_a_standby() {
+    let Some(w) = Three::new("copies").await else { return };
+    let (copy, node, who) = (id(10), id(11), id(12));
+    let place = |member: usize, key: u32| {
+        let one = PlacedCopy {
+            copy: copy.clone(),
+            node: node.clone(),
+            secrets: vec![version(1)],
+            identity: Some(who.clone()),
+            audiences: vec!["sts.example.com".into()],
+            workload: "/shop/Service/orders".into(),
+        };
+        let tokens = Some(TokenIssuer { address: "https://id.example.com".into(), key });
+        let all = Placements {
+            revision: 1,
+            copies: vec![one],
+            uses: vec![(id(9), version(1))],
+            tokens,
+            ..Placements::default()
+        };
+        std::fs::write(w.dir.join(format!("{member}/placements.cbor")), wire::encode(&all).unwrap()).unwrap();
+    };
+    (0..3).for_each(|m| place(m, 1));
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let csr = rcgen::CertificateParams::new(vec![]).unwrap().serialize_request(&pair).unwrap().der().to_vec();
+    let fresh = |m: usize, n: usize| Courier {
+        token_keys: Default::default(),
+        login: w.dir.join(format!("{m}/login.json")),
+        old_login: w.dir.join(format!("{m}/old-login.json")),
+        said: Default::default(),
+        installation: "laptop".into(),
+        file: Says::Production,
+        bao: Bao::new(w.dir.join(format!("{m}/bao.sock"))),
+        session: Session::new(LoginKey::load(&w.dir.join("login.key")).unwrap()),
+        audit: Audit::open(&w.dir.join(format!("{m}/audit{n}.log")), 1 << 20).unwrap(),
+        placements: w.dir.join(format!("{m}/placements.cbor")),
+        nodes: w.dir.join(format!("{m}/nodes")),
+    };
+    let certificate = || Request::Certificate { copy: copy.clone(), node: node.clone(), csr: csr.clone() };
+    let token =
+        || Request::Token { copy: copy.clone(), node: node.clone(), audience: "sts.example.com".into() };
+    w.core(0, Request::Generate { what: version(1), keys: vec![("k".into(), Recipe::Password(20))] })
+        .await
+        .unwrap();
+    w.value(&[0, 1, 2], 1).await;
+    let mut failed: Vec<String> = vec![];
+    for n in 0..60 {
+        let m = 1 + n % 2;
+        let c = fresh(m, n);
+        // Which one comes first right after the login changes.
+        let secret = Request::Use { what: version(1), for_object: id(9) };
+        let mut all = [certificate(), token(), secret];
+        all.rotate_left(n % 3);
+        for (k, q) in all.into_iter().enumerate() {
+            let caller = if matches!(q, Request::Use { .. }) { Caller::Engine } else { Caller::Root };
+            let uid = if matches!(caller, Caller::Engine) { 502 } else { 0 };
+            if let Err(e) = c.answer(caller, uid, q.clone()).await {
+                failed.push(format!("round {n}, question {k}: {} {}", e.code, e.text));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                c.answer(caller, uid, q).await.unwrap();
+            }
+        }
+    }
+    println!("{} of 180 first tries failed: {:#?}", failed.len(), failed.iter().take(6).collect::<Vec<_>>());
+
+    // A new key, made through one standby. The other one signs with it as soon as it has it.
+    for round in 2..6u32 {
+        let Ok(Reply::TokenKeys(keys)) = w.core(1, Request::NewTokenKey).await else { panic!() };
+        println!("key {round}: the list right after it names {} keys", keys.len());
+        place(2, round);
+        let begin = std::time::Instant::now();
+        while let Err(e) = fresh(2, 100 + round as usize).answer(Caller::Root, 0, token()).await {
+            assert!(begin.elapsed() < Duration::from_secs(5), "{e:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("key {round}: the other standby signs with it after {:?}", begin.elapsed());
+    }
+}
+
+/// The core makes the backup where it leads, and OpenBao may be active elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_comes_from_the_active_member() {
+    let Some(w) = Three::new("backup").await else { return };
+    let login = LoginKey::load(&w.dir.join("login.key")).unwrap();
+    let read = |n: &str| std::fs::read(w.dir.join(n)).unwrap();
+    let hcl = String::from_utf8(read("0/bao.hcl")).unwrap();
+    let port: u16 =
+        hcl.split("address = \"127.0.0.1:").nth(1).unwrap().split('"').next().unwrap().parse().unwrap();
+    let (certificate, key) = (read("tls.pem"), read("tls.key"));
+    let other = |n: u8| Bao::at((Ipv4Addr::new(127, 0, 0, n), port).into(), &certificate, &key).unwrap();
+    let to = w.dir.join("copy");
+    let whole = || Command::new("gzip").args(["-t", "-S", ".snap"]).arg(&to).status().unwrap().success();
+    let file = || std::fs::File::create(&to).unwrap();
+    let socket = |n: usize| Bao::new(w.dir.join(format!("{n}/bao.sock")));
+    let first = w.active().await;
+    let (standby, third) = ((first + 1) % 3, (first + 2) % 3);
+    let here = socket(standby);
+    let from = |n: usize| other(n as u8 + 1);
+
+    save(&here, &[from(third), from(first)], &login, &mut file()).await.unwrap();
+    assert!(whole());
+    let full = std::fs::metadata(&to).unwrap().len();
+    // Where it is active itself, nobody else is asked.
+    save(&socket(first), &[], &login, &mut file()).await.unwrap();
+    assert!(whole());
+
+    // It breaks off twice. What had come is not kept, and the next one counts.
+    w.front[first].cut.store(2, Ordering::SeqCst);
+    save(&here, &[Bao::new(w.dir.join(format!("{first}/front.sock")))], &login, &mut file()).await.unwrap();
+    assert_eq!(w.front[first].cut.load(Ordering::SeqCst), 0);
+    assert!(whole() && std::fs::metadata(&to).unwrap().len().abs_diff(full) < full / 2);
+    // It always breaks off, or nobody is active: a fault, and no backup.
+    w.front[first].cut.store(1000, Ordering::SeqCst);
+    let r = save(&here, &[Bao::new(w.dir.join(format!("{first}/front.sock")))], &login, &mut file()).await;
+    assert!(r.is_err() && !whole());
+    let r = save(&here, &[from(third)], &login, &mut file()).await;
+    assert!(r.unwrap_err().text.contains("no member of OpenBao is the active one"));
+
+    // Somebody else at the address of a member, with the same name and another key: they hear nothing.
+    let made = rcgen::generate_simple_self_signed(vec![CLUSTER_NAME.into()]).unwrap();
+    // As in `Bao::at`.
+    #[allow(deprecated)]
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let stranger = rustls::ServerConfig::builder_with_provider(ring)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], made.signing_key.serialize_der().try_into().unwrap())
+        .unwrap();
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = door.local_addr().unwrap();
+    let heard = tokio::spawn(async move {
+        let (c, _) = door.accept().await.unwrap();
+        let mut said = vec![];
+        if let Ok(mut s) = tokio_rustls::TlsAcceptor::from(Arc::new(stranger)).accept(c).await {
+            let _ = s.read_to_end(&mut said).await;
+        }
+        said
+    });
+    assert_eq!(code(Bao::at(at, &certificate, &key).unwrap().health().await), "OpenBaoDown");
+    assert_eq!(heard.await.unwrap(), b"");
+}
+
+/// Whatever happens, the next test finds the network whole.
+struct Whole;
+impl Drop for Whole {
+    fn drop(&mut self) {
+        let _ = Command::new("nft").args(["delete", "table", "ip", "cut"]).status();
+    }
+}
+/// A backup that lacks the newest secrets and is called good would be worse than one that fails. Needs root and a
+/// network of its own, because it throws away what goes to one member: `unshare --net`, `ip link set lo up`,
+/// KERMANICH_TEST_CUT=1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_never_comes_from_a_member_that_is_behind() {
+    if std::env::var_os("KERMANICH_TEST_CUT").is_none() {
+        return println!("skipped: set KERMANICH_TEST_CUT in a network of its own");
+    }
+    let Some(w) = Three::new("late").await else { return };
+    let login = LoginKey::load(&w.dir.join("login.key")).unwrap();
+    let socket = |n: usize| Bao::new(w.dir.join(format!("{n}/bao.sock")));
+    let first = w.active().await;
+    // Never the first one: every connection starts from its address, so all three would be apart. The one that is cut
+    // off still reaches the others, as behind a firewall that closes one way, so it lets us in and says old things.
+    let standby = if first == 1 { 2 } else { 1 };
+    let here = socket(standby);
+    let to = w.dir.join("copy");
+    let file = || std::fs::File::create(&to).unwrap();
+    let make =
+        |n| Request::Generate { what: version(n), keys: vec![("password".into(), Recipe::Password(40))] };
+    // It redirects who logs in for the first time. After that it answers by itself.
+    let snapshot = async || {
+        let token = login.log_in(&here, "backup").await?;
+        here.download("sys/storage/raft/snapshot", &token, &mut file()).await?;
+        Ok::<_, Fault>(std::fs::read(&to).unwrap())
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = snapshot().await {
+        assert!(std::time::Instant::now() < end, "{e:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let one = format!("127.0.0.{}", standby + 1);
+    let rules = format!(
+        "add table ip cut
+add chain ip cut out {{ type filter hook output priority 0; }}
+add rule ip cut out ip daddr {one} drop
+add rule ip cut out ip saddr {one} drop
+"
+    );
+    let _whole = Whole;
+    std::fs::write(w.dir.join("rules"), rules).unwrap();
+    assert!(Command::new("nft").arg("-f").arg(w.dir.join("rules")).status().unwrap().success());
+    for n in 1..=50 {
+        w.core(first, make(n)).await.unwrap();
+    }
+    // This is why nobody may ask a standby. If OpenBao says more one day, this line tells us.
+    let old = snapshot().await.unwrap();
+    assert_eq!((here.health().await, w.count(&old, 1..=50).await), (Ok(Health::Standby), 0));
+    let r = save(&here, &[], &login, &mut file()).await;
+    assert!(r.unwrap_err().text.contains("no member of OpenBao is the active one"));
+    let others: Vec<Bao> = (0..3).filter(|n| *n != standby).map(socket).collect();
+    save(&here, &others, &login, &mut file()).await.unwrap();
+    assert_eq!(w.count(&std::fs::read(&to).unwrap(), 1..=50).await, 50);
 }

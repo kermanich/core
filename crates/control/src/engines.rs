@@ -141,6 +141,8 @@ pub struct Engines {
     pub adopted: Mutex<Adopted>,
     /// Who the members of the core are now. The gate asks before a machine goes.
     pub nodes: OnceLock<Arc<crate::link::Nodes>>,
+    /// The gate asks with it whether this is an installation for tests.
+    pub context: OnceLock<crate::builtin::Context>,
 }
 type Adopted = BTreeMap<(Place, String, String), (AdoptResult, Instant)>;
 impl Engines {
@@ -169,6 +171,11 @@ impl Engines {
                 );
             }
         }
+    }
+    /// Engines in programs of their own that run here, or did: a socket is there.
+    pub fn installed(&self) -> impl Iterator<Item = (&String, &Arc<Remote>)> {
+        let all = self.by_publisher.iter().filter_map(|(p, b)| Some((p, b.remote.as_ref()?)));
+        all.filter(|(_, r)| r.is_there())
     }
     pub fn set_budgets(&self, b: Budgets) {
         let _ = self.budgets.set(b);

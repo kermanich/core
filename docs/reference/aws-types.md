@@ -43,7 +43,7 @@ You mostly do not need the types. These kinds make them for you, with safe setti
 
 ## What needs a signature
 
-Each type stands on [a list](https://github.com/kermanich/aws/blob/main/data-types.yaml): does it hold data? A delete of one that does waits for a [signature](../operate/approvals.md). **A type that is not on the list, or of which nobody was sure, counts as data.** You need no signature for a security group, and you do for a table of DynamoDB.
+Each type stands on [a list](https://github.com/kermanich/aws/blob/main/data-types.yaml): does it hold data? A delete of one that does waits for a [signature](../operate/approvals.md). **A type that is not on the list, or of which nobody was sure, counts as data.** One that is not on the list yet, because AWS has only just added it, is also only read in a real account and not written. You need no signature for a security group, and you do for a table of DynamoDB.
 
 An AI has read that list, and no person has checked all of it. Look at the types that you use before you rely on it.
 

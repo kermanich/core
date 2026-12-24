@@ -141,6 +141,7 @@ mod tests {
                 fingerprint: String::new(),
                 left: vec![],
                 program: Default::default(),
+                processor: "amd64".into(),
             },
             heard: Some(970_000),
             now: 970_000 + 3 * 3_600_000,

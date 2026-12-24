@@ -110,6 +110,11 @@ impl Setup<'_> {
             b.member,
             kermanich_backup::clock(b.time)
         ));
+        // What lies there besides, such as the files of the volumes, comes later, and by then this command has ended.
+        // And nobody sets the place up for new backups by mistake.
+        if let Some(from) = r.from.known()? {
+            write(&mark("place"), from.text().as_bytes(), "root", "root", 0o600)?;
+        }
         let text = serde_json::to_vec(&b).map_err(|e| fault(e.to_string()))?;
         write(&mark("ready"), &text, "root", "root", 0o600)?;
         self.restored = Some(b);
@@ -160,6 +165,9 @@ impl Setup<'_> {
                 make_folder(folder, "root", group, 0o750)?;
             }
             write(&to, &content, user, group, mode)?;
+        }
+        if let Some(place) = read_if_there(&mark("place"))? {
+            write(Path::new(backup::OLD), &place, "root", "root", 0o600)?;
         }
         self.changed(format!("the keys and {} files of settings", settings.len()));
 

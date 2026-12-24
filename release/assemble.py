@@ -35,6 +35,15 @@ def archive(to, when, files):
         z.write(raw.getvalue())
 
 
+def own(built, kind, image):
+    """Whether `images.tar` has this image of ours, undamaged."""
+    with tarfile.open(os.path.join(built, kind, "images.tar")) as t:
+        name = "blobs/" + image.replace(":", "/")
+        b = t.extractfile(name).read() if name in t.getnames() else b""
+    if hashlib.sha256(b).hexdigest() != image.split(":")[1]:
+        stop(f"{kind}/images.tar is damaged, or lacks {image}")
+
+
 def names_the_image(built, kinds):
     """`kermanich init` writes the image of `kermanich-hello` by its digest. All programs have to name the one that is in
     the archives, or people would begin with an image that is nowhere. The zeros that stand for "no image yet" are in
@@ -46,10 +55,31 @@ def names_the_image(built, kinds):
         if said != {is_.encode()}:
             stop(f"{k}/kermanich names the image {sorted(said)}, and not {is_}")
         if k.startswith("server-"):
-            with tarfile.open(os.path.join(built, k, "images.tar")) as t:
-                b = t.extractfile("blobs/" + is_.replace(":", "/")).read()
-            if hashlib.sha256(b).hexdigest() != is_.split(":")[1]:
-                stop(f"{k}/images.tar is damaged")
+            own(built, k, is_)
+
+
+def names_the_database(built, kinds):
+    """The same for our image of PostgreSQL. An engine that names one accepts `class: production`. All of them name the
+    published image too, for `class: dev`. The layers below ours are not here: machines get them from Docker Hub."""
+    ours = {read(built, "postgres").strip()} if os.path.exists(os.path.join(built, "postgres")) else set()
+    for k in (k for k in kinds if k.startswith("server-")):
+        said = set(re.findall(rb"docker\.io/library/postgres@(sha256:[0-9a-f]{64})", read(built, k, "kermanich-engine-postgres")))
+        if len(said - ours) != 1 or not ours <= said:
+            stop(f"{k}/kermanich-engine-postgres names the images {sorted(said)}. One is for `class: dev`, and ours is {sorted(ours)}")
+        for image in ours if k.endswith("-amd64") else ():
+            own(built, k, image.decode())
+
+
+def proxy_of(built, kinds):
+    """The image of the proxy that the agents ask for. We do not give it out, and `kermanich release get` fetches it by
+    this name, so the signed list has to say it. Taken from the programs, so that the two cannot differ."""
+    said = set()
+    for k in kinds:
+        if k.startswith("server-"):
+            said.add(frozenset(re.findall(rb"docker\.io/envoyproxy/envoy@sha256:[0-9a-f]{64}", read(built, k, "kermanich-node"))))
+    if len(said) != 1 or len(names := next(iter(said))) != 1:
+        stop(f"the agents name these images of the proxy, and not one: {sorted(map(sorted, said))}")
+    return next(iter(names)).decode()
 
 
 def main(built, others, papers, out):
@@ -64,6 +94,7 @@ def main(built, others, papers, out):
     if len(compilers) != 1:
         stop(f"built with several compilers, or with none: {sorted(compilers)}")
     names_the_image(built, kinds)
+    names_the_database(built, kinds)
     for k in kinds:
         what, system = k.split("-", 1)
         there = sorted(os.listdir(os.path.join(built, k)))
@@ -76,16 +107,22 @@ def main(built, others, papers, out):
             cpu = system.split("-")[1]
             for n in [f"openbao_{tools['OPENBAO']}_linux_{cpu}.tar.gz", f"gobgp_{tools['GOBGP']}_linux_{cpu}.tar.gz"]:
                 files[n] = (read(others, n), False)
+            n = f"restic_{tools['RESTIC']}_linux_{cpu}"
+            files[n] = (read(others, n), True)
         name = {"server": "kermanich", "cli": "kermanich-cli"}[what]
         archive(os.path.join(out, f"{name}-{version}-{system}.tar.gz"), when, files)
     for n in [f"kermanich-{version}-licences.txt", f"kermanich-{version}.spdx.json"]:
         open(os.path.join(out, n), "wb").write(read(papers, n))
-    n = f"openbao-{tools['OPENBAO']}-source.tar.gz"
-    open(os.path.join(out, n), "wb").write(read(others, n))
+    # Beside the programs and not in their archive: the source for whoever wants it, and the S3 server for the few machines
+    # that are a backup server.
+    s3 = [f"versitygw_v{tools['VERSITYGW']}_Linux_{cpu}.tar.gz" for cpu in ("x86_64", "arm64")]
+    for n in [f"openbao-{tools['OPENBAO']}-source.tar.gz", *s3]:
+        open(os.path.join(out, n), "wb").write(read(others, n))
     if os.path.exists(os.path.join(HERE, "apt.gpg")):
         open(os.path.join(out, "kermanich-apt.gpg"), "wb").write(read(HERE, "apt.gpg"))
     t = f"kermanich release 1\nversion {version}\nmade {day}\ncompiler {compilers.pop()}\n"
     t += "".join(sorted(l + "\n" for l in read(built, "commits").decode().splitlines()))
+    t += f"proxy {proxy_of(built, kinds)}\n"
     for n in sorted(os.listdir(out)):
         b = read(out, n)
         t += f"file {hashlib.sha256(b).hexdigest()} {len(b)} {n}\n"

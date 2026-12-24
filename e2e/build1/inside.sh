@@ -16,14 +16,14 @@ pass() { say "PASS  $*"; }
 fail() { say "FAIL  $*"; FAILED=$((FAILED + 1)); }
 check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
 k() { kermanich "$@"; }
-web() { curl -sS --fail --max-time 5 --cacert $CA --resolve shop.test:443:127.0.0.1 "https://shop.test$1" "${@:2}"; }
+web() { curl -q -sS --fail --max-time 5 --cacert $CA --resolve shop.test:443:127.0.0.1 "https://shop.test$1" "${@:2}"; }
 # until_ok SECONDS COMMAND…
 until_ok() {
     local end=$((SECONDS + $1)); shift
     until "$@" >/dev/null 2>&1; do [ $SECONDS -lt $end ] || return 1; sleep 1; done
 }
 commit() { git -C $WORK add -A && git -C $WORK commit -qm "$1" && git -C $WORK push -q origin main && k sync >/dev/null; }
-console() { curl -sS --fail --max-time 5 -o /dev/null http://127.0.0.1:7600/; }
+console() { curl -q -sS --fail --max-time 5 -o /dev/null http://127.0.0.1:7600/; }
 is() { [ "$($1)" = "$2" ]; }
 orders() { web /orders | cut -d' ' -f1; }
 settled() { k status --json | grep -q '"settled": *true'; }
@@ -79,7 +79,7 @@ step2() {
 # A real connection out of the network of a running copy of `uploads`, which names nothing that it calls.
 from_uploads() {
     local p; for p in $(pgrep -x shop); do grep -q ' /data ' "/proc/$p/mountinfo" && break; done
-    [ -n "$p" ] && nsenter -t "$p" -n curl -sSk --max-time 5 -o /dev/null "$@"
+    [ -n "$p" ] && nsenter -t "$p" -n curl -q -sSk --max-time 5 -o /dev/null "$@"
 }
 step3() {
     local shop far; shop=$(k get Service/shop -n /shop --json | grep -o '"address": *"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]')
@@ -125,7 +125,7 @@ step6() {
         sleep "0.$((RANDOM % 10))"; systemctl kill -s KILL kermanich-core; until_ok 30 k status
     done
     check "6 settles after 50 kills" all_settled 300
-    check "6 the last change is in force" until_ok 60 bash -c "curl -sS --cacert $CA --resolve shop.test:443:127.0.0.1 https://shop.test/config | grep -q 46"
+    check "6 the last change is in force" until_ok 60 bash -c "curl -q -sS --cacert $CA --resolve shop.test:443:127.0.0.1 https://shop.test/config | grep -q 46"
     check "6 exactly one server and volume" [ "$(k get Volume -n /shop --json | grep -c '"kind": *"Volume"')" = 2 ]
     check "6 the order is still there" is orders 1
     load_check "6 killing the core 50 times"
@@ -254,7 +254,7 @@ s.socket = c.wrap_socket(s.socket, server_side=True)
 s.serve_forever()
 P
     systemctl reset-failed test-id 2>/dev/null; systemd-run -q --unit test-id python3 $d/serve.py
-    until_ok 20 curl -s -o /dev/null https://id.test:8443/
+    until_ok 20 curl -q -s -o /dev/null https://id.test:8443/
     # What the newest copy that has this file sees in it.
     token_of() { local f; f=$(ls -t /run/kermanich-node/copies/*/c/main/identity/"$1" 2>/dev/null | head -1); [ -n "$f" ] && cat "$f"; }
     good() {

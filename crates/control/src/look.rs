@@ -235,6 +235,9 @@ fn ways(v: &View, o: &Object, now: u64) -> NetworkView {
     mine.insert(o.id.clone());
     let end = |e: &End| {
         let what = match e {
+            End::Workload(id) if *id == network::cores() => {
+                "the engine, from the machines with a core".into()
+            }
             End::Workload(id) => {
                 let o = v.object(id)?;
                 return Some((Some((v.path(&o.namespace), o.label())), String::new()));
@@ -267,6 +270,10 @@ fn ways(v: &View, o: &Object, now: u64) -> NetworkView {
             add(&mut callees, &a.to);
         }
     }
+    for w in network::ways_out(v).into_iter().filter(|w| mine.contains(&w.from)) {
+        let because = because(v, &w.because);
+        callees.insert(Way { who: None, what: w.host, port: Some(w.port), udp: false, because });
+    }
     let policies = v.of_kind("NetworkPolicy").into_iter().filter(|p| p.state != State::Retiring);
     let (path, closed) = (v.path(&o.namespace), network::closed(v));
     NetworkView {
@@ -280,7 +287,7 @@ fn ways(v: &View, o: &Object, now: u64) -> NetworkView {
 
 /// What is on one node, newest first. Copies that are gone are left out.
 fn on_machine(v: &View, name: &str) -> Vec<OnMachine> {
-    let Some(m) = crate::nodes::machines(v).into_iter().find(|m| m.name == name) else { return vec![] };
+    let Ok(m) = crate::nodes::named(v, name) else { return vec![] };
     let mut all = vec![];
     for o in v.objects() {
         for c in v.copies(&o.id).into_iter().filter(|c| c.node == m.node && !c.lost) {

@@ -96,15 +96,15 @@ impl Vm {
             Vm::Fake { .. } => Ok(()),
         }
     }
-    /// Whether its memory can go to the disk. QEMU gives back by itself what the VM does not use.
-    fn can_sleep(&self) -> bool {
+    /// Why its memory cannot go to the disk. `None`: it can.
+    fn sleepless(&self) -> Option<String> {
         match self {
             #[cfg(target_os = "linux")]
-            Vm::Qemu(_) => false,
+            Vm::Qemu(_) => Some("QEMU gives back by itself what the VM does not use".into()),
             #[cfg(target_os = "macos")]
-            Vm::Apple(v) => v.can_sleep,
+            Vm::Apple(v) => v.sleepless.clone(),
             #[cfg(test)]
-            Vm::Fake { .. } => true,
+            Vm::Fake { .. } => None,
         }
     }
     fn asleep(&self) -> bool {
@@ -205,6 +205,8 @@ struct Host {
     /// Connections that are open, and when the last one ended.
     used: Plain<(usize, Instant)>,
     rest: Option<Rest>,
+    /// Why it never sleeps, or did not when it should have.
+    sleepless: Plain<Option<String>>,
     /// Port of the laptop, and that of the VM which it leads to.
     ports: Vec<(u16, u16)>,
     began: SystemTime,
@@ -228,8 +230,11 @@ pub async fn run(folder: PathBuf, check: bool) -> Out {
             };
         }
         let s = Settings::read(&folder)?.ok_or_else(|| fault("there is no VM").fix("kermanich dev up"))?;
-        let rest = if super::vz::check(&folder, &s)? { "can" } else { "cannot" };
-        return Ok((format!("macOS accepts the VM. It {rest} sleep\n"), 0));
+        let rest = match super::vz::check(&folder, &s)? {
+            None => "It can sleep".into(),
+            Some(why) => format!("It cannot sleep: {why}"),
+        };
+        return Ok((format!("macOS accepts the VM. {rest}\n"), 0));
     }
     let _ = check;
     // Closing the terminal must not end the VM.
@@ -284,14 +289,21 @@ pub async fn serve(folder: &Path, word: String, vm: Vm, rest: Option<Rest>) -> R
         }
     }
     let (down, mut wants_down) = mpsc::channel(1);
-    let can_sleep = vm.can_sleep();
+    let sleepless = match &rest {
+        None => Some("it was told to stay awake".into()),
+        Some(_) => vm.sleepless(),
+    };
+    if let Some(why) = &sleepless {
+        eprintln!("{} it does not sleep: {why}", jiff::Timestamp::now());
+    }
     let host = Arc::new(Host {
         word,
         vm: Mutex::new(vm),
         paused: Plain::new(None),
         asleep: Plain::new(None),
         used: Plain::new((0, Instant::now())),
-        rest: rest.filter(|_| can_sleep),
+        rest: rest.filter(|_| sleepless.is_none()),
+        sleepless: Plain::new(sleepless),
         ports,
         began: SystemTime::now(),
         down,
@@ -371,6 +383,16 @@ pub async fn serve(folder: &Path, word: String, vm: Vm, rest: Option<Rest>) -> R
             let time = format!("time {}", jiff::Timestamp::now().as_millisecond());
             if !came && host.say(&time).await.is_ok() {
                 came = true;
+                if let Some((here, _)) = host.ports.iter().find(|p| p.1 == 443) {
+                    // A VM with older programs does not know it. Then redirects lead to 443, as before.
+                    let said = host.say(&format!("outside {here}")).await.unwrap_or_else(|e| e.to_string());
+                    if said != "ok" {
+                        eprintln!(
+                            "{} the VM does not know the port for https: {said}",
+                            jiff::Timestamp::now()
+                        );
+                    }
+                }
                 if let Err(e) = host.vm.lock().await.came_up().await {
                     eprintln!("{} if the VM starts anew, it goes off: {e}", jiff::Timestamp::now());
                 }
@@ -463,17 +485,25 @@ impl Host {
         let room = rustix::fs::statvfs(folder).is_ok_and(|s| s.f_bavail * s.f_frsize > r.memory + 2 * GIB);
         let mut vm = self.vm.lock().await;
         // Somebody may have come while this waited.
-        if !room || vm.asleep() || self.idle() < r.pressed {
+        if vm.asleep() || self.idle() < r.pressed {
             return;
         }
-        match vm.sleep().await {
+        let end = if room {
+            vm.sleep().await
+        } else {
+            Err(io::Error::other("the disk has no room for its memory"))
+        };
+        match end {
             Ok(()) => {
+                *self.sleepless.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let why = "nobody used it for a while, so its memory went to the disk";
                 eprintln!("{} sleeps: {why}", jiff::Timestamp::now());
                 *self.asleep.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.into());
             }
             Err(e) => {
                 eprintln!("{} cannot sleep: {e}", jiff::Timestamp::now());
+                *self.sleepless.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("the last try failed: {e}"));
                 // Not again in the next second.
                 self.used.lock().unwrap_or_else(|e| e.into_inner()).1 = Instant::now();
             }
@@ -508,15 +538,29 @@ impl Host {
                 Err(_) => return,
             },
         };
-        // Asking how it is does not keep it awake.
+        // Asking how it is does not keep it awake, and does not wake it up.
         let _use = (!line.starts_with("here ")).then(|| self.uses());
         match line.as_str() {
             "here status" => {
                 let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let asleep = self.asleep.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let j = serde_json::json!({"ports": self.ports, "paused": paused, "asleep": asleep, "process": std::process::id(),
+                let sleepless = self.sleepless.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let open = self.used.lock().unwrap_or_else(|e| e.into_inner()).0;
+                let rest = serde_json::json!({"open": open, "idle": self.idle().as_secs(),
+                    "after": self.rest.map(|r| r.after.as_secs()), "sleepless": sleepless});
+                let j = serde_json::json!({"ports": self.ports, "paused": paused, "asleep": asleep, "process": std::process::id(), "rest": rest,
                     "seconds": self.began.elapsed().unwrap_or_default().as_secs()});
                 let _ = s.write_all(format!("ok\n{j}\n").as_bytes()).await;
+            }
+            "here facts" => {
+                let far = async {
+                    let vm = self.vm.lock().await;
+                    // `dial` says no if it sleeps, and nothing here wakes it up.
+                    self.talk(&vm, "facts").await
+                };
+                if let Ok(Ok(mut far)) = tokio::time::timeout(Duration::from_secs(5), far).await {
+                    let _ = copy_bidirectional(&mut s, &mut far).await;
+                }
             }
             "here down" => {
                 let _ = self.down.try_send(());
@@ -666,8 +710,9 @@ mod tests {
     async fn it_sleeps_when_nobody_needs_it_and_the_next_command_wakes_it() {
         let rest =
             |memory| Some(Rest { after: Duration::from_secs(1), pressed: Duration::from_secs(1), memory });
-        // Asks all the time, and that must not keep it awake.
+        // Asks all the time, both things that `dev status` asks, and that must not keep it awake.
         let asleep = |run: PathBuf| async move {
+            let _ = door::text(&run, "here facts").await;
             let t = door::text(&run, "here status").await.unwrap();
             serde_json::from_str::<serde_json::Value>(&t).unwrap()["asleep"].as_str().map(str::to_owned)
         };
@@ -687,6 +732,9 @@ mod tests {
         // Somebody holds a connection, so it stays awake.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(asleep(run.clone()).await, None);
+        let t = door::text(&run, "here status").await.unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&t).unwrap()["rest"]["open"], 1, "it says why");
+        assert!(door::text(&run, "here facts").await.unwrap().contains("memory"), "and what is in it");
         drop(open);
         until(run.clone()).await;
         assert_eq!(door::text(&run, "authority").await.unwrap(), "a certificate\n");
@@ -708,6 +756,7 @@ mod tests {
             asleep: Plain::new(Some("nobody used it".into())),
             used: Plain::new((0, Instant::now())),
             rest: Some(rest),
+            sleepless: Plain::new(None),
             ports: vec![],
             began: SystemTime::now(),
             down: mpsc::channel(1).0,

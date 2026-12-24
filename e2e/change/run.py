@@ -158,7 +158,7 @@ def loads(i):
     return on(i, "cp /var/lib/kermanich-node/edge-ca.pem /root/ca.crt; systemctl enable --now test-load 2>/dev/null")
 
 
-ASK = {"edge": "curl -sS -m 10 http://127.0.0.1:7777/{}", "caller": "curl -sS -m 10 -H 'Host: caller.test' http://{}/{}"}
+ASK = {"edge": "curl -q -sS -m 10 http://127.0.0.1:7777/{}", "caller": "curl -q -sS -m 10 -H 'Host: caller.test' http://{}/{}"}
 
 
 def numbers(which, what="numbers"):
@@ -213,7 +213,7 @@ def copies():
 
 def done(v):
     healthy(3)
-    t = on(1, f"for i in $(seq 12); do curl -sS -m 3 -H 'Host: shop.test' http://{ip(1)}/who; done | cut -d' ' -f1 | sort -u").split()
+    t = on(1, f"for i in $(seq 12); do curl -q -sS -m 3 -H 'Host: shop.test' http://{ip(1)}/who; done | cut -d' ' -f1 | sort -u").split()
     if t != [v]:
         raise RuntimeError(f"{t}")
     return True
@@ -238,7 +238,7 @@ def rollouts(n):
 
 def where():
     """Machine of the caller, and machines of the shop's copies."""
-    t = on(1, f"for i in $(seq 40); do curl -sS -m 3 -H 'Host: shop.test' http://{ip(1)}/who; done | cut -d' ' -f2 | sort -u").split()
+    t = on(1, f"for i in $(seq 40); do curl -q -sS -m 3 -H 'Host: shop.test' http://{ip(1)}/who; done | cut -d' ' -f2 | sort -u").split()
     for i in VMS:
         if "load" in on(i, "ps axo args | grep '^/shop load' || true"):
             return i, [int(m[1]) for m in t]
@@ -280,7 +280,7 @@ def running(name="shop"):
 
 
 def ask(copy, path, more=""):
-    return on(copy[0], f"curl -sS -m 5 {more} http://{copy[1]}:8080{path}").strip()
+    return on(copy[0], f"curl -q -sS -m 5 {more} http://{copy[1]}:8080{path}").strip()
 
 
 def measure(what, seconds, allowed):
@@ -372,7 +372,7 @@ def full():
     check("without permission it says what is missing and what helps", why and "Closest is" in why, why)
     time.sleep(45)
     say(on(1, "kermanich why Service/big -n /shop 2>&1 | head -12"))
-    ask_ = lambda: on(1, f"for i in $(seq 12); do curl -sS -m 3 -H 'Host: big.test' http://{ip(1)}/who; done | cut -d' ' -f1 | sort | uniq -c")
+    ask_ = lambda: on(1, f"for i in $(seq 12); do curl -q -sS -m 3 -H 'Host: big.test' http://{ip(1)}/who; done | cut -d' ' -f1 | sort | uniq -c")
     check("the old version serves all the time", "12 w1" in ask_(), ask_())
     load = f"systemd-run -q --unit big-load --collect kerm-flow load 127.0.0.1:7778 new={ip(1)}:80/big.test@50 post={ip(1)}:80/big.test@50"
     on(1, load)
@@ -387,7 +387,7 @@ def full():
 
     check("with `maxDown: 1` the new version gets in", until(200, new), f"{time.time() - s:.0f} s, never fewer than {fewest} copies seen")
     check("two copies always served", fewest >= 2, fewest)
-    t = on(1, "curl -sS http://127.0.0.1:7778/numbers; systemctl stop big-load")
+    t = on(1, "curl -q -sS http://127.0.0.1:7778/numbers; systemctl stop big-load")
     bad = [l for l in t.splitlines() if l.startswith("failed")]
     check("no request failed meanwhile", not bad and "good" in t, t[:600])
     publish(VMS, "rm targets/dev/big.yaml")
@@ -409,7 +409,7 @@ def traces():
 
     def send(flag="01"):
         for t in range(0, 200, 50):
-            on(1, "; ".join(f"curl -sS -m 5 -o /dev/null -H 'Host: shop.test' -H 'traceparent: 00-{x}-00f067aa0ba902b7-{flag}' http://{ip(1)}/who" for x in ids[t:t + 50]))
+            on(1, "; ".join(f"curl -q -sS -m 5 -o /dev/null -H 'Host: shop.test' -H 'traceparent: 00-{x}-00f067aa0ba902b7-{flag}' http://{ip(1)}/who" for x in ids[t:t + 50]))
 
     send()
     got = [ask(c, "/trace") for c in running()]

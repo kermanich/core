@@ -4,8 +4,9 @@
 //! its private row knows of the order. So no controller, engine or agent has to think of it, also none that somebody
 //! writes later. It becomes `Retiring` in the write that finds the permit. `spec1.md`, section "Deletes that wait".
 use crate::{
-    db::{Leave, OpKind, OpRow, Tx, View, Work},
-    driver::{ask, covers_now, order_delete},
+    builtin::aws::group,
+    db::{Intent, Leave, OpKind, OpRow, Tx, View, Work},
+    driver::{ask, covers_now, drop_stale, order_delete},
     routes,
 };
 use kermanich_model::{Condition, Id, Loss, Object, State, Value};
@@ -126,6 +127,29 @@ fn parts(v: &View, o: &Object) -> Vec<Object> {
     }
     all
 }
+/// The object is wanted again, so its parts are as well, if nothing of their delete has happened yet. That does not depend
+/// on whether its class names them again: one that only waits for a part to go would leave a question behind, and a permit
+/// for it would delete a part of something that is wanted. The class can order such a delete anew with its next step.
+/// What is on its way already, or lies in the trash, is a matter for the class.
+pub fn parts_back(tx: &mut Tx, v: &View, o: &Object) {
+    for p in parts(v, o).iter().skip(1).filter(|p| p.state == State::Retiring) {
+        let mut w = v.work(&p.id);
+        let away = matches!(p.status.get("state").and_then(Value::as_text), Some("Trashed" | "Kept"));
+        let begun = !w.done.is_empty() || w.removed.is_some() || v.row::<Intent>(p.id.as_str()).is_some();
+        // A machine that has left the list joins no second time.
+        let left = p.kind == group::INSTANCE && !group::can_stay(v, p);
+        if away || begun || left {
+            continue;
+        }
+        let back = Object { state: State::Wanted, ..p.clone() };
+        tx.save(Some(p), &back);
+        w.restart(&w.plan.clone(), false);
+        tx.put(w);
+        drop_stale(tx, v, &p.id);
+        tx.forget_delete(p);
+        tx.audit(Some(&back), "its delete was taken back", Value::map([("with", o.label().into())]));
+    }
+}
 /// One of them. If only a part of it was asked about, the question is about the whole from now on.
 pub fn turn_back(tx: &mut Tx, v: &View, o: &Object) {
     tx.save(Some(o), &Object { state: State::Wanted, ..o.clone() });
@@ -143,6 +167,7 @@ pub fn turn_back(tx: &mut Tx, v: &View, o: &Object) {
         ask(tx, v, o, &order, "remove", &Loss::Nothing, &w.over);
     }
     ends.into_iter().for_each(|op| tx.drop_row(op));
+    parts_back(tx, v, o);
     tx.put(w);
     tx.audit(Some(o), "goes on until its delete is permitted", Value::Null);
 }

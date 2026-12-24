@@ -3,8 +3,10 @@
 > **No release is published yet (planned)**, so `kermanich dev up` has nothing to download, and as it stands below it ends with `this program is no release`. Until then [build the programs](https://github.com/kermanich/core#build-it-from-source) on a computer with Linux. Then use `built/server-linux-amd64/kermanich` as the command `kermanich` on this page, and name the folder at the first start:
 >
 > `kermanich dev up shop/targets/laptop --from built/server-linux-amd64 --unsigned`
-
-It is tested on Linux with a 64-bit Intel or AMD processor. **On a Mac it is (planned):** the code is there, but no virtual machine has run there yet. Until then use [one server](../try/first-service.md).
+>
+> A Mac with an Apple processor needs the folder `server-linux-arm64`, built on Linux with such a processor, and [the program for a Mac](https://github.com/kermanich/core#build-it-from-source) beside it.
+>
+> It is tested on Linux with a 64-bit Intel or AMD processor. On a Mac it ran once, on 22 December 2026, with an Apple processor and one version of macOS; going to sleep and waking up ran the day after. Not tried there: `kermanich dev trust`, `--image`, that `http` leads to `https`, an older macOS, and an Intel processor.
 
 `kermanich dev up` makes a whole installation in a small virtual machine on your computer. You use the same files and the same commands as on servers. Nothing in it can reach a real installation.
 
@@ -27,7 +29,7 @@ kermanich dev up shop/targets/laptop
 
 The first start downloads Debian (about 220 MB) and more, and installs everything. After the download of Debian it took about two minutes on our test computer, and each start after that about ten seconds. The VM then takes about 4 GB of your disk. `installation:` in the `target.yaml` gives the name. Names that end with `.localhost` lead to your own computer in every browser, so the service is at `https://shop.localhost`.
 
-`kermanich dev status` says at which ports it answers. On Linux an ordinary user may not have 80 and 443, so it takes 8080 and 8443, and tells you how to change that. Then open `https://shop.localhost:8443` itself, because a redirect from http leads to port 443.
+`kermanich dev status` says at which ports it answers. On Linux an ordinary user may not have 80 and 443, so it takes 8080 and 8443, and tells you how to change that. Until then the service is at `https://shop.localhost:8443`, and `http://shop.localhost:8080` leads there.
 
 ## Work on your files
 

@@ -7,7 +7,8 @@ use kermanich_proto::{
     version::{NAME, RELEASED},
 };
 use kermanich_release::{
-    Folder, Index, Seen, Store, Trust, Version, Where, cli_file, here, platform, server_file,
+    Folder, Index, Registry, Release, Seen, Store, Trust, Version, Where, check_proxy, cli_file, fetch_proxy,
+    from_mirror, here, platform, proxy_file, server_file,
 };
 use std::{
     os::unix::process::CommandExt,
@@ -55,8 +56,16 @@ pub enum ReleaseCommand {
         /// Can be repeated.
         #[arg(long = "cli", value_name = "KIND")]
         cli: Vec<String>,
+        /// Also the S3 server that `kermanich backup-server setup` installs, for the same kinds of machines.
+        #[arg(long)]
+        backup_server: bool,
         #[arg(long, value_name = "ADDRESS", env = "KERMANICH_MIRROR")]
         mirror: Option<String>,
+        /// Fetch the image of the proxy (Envoy) here instead of Docker Hub, such as
+        /// registry.example.com/docker-hub. It need not be trusted: every part is checked. One that wants a login
+        /// does not work yet (planned).
+        #[arg(long, value_name = "ADDRESS", env = "KERMANICH_REGISTRY")]
+        registry: Option<String>,
     },
     /// Check the signature of a release in a folder, and every file of it that lies there.
     Check { folder: PathBuf },
@@ -67,6 +76,13 @@ fn fault(t: impl Into<String>) -> Fault {
 }
 fn say(l: String) {
     eprintln!("{}", clean(&l));
+}
+/// As this release calls it, which may bring another version than this program knows.
+fn s3_server(r: &Release, kind: &str) -> Result<String, Fault> {
+    let end = if kind.ends_with("amd64") { "_Linux_x86_64.tar.gz" } else { "_Linux_arm64.tar.gz" };
+    let mut names = r.files.iter().map(|e| &e.name);
+    let n = names.find(|n| n.starts_with("versitygw_") && n.ends_with(end));
+    n.cloned().ok_or_else(|| fault(format!("release {} brings no S3 server for {kind} along", r.version)))
 }
 fn today() -> String {
     jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
@@ -109,7 +125,8 @@ pub fn run(c: ReleaseCommand, json: bool) -> Out {
             let i = index(&Where::new(mirror.as_deref())?)?;
             Ok((list(&i, json), 0))
         }
-        ReleaseCommand::Get { version, kinds, to, cli, mirror } => {
+        ReleaseCommand::Get { version, kinds, to, cli, backup_server, mirror, registry } => {
+            let registry = registry.as_deref().map(Registry::new).transpose()?;
             let from = Where::new(mirror.as_deref())?;
             let v = match version {
                 Some(v) => allowed(&from, v).map(|()| v)?,
@@ -118,8 +135,20 @@ pub fn run(c: ReleaseCommand, json: bool) -> Out {
             let kinds = if kinds.is_empty() { SERVERS.map(str::to_owned).to_vec() } else { kinds };
             let mut names: Vec<String> = kinds.iter().map(|k| server_file(v, k)).collect();
             names.extend(cli.iter().map(|k| cli_file(v, k)));
-            let f = Store::new(to)?.get(&from, &trust()?, v, &names, &mut say)?;
+            let store = Store::new(to)?;
+            let mut f = store.get(&from, &trust()?, v, &names, &mut say)?;
+            if backup_server {
+                let s3 = kinds.iter().map(|k| s3_server(&f.release, k)).collect::<Result<Vec<_>, _>>()?;
+                f = store.get(&from, &trust()?, v, &s3, &mut say)?;
+            }
             let at = f.at.display();
+            if let Some(i) = &f.release.proxy {
+                // Whoever has no Route can do without, so what is there is not in vain.
+                fetch_proxy(i, registry.as_ref(), &kinds, &f.at, &mut say).map_err(|e| {
+                    let rest = "is complete except for this image, and can be used. Without it no `Route` works on a machine without internet, and no service whose port says `protocol: http` or `grpc`";
+                    Fault::new("Download", format!("the image of the proxy is missing: {}. Release {v} in {at} {rest}", e.text)).fix(e.fix)
+                })?;
+            }
             Ok((
                 format!(
                     "Release {v} is in {at}, and its signature is good. On a server:\n\n  kermanich setup --from {at}\n"
@@ -136,8 +165,18 @@ pub fn run(c: ReleaseCommand, json: bool) -> Out {
                 f.read(n)?;
             }
             let r = &f.release;
+            // Its makers give it out, so it is not in the list. The list has its digest.
+            let (mut proxies, mut without) = (vec![], vec![]);
+            for (i, k) in r.proxy.iter().flat_map(|i| f.servers().into_iter().map(move |k| (i, k))) {
+                match proxy_of(&f, i, k)? {
+                    Some(_) => proxies.push(proxy_file(k)),
+                    None => without.push(k),
+                }
+            }
             if json {
                 let v = serde_json::json!({"version": r.version.to_string(), "made": r.made, "compiler": r.compiler, "commits": r.commits, "checked": there});
+                let mut v = v;
+                v["proxy"] = serde_json::json!(proxies);
                 return Ok((format!("{v:#}\n"), 0));
             }
             let mut t = format!("The signature of release {} of {} is good.\n", r.version, r.made);
@@ -147,6 +186,12 @@ pub fn run(c: ReleaseCommand, json: bool) -> Out {
                 there.len(),
                 r.files.len()
             );
+            proxies.iter().for_each(|n| t += &format!("The image of the proxy is here, unchanged: {n}\n"));
+            without.iter().for_each(|k| {
+                t += &format!(
+                    "The image of the proxy for {k} is not here, so no Route works there without internet.\n"
+                );
+            });
             Ok((t, 0))
         }
     }
@@ -214,6 +259,14 @@ pub fn open(from: &Path, s: &Source) -> Result<Programs, Fault> {
     };
     unpacked(&f, s)
 }
+/// The file with the image of the proxy for this kind of machine, checked. `None`: it is not there.
+fn proxy_of(f: &Folder, image: &str, kind: &str) -> Result<Option<PathBuf>, Fault> {
+    let p = f.at.join(proxy_file(kind));
+    match p.is_file() {
+        true => check_proxy(&p, image, kind).map(|()| Some(p)),
+        false => Ok(None),
+    }
+}
 fn unpacked(f: &Folder, s: &Source) -> Result<Programs, Fault> {
     let v = f.release.version;
     if let Some(w) = s.version.filter(|w| *w != v) {
@@ -231,6 +284,12 @@ fn unpacked(f: &Folder, s: &Source) -> Result<Programs, Fault> {
     for k in kinds {
         let to = work.join(k);
         f.unpack(&server_file(v, k), &to)?;
+        if let Some(i) = &f.release.proxy
+            && let Some(p) = proxy_of(f, i, k)?
+        {
+            let new = to.join(kermanich_setup::PROXY);
+            std::fs::copy(&p, &new).map_err(|e| fault(format!("{}: {e}", new.display())))?;
+        }
         folders.push(to);
     }
     Ok(Programs {
@@ -276,7 +335,19 @@ fn download(s: &Source, v: Version, kinds: &[String]) -> Result<Folder, Fault> {
     let from = Where::new(s.mirror.as_deref())?;
     allowed(&from, v)?;
     let names: Vec<String> = kinds.iter().map(|k| server_file(v, k)).collect();
-    Store::new(cache()?)?.get(&from, &trust()?, v, &names, &mut say)
+    let f = Store::new(cache()?)?.get(&from, &trust()?, v, &names, &mut say)?;
+    // Whoever has a mirror may have it because these machines do not reach the internet.
+    if let (Some(_), Some(i)) = (&s.mirror, &f.release.proxy) {
+        for k in kinds {
+            if let Err(e) = from_mirror(&from, v, i, k, &f.at) {
+                say(format!(
+                    "The mirror does not give out the image of the proxy, so the machines ask Docker Hub for it: {}",
+                    e.text
+                ));
+            }
+        }
+    }
+    Ok(f)
 }
 
 /// `None`: everything is installed already, and `setup` only looks at the rest.
@@ -310,6 +381,35 @@ pub fn for_setup(s: &Source, from: Option<&Path>) -> Result<Option<Programs>, Fa
         return Ok(Some(Programs { folders: vec![own], ..p }));
     }
     Ok(Some(p))
+}
+/// A file that lies beside the programs of a release, because few machines need it. Checked, and needs no installation.
+pub fn beside(s: &Source, from: Option<&Path>, name: &str) -> Result<PathBuf, Fault> {
+    if let Some(f) = from {
+        let f = Folder::open(f, &trust()?)?.ok_or_else(|| {
+            fault(format!("{} has no release.txt, so nobody has signed it", f.display()))
+                .fix("take a release (kermanich release get)")
+        })?;
+        if let Some(w) = s.version.filter(|w| *w != f.release.version) {
+            return Err(usage(format!("{} has release {}, not {w}", f.at.display(), f.release.version)));
+        }
+        return in_folder(&f, name);
+    }
+    let v = match (s.version, RELEASED) {
+        (Some(v), _) => v,
+        (None, Some(_)) => this(),
+        (None, None) => {
+            return Err(fault("this program is no release, so no files belong to it")
+                .fix("--version <version> to take them from a release"));
+        }
+    };
+    let from = Where::new(s.mirror.as_deref())?;
+    allowed(&from, v)?;
+    let f = Store::new(cache()?)?.get(&from, &trust()?, v, &[name.to_owned()], &mut say)?;
+    in_folder(&f, name)
+}
+fn in_folder(f: &Folder, name: &str) -> Result<PathBuf, Fault> {
+    f.read(name)?;
+    Ok(f.at.join(name))
 }
 /// For the VM of `kermanich dev`: the folder with the programs for Linux on this processor, and who vouches for them.
 pub fn for_dev(s: &Source, from: Option<&Path>) -> Result<(PathBuf, String), Fault> {

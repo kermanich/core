@@ -4,7 +4,7 @@ use cores::{Core, until};
 use kermanich_github::provider::Provider;
 use kermanich_proto::{
     ci::{Forge, Rule},
-    cluster::{ClusterReply, ClusterRequest},
+    cluster::{ClusterReply, ClusterRequest, Role},
 };
 use serde_json::{Value as Json, json};
 use std::{
@@ -97,6 +97,7 @@ async fn a_job_signs_in_and_plans_over_the_network() {
         environment: None,
         protected: false,
         namespaces: vec!["/shop".into()],
+        role: Role::Planner,
     };
     let program = kermanich();
     // What an owner does, with the command itself.
@@ -147,7 +148,7 @@ async fn a_job_signs_in_and_plans_over_the_network() {
     let login = ["ci", "login", "--server", &server, "--rule", "shop"];
     let good = token(4711);
     let o = run("job", Some(&good), &[], &login);
-    assert!(o.status.success() && both(&o).contains("may plan for /shop until"), "{}", both(&o));
+    assert!(o.status.success() && both(&o).contains("may work in /shop until"), "{}", both(&o));
     // Again, as after a lost answer.
     assert!(run("job", Some(&good), &[], &login).status.success());
     let folder = target.display().to_string();

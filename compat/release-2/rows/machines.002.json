@@ -1,0 +1,73 @@
+{
+  "address": "35.36.37.38",
+  "battery": "shop-58",
+  "blocked": "shop-52",
+  "closed": {
+    "at": 57,
+    "by": "shop-56",
+    "reason": "shop-55"
+  },
+  "dead": {
+    "at": 51,
+    "boot": "shop-48",
+    "by": "shop-49",
+    "off": true,
+    "reason": "shop-50"
+  },
+  "drain": {
+    "by": "shop-46",
+    "reason": "shop-45",
+    "until": 47
+  },
+  "key": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34
+  ],
+  "labels": {
+    "shop-39": "shop-40",
+    "shop-41": "shop-42"
+  },
+  "locked": {
+    "since": 60,
+    "why": "shop-59"
+  },
+  "name": "shop-2",
+  "node": "01jfk3v8m20000000000000001",
+  "over": [
+    "01jfk3v8m2000000000000001n",
+    "01jfk3v8m2000000000000001p"
+  ],
+  "since": 43,
+  "state": "Unreachable",
+  "why": "shop-44"
+}

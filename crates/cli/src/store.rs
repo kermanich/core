@@ -13,6 +13,9 @@ pub enum StoreCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Every version of a secret that the store names, as JSON. For `kermanich member alone`, which asks a copy.
+    #[command(hide = true)]
+    Secrets,
     /// Leave out one record that stops every member. Has to be done on every member.
     Skip {
         number: u64,
@@ -60,9 +63,11 @@ pub fn run(c: StoreCommand) -> Out {
                  back with their old data. Changes that only they had are lost.",
             )?;
             let r = kermanich_store::recover(&dir, &o).map_err(no)?;
+            let at = jiff::Timestamp::from_millisecond(r.time as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
             let mut t = format!(
-                "This machine goes on alone with everything up to revision {}, written {} ms after 1970.\n",
-                r.last, r.time
+                "This machine goes on alone with everything up to revision {}, written at {}.\n",
+                r.last,
+                at.strftime("%Y-%m-%d %H:%M:%S UTC")
             );
             if r.last > r.sure {
                 t += &format!(
@@ -75,6 +80,13 @@ pub fn run(c: StoreCommand) -> Out {
                 t += &format!("Set up again before it returns: {} ({})\n", clean(&p.name), clean(&p.address));
             }
             Ok((t + "Start it: systemctl start kermanich-core\n", 0))
+        }
+        StoreCommand::Secrets => {
+            let all = kermanich_store::content(&dir, &o, |s| {
+                kermanich_control::backup::every_secret(&kermanich_control::db::View::of(s))
+            });
+            let all = all.map_err(no)?;
+            Ok((serde_json::to_string(&all).map_err(|e| Fault::new("Store", e.to_string()))? + "\n", 0))
         }
         StoreCommand::Skip { number, yes } => {
             sure(yes, &format!("What revision {number} writes will be missing, here and on every member."))?;

@@ -1,10 +1,13 @@
 //! The courier: the only client of OpenBao. It decides who may have which version of a secret, from
 //! the placement table and from nothing that a request says, and encrypts values for one node.
 pub mod audit;
+pub mod backups;
 pub mod bao;
 pub mod bootstrap;
+pub mod brought;
 pub mod keys;
 pub mod login;
+pub mod own;
 mod token;
 
 use audit::Audit;
@@ -20,6 +23,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 type Kem = X25519HkdfSha256;
 const INFO: &[u8] = b"kermanich envelope 1";
@@ -51,6 +55,11 @@ pub struct Courier {
     pub nodes: PathBuf,
     /// Names of the keys for tokens that were seen. A version never changes.
     pub token_keys: Mutex<BTreeMap<u32, String>>,
+    /// The place of the backups and its login, as JSON.
+    pub login: PathBuf,
+    /// The same of the place from before. It only reads there.
+    pub old_login: PathBuf,
+    pub said: backups::Said,
 }
 
 fn refused(what: &str) -> Fault {
@@ -81,14 +90,15 @@ impl Courier {
             Request::NodeKey { .. }
             | Request::Envelope { .. }
             | Request::Certificate { .. }
-            | Request::Token { .. } => {
+            | Request::Token { .. }
+            | Request::BackupFile { .. } => {
                 // From the node on this machine, or from the core for a node elsewhere, whose key it has
                 // checked. Only the node itself can open the answer.
                 matches!(who, Caller::Root | Caller::Core)
             }
             // The core needs addresses and logins for alerts. Only for an object that the table lists.
             Request::Use { .. } => matches!(who, Caller::Engine | Caller::Core),
-            Request::Health | Request::Authority | Request::Mode => {
+            Request::Health | Request::Standing | Request::Authority | Request::Mode => {
                 matches!(who, Caller::Core | Caller::Root)
             }
             Request::BrokerCertificate { .. } => who == Caller::Broker,
@@ -100,6 +110,8 @@ impl Courier {
         match q {
             Request::Generate { what, keys } => self.generate(uid, &what, &keys).await,
             Request::Store { what, keys } => self.store(uid, &what, keys).await,
+            Request::Copy { from, to } => self.copy(uid, &from, &to).await,
+            Request::Show { what } => self.show(uid, &what).await,
             Request::Use { what, for_object } => self.use_by(uid, &what, &for_object).await,
             Request::Envelope { copy, node } => self.envelope(uid, &copy, &node).await,
             Request::Certificate { copy, node, csr } => self.certificate(uid, &copy, &node, &csr).await,
@@ -107,13 +119,14 @@ impl Courier {
             Request::TokenKeys => Ok(Reply::TokenKeys(self.keys_for_tokens().await?)),
             Request::NewTokenKey => self.new_token_key(uid).await,
             Request::DropTokenKeys { before } => self.drop_token_keys(uid, before).await,
-            Request::RetireMember { address } => self.retire_member(uid, &address).await,
+            Request::RetireMember { address, up } => self.retire_member(uid, &address, up.as_deref()).await,
             Request::NodeKey { node, public, identity } => self.node_key(uid, &node, &public, identity),
             Request::Forget { what, permit } => self.forget(uid, &what, &permit).await,
             Request::Exists { what } => {
                 Ok(Reply::Exists(matches!(self.read(&what).await?, Found::Values(_))))
             }
             Request::Health => Ok(Reply::Health(self.health().await)),
+            Request::Standing => Ok(Reply::Standing(self.standing().await?)),
             Request::KeyPair { what, purpose } => self.key_pair(uid, &what, purpose).await,
             Request::SignAs { what, text } => self.sign_as(uid, &what, &text).await,
             Request::SigningRequest { what, name } => self.signing_request(uid, &what, &name).await,
@@ -123,7 +136,20 @@ impl Courier {
                 self.signed(&csr, BROKER, &name, "1h").await
             }
             Request::Authority => self.authority().await,
+            Request::PageAuthority { what, name, only } => {
+                self.page_authority(uid, &what, &name, &only).await
+            }
+            Request::SignPage { authority, what, hosts, days } => {
+                self.sign_page(uid, &authority, &what, &hosts, days).await
+            }
+            Request::Mac { what, object, algorithm, text } => {
+                self.mac(uid, &what, &object, &algorithm, &text).await
+            }
+            Request::CheckPage { what, object, name } => self.check_page(uid, &what, &object, &name).await,
             Request::Mode => Ok(Reply::Mode(self.mode().await)),
+            Request::BackupFile { node, volume, number, ask } => {
+                self.backup_file(uid, &node, &volume, number, &ask).await
+            }
         }
     }
 
@@ -268,6 +294,34 @@ impl Courier {
             _ => Err(Fault::new("Exists", "this version exists with other content. Versions never change")),
         }
     }
+    /// The core has no part in it but the two names. In production a secret has one place, so nothing is copied there.
+    async fn copy(&self, uid: u32, from: &VersionRef, to: &VersionRef) -> Result<Reply, Fault> {
+        if !self.mode().await.is_test() {
+            return Err(refused("this is not a test installation, so no secret is copied"));
+        }
+        // Whoever asks again gets what the first copy holds, also when the source is gone by then.
+        match self.read(to).await? {
+            Found::Values(_) => return Ok(Reply::Ok),
+            Found::Deleted => return Err(refused("this version was deleted. Make a new version")),
+            Found::Nothing => {}
+        }
+        let values = self.must_read(from).await?;
+        let mut f = fields(to);
+        f.push(("from", from.secret.to_string()));
+        f.push(("from_version", from.version.to_string()));
+        self.log("Copy", uid, &f)?;
+        if self.create(to, &values).await? || matches!(self.read(to).await?, Found::Values(_)) {
+            return Ok(Reply::Ok);
+        }
+        Err(odd("OpenBao refused to create this version").fix("kermanich doctor"))
+    }
+    async fn show(&self, uid: u32, v: &VersionRef) -> Result<Reply, Fault> {
+        if !self.mode().await.is_test() {
+            return Err(refused("this is not a test installation, so nobody is shown a secret"));
+        }
+        self.log("Show", uid, &fields(v))?;
+        Ok(Reply::Values(self.must_read(v).await?))
+    }
     async fn forget(&self, uid: u32, what: &[VersionRef], permit: &str) -> Result<Reply, Fault> {
         if permit.is_empty() {
             return Err(refused("deleting a version needs a permit"));
@@ -309,7 +363,9 @@ impl Courier {
         let mut f = fields(v);
         f.push(("object", object.to_string()));
         self.log("Use", uid, &f)?;
-        Ok(Reply::Values(self.must_read(v).await?))
+        let values = self.must_read(v).await?;
+        own::leaves(&values)?;
+        Ok(Reply::Values(values))
     }
     async fn envelope(&self, uid: u32, copy: &Id, node: &Id) -> Result<Reply, Fault> {
         let p = self.placements()?;
@@ -324,7 +380,9 @@ impl Courier {
             let mut f = fields(v);
             f.extend([("copy", copy.to_string()), ("node", node.to_string())]);
             self.log("Envelope", uid, &f)?;
-            values.push((v.clone(), self.must_read(v).await?));
+            let of_version = self.must_read(v).await?;
+            own::leaves(&of_version)?;
+            values.push((v.clone(), of_version));
         }
         let failed = |_| Fault::new("Internal", "the envelope cannot be made");
         let bound_to = wire::encode(&(&self.installation, copy, node)).map_err(failed)?;
@@ -403,19 +461,38 @@ impl Courier {
         let from = now.as_millis() as u64;
         Ok(Reply::Certificate(Certificate { chain, ca, from, until: until * 1000 }))
     }
-    /// Nothing to do when no member has this address: a repetition, or a machine without OpenBao.
-    async fn retire_member(&self, uid: u32, address: &str) -> Result<Reply, Fault> {
-        let token = self.session.key.log_in(&self.bao, "members").await?;
-        let none = Hidden::new(vec![]);
-        let a = self.bao.call("GET", "sys/storage/raft/configuration", Some(&token), none).await?;
-        if !a.ok() {
-            return Err(odd(format!("OpenBao does not name its members: {}", a.complaint())));
-        }
-        let a: serde_json::Value = a.read()?;
-        let all = a["data"]["config"]["servers"].as_array().cloned().unwrap_or_default();
-        let here = |s: &&serde_json::Value| {
-            s["address"].as_str().and_then(|a| a.rsplit_once(':')).is_some_and(|(host, _)| host == address)
+    async fn standing(&self) -> Result<Standing, Fault> {
+        let active = match self.bao.health().await? {
+            Health::Active => true,
+            Health::Standby => false,
+            _ => return Err(odd("OpenBao is locked, or was never set up")),
         };
+        let (led, votes) = match active {
+            false => (self.session.key.somebody_leads(&self.bao, Health::Standby).await.is_ok(), vec![]),
+            true => {
+                let token = self.session.key.log_in(&self.bao, "members").await?;
+                let all = self.bao.servers(&token).await?;
+                let votes = all.iter().filter(|s| s["voter"] == true);
+                (true, votes.filter_map(host).map(str::to_owned).collect())
+            }
+        };
+        // Last: never more than what the list above was read with.
+        Ok(Standing { active, applied: self.bao.applied().await?, votes, led })
+    }
+    /// Nothing to do when no member has this address: a repetition, or a machine without OpenBao.
+    async fn retire_member(&self, uid: u32, address: &str, up: Option<&[String]>) -> Result<Reply, Fault> {
+        let token = self.session.key.log_in(&self.bao, "members").await?;
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        let all = loop {
+            let all = self.bao.servers(&token).await?;
+            let Some(why) = up.and_then(|up| no_majority_without(&all, address, up)) else { break all };
+            // One that has just joined gets its vote after about ten seconds, and then this may go.
+            if tokio::time::Instant::now() >= end {
+                return Err(Fault::new("Refused", why));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        let here = |s: &&serde_json::Value| host(s) == Some(address);
         for id in all.iter().filter(here).filter_map(|s| s["node_id"].as_str()) {
             self.log("RetireMember", uid, &[("address", address.into()), ("member", id.into())])?;
             let q = serde_json::json!({"server_id": id});
@@ -492,11 +569,14 @@ impl Courier {
     }
 
     async fn health(&self) -> Result<String, Fault> {
-        match self.bao.health().await? {
+        let health = self.bao.health().await?;
+        match health {
             Health::Active | Health::Standby => {}
             Health::Sealed => return Err(odd("OpenBao is locked").fix("journalctl -u openbao")),
             Health::NotInitialized => return Err(odd("OpenBao was never set up").fix("kermanich setup")),
         }
+        // First, because without a leader a login can fail for that reason alone.
+        self.session.key.somebody_leads(&self.bao, health).await?;
         self.session.token(&self.bao).await?;
         Ok("OpenBao is unlocked and accepts the courier".into())
     }
@@ -575,9 +655,55 @@ fn make(r: &Recipe) -> Result<Hidden, Fault> {
     Ok(Hidden::new(std::mem::take(&mut *out)))
 }
 
+fn host(server: &serde_json::Value) -> Option<&str> {
+    server["address"].as_str()?.rsplit_once(':').map(|(host, _)| host)
+}
+/// Why OpenBao would have no majority without the member at `address`. It does not look itself: `RemovePeer` in
+/// `internal/physical/raft/raft.go` of 2.7.4 removes whom it is told to, and then waits for votes that never come.
+fn no_majority_without(servers: &[serde_json::Value], address: &str, up: &[String]) -> Option<String> {
+    let votes = |s: &&serde_json::Value| s["voter"] == true;
+    // Nothing changes for the votes.
+    servers.iter().filter(votes).find(|s| host(s) == Some(address))?;
+    let rest: Vec<&str> =
+        servers.iter().filter(votes).filter_map(host).filter(|host| *host != address).collect();
+    let (there, away): (Vec<&str>, Vec<&str>) =
+        rest.iter().copied().partition(|host| up.iter().any(|u| u == host));
+    if there.len() * 2 > rest.len() {
+        return None;
+    }
+    Some(format!(
+        "OpenBao would lose its majority, and with it every secret: without {address} it counts {} votes, and {} \
+         does not answer. Leave {address} on until this has gone through",
+        rest.len(),
+        away.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn openbao_keeps_a_majority() {
+        let all = |l: &[(&str, bool)]| -> Vec<serde_json::Value> {
+            let one = |(a, v): &(&str, bool)| serde_json::json!({"address": format!("{a}:8201"), "voter": v});
+            l.iter().map(one).collect()
+        };
+        let up = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // As it happened on machines: 2 is off, and 5 has just joined and has no vote yet.
+        let mut l = [("1", true), ("2", true), ("3", true), ("5", false)];
+        let why = no_majority_without(&all(&l), "3", &up(&["1", "5"])).unwrap();
+        assert!(why.contains("counts 2 votes, and 2 does not answer"), "{why}");
+        l[3].1 = true;
+        assert_eq!(no_majority_without(&all(&l), "3", &up(&["1", "5"])), None);
+        // A dead one may go as long as the others are there.
+        assert_eq!(no_majority_without(&all(&l[..3]), "3", &up(&["1", "2"])), None);
+        // One of two dead of five, while the other one still counts.
+        let five = [("1", true), ("2", true), ("3", true), ("4", true), ("5", true)];
+        assert_eq!(no_majority_without(&all(&five), "4", &up(&["1", "2", "3"])), None);
+        // Nobody with this address, or one without a vote: nothing is lost.
+        assert_eq!(no_majority_without(&all(&l), "9", &[]), None);
+        assert_eq!(no_majority_without(&all(&[("1", true), ("5", false)]), "5", &[]), None);
+    }
     #[test]
     fn recipes() {
         let p = make(&Recipe::Password(1000)).unwrap();

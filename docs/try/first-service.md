@@ -30,23 +30,31 @@ Ready
 
 ## 2. Describe a service
 
-A folder below `targets/` holds everything that shall run in one place. Its `target.yaml` says where that is. The ID is any new one, and it never changes.
+`kermanich init` writes files to begin with:
 
 ```sh m1
-kermanich id
+kermanich init /root/web --starter service --installation home --name hello --host hello.example.com
+cd /root/web
+cat targets/home/target.yaml targets/home/hello.yaml
 ```
 
 ```out
-<id>
-```
-
-```yaml m1:/root/web/targets/home/target.yaml
-target: <id>
+Written:
+…
+target: …
 installation: home
-namespace: /web
+namespace: /hello
+…
+        image: <image>
+…
 ```
 
-Now the service. It uses a small public image, so that you do not have to build one.
+- **A folder below `targets/`** holds everything that shall run in one place.
+- **`target.yaml`** says where that is. The ID behind `target` is new, and it never changes.
+- **`hello.yaml`** is the service. Its image is a small program that comes with kermanich, so you do not have to build one.
+- **`route.yaml`** brings requests from outside to it.
+
+Make it three copies that say on which server they run, and let changes go faster than a real service should:
 
 ```yaml m1:/root/web/targets/home/hello.yaml
 kind: Service
@@ -58,17 +66,19 @@ spec:
   pod:
     containers:
       main:
-        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c]
-        args: ['mkdir /tmp/www; echo "$TEXT from $NODE" > /tmp/www/index.html; exec httpd -f -p 8080 -h /tmp/www']
-        env: {TEXT: Hello, NODE: {self: node}}
-        user: 1000
+        image: <image>
+        env: {TEXT: Hello, NAME: {self: node}}
+        user: 10001
         ports: {http: 8080}
-        resources: {cpu: 50m, memory: 16Mi}
+        resources: {cpu: 50m, memory: 64Mi}
         checks:
-          ready: {http: /, every: 1s}
+          ready: {http: /health, every: 1s}
   rollout: {firstCopyFor: 5s, watch: 1m}
----
+```
+
+Callers may come without TLS. That is enough to try it:
+
+```yaml m1:/root/web/targets/home/route.yaml
 kind: Route
 name: hello
 spec:
@@ -88,19 +98,18 @@ Every field: [Service](../reference/kinds/Service.md), [Route](../reference/kind
 ## 3. Look, then apply
 
 ```sh m1 code=2
-cd /root/web
 kermanich plan targets/home
 ```
 
 ```out
-+ Namespace/web …
-+ Route/hello  targets/home/hello.yaml:21 …
++ Namespace/hello …
++ Route/hello  targets/home/route.yaml:1 …
 …
 + Service/hello  targets/home/hello.yaml:1 …
 3 changes. Nothing was changed…
 ```
 
-The namespace `/web` is new too, so there are three. Each line names the file and the line that ask for it. `plan` never changes anything. It ends with the code 2 if there is something to do.
+The namespace `/hello` is new too, so there are three. Each line names the file and the line that ask for it. `plan` never changes anything. It ends with the code 2 if there is something to do.
 
 ```sh m1
 kermanich apply targets/home
@@ -116,7 +125,7 @@ kermanich get Service/hello
 ```
 
 ```out
-Service/hello in /web: ready
+Service/hello in /hello: ready
 …
 ```
 
@@ -137,6 +146,7 @@ curl -sS --fail --resolve hello.example.com:80:127.0.0.1 \
 
 ```out
 Hello from m1
+…
 ```
 
 ## 5. Change it
@@ -150,7 +160,7 @@ kermanich plan targets/home
 
 ```out
 ~ Service/hello
-    ~ pod.containers.main.env.TEXT  Hello -> Good evening, restarts, targets/home/hello.yaml:13 …
+    ~ pod.containers.main.env.TEXT  Hello -> Good evening, restarts, targets/home/hello.yaml:11 …
 1 change… Nothing was changed…
 ```
 
@@ -172,6 +182,7 @@ curl -sS --fail --resolve hello.example.com:80:127.0.0.1 \
 
 ```out
 Good evening from m1
+…
 ```
 
 Who changed what, and when:

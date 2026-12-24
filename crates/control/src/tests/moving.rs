@@ -34,7 +34,6 @@ fn what_cannot_work_is_refused() {
         for (text, says) in [
             (entry("addresses: [10.0.0.80]"), "nobody finds the addresses"),
             (entry("announce: {l2: {}}"), "nothing to announce"),
-            (entry("nodes: {labels: {edge: \"yes\"}}"), "only for `addresses`"),
             (with("10.0.0.80/24"), "is no address"),
             (with("10.0.0.80, 10.0.0.80"), "is there twice"),
             (with("10.0.0.2"), "is the address of the machine n1 itself"),

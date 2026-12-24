@@ -88,7 +88,7 @@ impl Controller for Services {
             set(&mut n.status, k, x);
         }
         set(&mut n.status, "names", Value::List(seen.names.iter().map(|x| x.as_str().into()).collect()));
-        set(&mut n.status, "rollout", describe_rollout(row));
+        set(&mut n.status, "rollout", describe_rollout(row, seen.facts.wanted.as_ref().ok()));
         if let (Some(a), true) = (traffic::address(&s.object), stable.is_some()) {
             let mut keys = BTreeMap::from([
                 ("host".into(), seen.names[0].as_str().into()),
@@ -260,6 +260,10 @@ fn base(a: &Assignment) -> String {
     digest(&a)
 }
 
+/// How long a version is watched before it is stable. The next one waits for the end of that.
+pub fn watch_ms(o: &Object) -> u64 {
+    duration(&o.spec, "rollout.watch", 1_800_000)
+}
 /// How many copies should run now.
 pub fn wanted(v: &View, o: &Object, now: u64) -> usize {
     let claims = v.claims(&o.id, now).into_iter();
@@ -474,7 +478,7 @@ pub fn rules(o: &Object, writes: bool) -> Rules {
         steps: steps.iter().filter_map(|s| units::share(s.as_text()?)).map(|p| p as u32).collect(),
         first_ms: duration(&o.spec, "rollout.firstCopyFor", 60_000),
         hold_ms: duration(&o.spec, "rollout.hold", 300_000),
-        watch_ms: duration(&o.spec, "rollout.watch", 1_800_000),
+        watch_ms: watch_ms(o),
         deadline_ms: duration(&o.spec, "rollout.deadline", 600_000),
         go_back: on_failure.map_or(!writes, |f| f == "goBack"),
         one_only,
@@ -910,7 +914,8 @@ fn batches(seen: &Seen, target: &str, live: &[&Copy], stopping: usize) -> Option
 fn failed(code: &str, text: &str, fix: &str) -> Step {
     Step::Failed(Fault::new(code, text).fix(fix))
 }
-fn describe_rollout(r: &RolloutRow) -> Value {
+/// `wanted`: what the files ask for now.
+fn describe_rollout(r: &RolloutRow, wanted: Option<&rollout::Known>) -> Value {
     let text = |s: &str| Value::text(s);
     let mut m = vec![("last", text(&r.last))];
     if let Some(x) = &r.run {
@@ -923,6 +928,8 @@ fn describe_rollout(r: &RolloutRow) -> Value {
             ("step", (x.step as i64).into()),
             ("since", (x.since as i64).into()),
         ]);
+        let next = wanted.filter(|w| w.version != x.to.version && r.rejected.iter().all(|b| !b.hits(w)));
+        m.extend(next.map(|w| ("follows", text(&w.version))));
     }
     let split = r.split.iter().map(|p| {
         let w = p.weight.map_or(Value::Null, |w| i64::from(w).into());

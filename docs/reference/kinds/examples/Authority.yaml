@@ -1,0 +1,7 @@
+kind: Authority
+name: letsencrypt
+spec:
+  acme:
+    directory: https://acme-v02.api.letsencrypt.org/directory
+    rehearse: https://acme-staging-v02.api.letsencrypt.org/directory
+    agreeToTerms: true

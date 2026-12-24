@@ -13,6 +13,8 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | `CheckFailed` | Its check gets no good answer | Is it the right port and path? Does it need longer to start? Then add `checks.started` |
 | `DeadlineExceeded` | A job ran longer than its `deadline` | Raise it, or find out what it waits for |
 | `ImageUnavailable` | The image could not be fetched. It is tried again | Is the registry reachable from the machine? Does it need a [login](kinds/Pod.md)? |
+| `ImageNotFound` | The registry knows no such image. Many registries also say this instead of no | Check the name and the digest. Is it private? Then it needs a [login](kinds/Pod.md) |
+| `ImageForOtherProcessor` | The image exists, but not for the processor of this machine | Build it for the one that the text names as well. An image without a list of processors is not checked: its program ends as soon as it starts |
 | `ImageRefused`, `ImageInvalid` | The registry says no, or the content does not fit the digest | Check name, digest and login |
 | `UserInvalid`, `RunsAsRoot` | The image says no usable user, or root | Set `user` to a number. If it has to be root: `relax`, with a reason |
 | `NoRoom` | No machine has enough free CPU, memory or room for volumes | `kermanich node list`. Lower `resources`, or add a machine |
@@ -35,14 +37,23 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | Name | What happened | What to do |
 |---|---|---|
 | `VolumeInUse`, `MayStillWrite`, `DiskMoves` | Another copy still writes, or the disk is on its way | Wait. If that machine is dead, say so |
-| `VolumeMissing`, `DataMissing`, `SnapshotMissing`, `SecretLost`, `KeyMissing` | What should be there is not. **Nothing new and empty is made in its place** | [A disk is dead](../operate/dead-disk.md). Do not order it again before you know why |
+| `DiskTaken` | Another machine took the image of a `ceph` volume while a program here still runs with it. What the program writes is lost | [Another machine took a disk](../alerts/volume-taken.md) |
+| `VolumeMissing`, `DataMissing`, `SnapshotMissing`, `KeyMissing` | What should be there is not. **Nothing new and empty is made in its place** | [A disk is dead](../operate/dead-disk.md). Do not order it again before you know why |
+| `KeyOnlyThere`, and `CannotTell` at a volume | A disk of `class: ceph` or `aws` should leave its machine, but the secret store has lost its key, or does not answer. The next machine could not open it, so it stays | See the sentence: it says how the program runs again where it was. Do not install or remove that machine |
+| `SecretLost` | The value of a secret is gone. Programs that have it already go on, new ones wait | [Set the lost secrets again](../operate/lost-members.md#set-the-lost-secrets-again) |
 | `VolumeProblem`, `CannotEncrypt`, `StorageFull`, `DiskFull`, `DiskTrouble` | The disk or the pool does not do what was asked | [The disk for volumes is nearly full](../alerts/volumes-full.md), `kermanich doctor` |
+| `NoBackupPlace` | A member has no login for the place of the backups, so machines cannot send theirs there | `kermanich backup setup` on that member. `systemctl status kermanich-backup-login`: it hands the login on after each start of the machine and every five minutes |
 | `NoStorage`, `BadStorage` | The Ceph cluster is not known or not usable | `kermanich storage ceph list` |
 | `NeedsSignature`, `NotApproved`, `NoApprover`, `BadApprover`, `NotAPermit` | Data would be lost, and nobody has signed, or nobody may | [Approve a loss](../operate/approvals.md) |
 | `SoftwareKey`, `LastOne`, `Approved` | A key that can be copied; the last approver cannot go; it was signed before | See the sentence |
 | `StillInUse`, `InUse`, `NotEmpty` | Something else needs it | First take away what the sentence names |
 | `NoPassword`, `WrongKeys`, `WrongSecret`, `NotImported`, `EmptyValue` | A secret does not have the keys that are needed here | `kermanich get Secret/<name>` shows which it has |
+| `RestoreFailed` | A lost database does not come back from its backups. It is tried again by itself for an hour, and then a person is asked | The text says why. The backup server has to be reachable, with a good login: [If the disks are lost](../operate/backup-server.md#if-the-disks-are-lost) |
+| `OnlyDropped` | Its server runs, and only the database in it is gone, so somebody has dropped it. Nothing is restored over a server that runs | Make a new `Postgres` with [`from:`](../operate/backup-server.md) and a moment before that |
 | `Contradiction`, `Missing`, `RoleTaken`, `NoSuchExtension`, `NoSuchVersion`, `ReservedName`, `UnknownStep` | A database cannot be made like this | Correct the `Postgres` object |
+| `NoBackup`, `BadSource`, `NoSource`, `LongName`, `NotMoved` | `backup`, `from`, `movedTo` or the name of a database does not fit. Only with the class `production` (planned) | Correct the `Postgres` object as the sentence says |
+| `NotUnderstood` | An entry in the state of a database cannot be read. It says which backups are still needed, so nothing is changed; programs go on. A deleted database stays until the entry can be read | Did an older release take over from a newer one? Go back to the newer one |
+| `NotInBackup`, `OtherCopy` | The backup or the copy does not hold the database that was expected, so nothing was taken over (planned) | Is it the right object in `from`? |
 
 ## Files and commits
 
@@ -72,12 +83,14 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | `NoToken`, `NoTokenKey`, `NoIssuer`, `NotPublished`, `TooEarly` | Tokens for others are not set up, or a key is still needed | [Tokens for others](../operate/tokens.md) |
 | `OverLimit`, `TooMany`, `TooLarge`, `TooLong` | More than a limit allows | [Limits](limits.md) |
 | `NoReason` | This needs a word why | Add `--why` |
+| `WhichOne` | Several earlier namespaces with this name have left backups | Name one of those in the sentence: `--old <ID>` |
 
 ## Machines and members
 
 | Name | What happened | What to do |
 |---|---|---|
-| `NoLeader`, `NotLeader`, `Unavailable` | No member leads at this moment | Wait some seconds. If it stays: [Members are lost](../operate/lost-members.md) |
+| `NoLeader`, `NotLeader`, `Unavailable` | No member leads at this moment. From `kermanich doctor` about OpenBao: the one on this machine has no contact | Wait some seconds. If it stays: [Members are lost](../operate/lost-members.md), and for OpenBao alone [its last part](../operate/lost-members.md#only-openbao-has-no-contact) |
+| `SecretsMissing`, `SecretsNotKnown` | `kermanich member alone` found on a copy that a secret is missing on this machine, or could not find out. **Nothing was changed** | Keep the disks of the other members: [The last one goes on alone](../operate/lost-members.md#3-let-the-last-one-go-on-alone) |
 | `Unreachable`, `Timeout`, `Silent`, `NoStore`, `NotReached` | No answer. **That does not say whether something was done** | Look before you repeat it. Does `kermanich-core` run? |
 | `BadToken`, `BadCode`, `WrongCode`, `NotAccepted`, `Late`, `NeedsKeys` | A machine wants to join, and token or code are wrong or too old | Begin again: [Add a machine](../operate/add-machine.md) |
 | `BadAddress`, `BadTunnelKey`, `NoNodeKey`, `Full` | The address or the key of a machine cannot be used | See the sentence |
@@ -97,8 +110,24 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | `OpenBaoDown`, `OpenBao`, `NotSure` | OpenBao does not answer or is locked | `systemctl status openbao`, `kermanich doctor` |
 | `NoKey` | The secret of a Postgres server has no usable key for orders to its copies. Only with the class `production` (planned) | |
 | `NoAudit` | It could not be written down who gets a secret, so nobody gets it | Room on the disk of the member |
+| `BackupMissing` | The backup that you chose in `kermanich answer … from-backup` is not there any more, or this volume cannot begin with it. Nothing was made | The question comes again and names the backup that there is. [Backup of volumes](../operate/volume-backup.md#3-bring-it-back) |
+| `NoMemory` | The machine is too small to bring so many files back | It needs about 1 GB for each million files. Take a larger machine, or `create-empty` |
 | `NoPlacements`, `NotStored` | The courier does not know the copy or the value yet | Wait. If it stays: does the core run? |
 | `Backup`, `Setup`, `Damaged` | The backup or the setup did not go through | See the sentence. `kermanich setup` can be repeated |
+
+## Names and certificates
+
+[Certificates](../operate/certificates.md) tells the whole way, and [this page](../alerts/certificate.md) what to do when one runs out. Meanwhile the old certificate stays in use, and the next try comes by itself, later each time.
+
+| Name | What happened | What to do |
+|---|---|---|
+| `NotReachable` | For an hour the name did not lead to your machines from outside, or somebody else answered there | Do the records of the name show the addresses of the `Entry`? Is port 80 open from the internet? |
+| `Zone` | The record that proves the name could not be written, or the servers of the zone do not all show it | The sentence names the server or the secret. Look at the `Zone` with `kermanich get` |
+| `NameServer` | Your name server does not answer, or says no to the change | Is the address right? May this key change the zone? The log of the name server says more |
+| `Cloudflare` | Cloudflare says no | May the token edit the DNS of this one zone, and is the number of the zone right? |
+| `BadCertificate` | A certificate that you brought cannot be used | The sentence says what is wrong: the order of the chain, a key that does not belong to it, another name, or an end that has passed |
+| `AlreadyReplaced` | The service was told before that this certificate has been renewed | Nothing. The next try leaves that out |
+| `NoAuthority` | There is no common root yet | It is made with the first `Route`. After an upgrade it comes only after `kermanich upgrade finish` |
 
 ## Releases
 
@@ -129,6 +158,7 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 
 | Name | What happened | What to do |
 |---|---|---|
+| `NotClear` | Two machines have this name, for instance after a restore onto a new one. The text has their IDs | The same command with the ID in place of the name |
 | `NotFound` | There is nothing with this name | Spelling, and the namespace: `-n /shop` |
 | `BadName`, `BadRequest`, `Usage` | It cannot be understood as you wrote it | The sentence says what is expected |
 | `Refused` | It was understood, and does not go. The sentence says why | |
@@ -148,9 +178,23 @@ Where you meet them: `kermanich why`, `kermanich get`, the history, the console,
 | `PatchedByOther` | Somebody else is trying something out in this target | Wait, or ask them for `kermanich patch drop` |
 | `NotServed` | The change is written, and a program does not run with it | `kermanich logs` of the program that is named |
 | `NotServedYet` | The change is written, and within the time of `--wait` it did not serve yet | It goes on. `kermanich status` shows it |
+| `Held`, `DiskClosed`, `VolumeClosed` | The namespace is being captured. Until its disks are copied, nothing starts that uses them | Wait. `kermanich env captures` shows how far it is |
+| `NotClosed`, `NotThere` | A disk was opened, or its copy is not there. The capture goes on from what is true now, or gives up | Wait, then look at `kermanich env captures` |
+| `NoCapture` | The capture that the pool names is not there, or is not ready | `kermanich env captures`, then correct `capture` in the `TestPool` |
+| `NeverReady` | Three environments in a row did not get ready, so the pool makes no more | The sentence says what was wrong with the last one. Repair it, make another capture and name that one in the pool |
+| `NoEnvironment` | None was free within the time of `--wait` | `kermanich env list` shows who has them. Wait longer, or raise `most` |
+| `NotReady` | The environment is being made or reset | Wait: `kermanich env list` |
+| `NotYours`, `NotTaken` | Somebody else has it, or nobody, for example because the time was over | `kermanich env take` |
+| `Unfit`, `Leaving`, `DiskGone` | The environment, or its pool, is on its way out | Take another one |
+| `NotInEnvironment`, `InEnvironment` | This cannot be changed in an environment, because all of them share it or it was not captured | Do it in the namespace that was captured, and make another capture |
+| `WaitsForSignature` | What a test wants to change would delete data | Take another way in the test, or let somebody sign: `kermanich approve` |
+| `NotText` | The value of this secret is not text, so a test library cannot get it | Let the program there use it |
+| `InPool` | The pool makes and throws away this environment itself | Give it back: `kermanich env give` |
+| `TooOld` | The agent on that machine does not know test environments | [Upgrade](../operate/upgrade.md) it |
+| `GivenUp` | The capture could not be finished. Everything runs again | The sentence says why. `kermanich env drop <name> --namespace <namespace>`, and try again |
 | `PatchUnreadable` | The core cannot read what was patched. The target stays as it is | `kermanich patch drop` goes back to the files |
 | `Detached` | The folder of the target has left its repository | Bring it back |
-| `OldFormat` | The upgrade is not finished | `kermanich upgrade finish` |
+| `EngineTooOld` | An engine is older than the core and does not know this order | Install the engine of this release: [Upgrade, and back](../operate/upgrade.md) |
 
 ## A mistake of ours, or a broken installation
 

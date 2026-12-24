@@ -1,5 +1,5 @@
 //! The completion as the shells on this machine run it, and the man pages as a reader of man pages sees them.
-//! A shell that is not here is left out, and the test says so.
+//! A shell that is not here is left out, and the test says so. `KERMANICH_TEST_SHELLS="bash zsh"`: these have to be here.
 use std::{
     fs,
     path::PathBuf,
@@ -13,6 +13,8 @@ fn has(program: &str) -> bool {
         Command::new("sh").args(["-c", &format!("command -v {program}")]).stdout(Stdio::null()).status();
     let there = there.is_ok_and(|s| s.success());
     if !there {
+        let needed = std::env::var("KERMANICH_TEST_SHELLS").unwrap_or_default();
+        assert!(!needed.split_whitespace().any(|n| n == program), "{program} is not here, and has to be");
         eprintln!("{program} is not on this machine: not tested");
     }
     there

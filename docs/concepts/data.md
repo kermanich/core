@@ -42,7 +42,7 @@ A signature works for that one step, once. Nobody can use it for the next delete
 | An older version of a program | [Back](rollouts.md) at any time. It has no data |
 | Everything else that was signed away | Not at all |
 
-**kermanich makes no backup of the content of volumes and databases** (planned). Its [own backup](../operate/backup.md) has your wishes and your secrets, and none of your data.
+**A volume has backups when you write `backup:` to it**, into the bucket of `kermanich backup setup`: [Backup of volumes](../operate/volume-backup.md). A `Postgres` has none yet (planned), so take copies with `pg_dump`. The [backup of the installation](../operate/backup.md) itself has your wishes and your secrets, and none of your data.
 
 ## When a machine is gone
 

@@ -1,4 +1,4 @@
-//! Jobs of a CI system: which may plan, and how one proves that it is such a job.
+//! Jobs of a CI system: which may plan or test, and how one proves that it is such a job.
 //!
 //! Prior art: how AWS and Vault take these tokens, and what went wrong there. Their rules compare the `sub` claim,
 //! often with a `*` in it, so that a branch or a repository with a chosen name fits. GitHub changed what is in `sub`
@@ -29,6 +29,11 @@ const LASTS: u64 = 15 * MINUTE;
 /// A token of which nobody takes a second one. Longer than any forge lets it live after it was made for us:
 /// `oidc::check` refuses those that were made more than ten minutes ago.
 const REMEMBERED: u64 = 60 * MINUTE;
+/// No job runs for longer, whatever it holds.
+const LONGEST: u64 = 24 * 60 * MINUTE;
+/// So much of the hash of its key stands in the name of a job that tests: 128 bits. The name decides whose environment is
+/// whose, so nobody may ever get that of another, not by chance and not by trying keys.
+const NUMBER: usize = 32;
 /// Jobs of one rule at once.
 const JOBS: usize = 50;
 /// Events of GitHub in which the files that run come from a branch that somebody of the repository has pushed.
@@ -78,18 +83,47 @@ impl Row for JobRow {
     }
 }
 
-/// The name of a job that has proven this key and may still plan.
+/// The name of a job that has proven this key and may still do something.
 pub fn by_key(v: &View, key: &PublicKey, now: u64) -> Option<String> {
     let j = v.row::<JobRow>(&key.fingerprint()).filter(|j| j.until > now)?;
-    v.row::<RuleRow>(&j.rule).map(|r| r.name + BY_JOB)
+    v.row::<RuleRow>(&j.rule).map(|r| name(&r, &j))
 }
-pub fn rights(v: &View, rule: &str) -> Vec<GrantRow> {
+/// Jobs that test hold environments, so each of them has a name of its own: `shop`, 32 letters of its key, ` (ci)`.
+fn name(r: &RuleRow, j: &JobRow) -> String {
+    match r.is.role {
+        Role::Tester => {
+            // Every fingerprint begins with the same letters.
+            let hash = j.key.strip_prefix("SHA256:").unwrap_or(&j.key);
+            format!("{} {}{BY_JOB}", r.name, hash.get(..NUMBER).unwrap_or(hash))
+        }
+        _ => format!("{}{BY_JOB}", r.name),
+    }
+}
+/// The rule through which a job came, and for everybody else the name itself. All jobs of a rule count as one person.
+pub fn side(who: &str) -> &str {
+    who.strip_suffix(BY_JOB).map_or(who, |w| w.split_once(' ').map_or(w, |x| x.0))
+}
+/// A job that tests stays as long as it has an environment, and long enough afterwards to take the next one.
+pub fn stays(v: &View, tx: &mut Tx, who: &str, until: Option<u64>) {
+    let Some(r) = who.strip_suffix(BY_JOB).and_then(|_| v.row::<RuleRow>(side(who))) else { return };
+    let its = v.rows::<JobRow>("").into_iter().filter(|j| j.rule == r.name && j.until > tx.now);
+    if let Some(mut j) = its.into_iter().find(|j| name(&r, j) == who) {
+        let next = until.unwrap_or(0).max(tx.now + LASTS).min(j.since + LONGEST);
+        // Each question of whoever waits comes here. One write in a minute is enough.
+        if j.until.abs_diff(next) >= MINUTE {
+            j.until = next;
+            tx.put(j);
+        }
+    }
+}
+pub fn rights(v: &View, who: &str) -> Vec<GrantRow> {
+    let rule = side(who);
     let Some(r) = v.row::<RuleRow>(rule) else { return vec![] };
     let grant = |n: &String| GrantRow {
         rev: 0,
         person: rule.into(),
         namespace: n.clone(),
-        role: Role::Planner,
+        role: r.is.role,
         by: r.by.clone(),
         since: r.since,
     };
@@ -126,6 +160,9 @@ fn good(r: &Rule) -> Told<()> {
     }
     let path =
         |n: &String| n == "/" || n.strip_prefix('/').is_some_and(|n| n.split('/').all(|p| !p.is_empty()));
+    if !matches!(r.role, Role::Planner | Role::Tester) {
+        return Err(bad("a job is a planner or a tester, and nothing else"));
+    }
     if r.namespaces.is_empty() || !r.namespaces.iter().all(path) {
         return Err(bad("write a namespace such as /shop"));
     }
@@ -262,7 +299,8 @@ impl SignIn {
             if all.iter().filter(|j| j.rule == rule && j.until > now).count() >= JOBS {
                 return Err(crowded());
             }
-            all.iter().filter(|j| j.since + REMEMBERED < now).take(100).for_each(|j| tx.drop_row(j.clone()));
+            let old = |j: &&JobRow| j.since + REMEMBERED < now && j.until <= now;
+            all.iter().filter(old).take(100).for_each(|j| tx.drop_row(j.clone()));
             let what = words(&r, &claims);
             let d = [
                 ("rule", rule.into()),
@@ -319,6 +357,9 @@ fn allow(v: &View, tx: &mut Tx, who: &str, r: &Rule) -> Told<()> {
         return Err(Fault::new("UpgradeNotFinished", "older cores do not know rules for CI")
             .fix("kermanich upgrade finish"));
     }
+    if r.role == Role::Tester {
+        crate::words::ready(v, "the role `tester`")?;
+    }
     let old = v.row::<RuleRow>(&r.name);
     // Whoever came in did so under the old conditions.
     v.rows::<JobRow>("").into_iter().filter(|j| j.rule == r.name).for_each(|j| out(tx, j));
@@ -327,7 +368,11 @@ fn allow(v: &View, tx: &mut Tx, who: &str, r: &Rule) -> Told<()> {
         ("project", format!("{} ({})", r.project, r.number).into()),
         ("namespaces", r.namespaces.join(" ").into()),
     ];
-    tx.audit(None, "CI allowed to plan", Value::map(d));
+    tx.audit(
+        None,
+        if r.role == Role::Tester { "CI allowed to test" } else { "CI allowed to plan" },
+        Value::map(d),
+    );
     let rev = old.map_or(0, |o| o.rev);
     tx.put(RuleRow { rev, name: r.name.clone(), is: r.clone(), by: who.into(), since: tx.now });
     Ok(())

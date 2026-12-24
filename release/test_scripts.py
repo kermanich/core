@@ -3,7 +3,7 @@
 import functools, hashlib, http.server, importlib.util, io, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, tomllib, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LINUX = all(shutil.which(p) for p in ["dpkg-deb", "apt-ftparchive", "gpg", "gpgv", "apt-get"])
+MISSING = [p for p in ["dpkg-deb", "apt-ftparchive", "gpg", "gpgv", "apt-get", "xz"] if not shutil.which(p)]
 # Stands for the list of the images of `kermanich-hello`.
 INDEX = b"{}"
 HELLO = "sha256:" + hashlib.sha256(INDEX).hexdigest()
@@ -37,7 +37,7 @@ class Scripts(unittest.TestCase):
         write(f"{self.t}/keys", keys)
         self.keys = keys
 
-    def built(self, to, inside=None, version="0.3.0", aws=("kermanich-broker-aws", "kermanich-engine-aws", "aws.types"), image=None, ok=True):
+    def built(self, to, inside=None, version="0.3.0", aws=("kermanich-broker-aws", "kermanich-engine-aws", "aws.types"), image=None, proxy=f"docker.io/envoyproxy/envoy@sha256:{'e' * 64}", database=None, named=None, ok=True):
         tools = dict(re.findall(r"^([A-Z]+)=(.*)$", open(f"{HERE}/toolchain").read(), re.M))
         servers = ["kermanich", "kermanich-core", "kermanich-courier", "kermanich-node", "kermanich-hold", "kermanich-engine-postgres", "kermanich-ui", "manifest.json"]
         image, tar = image or HELLO, io.BytesIO()
@@ -46,10 +46,11 @@ class Scripts(unittest.TestCase):
             i = tarfile.TarInfo("blobs/" + HELLO.replace(":", "/"))
             i.size = len(INDEX)
             t.addfile(i, io.BytesIO(INDEX))
-        body = f"#!/bin/sh\necho kermanich {version}\n# {inside or self.keys}\n# ghcr.io/kermanich/hello@{image}\n# {no_image}"
+        body = f"#!/bin/sh\necho kermanich {version}\n# {inside or self.keys}\n# ghcr.io/kermanich/hello@{image}\n# {no_image}\n# {proxy}\n# docker.io/library/postgres@sha256:{'d' * 64}"
+        engine = body + "".join(f"\n# docker.io/library/postgres@{x}" for x in (named if named is not None else [database] if database else []))
         for cpu in ["amd64", "arm64"]:
             for n in servers:
-                write(f"{to}/built/server-linux-{cpu}/{n}", body, 0o755)
+                write(f"{to}/built/server-linux-{cpu}/{n}", engine if n == "kermanich-engine-postgres" else body, 0o755)
             for n in aws:
                 write(f"{to}/built/server-linux-{cpu}/{n}", body, 0o755)
             write(f"{to}/built/server-linux-{cpu}/images.tar", tar.getvalue())
@@ -57,7 +58,12 @@ class Scripts(unittest.TestCase):
             write(f"{to}/built/cli-macos-{cpu}/kermanich", body, 0o755)
             write(f"{to}/others/openbao_{tools['OPENBAO']}_linux_{cpu}.tar.gz", "bao")
             write(f"{to}/others/gobgp_{tools['GOBGP']}_linux_{cpu}.tar.gz", "bgp")
+            write(f"{to}/others/restic_{tools['RESTIC']}_linux_{cpu}", "restic")
         write(f"{to}/others/openbao-{tools['OPENBAO']}-source.tar.gz", "source")
+        for cpu in ("x86_64", "arm64"):
+            write(f"{to}/others/versitygw_v{tools['VERSITYGW']}_Linux_{cpu}.tar.gz", "s3")
+        if database:
+            write(f"{to}/built/postgres", database + "\n")
         commits = "".join(f"commit {r} {'%040x' % i}\n" for i, r in enumerate(["sdk", "core", "node", "postgres", "ui", "aws"]))
         for n, b in [("hello", HELLO + "\n"), ("version", version + "\n"), ("day", "2026-12-20\n"), ("compiler-linux", "rustc 1.100.1\n"), ("compiler-macos", "rustc 1.100.1\n"), ("commits", commits)]:
             write(f"{to}/built/{n}", b)
@@ -150,6 +156,44 @@ class Scripts(unittest.TestCase):
         self.assertIn("names the image", self.built(f"{self.t}/b", image="sha256:" + "1" * 64, ok=False))
         self.assertIn("names the image", self.built(f"{self.t}/c", image="sha256:" + "0" * 64, ok=False))
 
+    def test_the_list_names_the_proxy_of_the_agents(self):
+        said = open(self.built(f"{self.t}/a") + "/release.txt").read().splitlines()
+        self.assertIn(f"proxy docker.io/envoyproxy/envoy@sha256:{'e' * 64}", said)
+        # `release get` would fetch one, and the agent would ask for another.
+        self.assertIn("and not one", self.built(f"{self.t}/b", proxy="none", ok=False))
+        two = " ".join(f"docker.io/envoyproxy/envoy@sha256:{c * 64}" for c in "ab")
+        self.assertIn("and not one", self.built(f"{self.t}/c", proxy=two, ok=False))
+
+    def test_github_runs_every_part_of_the_check(self):
+        text, flow = open(f"{HERE}/check.sh").read(), open(f"{HERE}/../.github/workflows/test.yml").read()
+        parts = re.search(r'^PARTS="(.*)"$', text, re.M)[1].split()
+        self.assertEqual(re.search(r"^ +part: \[(.*)\]$", flow, re.M)[1].split(", "), parts)
+        self.assertIn("PART: ${{ matrix.part }}", flow)
+        self.assertNotIn("continue-on-error", flow)
+        for p in parts:
+            self.assertIn(f"if part {p}; then", text)
+        # A wrong name is no reason to test nothing and to say that all is good.
+        self.assertIn("there is no part", run("check.sh", "core", env={"PART": "test"}, ok=False))
+
+    def test_the_engine_names_the_database_of_the_archive_or_none(self):
+        """An engine that names an image of ours accepts `class: production`."""
+        # The list of `kermanich-hello` stands for our image here: it is in the archive, and nothing else is.
+        self.built(f"{self.t}/a", database=HELLO)
+        for n, (database, named, says) in enumerate([
+            (None, [HELLO], "names the images"),  # opens the class, and nobody meant to
+            (HELLO, [], "names the images"),
+            (HELLO, [HELLO, "sha256:" + "2" * 64], "names the images"),
+            ("sha256:" + "3" * 64, None, "lacks sha256:333"),
+        ]):
+            self.assertIn(says, self.built(f"{self.t}/b{n}", database=database, named=named, ok=False))
+
+    def test_no_release_opens_what_is_not_finished(self):
+        write(f"{self.t}/parts/config-amd64.json", "{}")
+        env = {"WITHOUT_AWS": "1", "POSTGRES": f"{self.t}/parts"}
+        self.assertIn("no release may open it", run("build.sh", "0.3.0", f"{self.t}/out", env=env, ok=False))
+        self.assertIn("is not whole", run("build.sh", "tree", f"{self.t}/out", env=env | {"POSTGRES": self.t}, ok=False))
+        self.assertFalse(os.path.exists(f"{self.t}/out"))
+
     def test_nothing_of_ours_needs_an_image_from_docker_hub(self):
         """Whoever begins with kermanich gets everything from one place, and nobody counts their downloads. What stands here
         still comes from there. A line that is no longer true fails as well."""
@@ -157,20 +201,26 @@ class Scripts(unittest.TestCase):
             "core/release/toolchain": "the compiler",
             "node/crates/node/src/settings.rs": "Envoy, as its authors publish it",
             "node/crates/test-core/src/make.rs": "tests of the agent that need a shell and a real web server",
-            "postgres/src/names.rs": "Postgres, until our own image of it is published",
+            "postgres/src/names.rs": "Postgres of `class: dev`, as its makers publish it",
             "postgres/e2e/one-copy/run.sh": "Postgres", "postgres/e2e/backup/run.sh": "Postgres",
             "core/e2e/members/join.sh": "a shell that prints a secret from a file",
+            "core/e2e/members/lost.sh": "the same, and a program that goes on without its key",
+            "core/e2e/testing/shop/counter.yaml": "a shell that counts on a disk",
+            "core/e2e/aws/real/volume.yaml": "a shell that writes to a disk and says how large it is",
             # Until these pages use our own.
-            "core/docs/develop/packages.md": "", "core/docs/develop/look-inside.md": "", "core/docs/try/first-service.md": "",
+            "core/docs/develop/packages.md": "", "core/docs/develop/look-inside.md": "",
             "core/docs/operate/dead-machine.md": "", "core/docs/operate/restore.md": "", "core/docs/alerts/volumes-full.md": "",
-            "core/docs/reference/known-faults.md": "",
-            **{f"core/docs/develop/{p}.md": "" for p in ["web", "change", "database", "health", "jobs", "settings", "volumes"]},
+            "core/docs/operate/dead-disk.md": "",
+            **{f"core/docs/develop/{p}.md": "" for p in ["database", "health", "jobs", "settings"]},
         }
         root, found = os.path.abspath(f"{HERE}/../.."), set()
         repos = [r for r in ["core", "sdk", "node", "postgres", "ui", "aws"] if os.path.isdir(f"{root}/{r}")]
         for r in repos:
             for d, folders, files in os.walk(f"{root}/{r}"):
                 folders[:] = [f for f in folders if f not in ("target", ".git", "vendor")]
+                # What engines of earlier releases wrote, word for word. A test compares it, and nothing loads the image.
+                if os.path.relpath(d, root) == "postgres/tests/published":
+                    folders[:] = []
                 for n in files:
                     p = os.path.join(d, n)
                     if os.path.islink(p) or os.path.getsize(p) > 4 << 20:
@@ -180,6 +230,40 @@ class Scripts(unittest.TestCase):
                         if not slash or host == "docker.io" or not re.search(r"[.:]", host):
                             found.add(os.path.relpath(p, root))
         self.assertEqual(sorted(found), sorted(f for f in still if f.split("/")[0] in repos))
+
+    def test_curl_reads_no_file_of_the_user(self):
+        """`curl` can take settings and logins from files in the home folder of whoever runs it. Ours never does: `-q` comes
+        first, which leaves the settings out, and nothing asks for the logins. Lines that people read are not calls."""
+        root, bad, seen = os.path.abspath(f"{HERE}/../.."), [], 0
+        call = re.compile(r"""(?<![\w.-])curl(?=\s+["'$@-]|\s+https?:)(\s+-q\s)?""")
+        rust = re.compile(r"""Command::new\("(?:[\w/]*/)?curl"\)(.{0,600})""", re.S)
+        for r in ["core", "sdk", "node", "postgres", "ui", "aws"]:
+            for d, folders, files in os.walk(f"{root}/{r}/"):
+                folders[:] = [f for f in folders if f not in ("target", ".git", "vendor", "node_modules")]
+                for n in files:
+                    p = os.path.join(d, n)
+                    if os.path.islink(p) or not n.endswith((".rs", ".sh", ".in", ".py", ".yml", ".yaml")):
+                        continue
+                    text = open(p, encoding="utf8").read()
+                    # This word is made of two here, so that this file does not find itself.
+                    if "--net" "rc" in text or (n != "install.sh.in" and "--no-net" "rc" in text):
+                        bad.append(f"{p}: a file with logins")
+                    for m in rust.finditer(text):
+                        seen += 1
+                        first = re.search(r'"([^"]*)"', re.sub(r"//.*", "", m[1]))
+                        if not first or first[1] != "-q" or '"-n"' in m[1]:
+                            bad.append(f"{p}: {m[0][:80]}")
+                    for l in text.splitlines():
+                        if l.lstrip().startswith(("#", "//")):
+                            continue
+                        for m in call.finditer(l):
+                            seen += 1
+                            words = re.split(r"[|;&]", l[m.end():])[0].split()
+                            # `-n` is the short word for the file with logins.
+                            if not m[1] or any(re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", w) for w in words):
+                                bad.append(f"{p}: {l.strip()[:120]}")
+        self.assertEqual(bad, [])
+        self.assertGreater(seen, 40)
 
     def test_types_of_aws_are_those_of_the_commit(self):
         folder = "sources/CloudFormationSchema/us-east-1"
@@ -227,6 +311,58 @@ class Scripts(unittest.TestCase):
         self.assertIn("is no release", run("check-keys.py", d, f"{self.t}/keys", ok=False))
         write(f"{self.t}/one", self.keys.splitlines()[0])
         self.assertIn("one main and one spare", run("check-keys.py", a, f"{self.t}/one", ok=False))
+
+    def test_nothing_for_tests_is_ever_signed(self):
+        def tar(files, mode="w"):
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode=mode) as t:
+                for n, body, may in files:
+                    i = tarfile.TarInfo(n)
+                    i.size, i.mode = len(body), may
+                    t.addfile(i, io.BytesIO(body))
+            return b.getvalue()
+
+        def blob(body):
+            return "blobs/sha256/" + hashlib.sha256(body).hexdigest(), body, 0o644
+
+        def refused(name, said, change):
+            out = self.built(f"{self.t}/{name}")
+            f = f"{out}/kermanich-0.3.0-linux-amd64.tar.gz"
+            with tarfile.open(f) as t:
+                files = [(m.name, t.extractfile(m).read(), m.mode) for m in t]
+            write(f, tar(change(files), "w:gz"))
+            self.assertIn(said, run("check-keys.py", out, f"{self.t}/keys", ok=False), name)
+
+        image = lambda *more: lambda files: [(n, tar([blob(b"{}"), *more]) if n == "images.tar" else b, m) for n, b, m in files]
+        layer = lambda *files: blob(tar(files, "w:gz"))
+        refused("beside", "acme-sim does not belong there", lambda f: [*f, ("acme-sim", b"x", 0o755)])
+        refused("layer", "the program usr/local/bin/acme-sim belongs in no image", image(layer(("usr/local/bin/acme-sim", b"x", 0o755))))
+        refused("hidden", "the program usr/share/data belongs in no image", image(layer(("usr/share/data", b"\x7fELF", 0o644))))
+        refused("odd", "nobody can read blobs/sha256/", image(blob(b"what is this")))
+        refused("linked", "kermanich-core: has crates/acme/src/sim.rs in it", lambda f: [(n, b + b"crates/acme/src/sim.rs" if n == "kermanich-core" else b, m) for n, b, m in f])
+        refused("agent", "kermanich-hello: has crates/dns/src/sim.rs in it", image(layer(("usr/local/bin/kermanich-hello", b"crates/dns/src/sim.rs", 0o755))))
+        a = self.built(f"{self.t}/a")
+        write(f"{a}/acme-sim", "x")
+        self.assertIn("acme-sim: does not belong in a release", run("check-keys.py", a, f"{self.t}/keys", ok=False))
+
+    def test_every_simulator_is_known_to_the_check(self):
+        """Code that is there only with a `feature` for tests has to have a name by which check-keys.py finds it."""
+        text = open(f"{HERE}/check-keys.py").read()
+        known = re.compile("".join(re.findall(r'rb"(.*)"', text[text.index("FOR_TESTS = "):text.index("def for_tests")])))
+        root, found = os.path.realpath(f"{HERE}/../.."), 0
+        for r in ["sdk", "core", "node", "postgres", "ui", "aws"]:
+            for at, dirs, files in os.walk(f"{root}/{r}"):
+                dirs[:] = [d for d in dirs if d not in ("target", ".git", "node_modules")]
+                for f in (f"{at}/{f}" for f in files if f.endswith(".rs")):
+                    if "/examples/" in f:
+                        self.assertTrue(known.search(os.path.relpath(f, f"{root}/{r}")), f)
+                        found += 1
+                    for m in re.findall(r'#\[cfg\((?:any\(test, )?feature = "[^"]+"\)+\]\s*(?:pub(?:\([a-z]+\))? )?mod (\w+);', open(f).read()):
+                        path = f"{os.path.relpath(at, f'{root}/{r}')}/{m}.rs"
+                        self.assertTrue(known.search(path), f"{path} is only for tests, and check-keys.py would not notice it")
+                        found += 1
+        if os.path.isdir(f"{root}/aws"):
+            self.assertGreater(found, 6)
 
     def test_only_our_keys_sign(self):
         f = f"{self.t}/release.txt"
@@ -282,7 +418,19 @@ class Scripts(unittest.TestCase):
         if shutil.which("ruby"):
             subprocess.run(["ruby", "-c"], input=f, text=True, check=True, stdout=subprocess.DEVNULL)
 
-    @unittest.skipUnless(LINUX, "needs the tools of Debian")
+    def test_apt_says_what_is_missing_before_it_makes_anything(self):
+        os.makedirs(f"{self.t}/bin")
+        os.makedirs(f"{self.t}/none")
+        for p in ["bash", "dirname", "mkdir"]:
+            os.symlink(shutil.which(p), f"{self.t}/bin/{p}")
+        for p in ["apt-ftparchive", "gzip", "gpg"]:
+            write(f"{self.t}/bin/{p}", "#!/bin/sh\n")
+            os.chmod(f"{self.t}/bin/{p}", 0o755)
+        said = run("apt.sh", f"{self.t}/none", f"{self.t}/get", "a key", ok=False, env={"PATH": f"{self.t}/bin"})
+        self.assertIn("missing: xz. On Debian and Ubuntu: sudo apt-get install", said)
+        self.assertFalse(os.path.exists(f"{self.t}/get"))
+
+    @unittest.skipIf(MISSING, f"missing: {', '.join(MISSING)}")
     def test_debian_packages_and_apt(self):
         a = self.built(f"{self.t}/a")
         self.assertIn("not signed", run("debs.sh", a, f"{self.t}/x", ok=False))
@@ -452,4 +600,6 @@ while [ "$1" != -o ]; do shift; done; echo 'echo "install $*" >> {a}/calls; cp {
 
 
 if __name__ == "__main__":
+    if MISSING:
+        print(f"skipped: the test of the packages and of the apt repository. Missing: {', '.join(MISSING)}. On Debian and Ubuntu: sudo apt-get install apt-utils gnupg gpgv xz-utils", file=sys.stderr)
     unittest.main(warnings="ignore")

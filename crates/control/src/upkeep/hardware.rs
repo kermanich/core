@@ -164,7 +164,8 @@ fn disk(d: &Disk, clock: u64, say: &mut impl FnMut(String, Grade, String, &'stat
     if let Some(first) = s.failing.first() {
         say(key("failing"), Grade::Serious, format!("the disk {name} fails: {}", plain(first)), REPLACE, 0);
     }
-    let spare = s.spare.filter(|(left, limit)| left <= limit);
+    // Disks of a cloud know nothing of spare room and say 0 of 0. One where it is used up also says that it fails.
+    let spare = s.spare.filter(|(left, limit)| *limit > 0 && left <= limit);
     if spare.is_some() || s.worn.is_some_and(|w| w >= WORN) {
         let how = match (spare, s.worn) {
             (Some((left, _)), _) => format!("{left} % of its spare room is left"),

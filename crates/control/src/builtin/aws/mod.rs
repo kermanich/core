@@ -2,7 +2,6 @@
 //! plans, drift, owner marks and the gate treat them like objects from a file. No code here calls AWS:
 //! what is real comes from the status of the parts.
 pub mod bucket;
-pub mod certificate;
 pub mod domain;
 pub mod entry;
 pub mod group;

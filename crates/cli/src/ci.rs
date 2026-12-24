@@ -11,7 +11,7 @@ use kermanich_proto::{
     Fault,
     ci::{Forge, GITHUB, Rule, RuleView, audience},
     client::{Reply, Request},
-    cluster::{ClusterReply, ClusterRequest},
+    cluster::{ClusterReply, ClusterRequest, Role},
     join::JoinToken,
     signin::{self, Word},
 };
@@ -22,7 +22,7 @@ use std::{
 
 #[derive(Subcommand)]
 pub enum CiCommand {
-    /// Let jobs of one repository plan here. Every condition has to be met, and at least one of event, branch and
+    /// Let jobs of one repository plan or test here. Every condition has to be met, and at least one of event, branch and
     /// environment is needed. Prints what goes into the files of the job.
     Allow {
         /// How the rule is called. An existing one is replaced, and jobs that came in through it are out.
@@ -50,15 +50,20 @@ pub enum CiCommand {
         /// Only for branches that are protected there.
         #[arg(long)]
         protected: bool,
-        /// Where files may be planned, with everything below it. Can be repeated.
+        /// Where files may be planned, or environments taken, with everything below it. Can be repeated.
         #[arg(short, long = "namespace", required = true)]
         namespaces: Vec<String>,
+        /// planner: it plans files, and sees nothing else. tester: it takes environments from the pools there, and may do
+        /// everything in one as long as it has it. Only in installations for tests.
+        #[arg(long, default_value = "planner", value_parser = ["planner", "tester"])]
+        role: String,
     },
-    /// Which jobs may plan here, and when one came last.
+    /// Which jobs may plan or test here, and when one came last.
     List,
     /// Take the rule away. Jobs that came in through it are out at once.
     Forget { name: String },
-    /// In a job: get in with the token that GitHub or GitLab gives to it. After it `kermanich plan` works.
+    /// In a job: get in with the token that GitHub or GitLab gives to it. After it `kermanich plan` works, or
+    /// `kermanich env run`.
     Login {
         /// What `kermanich ci allow` has printed. There is no secret in it.
         #[arg(long, env = "KERMANICH_SERVER")]
@@ -84,7 +89,9 @@ pub async fn run(c: CiCommand, json: bool) -> Out {
             environment,
             protected,
             namespaces,
+            role,
         } => {
+            let role = if role == "tester" { Role::Tester } else { Role::Planner };
             let (forge, issuer, project) = match (github, gitlab, project) {
                 (Some(p), ..) => (Forge::GitHub, GITHUB.to_owned(), p),
                 (_, Some(g), Some(p)) => (Forge::GitLab, g.trim_end_matches('/').to_owned(), p),
@@ -106,6 +113,7 @@ pub async fn run(c: CiCommand, json: bool) -> Out {
                 environment,
                 protected,
                 namespaces,
+                role,
             };
             (ClusterRequest::CiAllow(Box::new(r)), Some(name))
         }
@@ -134,7 +142,8 @@ pub async fn run(c: CiCommand, json: bool) -> Out {
     Ok((list(&rules), 0))
 }
 fn list(rules: &[RuleView]) -> String {
-    let mut rows = vec![["RULE", "REPOSITORY", "ONLY FOR", "NAMESPACES", "LAST"].map(str::to_owned).to_vec()];
+    let mut rows =
+        vec![["RULE", "REPOSITORY", "ONLY FOR", "ROLE", "NAMESPACES", "LAST"].map(str::to_owned).to_vec()];
     rows.extend(rules.iter().map(|v| {
         let r = &v.rule;
         let some = |what: &str, t: &Option<String>| t.as_ref().map(|t| format!("{what} {t}"));
@@ -149,6 +158,7 @@ fn list(rules: &[RuleView]) -> String {
             clean(&r.name),
             format!("{} ({})", clean(&r.project), r.number),
             clean(&only.into_iter().flatten().collect::<Vec<_>>().join(", ")),
+            r.role.name().into(),
             clean(&r.namespaces.join(" ")),
             clean(&last),
         ]
@@ -156,6 +166,28 @@ fn list(rules: &[RuleView]) -> String {
     table(&rows)
 }
 /// What goes into the repository. Nothing in it is a secret.
+/// A job that tests in an environment of its own.
+fn for_tests(r: &Rule, installation: &str, server: &str) -> String {
+    let (name, project, port) = (clean(&r.name), clean(&r.project), kermanich_proto::join::CORE_PORT);
+    let v = kermanich_proto::version::NAME;
+    let at = clean(&r.namespaces.join(", "));
+    let end = format!(
+        "\n<pool> is one of `kermanich env list` in {at}, and `npm test` stands for your tests.\n\
+         The job has to reach the cores on port {port}. None of this is a secret.\n"
+    );
+    let text = match r.forge {
+        Forge::GitHub => format!(
+            "Jobs of {project} may test now. In .github/workflows/test.yml:\n\n\
+             on:\n  {}:\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      id-token: write  # a token that says which job this is\n    steps:\n      - uses: actions/checkout@v7\n      - run: |\n          export KERMANICH_REMOTE=$(mktemp -d)  # the key of this job\n          curl -q -fsSL --proto =https -o $KERMANICH_REMOTE/install.sh https://kermanich.github.io/get/install.sh\n          sh $KERMANICH_REMOTE/install.sh --to $KERMANICH_REMOTE --version {v}\n          export PATH=$KERMANICH_REMOTE:$PATH\n          kermanich ci login --rule {name} --server {server}\n          kermanich env run <pool> -- npm test\n",
+            clean(r.event.as_deref().unwrap_or("pull_request")),
+        ),
+        Forge::GitLab => format!(
+            "Jobs of {project} may test now. In .gitlab-ci.yml:\n\n\
+             include:\n  - remote: https://kermanich.github.io/get/gitlab/v0.yml\n    inputs:\n      installation: {installation}\n      version: {v}\n      rule: {name}\n      server: {server}\ntest:\n  extends: .kermanich\n  id_tokens:\n    KERMANICH_ID_TOKEN:\n      aud: kermanich:{installation}\n  script:\n    - kermanich ci login\n    - kermanich env run <pool> -- npm test\n"
+        ),
+    };
+    text + &end
+}
 fn snippet(r: &Rule, server: Option<&str>) -> String {
     let Some(server) = server else {
         return format!(
@@ -166,6 +198,9 @@ fn snippet(r: &Rule, server: Option<&str>) -> String {
     let installation = clean(&JoinToken::read(server).map(|t| t.name).unwrap_or_default());
     let (name, server) = (clean(&r.name), clean(server));
     let v = kermanich_proto::version::NAME;
+    if r.role == Role::Tester {
+        return for_tests(r, &installation, &server);
+    }
     match r.forge {
         Forge::GitHub => format!(
             "Jobs of {} may plan now. In .github/workflows/kermanich.yml:\n\n\
@@ -299,7 +334,7 @@ async fn login(server: &str, rule: &str, json: bool) -> Out {
         true => (format!("{:#}\n", serde_json::json!({"namespaces": namespaces, "until": until})), 0),
         false => (
             format!(
-                "This job may plan for {} until {}.\n",
+                "This job may work in {} until {}.\n",
                 clean(&namespaces.join(", ")),
                 crate::show::time(until)
             ),

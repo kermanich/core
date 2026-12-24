@@ -9,6 +9,19 @@ DEBIAN_DAY=20261219T022952Z
 # Programs of others, unmodified. Their checksums stand in the code that installs them, and are compared.
 OPENBAO=2.7.4
 GOBGP=4.12.0
+# Unpacked in others.sh, because setup cannot count on bzip2. These are the sums of the packed files, from the
+# SHA256SUMS of the release. That of the program stands in setup, which compares it.
+RESTIC=0.20.0
+RESTIC_PACKED="0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7 1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef"
+# The S3 server for `kermanich backup-server`, a file of its own beside the release, because few machines need it.
+VERSITYGW=1.12.0
+# (planned) What our image of PostgreSQL stands on, and the packages in it. Their checksums stand in postgres/src/image.rs.
+# Debian as it was on this day.
+POSTGRES_BASE=docker.io/library/postgres:18.7-trixie
+POSTGRES_DAY=20261222T000000Z
+POSTGRES_CA=ca-certificates_20250419+deb13u1_all.deb
+POSTGRES_SSH2=libssh2-1t64_1.11.1-1+deb13u2_amd64.deb
+POSTGRES_BACKREST=pgbackrest_2.60.2-1.pgdg13+1_amd64.deb
 # The source of OpenBao that lies beside the programs, because its licence wants that: the archive that GitHub makes of the
 # tag v2.7.4. The sum is that of one download from there, on 2026-12-22 (38,729,714 bytes). OpenBao publishes none for it, so
 # it says only that the archive is still the same, and not that it is the right one.

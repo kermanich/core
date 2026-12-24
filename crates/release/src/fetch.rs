@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 const HOME: &str = "https://kermanich.github.io/get";
@@ -17,7 +17,7 @@ const FILES: &str = "https://github.com/kermanich/core/releases/download";
 /// The text files are small. Somebody who sends without an end does not fill the disk.
 const SMALL: u64 = 1 << 20;
 
-fn at(p: &Path) -> impl Fn(io::Error) -> Fault + '_ {
+pub(crate) fn at(p: &Path) -> impl Fn(io::Error) -> Fault + '_ {
     move |e| fault(format!("{}: {e}", p.display()))
 }
 fn signature_of(name: &str) -> String {
@@ -47,7 +47,7 @@ impl Where {
         }
         Ok(Where { index: m.into(), files: m.into() })
     }
-    fn file(&self, v: Version, name: &str) -> String {
+    pub(crate) fn file(&self, v: Version, name: &str) -> String {
         format!("{}/v{v}/{name}", self.files)
     }
     pub fn index(&self, trust: &Trust, seen: &Seen, today: &str) -> Result<Index, Fault> {
@@ -64,37 +64,38 @@ impl Where {
 }
 pub(crate) fn curl(url: &str) -> Command {
     let mut c = Command::new("curl");
+    // First, or it reads the settings of the user.
+    c.arg("-q");
     // Never from https to something plain.
     let ways = if url.starts_with("https://") { "=https" } else { "=http,https" };
-    c.args([
-        "-q",
-        "-fsSL",
-        "--proto",
-        ways,
-        "--proto-redir",
-        ways,
-        "--retry",
-        "3",
-        "--connect-timeout",
-        "20",
-    ]);
+    c.args(["-fsSL", "--proto", ways, "--proto-redir", ways, "--retry", "3", "--connect-timeout", "20"]);
+    // Whoever limits us may name a moment that is hours away. Nobody waits for that without a word.
+    c.args(["--retry-max-time", "600"]);
     // A line that stands still ends. How long a large file takes nobody knows.
     c.args(["--speed-limit", "1000", "--speed-time", "60"]);
+    c.args(["-w", "%{stderr}\\n%{http_code}"]); // For `ended`.
     c.stdin(Stdio::null());
     c
 }
-fn run(c: &mut Command, url: &str) -> Result<Vec<u8>, Fault> {
-    let o = match c.output() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(fault("the program `curl` is missing").fix("apt install curl"));
-        }
-        o => o.map_err(|e| fault(format!("curl: {e}")))?,
-    };
-    if o.status.success() {
-        return Ok(o.stdout);
-    }
-    let why = String::from_utf8_lossy(&o.stderr);
-    let why = why.lines().last().unwrap_or("it did not say why").to_owned();
+pub(crate) fn output(c: &mut Command) -> Result<Output, Fault> {
+    c.output().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => fault("the program `curl` is missing").fix("apt install curl"),
+        _ => fault(format!("curl: {e}")),
+    })
+}
+/// What the server answered at last, and if it did not go well, why. How `curl` ends is not enough: the one of Debian 13
+/// (8.14.1) ends well when it gives up because the server wants it to wait for longer than `--retry-max-time`.
+pub(crate) fn ended(o: &Output) -> (u16, Option<String>) {
+    let said = String::from_utf8_lossy(&o.stderr);
+    let (said, code) = said.trim_end().rsplit_once('\n').unwrap_or(("", said.trim_end()));
+    let code = code.parse().unwrap_or(0);
+    let why = said.lines().rfind(|l| !l.trim().is_empty()).map(str::to_owned);
+    let why = why.unwrap_or_else(|| format!("the server answered with {code}"));
+    (code, (!o.status.success() || code >= 400).then_some(why))
+}
+pub(crate) fn run(c: &mut Command, url: &str) -> Result<Vec<u8>, Fault> {
+    let o = output(c)?;
+    let Some(why) = ended(&o).1 else { return Ok(o.stdout) };
     Err(Fault::new("Download", format!("{url}: {why}")).fix(
         "is there a way to the internet? `kermanich release get` on another computer, and then `--from <folder>`",
     ))
@@ -188,7 +189,7 @@ impl Store {
         Folder::open(&to, trust)?.ok_or_else(|| fault(format!("{} has gone", to.display())))
     }
 }
-fn private(p: &Path) -> Result<(), Fault> {
+pub(crate) fn private(p: &Path) -> Result<(), Fault> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(p).map_err(at(p))?;
     let m = fs::symlink_metadata(p).map_err(at(p))?;
     if !m.is_dir() || m.uid() != me() || m.mode() & 0o022 != 0 {

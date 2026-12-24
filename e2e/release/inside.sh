@@ -33,12 +33,51 @@ traces() {
     grep kermanich /proc/self/mounts | grep -v ' 9p '
 }
 clean() { local t; t=$(traces); [ -z "$t" ] || { echo "$t"; return 1; }; }
-usable() { curl -fsS -m 30 -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease && getent hosts deb.debian.org >/dev/null && [ "$(systemctl --failed --no-legend | wc -l)" = 0 ]; }
+usable() { curl -q -fsS -m 30 -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease && getent hosts deb.debian.org >/dev/null && [ "$(systemctl --failed --no-legend | wc -l)" = 0 ]; }
 hello() { tar -xOf /usr/local/lib/kermanich/images.tar index.json | grep -o 'sha256:[0-9a-f]*'; }
 # What everybody does first.
 begins() {
     rm -rf /root/first; kermanich init /root/first --starter service --installation prod --name first && kermanich apply /root/first/targets/prod || return 1
     for _ in $(seq 60); do is_ready Service/first /first && return; sleep 3; done; kermanich why Service/first -n /first; return 1
+}
+# A name that people call. The proxy behind it is Envoy, and its image is not ours.
+route() {
+    mkdir -p /root/way; cat > /root/way/target.yaml <<'Y'
+target: 01kczr4m7n2q9t5v8w3x6y1z0c
+installation: prod
+namespace: /way
+Y
+    cat > /root/way/all.yaml <<Y
+kind: Service
+name: web
+spec:
+  copies: 1
+  ports:
+    - {port: 80, to: http, protocol: http}
+  pod:
+    containers:
+      main:
+        image: ghcr.io/kermanich/hello@$(hello)
+        env: {TEXT: from behind the proxy}
+        user: 10001
+        ports: {http: 8080}
+        resources: {cpu: 50m, memory: 16Mi}
+        checks: {ready: {http: /, every: 1s}}
+---
+kind: Route
+name: web
+spec: {hosts: [way.example.com], to: Service/web}
+Y
+    kermanich apply /root/way || return 1
+    for _ in $(seq 60); do
+        curl -q -sS -m 5 --fail --cacert /var/lib/kermanich-node/edge-ca.pem --resolve way.example.com:443:127.0.0.1 https://way.example.com/ | grep "from behind the proxy" && return; sleep 3
+    done
+    kermanich why Route/web -n /way; journalctl -u kermanich-node -n 30 --no-pager; return 1
+}
+# As the page for people who check it themselves says, with tools that are not ours.
+by_hand() {
+    cd $D/www/v"$one" && ssh-keygen -Y verify -f $D/keys/keys -I main -n release@kermanich -s release.txt.sig < release.txt &&
+        sed -n 's/^file \([0-9a-f]*\) [0-9]* /\1  /p' release.txt | sha256sum -c --ignore-missing
 }
 # A program with a disk, so that there is something to lose.
 program() {
@@ -77,7 +116,9 @@ installer)
     # The installer against made-up releases, also the part for servers.
     yes_ "every way of the installer" env SERVER=1 $D/release/test-installer.sh sh
     # It has remembered the numbers of made-up lists.
-    rm -rf /var/lib/kermanich-releases /var/cache/kermanich;;
+    rm -rf /var/lib/kermanich-releases /var/cache/kermanich
+    check "a release can be checked without our programs" 0 ': OK' by_hand
+    check "and it says who signed it" 0 'Good "release@kermanich" signature' by_hand;;
 install)
     lists forged
     no "a list signed by a stranger" sh $D/www/install.sh --server --installation prod
@@ -88,6 +129,7 @@ install)
     must "it runs" settled
     must "it is this release" test "$(version)" = "$one"
     yes_ "setup again changes nothing" kermanich setup
+    yes_ "restic for the backups of volumes is there" bash -c '/usr/local/lib/kermanich/restic/restic version | grep -q "^restic 0\.20\.0 "'
     # A release that was built without `types.zip` has none of them.
     if [ -e /usr/local/lib/kermanich/aws.types ]; then
         yes_ "the parts for AWS are there" test -x /usr/local/lib/kermanich/kermanich-broker-aws -a -x /usr/local/lib/kermanich/kermanich-engine-aws
@@ -99,11 +141,18 @@ upgrade)
     lists forged; no "an upgrade with the list of a stranger" kermanich upgrade --yes
     lists second; cp "$a" /root/good; printf x | dd of="$a" bs=1 seek=1000 conv=notrunc 2>/dev/null
     for f in $D/www/v"$two"/kermanich-"$two"-linux-*.tar.gz; do [ "$f" = "$a" ] || mv "$f" "$f.away"; done
-    no "a changed program is not taken" kermanich upgrade --yes
+    # Not only code 1: without a backup it would stop as well.
+    check "a changed program is not taken" 1 "is not the file that was signed" kermanich upgrade --yes
     yes_ "the old release goes on" test "$(version)" = "$one"
     cp /root/good "$a"
     lists first; no "an older list than the one before" kermanich upgrade --check
     lists second; check "there is something newer" 0 "$two" kermanich upgrade --check
+    # Production does not begin without a good backup.
+    check "without a place for backups an upgrade stops" 1 "does not begin without a good backup" kermanich upgrade --yes
+    yes_ "the old release goes on after that" test "$(version)" = "$one"
+    yes_ "it runs as before" settled
+    mkdir -p /var/backups/kermanich
+    yes_ "a place for backups" kermanich backup setup --to /var/backups/kermanich --same-disk --key-file /root/recovery.key
     # Nobody has given this machine an address.
     must "one command upgrades" kermanich upgrade --yes
     must "it is the next release" test "$(version)" = "$two"
@@ -115,10 +164,14 @@ addressed)
     must "it runs" settled
     must "it is this release" test "$(version)" = "$one"
     check "it knows its address" 0 "10.77.0.2" kermanich member list --json
+    # Only a store with format 3 takes this role. An upgraded one refuses it until `upgrade finish` (e2e/upgrade/format.sh).
+    yes_ "a new installation has the newest format" kermanich role grant kim tester -n /shop
+    yes_ "and the role goes again" kermanich role revoke kim -n /shop
     lists second; kermanich node list >> $LOG 2>&1
-    must "one command upgrades it" kermanich upgrade --yes
+    must "one command upgrades it, without a backup and with a reason" kermanich upgrade --yes --without-backup "nothing is on it yet"
     must "it is the next release" test "$(version)" = "$two"
-    yes_ "it runs" settled;;
+    yes_ "it runs" settled
+    yes_ "the audit log has the reason" grep -rqa "nothing is on it yet" /var/lib/kermanich/log;;
 refuses)
     check "uninstall says what goes and what stays" 0 "It leaves" kermanich uninstall --plan
     check "nobody is here to say yes" 1 "Nothing was removed" kermanich uninstall
@@ -144,14 +197,22 @@ leaves)
     yes_ "the machine is usable" usable
     if [ "$(hostname)" = m1 ]; then
         yes_ "the only copy of the store stays" test -d /var/lib/kermanich -a -d /var/lib/openbao -a -d /etc/kermanich
+        # On a computer with internet, for one without.
+        kind=linux-$(dpkg --print-architecture) usb=/root/usb/v$two; lists second; rm -rf /root/usb
+        check "no registry, and the folder has the rest" 1 "is complete except for this image" /root/kermanich release get "$two" --for "$kind" --to /root/usb --registry http://127.0.0.1:8000/none
+        check "and says so" 0 "is not here, so no Route works" /root/kermanich release check "$usb"
+        yes_ "a release for a machine without internet" /root/kermanich release get "$two" --for "$kind" --to /root/usb --backup-server
+        yes_ "the S3 server for a backup server lies there too" compgen -G "$usb/versitygw_*"
+        check "all of it is as it was signed" 0 "The image of the proxy is here, unchanged" /root/kermanich release check "$usb"
         # No way out: everything has to come from the folder. 100.64.0.0/10 are the programs on this machine.
         nft -f - <<< 'table inet away { chain out { type filter hook output priority 0; ip daddr != { 127.0.0.0/8, 10.77.0.0/24, 100.64.0.0/10 } drop; }; }'
         systemctl stop web
-        yes_ "without internet, from a folder, the same installation goes on" env -u KERMANICH_MIRROR /root/kermanich setup --from $D/www/v"$two"
+        yes_ "without internet, from a folder, the same installation goes on" env -u KERMANICH_MIRROR /root/kermanich setup --from "$usb"
         yes_ "it is the same one" diff /root/before <(grep '^installation' /etc/kermanich/installation.yaml)
         yes_ "it runs" settled
         # The image comes with the release. Nothing is asked from a registry.
         yes_ "without internet, the files to begin with run" begins
+        yes_ "without internet, a Route is served" route
         nft delete table inet away
     else
         yes_ "no copy of the store stays" test ! -e /var/lib/kermanich -a ! -e /var/lib/openbao -a ! -e /etc/kermanich

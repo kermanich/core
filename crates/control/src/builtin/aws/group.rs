@@ -292,7 +292,7 @@ pub struct Seen {
 /// Does this machine host a member of the core? A member and the node beside it have different keys, so
 /// the addresses decide. `None`: nobody can tell, because no member or no address of the machine is known,
 /// or because a member names only an address that every machine has.
-fn hosts_core(cores: &[CoreAt], key: Option<&PublicKey>, hosts: &[IpAddr]) -> Option<bool> {
+pub(crate) fn hosts_core(cores: &[CoreAt], key: Option<&PublicKey>, hosts: &[IpAddr]) -> Option<bool> {
     // Without a key it came over the socket of a core.
     let Some(key) = key else { return Some(true) };
     let at = |c: &CoreAt| c.address.ip().to_canonical();
@@ -303,7 +303,7 @@ fn hosts_core(cores: &[CoreAt], key: Option<&PublicKey>, hosts: &[IpAddr]) -> Op
     (!cores.is_empty() && !hosts.is_empty() && !cores.iter().any(vague)).then_some(false)
 }
 /// Where the machine can be reached: what its agent says, and what AWS says about its instance.
-fn hosts(v: &View, node: &Id, instance: Option<&Object>) -> Vec<IpAddr> {
+pub(crate) fn hosts(v: &View, node: &Id, instance: Option<&Object>) -> Vec<IpAddr> {
     let own = v.row::<NodeRow>(node.as_str()).and_then(|n| n.hello.endpoint).map(|e| e.ip());
     let of = |k: &str| instance?.status.get(k)?.as_text()?.parse().ok();
     let all = own.into_iter().chain(["PrivateIp", "PublicIp"].into_iter().filter_map(of));
@@ -341,7 +341,7 @@ fn ours(by: &str, o: &Object) -> bool {
 
 /// Can this instance, which was ordered to go, be a machine of the group again? Not if its delete has begun, and not if
 /// the machine has left the list: it joins only once.
-fn can_stay(v: &View, c: &Object) -> bool {
+pub fn can_stay(v: &View, c: &Object) -> bool {
     let w = v.work(&c.id);
     let begun = w.removed.is_some() || v.row::<crate::db::Intent>(c.id.as_str()).is_some();
     let left =

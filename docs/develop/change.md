@@ -4,10 +4,17 @@ You change the file, and the new version replaces the old one copy by copy. If i
 
 ## 1. A program with a version
 
-```yaml m1:/root/door/targets/home/target.yaml
-target: 01kd1zq8m4s6v0x2y4z6a8b0e0
-installation: home
-namespace: /door
+`kermanich init` makes the folder and names a small program that comes with kermanich. It answers each request.
+
+```sh m1
+kermanich init /root/door --starter service --installation home --name door
+cd /root/door
+grep image: targets/home/door.yaml
+```
+
+```out
+…
+        image: <image>
 ```
 
 ```yaml m1:/root/door/targets/home/door.yaml
@@ -20,15 +27,13 @@ spec:
   pod:
     containers:
       main:
-        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c]
-        args: ['mkdir /tmp/www; echo "version $VERSION" > /tmp/www/index.html; test "$VERSION" != bad && exec httpd -f -p 8080 -h /tmp/www']
-        env: {VERSION: one}
-        user: 1000
+        image: <image>
+        env: {TEXT: version one}
+        user: 10001
         ports: {http: 8080}
-        resources: {cpu: 20m, memory: 16Mi}
+        resources: {cpu: 20m, memory: 32Mi}
         checks:
-          ready: {http: /, every: 1s}
+          ready: {http: /health, every: 1s}
   rollout: {firstCopyFor: 5s, deadline: 1m, watch: 30s}
 ---
 kind: Route
@@ -40,7 +45,6 @@ spec:
 ```
 
 ```sh m1
-cd /root/door
 kermanich apply targets/home
 ```
 
@@ -49,17 +53,18 @@ curl -sS --fail --resolve door.example.com:80:127.0.0.1 http://door.example.com/
 ```
 
 ```out
-version one
+version one from …
+…
 ```
 
 ## 2. A version that does not work
 
 ```sh m1
-sed -i 's/VERSION: one/VERSION: bad/' targets/home/door.yaml
+sed -i 's/TEXT: version one/TEXT: version two, EXIT: 1/' targets/home/door.yaml
 kermanich apply targets/home
 ```
 
-One new copy starts beside the three old ones and ends at once. After `deadline` without progress the version is given up:
+`EXIT` lets the small program end at once, like one with a fault. One new copy starts beside the three old ones and ends. After `deadline` without progress the version is given up:
 
 ```sh m1 until=5m
 kermanich why Service/door | grep rejected
@@ -76,7 +81,8 @@ curl -sS --fail --resolve door.example.com:80:127.0.0.1 http://door.example.com/
 ```
 
 ```out
-version one
+version one from …
+…
 ```
 
 A rejected version is not tried again, until you change the file or say `kermanich rollout retry Service/door`.
@@ -84,7 +90,7 @@ A rejected version is not tried again, until you change the file or say `kermani
 ## 3. A good one
 
 ```sh m1
-sed -i 's/VERSION: bad/VERSION: two/' targets/home/door.yaml
+sed -i 's/, EXIT: 1//' targets/home/door.yaml
 kermanich apply targets/home
 ```
 
@@ -93,7 +99,8 @@ curl -sS --fail --resolve door.example.com:80:127.0.0.1 http://door.example.com/
 ```
 
 ```out
-version two
+version two from …
+…
 ```
 
 If you see a fault that no check sees, go back at once with `kermanich rollout back Service/door`. Then change the file too: it still says the new version.

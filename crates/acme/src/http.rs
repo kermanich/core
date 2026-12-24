@@ -1,20 +1,25 @@
 //! One HTTPS request over one connection. They are rare.
 use crate::{Answer, Ask, Wire};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, body::Bytes, client::conn::http1};
+use hyper::{Request, body::Bytes, client::conn::http1, header::HeaderValue};
 use hyper_util::rt::TokioIo;
 use kermanich_proto::BoxFuture;
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// A chain has a few KiB.
 const MAX_ANSWER: usize = 1 << 20;
 
-/// The real way out. Trusts the list of the system.
-pub struct Https;
+/// The real way out. Trusts the list of the system, or only this root (PEM).
+#[derive(Default)]
+pub struct Https(pub Option<String>);
 
 /// Host, port and path. Nothing but HTTPS: the answers decide what we sign next.
 pub(crate) fn parts(url: &str) -> Option<(&str, u16, &str)> {
@@ -28,9 +33,20 @@ pub(crate) fn parts(url: &str) -> Option<(&str, u16, &str)> {
     let good = !host.is_empty() && host.chars().all(plain) && path.bytes().all(|b| b.is_ascii_graphic());
     good.then_some((host, port, path))
 }
-fn connector() -> Result<TlsConnector, String> {
+fn connector(only: Option<&str>) -> Result<TlsConnector, String> {
     let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    match only {
+        Some(pem) => {
+            for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                let c = c.map_err(|e| format!("the root for this authority cannot be read: {e}"))?;
+                roots.add(c).map_err(|e| format!("the root for this authority is no authority: {e}"))?;
+            }
+            if roots.is_empty() {
+                return Err("the root for this authority holds no certificate".into());
+            }
+        }
+        None => drop(roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs)),
+    }
     if roots.is_empty() {
         return Err("this machine has no list of trusted authorities: apt install ca-certificates".into());
     }
@@ -44,19 +60,27 @@ fn connector() -> Result<TlsConnector, String> {
         .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(tls)))
 }
-async fn send(q: Ask) -> Result<Answer, String> {
+async fn send(q: Ask, only: Option<&str>) -> Result<Answer, String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let (host, port, path) = parts(&q.url).ok_or_else(|| format!("{} is no address with HTTPS", q.url))?;
     let s = TcpStream::connect((host, port)).await.map_err(|e| text(&e))?;
     let name = ServerName::try_from(host.to_owned()).map_err(|e| text(&e))?;
-    let s = connector()?.connect(name, s).await.map_err(|e| text(&e))?;
-    let r = Request::builder()
+    let s = connector(only)?.connect(name, s).await.map_err(|e| text(&e))?;
+    let mut r = Request::builder();
+    if let Some(t) = &q.token {
+        let t = Zeroizing::new([b"Bearer ", t.reveal()].concat());
+        let mut t =
+            HeaderValue::from_bytes(&t).map_err(|_| "the token has signs that none has".to_owned())?;
+        t.set_sensitive(true);
+        r = r.header("authorization", t);
+    }
+    let r = r
         .method(q.method)
         .uri(path)
         .header("host", if port == 443 { host.to_owned() } else { format!("{host}:{port}") })
         // RFC 8555, section 6.1, wants one.
         .header("user-agent", "kermanich")
-        .header("content-type", "application/jose+json")
+        .header("content-type", if q.token.is_some() { "application/json" } else { "application/jose+json" })
         .body(Full::new(Bytes::from(q.body)))
         .map_err(|e| text(&e))?;
     let (mut send, connection) = http1::handshake(TokioIo::new(s)).await.map_err(|e| text(&e))?;
@@ -78,8 +102,13 @@ async fn send(q: Ask) -> Result<Answer, String> {
 impl Wire for Https {
     fn send(&self, q: Ask) -> BoxFuture<'_, Result<Answer, String>> {
         Box::pin(async {
-            timeout(PATIENCE, send(q)).await.unwrap_or_else(|_| Err("no answer in time".into()))
+            timeout(PATIENCE, send(q, self.0.as_deref()))
+                .await
+                .unwrap_or_else(|_| Err("no answer in time".into()))
         })
+    }
+    fn trusting(&self, root: &str) -> Option<Box<dyn Wire>> {
+        Some(Box::new(Https(Some(root.to_owned()))))
     }
 }
 

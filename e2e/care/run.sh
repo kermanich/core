@@ -61,7 +61,7 @@ cd /root/shop && echo $t | base64 -d | sed \"s|IMAGE|\$(kerm-e2e image)|\" > tar
     done
     k sync >/dev/null; until_ok 300 settled
 }
-shop() { on "$1" "curl -sS --fail --max-time 5 -o /dev/null -H 'Host: shop.test' http://10.77.0.$2/ready"; }
+shop() { on "$1" "curl -q -sS --fail --max-time 5 -o /dev/null -H 'Host: shop.test' http://10.77.0.$2/ready"; }
 programs() { on "$1" "pgrep -fc ' serve\$'" || true; }
 
 begin() {

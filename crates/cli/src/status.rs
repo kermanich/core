@@ -22,6 +22,8 @@
 //!   - {id: op-7f3a, object: Postgres/orders, namespace: /shop, step: delete, loses: ["all data of …"]}
 //! problems:               # objects that are not ready and do not only wait for another object
 //!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
+//! later:                  # changes that wait until the version before has been watched to its end
+//!   - {object: Service/shop, namespace: /shop, text: …, fix: …}
 //! alerts:                 # what `kermanich alert` lists, without those that are over
 //!   - {name: "ready:/shop/Service/orders", text: …, next: …, urgent: true, since: 1770000000000}
 //! notes: []               # sentences such as "the disk is nearly full"
@@ -124,6 +126,11 @@ pub fn print(v: &Value, p: &Paint) -> String {
     }
     for x in list(v, "problems") {
         o.push(p.bad(&format!("{} in {}", clean(text(x, "object")), clean(text(x, "namespace")))));
+        explain(x, &mut o);
+    }
+    for x in list(v, "later") {
+        let (object, at) = (clean(text(x, "object")), clean(text(x, "namespace")));
+        o.push(p.warn(&format!("{object} in {at}: a change waits")));
         explain(x, &mut o);
     }
     for a in list(v, "alerts") {

@@ -20,8 +20,6 @@ If it breaks off, run it again. It goes on where it was. What it did is in `/var
 
 ## One machine of several
 
-If `m2` is a member, look at `kermanich member list` first. Every other member has to say `up to date`, and if one of them has only just joined, wait at least a minute. [Why](../reference/known-faults.md#two-members-are-up-and-nobody-leads).
-
 The others have to let it go first. On another machine:
 
 ```sh skip="its test is e2e/release"
@@ -29,6 +27,8 @@ kermanich node drain m2 --why "it goes away"
 kermanich member retire m2
 kermanich node remove m2
 ```
+
+`member retire` is refused as long as another member is not `up to date` in `kermanich member list`: [why](dead-machine.md#5-put-a-new-machine-in-its-place). Go on with the next line only when it has ended well.
 
 Leave out `member retire` if `m2` only runs programs. Then `kermanich uninstall` on `m2` removes everything, the copy of the store too, because the others have it.
 

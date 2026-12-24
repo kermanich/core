@@ -12,6 +12,7 @@
 //! corrects; and the plan says it, while a Deployment there is accepted and only its Pods fail.
 use crate::{
     builtin::{self, per_node, service, volume},
+    capture,
     compile::size,
     db::{CopyRow, Db, NamespaceRow, Row, Tx, View, VolumeRow},
     loads::Full,
@@ -103,15 +104,21 @@ fn taken(v: &View, path: &str, now: u64) -> Taken {
                     Some(
                         VolumeWant::Exists { bytes, .. }
                         | VolumeWant::Attached { bytes, .. }
-                        | VolumeWant::Image { bytes, .. },
+                        | VolumeWant::Image { bytes, .. }
+                        | VolumeWant::Copy { bytes, .. },
                     ) => bytes,
                     // It lies there until the time to undo the delete is over.
-                    Some(VolumeWant::Trashed | VolumeWant::ImageGone { .. }) => {
-                        v.object(&id).map_or(0, |o| volume::bytes(&o))
-                    }
+                    Some(
+                        VolumeWant::Trashed
+                        | VolumeWant::ImageGone { .. }
+                        | VolumeWant::Base { .. }
+                        | VolumeWant::CopyGone { .. },
+                    ) => v.object(&id).map_or(0, |o| volume::bytes(&o)),
                     _ => 0,
                 };
                 add(&mut t.all, &Amounts::from([(Counted::Disk, bytes)]));
+            } else if kind == capture::KIND {
+                add(&mut t.all, &capture::taken(v, &id));
             }
         }
     }

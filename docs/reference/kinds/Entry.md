@@ -25,7 +25,7 @@ All of them stand below `spec`. How to read the table: [Kinds](index.md#how-to-r
 | `httpsPort` | number, 1 to 65535 | `443` | in place | Where HTTPS arrives, on every machine of the Entry. |
 | `allow` | list: text |  | in place | Namespaces whose Routes may attach, such as `/shop`, with everything below them. Without the list: all. An empty list: nobody. |
 | `addresses` | list: text |  | in place | Free addresses. With `announce.l2` each one is on one machine and goes to another when that one fails; with `announce.bgp` all machines have all of them. Needs `announce`. |
-| `nodes` | {labels: …} |  | in place | Which machines may have the addresses. Default: all. |
+| `nodes` | {labels: …} |  | in place | Which machines take requests from outside: only they may have the addresses, and only they get the keys of certificates. Default: all. |
 | `nodes.labels` | by name: text |  | in place | All of these must be there. |
 | `announce` | fields below |  | in place | How callers find the machine that has an address. Either l2 or bgp. |
 | `announce.l2` | fields below |  | in place | The machines settle it among themselves with VRRP, for one flat network. Write `l2: {}`. |

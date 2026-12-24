@@ -72,7 +72,7 @@ for i in 4 5; do
 done
 check "two more machines, ready" until_ok 120 is "m1=closed m2=closed m3=closed m4=ready m5=ready" states 1
 check "everything settles" until_ok 300 settled 1
-shop() { on "$1" "curl -sS --fail --max-time 5 -o /dev/null -H 'Host: shop.test' http://10.77.0.$2/ready"; }
+shop() { on "$1" "curl -q -sS --fail --max-time 5 -o /dev/null -H 'Host: shop.test' http://10.77.0.$2/ready"; }
 check "the shop answers on the new machines" until_ok 60 shop 4 5
 check "and through a member, whose edge sends it on" until_ok 60 shop 5 1
 check "no program runs on a member" none

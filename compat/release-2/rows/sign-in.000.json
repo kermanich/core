@@ -1,0 +1,28 @@
+{
+  "by": "shop-15",
+  "id": "01jfk3v8m20000000000000002",
+  "is": {
+    "client": "shop-4",
+    "console": "shop-13",
+    "groups": "shop-8",
+    "issuer": "shop-3",
+    "require": [
+      [
+        "shop-9",
+        "shop-10"
+      ],
+      [
+        "shop-11",
+        "shop-12"
+      ]
+    ],
+    "secret": [
+      "shop-5",
+      "shop-6",
+      "shop-7"
+    ],
+    "session_ms": 14
+  },
+  "name": "shop-1",
+  "since": 16
+}

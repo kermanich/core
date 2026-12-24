@@ -26,6 +26,7 @@ use kermanich_proto::{
     BoxFuture, Fault,
     client::Request,
     cluster::{AlertView, AlertsView, ClusterReply, ClusterRequest, Grade, QuietView, ReceiverView},
+    disk::NEARLY_FULL,
     health::{self, Judgement, Measure, Question},
     secrets::{self, Hidden},
 };
@@ -335,7 +336,7 @@ struct Finding {
 }
 /// Which page of the docs is about which alert. `*` stands for names. The first one that fits counts.
 /// A test looks for the pages, and every finding in every test has to be in here.
-pub(crate) const PAGES: [(&str, &str); 29] = [
+pub(crate) const PAGES: [(&str, &str); 35] = [
     ("machine:*/keys", "machine-keys"),
     ("machine:*/power", "machine-power"),
     ("machine:*/core", "machine-core"),
@@ -348,6 +349,11 @@ pub(crate) const PAGES: [(&str, &str); 29] = [
     ("address:*/stranger", "address-stranger"),
     ("address:*", "address-nowhere"),
     ("backup:store", "backup"),
+    ("volume:*/taken", "volume-taken"),
+    ("volume-backup:*/behind", "volume-backup-behind"),
+    ("volume-backup:*", "volume-backup-unproven"),
+    ("backup:*/*/data", "backup-data"),
+    ("backup:*/*/test", "backup-test"),
     ("full:*/volumes", "volumes-full"),
     ("full:*/disk", "disk-full"),
     ("hardware:*/memory/*", "memory"),
@@ -356,6 +362,7 @@ pub(crate) const PAGES: [(&str, &str); 29] = [
     ("hardware:*/disk-*/*", "disk-failing"),
     ("hardware:*/port-*/down", "port-down"),
     ("renewal:*", "renewal"),
+    ("certificate:*", "certificate"),
     ("updates:stopped", "updates-stopped"),
     ("updates:*/skipped", "updates-skipped"),
     ("updates:*/old", "updates-old"),
@@ -387,6 +394,44 @@ pub fn docs(alert: &str) -> String {
 }
 /// A member of the store that has not answered for so many milliseconds.
 pub type Silent = (String, u64);
+
+/// What is wrong with the backup of one object, from the status that its engine wrote: `backup` with the word
+/// `good`, `behind`, `never` or `not known`, and `backupTest` with `good`, `failed`, `never` or `not known`.
+/// An object without these has no backup, and its plan said so.
+pub(crate) fn backup_of(status: &Value, created: u64, now: u64) -> Vec<(&'static str, String, u64, u64)> {
+    const DAY: u64 = 24 * HOUR;
+    let text = |k: &str| status.get(k).and_then(Value::as_text);
+    let mut out = vec![];
+    let why = text("backup.trouble").map(|t| format!(". {t}")).unwrap_or_default();
+    match text("backup.word") {
+        None | Some("good") => {}
+        Some("behind") => {
+            out.push(("data", format!("the backup is behind{why}"), now, 10 * MINUTE));
+        }
+        Some("never") => {
+            // A new key begins a new folder, and that has its hour too.
+            let since = status.get("backup.since").and_then(Value::as_int);
+            let since = since.and_then(|t| u64::try_from(t).ok()).unwrap_or(created).max(created);
+            out.push(("data", format!("there is no backup yet{why}"), since, HOUR));
+        }
+        // Also a word that only a newer engine knows.
+        Some(_) => out.push(("data", format!("nobody knows how the backup is{why}"), now, 30 * MINUTE)),
+    }
+    let good = status.get("backupTest.lastGood").and_then(Value::as_int).and_then(|t| u64::try_from(t).ok());
+    let since = good.unwrap_or(created);
+    match text("backupTest.word") {
+        None => {}
+        Some("failed") => {
+            let why = text("backupTest.text").unwrap_or_default();
+            out.push(("test", format!("the backup did not pass its test. {why}"), now, 0));
+        }
+        Some(_) if now.saturating_sub(since) > 14 * DAY => {
+            out.push(("test", "the backup was not tested for 14 days".into(), since, 0));
+        }
+        Some(_) => {}
+    }
+    out
+}
 
 /// Reads only, and changes nothing.
 fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<String>) -> Vec<Finding> {
@@ -525,7 +570,28 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
             .filter(|o| o.state == State::Wanted && o.condition("Ready").is_some_and(bad))
             .collect();
         let ids: BTreeSet<&Id> = all.iter().map(|o| &o.id).collect();
+        // A test may break its environment, and an unfit one is thrown away. If that goes on, the pool says so.
+        let envs = v.rows::<crate::pool::EnvRow>("").into_iter().filter(|e| !e.kept);
+        let trials: BTreeSet<Id> = envs.flat_map(|e| e.namespaces().into_iter().chain([e.id])).collect();
         for o in &all {
+            if trials.contains(&o.namespace) || trials.contains(&o.id) {
+                continue;
+            }
+            // The program seems well meanwhile, and what it writes is lost.
+            if let Some(c) = o.condition("Ready").filter(|c| c.reason == crate::builtin::ceph::TAKEN_CODE) {
+                add(
+                    format!("volume:{}/taken", place(o)),
+                    format!(
+                        "another machine took the disk of {}, and a program still runs with it",
+                        place(o)
+                    ),
+                    format!("kermanich why {} -n {}", o.label(), v.path(&o.namespace)),
+                    true,
+                    c.since,
+                    MINUTE,
+                );
+                continue;
+            }
             // The one above says it, the machine says it, or the question does.
             if o.owner.as_ref().is_some_and(|x| ids.contains(x))
                 || hit.contains(&o.id)
@@ -554,13 +620,21 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
             add(name, text, next, true, now, MINUTE);
         }
     }
+    if on("certificate") {
+        let public = crate::builtin::certificate::late(v, now);
+        for (o, text, urgent) in public.into_iter().chain(crate::builtin::own::overdue(v, now)) {
+            let next = format!("kermanich why {} -n {}", o.label(), v.path(&o.namespace));
+            let text = format!("the certificate of {} {text}", place(&o));
+            add(format!("certificate:{}", place(&o)), text, next, urgent, now, 0);
+        }
+    }
     if on("backup") {
         let (last, changed) = crate::backup::last(v);
         let first = || v.of_kind("Telemetry").iter().map(|t| t.created).min().unwrap_or(now);
         let (since, late, text) = match last {
             Some(b) => {
                 let age = now.saturating_sub(b.time);
-                let late = changed && age > 3 * HOUR || age > 26 * HOUR;
+                let late = changed && age > crate::backup::LATE_MS || age > 26 * HOUR;
                 (b.time, late, format!("the last backup is {} old", duration(age)))
             }
             // Whoever wants messages and has no backup for a day has forgotten it.
@@ -569,6 +643,19 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
         if late {
             let next = "journalctl -u kermanich-backup on the member that leads, and kermanich backup".into();
             add("backup:store".into(), text, next, false, since, 0);
+        }
+        for (name, text, volume, since) in crate::histories::troubles(v, now) {
+            let next =
+                v.object(&volume).map(|o| format!("kermanich get {} -n {}", o.label(), v.path(&o.namespace)));
+            let urgent = name.ends_with("/test") && text.contains("does not come back");
+            add(format!("volume-backup:{name}"), text, next.unwrap_or_default(), urgent, since, 0);
+        }
+        for o in v.objects().filter(|o| o.state == State::Wanted) {
+            for (what, text, since, after) in backup_of(&o.status, o.created, now) {
+                let next = format!("kermanich get {} -n {} -o yaml", o.label(), v.path(&o.namespace));
+                let text = format!("{}: {text}", place(&o));
+                add(format!("backup:{}/{what}", place(&o)), text, next, what == "data", since, after);
+            }
         }
     }
     let live = c.nodes.each(|id, l| (id.clone(), l.name.clone(), l.pulse.clone()));
@@ -589,7 +676,7 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
         let machine = machine.to_owned();
         out.push(Finding { name, text, next, urgent, since: now, after, machine });
     };
-    for (_, name, p) in &live {
+    for (id, name, p) in &live {
         if on("full") {
             // Once it was told, it ends only when there is some room again, not at 79 %.
             let mut say = |key: String, what: &str, used: u64, limit: u64, then: &str| {
@@ -604,7 +691,16 @@ fn look(c: &Context, v: &View, s: &Settings, silent: &[Silent], full: &BTreeSet<
                     let held = crate::why::room(held);
                     then += &format!(". Snapshots hold {held} that no volume has any more, until they go");
                 }
-                say(format!("full:{name}/volumes"), "the disk for volumes", p.used.into(), 80, &then);
+                if let Some(useless) = crate::capture::useless(v, id) {
+                    then += &format!(". Here {useless}");
+                }
+                say(
+                    format!("full:{name}/volumes"),
+                    "the disk for volumes",
+                    p.used.into(),
+                    NEARLY_FULL.into(),
+                    &then,
+                );
             }
             if let Some(free) = (p.disk_free.min(p.disk_size) * 100).checked_div(p.disk_size) {
                 let used = 100 - free;

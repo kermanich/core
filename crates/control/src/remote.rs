@@ -2,6 +2,7 @@
 //!
 //! The trait has calls without `async`; they block on the socket. `Backend` runs them on a thread
 //! for that, so use an engine only through `Backend`.
+use crate::words;
 use kermanich_model::{Id, Object, PlanLine};
 use kermanich_proto::{
     BoxFuture, Fault,
@@ -10,6 +11,7 @@ use kermanich_proto::{
         Engine, Found, Manifest, Next, Outcome, Perform, PlanInput, Reading, Reply, Request, Step, Subject,
     },
     proof::{Vouch, Vouched},
+    version::FORMAT,
     wire,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -29,6 +31,8 @@ const ACCOUNT: Duration = Duration::from_secs(3600);
 /// try in an hour: the engine may have been repaired.
 const CRASHES: u32 = 5;
 const PARKED: Duration = Duration::from_secs(3600);
+/// `Subject::copied_from`: an engine that does not know it would make an empty database.
+const COPIES_SINCE: u32 = 3;
 const MAX_STATE: usize = 64 << 10;
 
 pub struct Remote {
@@ -37,6 +41,8 @@ pub struct Remote {
     crashes: Mutex<HashMap<(Id, u64), (u32, Instant)>>,
     /// How many questions in a row it left without an answer, and when one was tried last.
     silent: Mutex<(u32, Instant)>,
+    /// The newest format that it said it reads, and when.
+    reads: Mutex<Option<(u32, Instant)>>,
 }
 /// After so many, a plan for hundreds of objects does not wait for each of them again.
 const SILENT: u32 = 3;
@@ -49,7 +55,11 @@ impl Remote {
             handle: Handle::current(),
             crashes: Mutex::default(),
             silent: Mutex::new((0, Instant::now())),
+            reads: Mutex::default(),
         }
+    }
+    pub fn is_there(&self) -> bool {
+        self.path.exists()
     }
     async fn ask(&self, r: Request, limit: Duration) -> Result<Reply, Fault> {
         timeout(limit, wire::call(&self.path, &r)).await.unwrap_or_else(|_| {
@@ -75,8 +85,32 @@ impl Remote {
         };
         got
     }
+    /// The newest format that this engine reads. It may be replaced without the core, so the answer does not count for
+    /// long.
+    pub async fn format(&self) -> Result<u32, Fault> {
+        if let Some((f, _)) = self.reads.lock().unwrap().filter(|x| x.1.elapsed() < TRY_AGAIN) {
+            return Ok(f);
+        }
+        let f = self.manifest().await?.program.format;
+        *self.reads.lock().unwrap() = Some((f, Instant::now()));
+        Ok(f)
+    }
+    /// An older engine drops a field that it does not know and does something else than what is written there.
+    async fn understands(&self, o: &Object, copied: bool) -> Result<(), Fault> {
+        let word = |format| {
+            let of_spec = words::in_spec(format, &o.kind, &o.spec).map(|w| w.1);
+            of_spec.or_else(|| (copied && format < COPIES_SINCE).then(|| "a copy of a capture".into()))
+        };
+        if word(FORMAT - 1).is_none() {
+            return Ok(());
+        }
+        let Some(word) = word(self.format().await?) else { return Ok(()) };
+        let text = format!("the engine for {} is older than this core and does not know {word}", o.kind);
+        Err(Fault::new("EngineTooOld", text).fix("install the engine of this release"))
+    }
     /// Asks about one object and counts how often the engine broke on it.
     async fn about(&self, o: &Object, r: Request, limit: Duration) -> Result<Reply, Fault> {
+        self.understands(o, matches!(&r, Request::Next(s) if s.copied_from.is_some())).await?;
         let key = (o.id.clone(), o.spec_version);
         if self
             .crashes
@@ -134,6 +168,7 @@ impl Engine for Remote {
             child_kinds: vec![],
             needs_network: false,
             in_cloud: false,
+            program: Default::default(),
         })
     }
     fn check(&self, o: &Object) -> Vec<Fault> {

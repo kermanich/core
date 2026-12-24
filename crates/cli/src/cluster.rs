@@ -11,7 +11,7 @@ use kermanich_proto::{
     client::{Reply, Request},
     cluster::{
         AlertsView, CephCluster, CephView, ClusterReply, ClusterRequest, Counted, MemberView, NodeView,
-        PowerControl, PowerView, Role, Share, ShareOf,
+        PowerControl, PowerView, Role, SecretsOf, Share, ShareOf,
     },
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -194,21 +194,39 @@ pub enum MemberCommand {
         yes: bool,
     },
     /// Run on the last member, as root, after the majority is lost FOR GOOD: it goes on alone, with its secrets.
-    /// What only the others had is lost.
+    /// What only the others had is lost. First it tries that on a copy, and stops if a secret is missing here.
     Alone {
         /// Do not ask.
         #[arg(long)]
         yes: bool,
+        /// Go on although secrets are missing here, or nobody can tell. Say why: it goes into the audit log. The disks
+        /// of the others may be the last ones that have them.
+        #[arg(long, value_name = "REASON")]
+        without_secrets: Option<String>,
     },
     /// Write the keys that a new member needs into a file, if they are not to go over the network. Whoever has it
     /// and a disk reads every secret.
     Kit { file: std::path::PathBuf },
-    /// Take a member out for good.
-    Retire { name: String },
+    /// Take members out for good. Refused while another one that votes is away: bring that one back first, or name it
+    /// too.
+    Retire {
+        /// Name of the machine. Several that are lost go in one order.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Read everything that the member on this machine has, and print its revision and one hash of it.
     Check,
-    /// Let another member lead, before work on this machine.
-    HandOver,
+    /// Let another member lead, before work on this machine, or a certain one. For a moment nobody takes orders.
+    /// Programs go on.
+    HandOver {
+        /// This member and no other. It needs a vote and everything that the others have. If it does not take over
+        /// in time, the old one leads again.
+        #[arg(long, value_name = "MEMBER")]
+        to: Option<String>,
+        /// Only say whether it could.
+        #[arg(long, requires = "to")]
+        plan: bool,
+    },
 }
 /// A person is a login on the machines of the core. Root may do everything.
 #[derive(Subcommand)]
@@ -219,7 +237,7 @@ pub enum RoleCommand {
     /// of the group `kermanich` may do everything.
     Grant {
         person: String,
-        /// planner (plans files and sees nothing else, for CI), viewer, developer (changes what runs), operator (permits, drains) or owner (roles, exec)
+        /// planner (plans files and sees nothing else, for CI), viewer, tester (takes environments, and does everything in its own), developer (changes what runs), operator (permits, drains) or owner (roles, exec)
         role: String,
         #[arg(short, long, default_value = "/")]
         namespace: String,
@@ -231,14 +249,25 @@ pub enum RoleCommand {
         namespace: String,
     },
 }
+/// After a grant: where it counts.
+fn counts(person: &str, role: &str, namespace: &str) -> String {
+    let at = match namespace {
+        "/" => "in the whole installation".to_owned(),
+        n => format!("in {} and everything below it", clean(n)),
+    };
+    format!("{} is {role} {at}.\n\n", clean(person))
+}
 pub async fn roles(c: RoleCommand, json: bool) -> Out {
+    let mut said = String::new();
     let q = match c {
         RoleCommand::List => ClusterRequest::Grants,
         RoleCommand::Grant { person, role, namespace } => {
             let role = Role::ALL.iter().find(|r| r.0 == role).map(|r| r.1);
             let role =
-                role.ok_or_else(|| usage("a role is planner, viewer, developer, operator or owner"))?;
-            ClusterRequest::Grant { person, namespace: crate::path(&namespace), role }
+                role.ok_or_else(|| usage("a role is planner, viewer, tester, developer, operator or owner"))?;
+            let namespace = crate::path(&namespace);
+            said = counts(&person, role.name(), &namespace);
+            ClusterRequest::Grant { person, namespace, role }
         }
         RoleCommand::Revoke { person, namespace } => {
             ClusterRequest::Ungrant { person, namespace: crate::path(&namespace) }
@@ -255,7 +284,7 @@ pub async fn roles(c: RoleCommand, json: bool) -> Out {
     rows.extend(
         all.iter().map(|g| vec![clean(&g.person), g.role.name().into(), clean(&g.namespace), clean(&g.by)]),
     );
-    Ok((table(&rows), 0))
+    Ok((said + &table(&rows), 0))
 }
 
 /// What lies outside of the namespaces, and who may use it. Until there is a role or a share, everybody may.
@@ -580,6 +609,8 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
         ClusterRequest::Ceph | ClusterRequest::SetCeph { .. } => Some("use Ceph"),
         ClusterRequest::AboutNode { .. } => Some("tell what is known about a machine. Use --boot and --why"),
         ClusterRequest::Asking | ClusterRequest::AcceptMember { .. } => Some("give keys to a new member"),
+        ClusterRequest::HandOverTo { .. } => Some("give the lead to a certain member"),
+        ClusterRequest::RetireMembers { .. } => Some("take out several members in one order"),
         ClusterRequest::Alerts | ClusterRequest::QuietAlerts { .. } | ClusterRequest::TestAlerts => {
             Some("tell people of alerts")
         }
@@ -587,6 +618,9 @@ pub async fn cluster(q: ClusterRequest) -> Result<ClusterReply, Fault> {
         ClusterRequest::People | ClusterRequest::SetProvider(_) | ClusterRequest::ChangePerson { .. } => {
             Some("use a sign-in provider")
         }
+        ClusterRequest::Authorities
+        | ClusterRequest::NewAuthority { .. }
+        | ClusterRequest::UseAuthority { .. } => Some("sign certificates of pages"),
         ClusterRequest::Issuer
         | ClusterRequest::SetIssuer { .. }
         | ClusterRequest::NewIssuerKey
@@ -667,7 +701,10 @@ pub async fn nodes(c: NodeCommand, json: bool) -> Out {
     let mut r = cluster(q).await?;
     let mut said = String::new();
     while let (Some(name), ClusterReply::Nodes(all)) = (&wait_for, &r) {
-        let n = all.iter().find(|n| n.name == *name).ok_or_else(unexpected)?;
+        // As the core understands a name: not the dead one of two.
+        let its = |n: &&NodeView| n.name == *name || n.id == *name;
+        let living = all.iter().filter(its).find(|n| n.state != "dead");
+        let n = living.or_else(|| all.iter().find(its)).ok_or_else(unexpected)?;
         if n.left.is_empty() {
             break;
         }
@@ -805,6 +842,7 @@ fn show_power(all: &[PowerView]) -> String {
 }
 pub async fn members(c: MemberCommand, json: bool) -> Out {
     let q = match c {
+        MemberCommand::Retire { names } => return listed(crate::retire::retire(names).await?, json).await,
         MemberCommand::List => ClusterRequest::Members,
         MemberCommand::Add { name, no_programs } => {
             let ClusterReply::Token(t) = cluster(ClusterRequest::AddMember { name: name.clone() }).await?
@@ -819,18 +857,23 @@ pub async fn members(c: MemberCommand, json: bool) -> Out {
                 false => crate::newcomer::add(&t).await?,
             });
         }
-        MemberCommand::Alone { yes } => return crate::alone::alone(yes).await,
+        MemberCommand::Alone { yes, without_secrets } => {
+            return crate::alone::alone(yes, without_secrets).await;
+        }
         MemberCommand::Leave { yes } => return crate::leave::leave(yes).await,
         MemberCommand::Accept { name, code } => return crate::newcomer::accept(&name, &code).await,
         MemberCommand::Kit { file } => {
             kermanich_setup::member::write_kit(&file)?;
             return Ok((format!("{}: delete it once the machine has joined\n", file.display()), 0));
         }
-        MemberCommand::Retire { name } => ClusterRequest::RetireMember { name },
         MemberCommand::Check => ClusterRequest::Content,
-        MemberCommand::HandOver => ClusterRequest::HandOver,
+        MemberCommand::HandOver { to: None, .. } => ClusterRequest::HandOver,
+        MemberCommand::HandOver { to: Some(name), plan } => return hand_over(name, plan, json).await,
     };
-    match cluster(q).await? {
+    listed(cluster(q).await?, json).await
+}
+async fn listed(r: ClusterReply, json: bool) -> Out {
+    match r {
         ClusterReply::Content { member, revision, hash } => Ok((format!("{member} {revision} {hash}\n"), 0)),
         ClusterReply::Members(mut all) => {
             all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -848,6 +891,60 @@ pub async fn members(c: MemberCommand, json: bool) -> Out {
     }
 }
 
+async fn hand_over(name: String, plan: bool, json: bool) -> Out {
+    let (before, now) = match cluster(ClusterRequest::HandOverTo { name: name.clone(), plan }).await {
+        Ok(ClusterReply::Lead { before, now }) => (Some(before), now),
+        Ok(_) => return Err(unexpected()),
+        // The member that was asked ended, or lost the lead before it could answer. So look who has it.
+        Err(f)
+            if !plan && matches!(f.code.as_str(), "Interrupted" | "NoLeader" | "Unreachable" | "Timeout") =>
+        {
+            let end = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let leads = loop {
+                if let Ok(ClusterReply::Members(all)) = cluster(ClusterRequest::Members).await
+                    && let Some(m) = all.into_iter().find(|m| m.leads)
+                {
+                    break Some(m.name);
+                }
+                if tokio::time::Instant::now() >= end {
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            };
+            match leads {
+                Some(l) if l == name => (None, l),
+                Some(l) => {
+                    let text = format!("{name} did not take over. {} leads now", clean(&l));
+                    return Err(Fault::new("Refused", text).fix("kermanich member list"));
+                }
+                None => return Err(f),
+            }
+        }
+        Err(f) => return Err(f),
+    };
+    if json {
+        let moved = before.as_ref().map(|b| *b != now);
+        return Ok((
+            format!(
+                "{:#}\n",
+                serde_json::json!({"before": before, "now": now, "moves": moved, "plan": plan})
+            ),
+            0,
+        ));
+    }
+    let now = clean(&now);
+    let text = match before.map(|b| clean(&b)) {
+        Some(b) if b == now => format!("{now} leads already. Nothing was changed\n"),
+        Some(b) if plan => format!(
+            "{now} can take the lead over from {b}. For a moment nobody takes orders, and programs go on.\n\
+             Nothing was changed\n"
+        ),
+        Some(b) => format!("{now} leads now. Before it was {b}\n"),
+        None => format!("{now} leads now\n"),
+    };
+    Ok((text, 0))
+}
+
 fn gib(b: u64) -> String {
     format!("{:.1}", b as f64 / f64::from(1 << 30))
 }
@@ -863,6 +960,9 @@ fn show_nodes(all: &[NodeView]) -> String {
             format!("{:.1}/{:.1}", n.cpu_milli.0 as f64 / 1000.0, n.cpu_milli.1 as f64 / 1000.0),
             format!("{}/{}", gib(n.memory_bytes.0), gib(n.memory_bytes.1)),
             n.address.clone(),
+            // One that only asks to join has not said it yet.
+            if n.state == "joining" { "?".into() } else { clean(&n.program.name) },
+            if n.processor.is_empty() { "?".into() } else { clean(&n.processor) },
             labels.join(" "),
         ]);
         if n.state == "joining" {
@@ -877,7 +977,7 @@ fn show_nodes(all: &[NodeView]) -> String {
             notes += &format!("{}: still there: {}\n", n.name, clean(&n.left.join(", ")));
         }
     }
-    let head = ["NAME", "STATE", "COPIES", "CPU", "GIB", "ADDRESS", "LABELS"];
+    let head = ["NAME", "STATE", "COPIES", "CPU", "GIB", "ADDRESS", "RELEASE", "PROCESSOR", "LABELS"];
     rows.insert(0, head.map(str::to_owned).to_vec());
     table(&rows) + &notes
 }
@@ -891,10 +991,15 @@ fn show_members(all: &[MemberView]) -> String {
             _ => "catches up",
         };
         let state = match m.applied {
-            None => "not heard".into(),
+            // The one that leads has not heard it since it leads.
+            None => "silent".into(),
             Some((_, ago)) if ago > 5_000 => format!("silent for {} s", ago / 1000),
             Some((at, _)) if at + 100 < newest => format!("{} records behind", newest - at),
-            Some(_) => "up to date".to_owned(),
+            // The store is only half of a member.
+            Some(_) => match m.secrets {
+                None | Some(SecretsOf::Whole) => "up to date".to_owned(),
+                Some(s) => s.to_string(),
+            },
         };
         let release = m.program.as_ref().map_or("?".to_owned(), |p| clean(&p.name));
         rows.push(vec![m.name.clone(), role.into(), state, m.address.clone(), release]);
@@ -906,6 +1011,34 @@ fn show_members(all: &[MemberView]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_list_of_nodes_says_what_runs_there() {
+        let one = |name: &str, state: &str, release: &str| {
+            let v = serde_json::json!({"name": name, "id": "1", "state": state, "why": "", "since": 0,
+                "labels": {"zone": "a"}, "copies": 2, "cpu_milli": [500, 4000], "memory_bytes": [0, 0],
+                "address": "192.0.2.1", "boot": "", "fingerprint": "", "left": [],
+                "processor": if state == "ready" { "arm64" } else { "" },
+                "program": {"release": 2, "name": release, "format": 1}});
+            serde_json::from_value::<NodeView>(v).unwrap()
+        };
+        let t = show_nodes(&[one("n1", "ready", "0.2.1"), one("n2", "joining", "0.1")]);
+        let words = |i: usize| t.lines().nth(i).unwrap().split_whitespace().collect::<Vec<_>>();
+        assert_eq!(words(0)[5..], ["ADDRESS", "RELEASE", "PROCESSOR", "LABELS"], "{t}");
+        assert_eq!(words(1)[5..], ["192.0.2.1", "0.2.1", "arm64", "zone=a"], "{t}");
+        assert_eq!(words(2)[5..], ["192.0.2.1", "?", "?", "zone=a"], "{t}");
+    }
+    #[test]
+    fn a_grant_says_where_it_counts() {
+        let next = crate::signin::first_role("ann");
+        assert!(next.contains("  kermanich role grant ann viewer --namespace /<namespace>\n"), "{next}");
+        assert!(next.contains("Without --namespace the role counts for everything"), "{next}");
+        assert_eq!(counts("ann", "viewer", "/"), "ann is viewer in the whole installation.\n\n");
+        let one = counts("ann\u{1b}[2J", "viewer", "/shop");
+        assert!(
+            one.ends_with("is viewer in /shop and everything below it.\n\n") && !one.contains('\u{1b}'),
+            "{one}"
+        );
+    }
     #[test]
     fn what_a_person_reads_about_the_power() {
         let is = |automatic| PowerControl {

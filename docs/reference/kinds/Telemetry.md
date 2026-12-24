@@ -46,7 +46,7 @@ All of them stand below `spec`. How to read the table: [Kinds](index.md#how-to-r
 | `alerts.quiet.from` | text | **required** | in place | Such as 22:00. |
 | `alerts.quiet.until` | text | **required** | in place | Such as 07:00. |
 | `alerts.quiet.zone` | text | `UTC` | in place | Such as Europe/Berlin. |
-| `alerts.off` | list: `machine`, `ready`, `full`, `renewal`, `backup`, `question`, `address`, `hardware`, `updates`, `power` |  | in place | Built-in alerts that nobody wants to hear of. |
+| `alerts.off` | list: `machine`, `ready`, `full`, `renewal`, `certificate`, `backup`, `question`, `address`, `hardware`, `updates`, `power` |  | in place | Built-in alerts that nobody wants to hear of. |
 | `alerts.alive` | fields below |  | in place | An address outside that is called again and again, and that tells you when the calls stop. Nothing in here can say that the core itself is down. |
 | `alerts.alive.address` | `Secret/name` | **required** | in place | The key `url` in it. |
 | `alerts.alive.every` | time, such as `30s` | `1m` | in place | 30s to 1h. |

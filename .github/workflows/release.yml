@@ -126,7 +126,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          minor=${GITHUB_REF_NAME#v} minor=${minor%.*}
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
             --title "kermanich ${GITHUB_REF_NAME#v} (early version)" \
-            --notes "Early version: try it out, and do not trust it with anything that you cannot lose. How to install and to check it: https://kermanich.github.io/get/" \
+            --notes "Early version: try it out, and do not trust it with anything that you cannot lose. How to install and to check it: https://kermanich.github.io/get/ Before you upgrade, read what changes: https://kermanich.github.io/docs/$minor/reference/changes" \
             release/*

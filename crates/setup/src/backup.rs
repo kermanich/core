@@ -11,7 +11,7 @@
 //! restored once into an empty folder, and the finished file is read back from where it lies.
 use crate::{Done, ETC, LOGIN, SEAL, SOCKET, fault, files::*, member};
 use kermanich_backup::{
-    Config, Found, clock,
+    Config, Found, Login, clock,
     file::{Head, Writer},
     name_of, newest, old,
 };
@@ -33,14 +33,20 @@ use std::{
 };
 
 pub const CONFIG: &str = "/etc/kermanich/backup.yaml";
+/// The same about the place from before, which is only read: after a restore, and after a move to another place.
+pub const OLD: &str = "/etc/kermanich/backup-old.yaml";
 const WORK: &str = "/var/lib/kermanich-backup";
 /// How the last try on this machine ended, for `doctor`.
 const LAST: &str = "/var/lib/kermanich-backup.last";
+/// There since this machine made a backup with the secrets of the active OpenBao. A release before took what its own
+/// OpenBao had, which could be behind, and such a backup looks as good as any. So the first one is made anew.
+const WHOLE: &str = "/var/lib/kermanich-backup.whole";
 /// Owner, group and mode of each file in `etc/`.
 pub(crate) const MODES: &str = "etc.modes";
 /// Only in backups of an installation for tests: a file with that word.
 pub(crate) const MODE: &str = "mode";
 const CORE: &str = "/run/kermanich/client.sock";
+pub(crate) const LOCK: &str = "/run/kermanich-backup.lock";
 /// Also without any change, so that somebody who looks at the age sees that it works.
 const DAILY_MS: u64 = 24 * 3_600_000;
 /// Names inside the file. The restore puts them back.
@@ -54,13 +60,55 @@ pub(crate) const KEYS: [(&str, &str); 5] = [
     ("keys/state.key", member::STATE),
 ];
 /// They belong to one machine, or must not leave it.
-const NOT: [&str; 6] = ["installation.yaml", "member.yaml", "node.yaml", "join", "recovery", "backup.yaml"];
+const NOT: [&str; 7] =
+    ["installation.yaml", "member.yaml", "node.yaml", "join", "recovery", "backup.yaml", "backup-old.yaml"];
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 pub fn config() -> Result<Option<Config>, Fault> {
-    read_if_there(Path::new(CONFIG))?.map(|t| Config::read(CONFIG, &t)).transpose()
+    read(CONFIG)
+}
+/// The place from before.
+pub fn before() -> Result<Option<Config>, Fault> {
+    read(OLD)
+}
+fn read(path: &str) -> Result<Option<Config>, Fault> {
+    read_if_there(Path::new(path))?.map(|t| Config::read(path, &t)).transpose()
+}
+/// What the new place makes of those that are there: the one that is kept to be read, if anything has to be written.
+fn kept(new: &str, now: Option<Config>, old: Option<Config>) -> Result<Option<Config>, Fault> {
+    let bucket = |c: &Config| c.to.starts_with("s3://");
+    let same = now.as_ref().is_some_and(|n| n.is_at(new));
+    // Whoever wrote there may be alive after a restore, and old backups would be taken away under it.
+    if !same && old.as_ref().is_some_and(|o| o.is_at(new)) {
+        return Err(fault(format!(
+            "{new} is only read here, because another installation may still write its backups there"
+        ))
+        .fix("choose another place. Only if that installation is gone for good: kermanich backup forget-old, and then this command again"));
+    }
+    match (now.filter(|c| c.to != new && bucket(c)), old) {
+        (Some(n), Some(o)) if bucket(&o) && o.to != n.to && o.to != new => Err(fault(format!(
+            "backups are read from {} as well, and only one place from before can be kept",
+            o.to
+        ))
+        .fix("kermanich backup forget-old says who still needs it")),
+        (n, _) => Ok(n),
+    }
+}
+/// Whether new backups may go there. Asked before anybody writes down a new key for it.
+pub fn free(to: &str) -> Done {
+    root()?;
+    kept(to, config()?, before()?).map(drop)
+}
+/// The login for the place from before goes, and what lies there cannot be brought back any more.
+pub async fn forget_old() -> Done {
+    root()?;
+    match fs::remove_file(OLD) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(fault(format!("{OLD}: {e}"))),
+        _ => {}
+    }
+    login().await
 }
 fn root() -> Done {
     if rustix::process::geteuid().is_root() {
@@ -81,10 +129,39 @@ pub async fn configure(c: &Config, same_disk: bool) -> Done {
         .fix("mount a disk of another machine there. For a test: --same-disk"));
     }
     c.place(&member::installation()?.0)?.list().await?;
+    // First: cut off in between, the same place stands in both, and nothing is lost.
+    if let Some(o) = kept(&c.to, config()?, before()?)? {
+        write(Path::new(OLD), o.text().as_bytes(), "root", "root", 0o600)?;
+    }
     write(Path::new(CONFIG), c.text().as_bytes(), "root", "root", 0o600).map(|_| ())
 }
 
-async fn core(q: ClusterRequest) -> Result<ClusterReply, Fault> {
+/// Gives the courier the place and the login, and nothing else from `backup.yaml`. A timer does it every five minutes,
+/// because the login of a machine in AWS runs out after hours.
+pub async fn login() -> Done {
+    root()?;
+    let new = give(config()?, Path::new("/run/kermanich-backup/login")).await;
+    // Each for itself: the old place may be gone for good, and new backups go on.
+    let old = give(before()?, Path::new("/run/kermanich-backup/old-login")).await;
+    new.and(old)
+}
+async fn give(place: Option<Config>, to: &Path) -> Done {
+    let login = match place {
+        Some(c) => Login::of(&c).await?,
+        None => None,
+    };
+    let Some(l) = login else {
+        // No backup is set up here any more, or it goes into a folder. If the settings or the login cannot be read,
+        // the function has ended above, and the file stays.
+        return match fs::remove_file(to) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(fault(format!("{}: {e}", to.display()))),
+            _ => Ok(()),
+        };
+    };
+    let text = zeroize::Zeroizing::new(serde_json::to_vec(&l).map_err(|e| fault(e.to_string()))?);
+    write(to, &text, "root", "kermanich-secrets", 0o640).map(drop)
+}
+pub(crate) async fn core(q: ClusterRequest) -> Result<ClusterReply, Fault> {
     let q = Request::Cluster(q);
     let ask = wire::call::<_, Reply>(Path::new(CORE), &q);
     match tokio::time::timeout(Duration::from_secs(600), ask).await {
@@ -150,7 +227,7 @@ async fn attempt(force: bool, say: &mut (dyn FnMut(String) + Send)) -> Result<Op
     root()?;
     let c =
         config()?.ok_or_else(|| fault("no backup is set up here").fix("kermanich backup setup --to …"))?;
-    let lock = fs::File::create("/run/kermanich-backup.lock").map_err(|e| fault(e.to_string()))?;
+    let lock = fs::File::create(LOCK).map_err(|e| fault(e.to_string()))?;
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
         return Err(fault("another backup is running").fix("wait until it ends"));
     }
@@ -165,14 +242,104 @@ async fn attempt(force: bool, say: &mut (dyn FnMut(String) + Send)) -> Result<Op
         return Err(fault("the core gave an answer of another kind"));
     };
     let time = now_ms();
-    if !force && !changed && last.is_some_and(|l| l.to == c.to && time.saturating_sub(l.time) < DAILY_MS) {
+    let whole = read_if_there(Path::new(WHOLE))?.is_some();
+    if !force
+        && whole
+        && !changed
+        && last.is_some_and(|l| l.to == c.to && time.saturating_sub(l.time) < DAILY_MS)
+    {
         say("nothing has changed since the last backup".into());
         return Ok(None);
     }
     let work = Work::new()?;
     let r = make(&c, &work.0, Path::new(&path), revision, time, say).await?;
     core(ClusterRequest::BackedUp(r.clone())).await?;
+    // Without it the next one is made too early, and nothing is lost.
+    let _ = write(Path::new(WHOLE), r.name.as_bytes(), "root", "root", 0o644);
     Ok(Some(r))
+}
+/// So old may the last backup be when an upgrade begins.
+const FRESH_MS: u64 = 3_600_000;
+/// Until a new leader is there.
+const NEXT: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 5_000 });
+
+/// What one member says about a backup before an upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Ready {
+    /// This member made it with a program that takes the secrets from the active OpenBao, it is the newest at its
+    /// place, and it is young enough.
+    Good { name: String, time: u64 },
+    /// Made just now.
+    Made { name: String, time: u64 },
+    /// One has to be made first, and this is why.
+    Needed(String),
+    /// Only the member that leads makes one, and this one does not.
+    DoesNotLead,
+}
+fn judge(newest: Option<(&str, u64)>, whole: &str, now: u64) -> Ready {
+    let need = |t: &str| Ready::Needed(t.into());
+    match newest {
+        None => need("there is no backup yet"),
+        Some((_, time)) if time > now => need("the last backup is from the future, so a clock is wrong"),
+        Some((_, time)) if now - time > FRESH_MS => {
+            Ready::Needed(format!("the last backup is {} minutes old", (now - time) / 60_000))
+        }
+        Some((name, _)) if name != whole.trim() => {
+            need("the last backup is from another member, or from a release whose backups could lack secrets")
+        }
+        Some((name, time)) => Ready::Good { name: name.into(), time },
+    }
+}
+/// On one member. `make`: if there is no good one, make it. Without it nothing is changed. For `kermanich upgrade`,
+/// which runs the program of the new release for this, because the old one may have the fault that `WHOLE` tells of.
+pub async fn ready_for_upgrade(make: bool, say: &mut (dyn FnMut(String) + Send)) -> Result<Ready, Fault> {
+    root()?;
+    let c = config()?.ok_or_else(|| {
+        fault("no backup of this installation is set up").fix("kermanich backup setup --to …")
+    })?;
+    let all = c.place(&member::installation()?.0)?.list().await?;
+    let newest = all.iter().max_by_key(|f| f.time).map(|f| (f.name.as_str(), f.time));
+    let whole = read_if_there(Path::new(WHOLE))?.unwrap_or_default();
+    let is = judge(newest, &String::from_utf8_lossy(&whole), now_ms());
+    if !make || matches!(is, Ready::Good { .. }) {
+        return Ok(is);
+    }
+    Ok(match now(true, say).await? {
+        Some(b) => Ready::Made { name: b.name, time: b.time },
+        None => Ready::DoesNotLead,
+    })
+}
+/// The same over all members, from the machine where `kermanich upgrade` runs. `ask` runs `ready_for_upgrade` on one of
+/// them, with or without `make`. `leads` names the one that leads now. The answer is never `DoesNotLead`.
+pub async fn before_upgrade(
+    members: &[String],
+    make: bool,
+    leads: impl AsyncFn() -> Result<String, Fault>,
+    ask: impl AsyncFn(&str, bool) -> Result<Ready, Fault>,
+) -> Result<Ready, Fault> {
+    for m in members {
+        // Whoever cannot answer has no good one. The member that leads says it again below.
+        if let Ok(good @ Ready::Good { .. }) = ask(m, false).await {
+            return Ok(good);
+        }
+    }
+    if !make {
+        return ask(&leads().await?, false).await;
+    }
+    for round in 0..3 {
+        if round > 0 {
+            tokio::time::sleep(NEXT).await;
+        }
+        match ask(&leads().await?, true).await? {
+            Ready::DoesNotLead => {}
+            Ready::Needed(why) => {
+                return Err(fault(format!("no backup was made: {why}")).fix("kermanich backup now"));
+            }
+            made => return Ok(made),
+        }
+    }
+    Err(fault("no backup was made: the lead of the core moved three times in between")
+        .fix("wait until `kermanich member list` names the same leader for a minute, then repeat it"))
 }
 /// Is empty again afterwards, whatever happens.
 struct Work(PathBuf);
@@ -187,6 +354,26 @@ impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Where OpenBao may be active when it is not here. Empty for a machine that stands alone.
+async fn other_members() -> Result<Vec<Bao>, Fault> {
+    let Some(here) = member::Here::read()? else { return Ok(vec![]) };
+    let file = |p: &str| fs::read(p).map(zeroize::Zeroizing::new).map_err(|e| fault(format!("{p}: {e}")));
+    let (certificate, key) = (file(member::CERTIFICATE)?, file(member::KEY)?);
+    let all = member::all(Path::new(CORE)).await?;
+    all.iter()
+        .filter(|m| m.name != here.name)
+        .filter_map(|m| m.address.parse::<std::net::SocketAddr>().ok())
+        .map(|a| Bao::at((a.ip(), crate::BAO_PORT).into(), &certificate, &key))
+        .collect()
+}
+/// OpenBao packs it with `gzip`, whose end holds length and sum. One that was cut off, or is empty, is no backup.
+fn is_whole(p: &Path) -> Done {
+    let cut = |f: Fault| {
+        fault(format!("the snapshot of OpenBao is not whole: {}", f.text)).fix("kermanich backup now")
+    };
+    command(Command::new("gzip").arg("-t").arg("-S").arg(".snap").arg(p)).map(drop).map_err(cut)
 }
 
 async fn make(
@@ -225,8 +412,8 @@ async fn make(
     let secrets = work.join(SECRETS);
     let mut f = fs::File::create(&secrets).map_err(at(&secrets))?;
     let key = LoginKey::load(Path::new(LOGIN)).map_err(at(Path::new(LOGIN)))?;
-    bootstrap::save(&Bao::new(SOCKET), &key, &mut f).await?;
-    command(Command::new("gzip").arg("-t").arg("-S").arg(".snap").arg(&secrets))?;
+    bootstrap::save(&Bao::new(SOCKET), &other_members().await?, &key, &mut f).await?;
+    is_whole(&secrets)?;
 
     let (installation, name) = member::installation()?;
     let head = Head {
@@ -418,4 +605,135 @@ pub fn doctor() -> Result<Option<String>, Fault> {
         );
     }
     Ok(Some(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_place_from_before_is_not_written_to_by_mistake() {
+        let at = |to: &str| Config {
+            to: to.into(),
+            region: String::new(),
+            endpoint: None,
+            ca: None,
+            credentials: kermanich_backup::Credentials::Machine,
+            reader: None,
+            key: kermanich_backup::file::RecoveryKey::fresh().unwrap().writer(),
+            mark: None,
+        };
+        let (a, b, c) = ("s3://example-backup/a", "s3://example-backup/b", "s3://example-backup/c");
+        let kept = |new: &str, now: Option<&str>, old: Option<&str>| {
+            super::kept(new, now.map(at), old.map(at)).map(|c| c.map(|c| c.to)).map_err(|f| f.text)
+        };
+        // After a restore from it, and after a move away from it.
+        for now in [None, Some(b)] {
+            let no = kept(a, now, Some(a)).unwrap_err();
+            assert!(no.contains("another installation may still write"), "{no}");
+            assert_eq!(kept(a, now, None).unwrap().as_deref(), now, "after `forget-old`");
+        }
+        assert!(kept("s3://example-backup/a/", None, Some(a)).is_err());
+        // Another place, another login for the same one, and a move that was cut off.
+        assert_eq!(kept(b, None, Some(a)), Ok(None));
+        assert_eq!(kept(b, Some(b), Some(a)), Ok(None));
+        assert_eq!(kept(a, Some(a), Some(a)), Ok(None));
+        assert_eq!(kept(b, Some(a), Some(a)).unwrap().as_deref(), Some(a));
+        assert!(kept(c, Some(b), Some(a)).unwrap_err().contains("only one place"));
+        // A folder that the installation came back from. Nothing is read there later, so it is in nobody's way.
+        let d = "/mnt/backup";
+        assert!(kept(d, None, Some(d)).is_err() && kept(d, Some(b), Some(d)).is_err());
+        assert_eq!(kept(b, None, Some(d)), Ok(None));
+        assert_eq!(kept(c, Some(b), Some(d)).unwrap().as_deref(), Some(b));
+    }
+
+    #[test]
+    fn a_good_backup_is_young_the_newest_and_from_a_repaired_program() {
+        let now = 10 * FRESH_MS;
+        let needed = |r: Ready, part: &str| matches!(r, Ready::Needed(w) if w.contains(part));
+        assert!(needed(judge(None, "a", now), "no backup yet"));
+        assert_eq!(
+            judge(Some(("a", now - FRESH_MS)), "a\n", now),
+            Ready::Good { name: "a".into(), time: now - FRESH_MS }
+        );
+        assert!(needed(judge(Some(("a", now - FRESH_MS - 1)), "a", now), "60 minutes old"));
+        assert!(needed(judge(Some(("a", now + 1)), "a", now), "clock"));
+        for other in ["", "b"] {
+            assert!(needed(judge(Some(("a", now)), other, now), "could lack secrets"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_begins_only_with_a_backup() {
+        use std::cell::RefCell;
+        let all = ["a", "b", "c"].map(str::to_owned);
+        let good = |n: &str| Ready::Good { name: n.into(), time: 1 };
+        let made = Ready::Made { name: "new".into(), time: 2 };
+        // Who was asked, and with a star if it was to make one.
+        let asked = RefCell::new(String::new());
+        let note =
+            |m: &str, make: bool| *asked.borrow_mut() += &format!("{m}{} ", if make { "*" } else { "" });
+        let old = || Ok(Ready::Needed("old".into()));
+        let leads = async || Ok("b".to_owned());
+
+        // The good one was made by a member that does not lead any more, and another one is away.
+        let ask = async |m: &str, make| {
+            note(m, make);
+            if m == "c" { Ok(good("x")) } else { Err(fault("away")) }
+        };
+        assert_eq!(before_upgrade(&all, true, leads, ask).await.unwrap(), good("x"));
+        assert_eq!(asked.take(), "a b c ");
+
+        // The plan makes none, and says why one is needed.
+        let ask = async |m: &str, make| {
+            note(m, make);
+            if make { Ok(made.clone()) } else { old() }
+        };
+        assert_eq!(before_upgrade(&all, false, leads, ask).await.unwrap(), Ready::Needed("old".into()));
+        assert_eq!(asked.take(), "a b c b ");
+        assert_eq!(before_upgrade(&all, true, leads, ask).await.unwrap(), made);
+        assert_eq!(asked.take(), "a b c b* ");
+
+        // The lead moves twice. The third time it stays.
+        let turns = RefCell::new(vec!["c", "a", "b"]);
+        let moving = async || Ok(turns.borrow_mut().pop().unwrap_or("b").to_owned());
+        let ask = async |m: &str, make| {
+            note(m, make);
+            match (make, m) {
+                (true, "c") => Ok(made.clone()),
+                (true, _) => Ok(Ready::DoesNotLead),
+                _ => old(),
+            }
+        };
+        assert_eq!(before_upgrade(&all, true, moving, ask).await.unwrap(), made);
+        assert_eq!(asked.take(), "a b c b* a* c* ");
+        // It never stays: no success.
+        let f = before_upgrade(&all, true, moving, ask).await.unwrap_err();
+        assert!(f.text.contains("three times"), "{f:?}");
+
+        // It fails, and is not tried on another one.
+        let ask = async |m: &str, make| {
+            note(m, make);
+            if make { Err(fault("the disk is full")) } else { old() }
+        };
+        asked.take();
+        assert_eq!(before_upgrade(&all, true, leads, ask).await.unwrap_err().text, "the disk is full");
+        assert_eq!(asked.take(), "a b c b* ");
+    }
+
+    #[test]
+    fn a_snapshot_that_was_cut_off_is_no_backup() {
+        let dir = std::env::temp_dir().join(format!("kermanich-whole-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (plain, p) = (dir.join("plain"), dir.join("x.snap"));
+        fs::write(&plain, (0..100_000u32).flat_map(u32::to_le_bytes).collect::<Vec<u8>>()).unwrap();
+        let packed = Command::new("gzip").arg("-c").arg(&plain).output().unwrap().stdout;
+        for (n, good) in
+            [(packed.len(), true), (packed.len() - 1, false), (packed.len() / 2, false), (0, false)]
+        {
+            fs::write(&p, &packed[..n]).unwrap();
+            assert_eq!(is_whole(&p).is_ok(), good, "{n} of {} bytes", packed.len());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

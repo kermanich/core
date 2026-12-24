@@ -4,10 +4,12 @@
 //! that release by its checksum. `index.txt` says which release to take. They are lines of words, so that the
 //! installer, which is a shell script, reads the same files. See `spec12-release.md`.
 mod fetch;
+mod image;
 mod text;
 mod trust;
 
 pub use fetch::{Folder, Seen, Store, Where};
+pub use image::{Registry, check as check_proxy, fetch as fetch_proxy, from_mirror, proxy_file};
 pub use text::{Entry, Index, Release, Version, Withdrawn};
 pub use trust::{Role, Trust};
 
@@ -47,5 +49,7 @@ pub fn cli_file(v: Version, platform: &str) -> String {
     format!("kermanich-cli-{v}-{platform}.tar.gz")
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;

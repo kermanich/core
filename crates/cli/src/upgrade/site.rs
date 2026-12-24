@@ -47,6 +47,33 @@ fn placed(mut members: Vec<(String, Option<String>)>, here: Option<&str>) -> Vec
     }
     members
 }
+/// The same in what that core says about itself: everything else here goes by the names of the machines.
+pub(super) fn by_machine(name: &str, mut s: Seen) -> Seen {
+    if let Some(Ok(c)) = &mut s.core
+        && let [m] = &mut c.members[..]
+        && m.address.is_empty()
+    {
+        m.name = name.to_owned();
+    }
+    s
+}
+/// What a person says with `--at` and `--without`. One machine can be in both: the same words are used again when it is
+/// away.
+fn told(
+    mut hosts: BTreeMap<String, Option<String>>,
+    at: &[String],
+    without: &[String],
+) -> Result<BTreeMap<String, Option<String>>, Fault> {
+    let unknown = |n: &str| usage(format!("there is no machine `{n}`"));
+    for a in at {
+        let (n, h) = a.split_once('=').ok_or_else(|| usage(format!("`{a}`: write NAME=HOST")))?;
+        *hosts.get_mut(n).ok_or_else(|| unknown(n))? = Some(h.to_owned());
+    }
+    for n in without {
+        hosts.remove(n).ok_or_else(|| unknown(n))?;
+    }
+    Ok(hosts)
+}
 impl Site {
     /// All machines that the cluster knows.
     pub async fn find(how: super::How) -> Result<Site, Fault> {
@@ -64,17 +91,10 @@ impl Site {
         let core_here = Path::new("/var/lib/kermanich/log").exists();
         let members = members.iter().map(|m| (m.name.clone(), host(&m.address))).collect();
         hosts.extend(placed(members, here.as_deref().filter(|_| core_here)));
-        let unknown = |n: &str| usage(format!("there is no machine `{n}`"));
-        for n in &how.without {
-            hosts.remove(n).ok_or_else(|| unknown(n))?;
-        }
         if let Some(h) = here.and_then(|n| hosts.get_mut(&n)) {
             *h = None;
         }
-        for a in &how.at {
-            let (n, h) = a.split_once('=').ok_or_else(|| usage(format!("`{a}`: write NAME=HOST")))?;
-            *hosts.get_mut(n).ok_or_else(|| unknown(n))? = Some(h.to_owned());
-        }
+        let hosts = told(hosts, &how.at, &how.without)?;
         // A host that begins with a dash would be an option of SSH.
         let bad = |h: &Option<String>| h.as_ref().is_some_and(|h| h.is_empty() || h.starts_with('-'));
         if let Some((n, _)) = hosts.iter().find(|(_, h)| bad(h)) {
@@ -160,6 +180,7 @@ impl Site {
             jobs.spawn(async move {
                 let t = me.tool(&n, "machine look", 45).await;
                 let s = t.and_then(|t| serde_json::from_str::<Seen>(&t).map_err(|e| format!("{e}: {t}")));
+                let s = s.map(|s| by_machine(&n, s));
                 (n, s)
             });
         }
@@ -178,8 +199,8 @@ impl Site {
 
 #[cfg(test)]
 mod tests {
-    use super::{here, placed};
-    use std::path::Path;
+    use super::{here, placed, told};
+    use std::{collections::BTreeMap, path::Path};
 
     #[test]
     fn a_core_without_an_address_is_the_one_on_this_machine() {
@@ -199,5 +220,18 @@ mod tests {
         assert_eq!(here(own(), key, &[("shop", "another"), ("web", "more")]), None);
         // Its own installation, asked over a key.
         assert_eq!(here(own(), key, &[("shop", "id-of-shop")]).as_deref(), Some("shop"));
+    }
+    #[test]
+    fn a_machine_that_is_left_out_may_have_an_address() {
+        let hosts = || BTreeMap::from([("m1".to_owned(), None), ("m4".into(), Some("192.0.2.4".into()))]);
+        let say = |at: &[&str], without: &[&str]| {
+            let l = |x: &[&str]| x.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            told(hosts(), &l(at), &l(without)).map_err(|f| f.text)
+        };
+        assert_eq!(say(&["m4=192.0.2.9"], &["m4"]).unwrap().into_keys().collect::<Vec<_>>(), ["m1"]);
+        assert_eq!(say(&["m4=192.0.2.9"], &[]).unwrap()["m4"].as_deref(), Some("192.0.2.9"));
+        for (at, without) in [(&["m5=192.0.2.9"][..], &[][..]), (&[], &["m5"])] {
+            assert!(say(at, without).unwrap_err().contains("no machine `m5`"));
+        }
     }
 }

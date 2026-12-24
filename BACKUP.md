@@ -21,7 +21,7 @@ On one empty Debian 13 machine with the programs of kermanich:
 
 1. If the backups are in a folder, mount it. For a bucket, have the credentials or the role.
 2. `sudo kermanich setup --from <programs> --installation <name> --restore <place>`, with `--address <address>` if more members will follow. It asks for the recovery key. After an interruption, run the same command again.
-3. `kermanich status` and `kermanich get` show what the backup knows. **Nothing is started, stopped or changed in this state**, in clouds neither.
+3. `kermanich status` and `kermanich get` show what the backup knows. **Nothing is started, stopped or changed in this state**, in clouds neither. `status` also names every secret, and every key of an encrypted volume, that the store names and OpenBao does not have. If there are some, try another backup before you go on.
 4. Make sure that the machines from before are off for good. Two installations that both believe to be the real one would fight over the same cloud resources and databases.
 5. `kermanich backup release --why "<how you know>"`. It first lists the machines that have not come back. Repeat the command with `--dead <that list>`: they count as dead from now on, and their work starts elsewhere.
 6. Add the other members and nodes as new ones, and set up the backup again. A restored installation has none, so that a drill never writes among the real backups.
@@ -29,6 +29,8 @@ On one empty Debian 13 machine with the programs of kermanich:
 ## Why it is done this way
 
 - **The store is saved before OpenBao**, so that every secret that the store names exists in the backup.
+- **OpenBao's part always comes from its active member**, also when the core leads on another one. A standby gives what it has itself, without a word: cut off from the others, its snapshot had none of 50 new secrets. The member that makes the backup asks the others over the connection that only members have. If none is the active one, there is no backup, and `doctor` says so. Read: OpenBao 2.7.4, `internal/http/logical.go` and `handler.go` (`StandbyReadsEnabled`, `alwaysRedirectPaths`), MPL-2.0, only read.
+- **After an upgrade from a release that did not do this, the first backup is made anew**, also if nothing has changed.
 - **Machines have only the public half of the key.** A stolen machine cannot read old backups.
 - **A backup shows where it comes from.** Whoever can write to the bucket, but has no machine of the installation, cannot plant one that opens. Somebody who took over a machine can.
 - **Nothing old is deleted while the clock may be wrong**, and never more than eight at once. Old backups stay as long as the machine has no time server.

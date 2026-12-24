@@ -73,7 +73,7 @@ In the storage, beside the image:
 Taking an image, by the order with the number *n*:
 
 1. It is mapped here, the lock is ours, and we wrote that down: only step 8.
-2. The cluster has the right ID. If there is no image, only a volume that never had content gets one. Otherwise `Missing`, and a person decides.
+2. The cluster has the right ID. If there is no image, only a volume that never had content gets one. Otherwise `Missing`, and a person decides. Once the volume was complete on this machine, the word of the core that it never had content counts no more: its report may have been lost.
 3. Read the lock, then the notes. A higher number: the image belongs to somebody else, so let go. A lock that is not ours: stop, unless the order says `ShutOut` or `Off`.
 4. Claim *n*. Somebody else has it: let go. Write the note.
 5. Read lock and notes again. A higher number: let go.
@@ -106,7 +106,10 @@ Taking an image, by the order with the number *n*:
 | No other machine can have it | nothing is cut. It waits, and says why |
 | The storage is away | nothing moves: without its answer there is no proof |
 | The image has a higher number than the core knows | a question to a person: `take-it` or `look-again` |
+| The image is not there, or blank | a question to a person: `create-empty` or `look-again` |
 
+- **One answer `create-empty` makes one empty image.** It has an ID, `anew`, which goes along with every later order, also to another machine. The machine writes it down before it makes anything, and takes each ID once (`node/spec1.md`, section 8). While a copy still uses the lost image, nothing is made. "Once" is once on each machine, until the core has heard that it is ready. If that report, the machine and the content are all lost together, another machine makes an empty one again without a question. Nothing is overwritten by that.
+- What is left: a machine that never had the volume cannot know that another one had made the empty image already. If the core never heard "ready" from that machine, and the machine and the image are both lost after that, the next machine makes an empty one again without a question. Nothing is overwritten by that, because the image is gone.
 - An old copy counts as over only when **all** its disks have moved like this. One with a local disk waits.
 - **Copies with a number** (`StatefulService`, `volumes.<name>.class: ceph`): the disks of one number stay together, and those of different numbers go to different machines while there are some. A drain takes copy and disks along, at most `maxDown` at a time. From a lost machine they go only with the proof that it is off, and then the number goes on with its disks: `replace`, which gives up a number with its content, is not needed and leaves such a number alone.
 - A disk that no copy uses leaves a lost machine without that proof, because nobody can still be writing.
@@ -182,5 +185,7 @@ The real cluster found what the one made of code could not: with the lock held b
 - **LVM** 2.03.31 `3a6e221c569e`: `man lvmsystemid`, `lvmthin`, `lvmdevices`, `udev/69-dm-lvm.rules.in`. **thin-provisioning-tools** v1.1.0 `b745ab35057b`: `src/thin/check.rs`, `src/pdata/space_map/checker.rs`. **Linux** `Documentation/admin-guide/device-mapper/thin-provisioning.rst`. GPL, read only, and run as programs.
 - **ceph-csi** `a58ba3233042` (Apache-2.0): `internal/rbd/rbd_attach.go`, `internal/util/cephcmds.go`, `internal/csi-addons/networkfence/fencing.go`, `docs/`. It fences whole addresses, on the word of a person or an operator. We shut out the one client that has the image. Its issue 4966: a recursive delete of a folder in which the volume was still mounted destroyed the data. We only ever remove empty folders. Its snapshots are Ceph's (`internal/rbd/snapshot.go`), and it can make them because it maps without `exclusive`.
 - **Rook** `4778e5f2914c` (Apache-2.0): `Documentation/Storage-Configuration/Block-Storage-RBD/block-storage.md`, "Node Loss", and `ceph-csi-common-issues.md`. A person taints the node, or the volume waits until somebody deletes the pod by force. That is the case this spec is about.
+
+- **Kubernetes** `66452049f3d6` (v1.35.0, Apache-2.0): `staging/src/k8s.io/mount-utils/mount_linux.go` (`formatAndMountSensitive`), and **ceph-csi** `f8b8b1416793` (v3.15.1): `internal/rbd/nodeserver.go`, which does the same by itself. Any disk without a known format gets a file system at every mount, also one that had content before. Here a blank disk that had content is a question, and the answer counts once.
 
 What is different: Kubernetes knows a volume that is attached and a node that is gone, and leaves the proof between them to others. Here the volume moves only with the proof, and the machine that takes the image makes it.

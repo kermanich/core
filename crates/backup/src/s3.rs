@@ -1,6 +1,6 @@
 //! The few calls of the S3 protocol that backups need, for AWS and for everything that speaks it.
 //! Every request may be repeated: names are never used twice, and parts count by number.
-use crate::{Credentials, bad};
+use crate::{Credentials, Keys, bad};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1, header::HeaderValue};
 use hyper_util::rt::TokioIo;
@@ -26,23 +26,21 @@ const PART: usize = 32 << 20;
 const ANSWER: Duration = Duration::from_secs(120);
 const TRIES: u32 = 5;
 
+#[derive(Clone)]
 pub struct S3 {
     pub bucket: String,
     pub region: String,
     /// `https://host[:port]`. `http` only for an address of this machine.
     pub endpoint: Option<String>,
+    /// The only authority for its certificate, in PEM. `None`: those that this machine trusts.
+    pub ca: Option<String>,
     pub credentials: Credentials,
 }
-struct Keys {
-    id: String,
-    secret: Zeroizing<String>,
-    session: String,
-}
-struct Answer {
-    status: u16,
-    etag: String,
-    length: Option<u64>,
-    body: Bytes,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) etag: String,
+    pub(crate) length: Option<u64>,
+    pub(crate) body: Bytes,
 }
 enum Trouble {
     /// Another try may work.
@@ -50,6 +48,12 @@ enum Trouble {
     No(Fault),
 }
 
+fn fault_of(t: Trouble) -> Fault {
+    match t {
+        Trouble::Again(why) => bad(why),
+        Trouble::No(f) => f,
+    }
+}
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -104,7 +108,7 @@ fn sign(
 }
 
 /// The text of every `<name>`. Enough for answers whose content we wrote ourselves.
-fn tags<'a>(xml: &'a str, name: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+pub(crate) fn tags<'a>(xml: &'a str, name: &str) -> impl Iterator<Item = &'a str> + use<'a> {
     let (open, close) = (format!("<{name}>"), format!("</{name}>"));
     let mut rest = xml;
     std::iter::from_fn(move || {
@@ -177,7 +181,7 @@ impl S3 {
         let time = now.strftime("%Y%m%dT%H%M%SZ").to_string();
         sign([method, &path, &query], &mut headers, hash, &keys, &self.region, &time);
         let target = if query.is_empty() { path } else { format!("{path}?{query}") };
-        Ok(Signed { method: method.into(), host, tls, target, headers })
+        Ok(Signed { method: method.into(), host, tls, target, headers, ca: self.ca.clone() })
     }
     /// One request about one file below `at`, for somebody who has no login. Whether they may do that was decided
     /// before. It is good for 15 minutes: S3 refuses an older date.
@@ -205,13 +209,10 @@ impl S3 {
             }
             Ask::Remove(f) => self.signed(["DELETE", &file(f)], &[], &[], &sha256(b"")).await,
         };
-        r.map_err(|t| match t {
-            Trouble::Again(why) => bad(why),
-            Trouble::No(f) => f,
-        })
+        r.map_err(fault_of)
     }
     /// Until there is an answer that another try would not change.
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: &str,
         key: &str,
@@ -233,9 +234,17 @@ impl S3 {
                 Err(Trouble::No(f)) => return Err(f),
             }
         }
-        Err(bad(format!("the bucket {} cannot be reached: {why}", self.bucket)))
+        let f = bad(format!("the bucket {} cannot be reached: {why}", self.bucket));
+        Err(match () {
+            () if why.contains("CaUsedAsEndEntity") => f.fix(
+                "its certificate is an authority itself, as `openssl req -x509` makes it. Make one for the server that \
+                 this authority signs",
+            ),
+            () if why.contains("UnknownIssuer") => f.fix("name the authority that signed its certificate: --ca <file>"),
+            () => f,
+        })
     }
-    fn refused(&self, doing: &str, a: &Answer) -> Fault {
+    pub(crate) fn refused(&self, doing: &str, a: &Answer) -> Fault {
         let f = bad(format!("the bucket {} refuses {doing}: {}", self.bucket, said(a)));
         match a.status {
             403 => f.fix("look at the rights: s3:PutObject, s3:GetObject, s3:ListBucket, s3:DeleteObject"),
@@ -367,20 +376,27 @@ async fn send(s: &Signed, body: Bytes) -> Result<Answer, Trouble> {
         return exchange(tcp, q).await.map_err(|e| again(&e));
     }
     let name = rustls::pki_types::ServerName::try_from(name).map_err(|e| Trouble::No(bad(e.to_string())))?;
-    let tls = timeout(Duration::from_secs(10), connector().map_err(Trouble::No)?.connect(name, tcp)).await;
+    let tls =
+        timeout(Duration::from_secs(10), connector(s.ca.as_deref()).map_err(Trouble::No)?.connect(name, tcp))
+            .await;
     let tls = tls.map_err(|_| again(&"no TLS within 10 s"))?.map_err(|e| again(&e))?;
     exchange(tls, q).await.map_err(|e| again(&e))
 }
 /// For the member that leads: it has the login, so nobody else has to sign. Volumes are at `at`.
+#[derive(Clone)]
 pub struct Direct {
     pub s3: S3,
     pub at: String,
 }
+impl Direct {
+    /// For somebody else, who may do this and has no login.
+    pub async fn signed(&self, ask: &Ask) -> Result<Signed, Fault> {
+        self.s3.sign_for(&self.at, ask).await
+    }
+}
 impl Sender for Direct {
     fn sign(&self, ask: Ask) -> Said<'_, Signed> {
-        Box::pin(
-            async move { self.s3.sign_for(&self.at, &ask).await.map_err(|f| gate::Trouble::Away(f.text)) },
-        )
+        Box::pin(async move { self.signed(&ask).await.map_err(|f| gate::Trouble::Away(f.text)) })
     }
     fn send(&self, q: Signed, body: Bytes) -> Said<'_, gate::Answer> {
         Box::pin(async move {
@@ -400,9 +416,22 @@ fn said(a: &Answer) -> String {
     };
     format!("{} {} {}", a.status, word("Code"), word("Message")).trim().to_owned()
 }
-fn connector() -> Result<tokio_rustls::TlsConnector, Fault> {
+/// `text` has at least one certificate, and all in it can be used.
+pub fn authority(text: &str) -> Result<rustls::RootCertStore, Fault> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
     let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    for c in CertificateDer::pem_slice_iter(text.as_bytes()) {
+        let c = c.map_err(|e| bad(format!("the authority of the place: {e}")))?;
+        roots.add(c).map_err(|e| bad(format!("the authority of the place: {e}")))?;
+    }
+    if roots.is_empty() { Err(bad("the authority of the place has no certificate in it")) } else { Ok(roots) }
+}
+fn connector(ca: Option<&str>) -> Result<tokio_rustls::TlsConnector, Fault> {
+    let mut roots = rustls::RootCertStore::empty();
+    match ca {
+        Some(t) => roots = authority(t)?,
+        None => _ = roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs),
+    }
     if roots.is_empty() {
         return Err(bad("this machine has no list of trusted authorities").fix("apt install ca-certificates"));
     }
@@ -437,6 +466,9 @@ where
 /// Address of the service that tells a machine in AWS who it is.
 const MACHINE: &str = "169.254.169.254:80";
 const ROLES: &str = "/latest/meta-data/iam/security-credentials/";
+pub(crate) async fn login(c: &Credentials) -> Result<Keys, Fault> {
+    keys(c).await.map_err(fault_of)
+}
 async fn keys(c: &Credentials) -> Result<Keys, Trouble> {
     match c {
         Credentials::File(p) => {
@@ -457,6 +489,7 @@ async fn keys(c: &Credentials) -> Result<Keys, Trouble> {
             }
         }
         Credentials::Machine => machine().await,
+        Credentials::Given(k) => Ok(k.clone()),
     }
 }
 async fn machine() -> Result<Keys, Trouble> {
@@ -518,7 +551,14 @@ mod tests {
     fn where_requests_go() {
         let at = |bucket: &str, endpoint: Option<&str>| {
             let (bucket, endpoint) = (bucket.into(), endpoint.map(Into::into));
-            S3 { bucket, region: "eu-central-1".into(), endpoint, credentials: Credentials::Machine }.place()
+            S3 {
+                bucket,
+                region: "eu-central-1".into(),
+                endpoint,
+                ca: None,
+                credentials: Credentials::Machine,
+            }
+            .place()
         };
         assert_eq!(at("b", None).unwrap(), ("b.s3.eu-central-1.amazonaws.com".into(), true, String::new()));
         assert_eq!(at("a.b", None).unwrap(), ("s3.eu-central-1.amazonaws.com".into(), true, "/a.b".into()));
@@ -526,6 +566,12 @@ mod tests {
         assert!(at("b", Some("http://127.0.0.1:9000")).is_ok());
         for no in ["http://s3.example", "http://127.0.0.1.example:80", "s3.example", "https://"] {
             assert!(at("b", Some(no)).is_err(), "{no}");
+        }
+    }
+    #[test]
+    fn an_authority_that_says_nothing_is_not_everybody() {
+        for no in ["", "x", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"] {
+            assert!(authority(no).is_err() && connector(Some(no)).is_err(), "{no}");
         }
     }
     #[test]

@@ -9,7 +9,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use kermanich_backup::{Config, Credentials, Repository, file::RecoveryKey};
+use kermanich_backup::{Config, Credentials, Note, Repository, file::RecoveryKey};
 use kermanich_gate::{Bucket, Gate, Sender as _};
 use kermanich_model::Id;
 use kermanich_proto::backup::{Ask, File, Kind, Rights};
@@ -178,6 +178,8 @@ fn repository(endpoint: &str, secret: &str) -> Repository {
         to: "s3://example-backup/some/place".into(),
         region: "eu-central-1".into(),
         endpoint: Some(endpoint.into()),
+        ca: None,
+        reader: None,
         credentials: Credentials::File(login),
         key: RecoveryKey::fresh().unwrap().writer(),
         mark: None,
@@ -345,9 +347,50 @@ fn a_folder_is_not_enough() {
         to: "/mnt/backup".into(),
         region: "x".into(),
         endpoint: None,
+        ca: None,
+        reader: None,
         credentials: Credentials::Machine,
         key: RecoveryKey::fresh().unwrap().writer(),
         mark: Some("x".into()),
     };
     assert!(c.volume("home", &volume(), 1).is_err());
+}
+/// The note about a good check goes with a login of its own, and never with the one that writes backups.
+#[tokio::test]
+async fn only_the_second_login_writes_the_note() {
+    let s3 = Arc::new(S3::default());
+    let login = |secret: &str| {
+        let p = temp("login");
+        let t = format!("aws_access_key_id = made-up\naws_secret_access_key = {secret}\n");
+        std::fs::write(&p, t).unwrap();
+        p
+    };
+    let c = Config {
+        to: "s3://example-backup/some/place".into(),
+        region: "eu-central-1".into(),
+        endpoint: Some(serve(s3.clone()).await),
+        ca: None,
+        credentials: Credentials::File(login("not the one that this server knows")),
+        reader: Some(login(SECRET)),
+        key: RecoveryKey::fresh().unwrap().writer(),
+        mark: None,
+    };
+    let note = async |c: &Config, found| c.note("home", (&volume(), 1), 70, found, "a test").await;
+    let whole = Note::Whole { since: 20 };
+    assert!(note(&c, whole).await.unwrap());
+    let there = s3.files.lock().unwrap().clone();
+    let (key, value) = there.first_key_value().unwrap();
+    assert_eq!((there.len(), key.as_str()), (1, format!("good/{}", prefix().trim_end_matches('/')).as_str()));
+    let v: serde_json::Value = serde_json::from_slice(value).unwrap();
+    assert_eq!((v["at"].as_u64(), v["since"].as_u64()), (Some(70), Some(20)));
+    assert_eq!(v.get("gone"), None);
+    // The last word about it takes the same place.
+    assert!(note(&c, Note::Gone).await.unwrap());
+    let v: serde_json::Value = serde_json::from_slice(&s3.files.lock().unwrap()[key]).unwrap();
+    assert_eq!((v["at"].as_u64(), v["gone"].as_bool(), v.get("since")), (Some(70), Some(true), None));
+    // It stays in the file, and without it nothing is written.
+    assert_eq!(Config::read("backup.yaml", c.text().as_bytes()).unwrap(), c);
+    assert!(
+        !note(&Config { reader: None, ..c }, whole).await.unwrap() && s3.files.lock().unwrap().len() == 1
+    );
 }

@@ -8,6 +8,9 @@
 # - On a Mac there is no such container. The same Xcode tools give the same bytes.
 # TYPES: the file that `schemas.sh` makes. From it comes `aws.types`, and only with it do the programs for AWS belong to
 # the result. A release stops without it, unless WITHOUT_AWS=1 says that it shall have none.
+# POSTGRES (planned): the folder that `postgres.sh` makes. From it comes our image for `class: production` of a Postgres,
+# and with it the engine accepts that class. The class is not finished, so a release refuses the folder. TRY=1 and `tree`
+# take it.
 # HELLO: on a Mac, the digest in the file `hello` of the results for Linux. `kermanich init` names that image.
 # `tree` builds what lies in the folders now. It says `-dev` in its version and never becomes a release.
 #
@@ -24,6 +27,11 @@ here=; [ "${1:-}" != --here ] || { here=1; shift; }
 what=$1 types=${TYPES:-}
 [ -z "$types" ] || [ -f "$types" ] || { echo "$types is missing. schemas.sh makes it" >&2; exit 1; }
 [ "$what" = tree ] || [ -n "$types$([ "${WITHOUT_AWS:-}" != 1 ] || echo none)" ] || [ "$(uname -s)" = Darwin ] || { echo "TYPES is missing: release/schemas.sh makes it. WITHOUT_AWS=1 for a release without the parts for AWS" >&2; exit 1; }
+postgres=${POSTGRES:-}
+if [ -n "$postgres" ]; then
+    [ -f "$postgres/config-amd64.json" ] || { echo "$postgres is not whole. postgres.sh makes it" >&2; exit 1; }
+    [ "$what" = tree ] || [ -n "${TRY:-}" ] || { echo "POSTGRES: \`class: production\` is not finished, so no release may open it" >&2; exit 1; }
+fi
 mkdir -p "$2"; out=$(cd "$2" && pwd)
 # The path of the sources gets into the names of symbols, so it is the same everywhere.
 work=$(cd /var/tmp && pwd -P)/kermanich-build
@@ -44,6 +52,7 @@ echo $$ > "$work/pid"; trap 'rm -rf "$work/src" "$work/pid"' EXIT
 # and while trying things out every file of ours is new.
 if [ "$what" = tree ] || [ -n "${TRY:-}" ]; then find "$work/src" -type f -exec touch {} +; else rm -rf "$work/target"; fi
 [ -z "$types" ] || cp "$types" "$work/src/types.zip"
+[ -z "$postgres" ] || cp -R "$postgres" "$work/src/postgres-parts"
 released=; [ "$what" = tree ] || released=$(cat "$work/src/version")
 
 case $(uname -m) in x86_64) cpu=amd64;; aarch64 | arm64) cpu=arm64;; *) echo "no programs for $(uname -m)" >&2; exit 1;; esac

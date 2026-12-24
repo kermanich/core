@@ -1,0 +1,34 @@
+{
+  "after": 43,
+  "at": 37,
+  "attempt": 38,
+  "call": {
+    "again": "Mark",
+    "effect": "Delete",
+    "longest_seconds": 33,
+    "loss": {
+      "Named": "shop-32"
+    },
+    "request": {
+      "Text": "shop-34"
+    },
+    "step": "shop-30",
+    "target": "shop-31"
+  },
+  "corrects": [
+    "shop-44",
+    "shop-45"
+  ],
+  "fresh_name": "shop-36",
+  "handle": "shop-41",
+  "object": "01jfk3v8m2000000000000000x",
+  "refused": true,
+  "spec": {
+    "Bytes": [
+      39,
+      40
+    ]
+  },
+  "token": "shop-35",
+  "why": "shop-42"
+}

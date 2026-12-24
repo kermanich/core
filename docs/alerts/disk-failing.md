@@ -17,7 +17,7 @@ The disk says so itself, or the kernel could not read parts of it.
 
 ## What to do
 
-**First make sure that you have a copy of the data.** A backup of kermanich does not hold what is in volumes and databases.
+**First make sure that you have a copy of the data.** For a volume with `backup:`, `kermanich get Volume/<name>` shows the last good one: [Backup of volumes](../operate/volume-backup.md). The backup of the installation does not hold what is in volumes and databases.
 
 - `kermanich node health <machine>` shows everything that the disk says. `kermanich node list --json` and the console show what lies on the machine.
 - **Keep new programs away:** `kermanich node close <machine> --why "its disk fails"`.

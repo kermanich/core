@@ -43,9 +43,11 @@ get() { # address, file, size limit in bytes
     say "  $1"
     case $1 in https://*) only='=https' ;; *) only='=http,https' ;; esac
     if has curl; then
-        curl -fsSL --proto "$only" --proto-redir "$only" --retry 3 --connect-timeout 20 --max-time 3600 --max-filesize "$3" -o "$2" -- "$1" && return
+        curl -q -fsSL --proto "$only" --proto-redir "$only" --retry 3 --connect-timeout 20 --max-time 3600 --max-filesize "$3" -o "$2" -- "$1" && return
     elif has wget; then
-        wget -q -T 60 -O "$2" -- "$1" && return
+        # The small one of Alpine reads no file of the user, and does not know these words.
+        quiet=; ! wget --help 2>&1 | grep -q -e --no-netrc || quiet='--no-config --no-netrc'
+        wget $quiet -q -T 60 -O "$2" -- "$1" && return
     else
         stop "neither curl nor wget is here" "install one of them"
     fi

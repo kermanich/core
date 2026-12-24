@@ -38,7 +38,7 @@ spec:
     - command -v curl >/dev/null && command -v ssh-keygen >/dev/null || { apt-get -q update && apt-get -q install -y --no-install-recommends ca-certificates curl openssh-client; }
     # The key of this job. On a runner of your own the next job must not find it.
     - export KERMANICH_REMOTE=$(mktemp -d); trap 'rm -rf "$KERMANICH_REMOTE"' EXIT; export PATH="$KERMANICH_REMOTE:$PATH"
-    - curl -fsSL --proto =https -o "$KERMANICH_REMOTE/install.sh" https://kermanich.github.io/get/install.sh
+    - curl -q -fsSL --proto =https -o "$KERMANICH_REMOTE/install.sh" https://kermanich.github.io/get/install.sh
     - sh "$KERMANICH_REMOTE/install.sh" --to "$KERMANICH_REMOTE" ${KERMANICH_VERSION:+--version "$KERMANICH_VERSION"}
 kermanich-check:
   extends: .kermanich

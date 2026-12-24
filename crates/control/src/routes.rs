@@ -65,6 +65,7 @@ pub fn too_many(v: &View, entry: &Object, now: u64) -> Option<String> {
             surprise: false,
             moves: false,
             machine: None,
+            trial: None,
         };
         let Verdict::NeedsPerson(_) = gate(&d, &[], recent, now) else { return None };
         let names: Vec<String> =
@@ -346,7 +347,14 @@ pub fn edge_hosts(v: &View, only: Option<&Id>) -> Vec<EdgeHost> {
     let one = |(of, hosts): (Vec<usize>, Vec<String>)| {
         let (mut certificates, mut rest) = (vec![], hosts.clone());
         for i in &of {
-            for c in crate::builtin::aws::certificate::of_route(v, &ready[*i].0, &rest) {
+            for c in crate::builtin::certificate::of_route(v, &ready[*i].0, &rest) {
+                rest.retain(|h| !c.hosts.contains(h));
+                certificates.push(c);
+            }
+        }
+        // Only for hosts that no route here has another certificate for.
+        for i in &of {
+            if let Some(c) = crate::builtin::own::of_route(v, &ready[*i].0, &rest) {
                 rest.retain(|h| !c.hosts.contains(h));
                 certificates.push(c);
             }

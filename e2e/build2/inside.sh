@@ -95,7 +95,7 @@ git_log() { git -C $WORK pull -q --rebase origin main; git -C $WORK log --format
 pin() { git -C $WORK pull -q --rebase origin main; grep -o 'commit: "*[0-9a-f]*' $WORK/targets/$1/target.yaml | grep -o '[0-9a-f]*$'; }
 
 # ---- what is here ----
-answers() { curl -sS --max-time 5 --cacert $CA --resolve web.test:443:127.0.0.1 https://web.test/; }
+answers() { curl -q -sS --max-time 5 --cacert $CA --resolve web.test:443:127.0.0.1 https://web.test/; }
 serves() { [ "$(answers)" = "$1" ]; }
 load() { systemctl stop e2e-load 2>/dev/null; : > $LOG/load; systemd-run -q --unit e2e-load python3 /usr/local/lib/load.py $LOG/load $CA "$1"; }
 # good and bad since the last time, and the lines with something bad

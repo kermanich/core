@@ -44,8 +44,25 @@ struct Load {
     of: HashMap<(Id, String), u32>,
     /// Its label `zone`, or nothing.
     zone: String,
+    /// `amd64`. Empty: not known, and that is no processor at all.
+    processor: String,
+}
+/// The one in `linux/amd64`, as the agent of a machine says it.
+pub fn processor(platform: &str) -> &str {
+    platform.strip_prefix("linux/").unwrap_or_default()
+}
+/// What the images of this program exist for. Empty: nobody has said it.
+pub fn processors(o: &Object) -> Vec<String> {
+    let all = o.spec.get("pod.processors").and_then(Value::as_list).unwrap_or_default();
+    all.iter().filter_map(Value::as_text).map(str::to_owned).collect()
 }
 impl Load {
+    /// Kubernetes knows the processor only as a label (`kubernetes.io/arch`, written by the kubelet in
+    /// `pkg/kubelet/kubelet_node_status.go`, v1.34.0), and nothing compares it with the image. A copy on the wrong machine
+    /// ends there with `exec format error`.
+    fn runs(&self, need: &Need) -> bool {
+        need.processors.is_empty() || need.processors.contains(&self.processor)
+    }
     fn has(&self, need: &Need) -> u64 {
         // Without an own key type the lookup would need two new strings each time.
         need.key.as_ref().and_then(|k| self.of.get(k)).copied().unwrap_or(0).into()
@@ -96,9 +113,27 @@ pub struct Need<'a> {
     pub full: &'a [Id],
     /// Nodes whose agent does not know something that the copy needs.
     pub old: &'a [Id],
+    /// See `processors`.
+    pub processors: Vec<String>,
     pub spread: Spread,
     /// Workload and version. Copies of it go to different zones and nodes while there are some.
     pub key: Option<(Id, String)>,
+}
+/// `m1 has arm64`
+pub fn has(machine: &str, processor: &str) -> String {
+    format!("{machine} has {}", if processor.is_empty() { "one that is not known" } else { processor })
+}
+/// `other`: what the machines have, in the words of `has`.
+pub fn no_processor(want: &[String], mut other: Vec<String>) -> String {
+    other.sort();
+    let more = other.len().saturating_sub(3);
+    other.truncate(3);
+    let more = if more > 0 { format!(", and {more} more") } else { String::new() };
+    format!(
+        "it needs a machine with the processor {}, because its image exists for nothing else: {}{more}",
+        want.join(" or "),
+        other.join(", ")
+    )
 }
 impl<'a> Need<'a> {
     pub fn new(cpu_milli: u64, memory: u64) -> Need<'a> {
@@ -109,13 +144,14 @@ impl<'a> Need<'a> {
             avoid: &[],
             full: &[],
             old: &[],
+            processors: vec![],
             spread: Spread::default(),
             key: None,
         }
     }
     pub fn of(o: &Object, version: &str, cpu_milli: u64, memory: u64) -> Need<'a> {
         let key = Some((o.id.clone(), version.to_owned()));
-        Need { spread: Spread::of(o), key, ..Need::new(cpu_milli, memory) }
+        Need { spread: Spread::of(o), key, processors: processors(o), ..Need::new(cpu_milli, memory) }
     }
 }
 /// What must go on when it is lost.
@@ -218,6 +254,7 @@ impl Loads {
         let l = self.nodes.entry(id.clone()).or_default();
         l.machine = v.row(id.as_str());
         l.all = hello.as_ref().map(|h| (h.cpu_milli, h.memory_bytes, u64::from(h.slots)));
+        l.processor = hello.as_ref().map(|h| processor(&h.platform).to_owned()).unwrap_or_default();
         l.name = hello.map(|h| h.name).unwrap_or_default();
         let zone = l.machine.as_ref().and_then(|m| m.labels.get("zone")).cloned().unwrap_or_default();
         self.zoned -= usize::from(!l.zone.is_empty());
@@ -279,7 +316,7 @@ impl Loads {
         };
         let (lost, ready) = (states(NodeState::Lost), states(NodeState::Ready));
         let gone = |l: &Load| lost.contains(l.zone.as_str()) && !ready.contains(l.zone.as_str());
-        for l in self.nodes.values().filter(|l| l.lives(now) && !gone(l)) {
+        for l in self.nodes.values().filter(|l| l.lives(now) && !gone(l) && l.runs(need)) {
             let n = l.has(need);
             z.all += n;
             match z.of.get_mut(&l.zone) {
@@ -330,13 +367,17 @@ impl Loads {
             return Err("no node has joined yet".into());
         }
         let mut best: Option<(_, &Id)> = None;
-        let (mut why, mut fit) = (String::new(), 0);
+        let (mut why, mut fit, mut other) = (String::new(), 0, vec![]);
         let (start, least) = (start % self.nodes.len().max(1), zones.of.values().min().copied().unwrap_or(0));
         let around = self.nodes.iter().skip(start).chain(self.nodes.iter().take(start));
         for (id, l) in around.filter(|(_, l)| ok(l)) {
             let Some((cpu, memory, slots)) = l.all.filter(|_| need.node.is_none_or(|w| w == id)) else {
                 continue;
             };
+            if !l.runs(need) {
+                other.push(has(&l.name, &l.processor));
+                continue;
+            }
             if need.old.contains(id) {
                 why = format!("the agent of {} is too old for this copy", l.name);
                 continue;
@@ -378,6 +419,9 @@ impl Loads {
                 break;
             }
         }
+        if why.is_empty() && !other.is_empty() {
+            why = no_processor(&need.processors, other);
+        }
         best.map(|b| b.1.clone())
             .ok_or_else(|| if why.is_empty() { "the node with its disk is not known".into() } else { why })
     }
@@ -407,7 +451,9 @@ impl Loads {
     /// Free CPU, memory and addresses of the nodes that take new copies.
     fn free<'a>(&'a self, need: &'a Need, now: u64) -> impl Iterator<Item = (&'a Id, &'a Load, Room)> {
         let zones = self.zones(need, &[], now);
-        let here = move |x: &(&Id, &Load)| need.node.is_none_or(|n| n == x.0) && zones.allows(need, x.1, 0);
+        let here = move |x: &(&Id, &Load)| {
+            need.node.is_none_or(|n| n == x.0) && x.1.runs(need) && zones.allows(need, x.1, 0)
+        };
         self.nodes.iter().filter(here).filter_map(move |(id, l)| {
             let (cpu, memory, slots) = l.all?;
             let takes = |m: &MachineRow| if need.node.is_some() { m.open(now) } else { m.free(now) };
@@ -544,6 +590,41 @@ mod tests {
             ids.push(id);
         }
         (l, w, ids)
+    }
+    #[test]
+    fn only_a_machine_that_the_image_exists_for() {
+        let (mut l, _, _) = loads(&[(2, 500, false)]);
+        let amd = Need { processors: vec!["amd64".into()], ..Need::new(100, 100 * MIB) };
+        let ids = [Id::from_parts(1, 1), Id::from_parts(1, 2)];
+        // Agents that say nothing are no amd64: it waits and says why, and starts nowhere.
+        let why = l.choose(&amd, &[], 0, 0).unwrap_err();
+        assert!(why.ends_with("m1 has one that is not known, m2 has one that is not known"), "{why}");
+        for id in &ids {
+            l.nodes.get_mut(id).unwrap().processor = "arm64".into();
+        }
+        assert_eq!(
+            l.full(&amd, &[], 0).unwrap().why,
+            "it needs a machine with the processor amd64, because its image exists for nothing else: m1 has arm64, \
+             m2 has arm64"
+        );
+        l.nodes.get_mut(&ids[1]).unwrap().processor = "amd64".into();
+        assert_eq!(
+            l.choose(&amd, &[], 0, 0).unwrap(),
+            ids[1],
+            "the fuller one, because the other cannot run it"
+        );
+        assert_eq!(
+            l.choose(&Need::new(100, 100 * MIB), &[], 0, 0).unwrap(),
+            ids[0],
+            "others go where they did"
+        );
+        assert_eq!(l.open(&amd, 0), 1);
+        // When that one is full, this is the reason, and not the processor of the others.
+        let why = l.full(&Need { memory: 900 * MIB, ..amd.clone() }, &[], 0).unwrap().why;
+        assert!(why.contains("Closest is m2"), "{why}");
+        // A disk that lies on the wrong machine holds the copy there.
+        let why = l.choose(&Need { node: Some(&ids[0]), ..amd }, &[], 0, 0).unwrap_err();
+        assert!(why.contains("m1 has arm64") && !why.contains("m2"), "{why}");
     }
     #[test]
     fn says_what_is_missing_and_who_could_go() {

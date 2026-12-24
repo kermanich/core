@@ -24,6 +24,7 @@ pub async fn leave(yes: bool) -> Out {
             return Err(usage("this is not its name, so nothing was done"));
         }
     }
+    let mut cut_off = false;
     if member {
         let ClusterReply::Members(all) = cluster(ClusterRequest::Members).await? else {
             return Err(unexpected());
@@ -32,7 +33,7 @@ pub async fn leave(yes: bool) -> Out {
             eprintln!("Another member takes the lead");
             cluster(ClusterRequest::HandOver).await?;
         }
-        retire(&me.name).await?;
+        cut_off = !retire(&me.name).await?;
         let mut left = 30;
         while me.is_member().await? {
             left -= 1;
@@ -44,15 +45,23 @@ pub async fn leave(yes: bool) -> Out {
         }
     }
     me.clean(&mut |l| eprintln!("{l}")).await?;
-    Ok((format!("{0} only runs programs now. Back: kermanich member add {0}, on a member\n", me.name), 0))
+    let mut t = format!("{0} only runs programs now. Back: kermanich member add {0}, on a member\n", me.name);
+    if cut_off {
+        t += &format!(
+            "Its answer was lost, so OpenBao may still count this machine. On a member: kermanich member retire {}\n",
+            me.address
+        );
+    }
+    Ok((t, 0))
 }
-/// The answer can get lost: the core here learns that it is out while it passes it on.
-async fn retire(name: &str) -> Result<(), Fault> {
+/// The answer can get lost: the core here learns that it is out while it passes it on. `false` then: whether OpenBao was
+/// asked as well is not known, and nobody answers this machine any more.
+async fn retire(name: &str) -> Result<bool, Fault> {
     match cluster(ClusterRequest::RetireMember { name: name.into() }).await {
         Err(f) if ["Interrupted", "Timeout", "Unreachable", "NoLeader"].contains(&f.code.as_str()) => {
             eprintln!("{}. Asking the others", f.text);
-            Ok(())
+            Ok(false)
         }
-        r => r.map(drop),
+        r => r.map(|_| true),
     }
 }

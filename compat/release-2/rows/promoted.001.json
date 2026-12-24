@@ -1,0 +1,8 @@
+{
+  "home": "shop-8",
+  "object": "shop-6",
+  "phase": "WaitsForPerson",
+  "run": "shop-7",
+  "step": "shop-9",
+  "text": "shop-10"
+}

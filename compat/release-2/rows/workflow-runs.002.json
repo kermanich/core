@@ -1,0 +1,69 @@
+{
+  "asked": {
+    "by": "shop-109",
+    "from": "Run",
+    "reason": "shop-110"
+  },
+  "ended": 112,
+  "id": "shop-78",
+  "inputs": {
+    "shop-105": "shop-106",
+    "shop-107": "shop-108"
+  },
+  "label": "shop-81",
+  "namespace": "01jfk3v8m2000000000000002g",
+  "now": {
+    "shop-92": {
+      "deadline": 95,
+      "ended": 94,
+      "phase": "Cancelled",
+      "result": "shop-96",
+      "since": 97,
+      "started": 93
+    },
+    "shop-98": {
+      "deadline": 101,
+      "ended": 100,
+      "phase": "Planned",
+      "result": "shop-102",
+      "since": 103,
+      "started": 99
+    }
+  },
+  "object": "01jfk3v8m2000000000000002f",
+  "phase": "Planned",
+  "started": 111,
+  "steps": [
+    {
+      "after": [
+        "shop-83",
+        "shop-84"
+      ],
+      "deadline_ms": 85,
+      "go_on": true,
+      "id": "shop-82",
+      "what": {
+        "Ask": "Null"
+      }
+    },
+    {
+      "after": [
+        "shop-87",
+        "shop-88"
+      ],
+      "deadline_ms": 89,
+      "go_on": true,
+      "id": "shop-86",
+      "what": {
+        "Run": {
+          "job": "Null",
+          "parameters": {
+            "shop-90": "Null",
+            "shop-91": "Null"
+          }
+        }
+      }
+    }
+  ],
+  "text": "shop-104"
+}

@@ -102,6 +102,27 @@ const WEB: &str = "  copies: 3\n";
 const HEALTH: &str =
     "  health:\n    close: [memory, disk]\n    drain: {correctedErrors: 1000, disk: failing}\n";
 
+/// EBS says 0 of 0 about its spare room, because it has none to know of. Every machine there would be emptied.
+#[test]
+fn a_disk_that_knows_no_spare_room_is_not_worn() {
+    paused(async {
+        let w = World4::new(1, 3).await;
+        let spare = |h: &mut Hardware, s| {
+            let Measured::Known(d) = &mut h.disks[0].state else { panic!() };
+            d.spare = s;
+        };
+        (0..3).for_each(|i| says(&w, i, |h| spare(h, Some((0, 0)))));
+        w.apply(&upkeep("  health:\n    drain: {disk: worn}\n")).await;
+        sleep_ms(30 * M).await;
+        assert_eq!((alerts(&w).await, drained(&w)), (vec![], vec![]));
+        // At the limit that the maker has set it counts.
+        says(&w, 1, |h| spare(h, Some((10, 10))));
+        sleep_ms(30 * M).await;
+        assert!(alerts(&w).await.contains(&("hardware:n2/disk-sda/worn".into(), false)));
+        assert_eq!(drained(&w), [1]);
+        w.fine();
+    });
+}
 #[test]
 fn without_a_word_of_the_owner_there_are_only_alerts() {
     paused(async {

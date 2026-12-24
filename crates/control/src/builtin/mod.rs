@@ -2,12 +2,15 @@
 //! store knows, `next` is a pure function that names one step, and `perform` writes rows.
 pub mod aws;
 pub mod ceph;
+pub mod certificate;
+pub mod cloudflare;
 pub mod config;
 pub mod cron;
 pub mod domain;
 pub mod identity;
 pub mod job;
 pub mod moving;
+pub mod own;
 pub mod per_node;
 pub mod place;
 pub mod policy;
@@ -17,6 +20,7 @@ pub mod secret;
 pub mod service;
 pub mod stateful;
 pub mod volume;
+pub mod zone;
 
 use crate::{
     courier::Courier,
@@ -45,6 +49,8 @@ pub const KINDS: &[&str] = &[
     "Config",
     "Identity",
     "Domain",
+    "Authority",
+    "Zone",
     "Bucket",
     "Entry",
     "Alert",
@@ -57,6 +63,7 @@ pub const KINDS: &[&str] = &[
     "Promotion",
     "Volume",
     "NodeGroup",
+    "TestPool",
 ];
 pub fn is_workload(kind: &str) -> bool {
     matches!(kind, "Service" | "Job" | "StatefulService" | "NodeService")
@@ -70,12 +77,13 @@ pub struct Context {
     pub nodes: Arc<Nodes>,
     pub courier: Arc<dyn Courier>,
     /// Who signs the certificates of public names.
-    pub authorities: aws::certificate::Authorities,
+    pub authorities: certificate::Authorities,
     /// When this program started. Deadlines do not run while nobody looks.
     pub up_since: u64,
 }
 pub fn install(engines: &mut Engines, c: &Context) {
     let _ = engines.nodes.set(c.nodes.clone());
+    let _ = engines.context.set(c.clone());
     engines.local("Service", Arc::new(Local { c: c.clone(), k: service::Services }));
     engines.local("StatefulService", Arc::new(Local { c: c.clone(), k: stateful::Sets }));
     engines.local("NodeService", Arc::new(Local { c: c.clone(), k: per_node::PerNode }));
@@ -84,6 +92,8 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("Config", Arc::new(Local { c: c.clone(), k: config::Configs }));
     engines.local("Identity", Arc::new(Local { c: c.clone(), k: identity::Identities }));
     engines.local("Domain", Arc::new(Local { c: c.clone(), k: domain::Domains }));
+    engines.local("Zone", Arc::new(Local { c: c.clone(), k: zone::Zones }));
+    engines.local("Authority", Arc::new(Local { c: c.clone(), k: domain::Authorities }));
     engines.local("Bucket", Arc::new(Local { c: c.clone(), k: aws::bucket::Buckets }));
     engines.local("Entry", Arc::new(Local { c: c.clone(), k: route::Entries }));
     engines.local("Alert", Arc::new(Local { c: c.clone(), k: route::Alerts }));
@@ -95,6 +105,12 @@ pub fn install(engines: &mut Engines, c: &Context) {
     engines.local("TargetSet", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<1> }));
     engines.local("Promotion", Arc::new(Local { c: c.clone(), k: recipe::Recipes::<2> }));
     engines.local("Volume", Arc::new(Local { c: c.clone(), k: volume::Volumes }));
+    engines.local(crate::capture::KIND, Arc::new(Local { c: c.clone(), k: crate::capture::Captures }));
+    engines.local(crate::pool::POOL, Arc::new(Local { c: c.clone(), k: crate::pool::TestPools }));
+    engines.local(
+        crate::pool::KIND,
+        Arc::new(Local { c: c.clone(), k: crate::pool::environment::Environments }),
+    );
     engines.local("NodeGroup", Arc::new(Local { c: c.clone(), k: aws::group::Groups }));
 }
 
@@ -129,6 +145,7 @@ impl<K: Controller> Engine for Local<K> {
             child_kinds: K::CHILDREN.iter().map(|k| (*k).into()).collect(),
             needs_network: false,
             in_cloud: false,
+            program: kermanich_proto::version::Program::this(),
         }
     }
     fn check(&self, _: &Object) -> Vec<Fault> {
@@ -233,6 +250,7 @@ pub async fn write(c: &Context, mut f: impl FnMut(&View, &mut Tx) -> Result<(), 
             Err(WriteError::Conflict(_)) => crate::world::sleep_ms(1 + c.db.world.below(1 << (n / 4))).await,
             Err(WriteError::Full) => return refused("DiskFull", "the disk of the core is nearly full"),
             Err(WriteError::TooLarge(why)) => return refused("TooLarge", &why),
+            Err(e @ WriteError::TooNew(_)) => return refused("UpgradeNotFinished", e.to_string()),
             Err(e) => return Outcome::Unclear { why: e.to_string() },
         }
     }

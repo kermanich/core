@@ -4,10 +4,17 @@ Two programs behind one name: `shop.example.com` shows the shop, and everything 
 
 ## 1. Two programs and the way in
 
-```yaml m1:/root/shop/targets/home/target.yaml
-target: 01kd1zq8m4s6v0x2y4z6a8b0c8
-installation: home
-namespace: /shop
+`kermanich init` makes the folder and names a small program that comes with kermanich. It answers each request with what it was asked.
+
+```sh m1
+kermanich init /root/shop --starter service --installation home --name shop
+cd /root/shop
+grep image: targets/home/shop.yaml
+```
+
+```out
+…
+        image: <image>
 ```
 
 ```yaml m1:/root/shop/targets/home/shop.yaml
@@ -20,14 +27,13 @@ spec:
   pod:
     containers:
       main:
-        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c]
-        args: ['mkdir -p /tmp/www; echo the shop > /tmp/www/index.html; exec httpd -f -p 8080 -h /tmp/www']
-        user: 1000
+        image: <image>
+        env: {TEXT: the page, NAME: shop}
+        user: 10001
         ports: {http: 8080}
-        resources: {cpu: 20m, memory: 16Mi}
+        resources: {cpu: 20m, memory: 32Mi}
         checks:
-          ready: {http: /, every: 1s}
+          ready: {http: /health, every: 1s}
   rollout: {firstCopyFor: 5s, watch: 30s}
 ---
 kind: Service
@@ -39,14 +45,13 @@ spec:
   pod:
     containers:
       main:
-        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c]
-        args: ['mkdir -p /tmp/www/api/orders; echo no orders > /tmp/www/api/orders/index.html; exec httpd -f -p 8080 -h /tmp/www']
-        user: 1000
+        image: <image>
+        env: {TEXT: the orders, NAME: api}
+        user: 10001
         ports: {http: 8080}
-        resources: {cpu: 20m, memory: 16Mi}
+        resources: {cpu: 20m, memory: 32Mi}
         checks:
-          ready: {http: /api/orders/, every: 1s}
+          ready: {http: /health, every: 1s}
   rollout: {firstCopyFor: 5s, watch: 30s}
 ---
 kind: Route
@@ -63,23 +68,32 @@ spec:
 - A copy that is not `ready` gets no requests. If no copy is ready, the caller hears that at once.
 
 ```sh m1
-cd /root/shop
 kermanich apply targets/home
 ```
 
 ## 2. Call it
 
-Your DNS does not know the name yet, so `curl` is told where it leads. `--cacert` is needed, because on your own servers each machine signs its certificate itself: [Names and certificates](../operate/certificates.md).
+Your DNS does not know the name yet, so `curl` is told where it leads. `--cacert` is needed, because no public authority has signed this page. The installation did it itself, and `kermanich authority root` prints what a caller needs to check that. It is there some seconds after the first page: [Names and certificates](../operate/certificates.md).
 
 ```sh m1 until=3m
-call() { curl -sS --fail --cacert /var/lib/kermanich-node/edge-ca.pem --resolve shop.example.com:443:127.0.0.1 "$1"; }
+kermanich authority root > root.pem
+```
+
+```sh m1 until=3m
+call() { curl -sS --fail --cacert root.pem --resolve shop.example.com:443:127.0.0.1 "$1"; }
 call https://shop.example.com/
 call https://shop.example.com/api/orders/
 ```
 
 ```out
-the shop
-no orders
+the page from shop
+…
+GET / HTTP/1.1
+…
+the orders from api
+…
+GET /api/orders/ HTTP/1.1
+…
 ```
 
 Plain HTTP is sent on to HTTPS:
@@ -98,7 +112,7 @@ curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 ## 3. Let others in
 
 1. **The name.** In your DNS it points to the [addresses for your users](../operate/addresses.md).
-2. **The certificate.** On your own servers browsers do not trust it yet (planned). Until then, [put a proxy with your certificate in front](../operate/certificates.md#the-certificate). In AWS the load balancer has a real one: [The way in for your users](../aws/public.md).
+2. **The certificate.** On your own servers you say in the `Domain` where it comes from: [A certificate for everybody](../operate/certificates.md#a-certificate-for-everybody). Without that, browsers do not trust the one that is there. In AWS the load balancer has a real one: [The way in for your users](../aws/public.md).
 
 ## When it does not answer
 

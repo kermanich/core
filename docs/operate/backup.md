@@ -10,7 +10,9 @@ So that you can build everything again after a fire. Set it up now, because it c
 | All secrets, and the keys of encrypted disks | **The content of databases** |
 | The setting files of the members, without those about the machine itself | Files on your NFS server |
 
-For the right column you need copies of your own: `pg_dump` for databases, and for volumes a program that copies them to a place outside.
+Volumes can have backups of their own in the same place, if it is a bucket: [Backup of volumes](volume-backup.md). **Databases have none yet:** take copies with `pg_dump`, and keep them outside. For files on your NFS server you need copies of your own too.
+
+(planned) kermanich will back up databases with `class: production` itself, into a bucket or onto [a backup server of your own](backup-server.md). That class is refused so far.
 
 ## 1. Choose a place
 
@@ -98,6 +100,18 @@ kermanich backup list
 ```
 
 **Do that every three months.** Once a year do the whole thing on an empty machine: [Everything is gone](restore.md).
+
+## Move to another place
+
+Run `kermanich backup setup` again with the new place, on each member. The control plane goes there at once. Volumes begin there an hour later, with a first complete backup.
+
+What lies in the old place stays there, and nobody takes it away for you. If it is a bucket, volumes can still [come back from it](volume-backup.md#3-bring-it-back). When you do not need it any more, on each member:
+
+```sh skip="needs two buckets"
+kermanich backup forget-old
+```
+
+It names the volumes that still have backups there, and then does nothing without `--yes`. Only one place from before can be kept.
 
 ## What happens by itself
 

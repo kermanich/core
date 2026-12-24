@@ -6,6 +6,7 @@ use crate::{
 use kermanich_model::{Id, State, Value};
 use kermanich_proto::{
     BoxFuture, Fault,
+    disk::Source,
     node::VolumeWant,
     secrets::{PlacedCopy, Placements, Reply, Request, VersionRef},
     wire,
@@ -32,6 +33,25 @@ pub fn version(secret: &kermanich_model::Object) -> u64 {
     secret.status.get("version").and_then(Value::as_int).unwrap_or(0) as u64
 }
 
+/// In a test environment a secret has no value of its own: this is the one that its capture holds. It is written when the
+/// object is made, and never later.
+pub fn reference(secret: &kermanich_model::Object) -> Option<VersionRef> {
+    VersionRef::held(secret)
+}
+pub fn refer(secret: &mut kermanich_model::Object, to: &VersionRef) {
+    to.hold(secret);
+}
+
+/// Nobody will ever open this disk again: it was ordered away, or its object goes and its machine is gone for ever. While
+/// the key still stood here, the courier would refuse to forget it.
+fn is_over(v: &View, r: &VolumeRow) -> bool {
+    let goes = || v.object(&r.volume).is_none_or(|o| o.state == State::Retiring);
+    match r.want {
+        VolumeWant::Destroyed | VolumeWant::CopyGone { .. } => true,
+        VolumeWant::Copy { .. } | VolumeWant::Base { .. } => crate::pool::disk::is_dead(v, &r.node) && goes(),
+        _ => false,
+    }
+}
 pub fn placements(v: &View) -> Placements {
     let mut copies: Vec<PlacedCopy> = v
         .rows::<CopyRow>("")
@@ -60,29 +80,32 @@ pub fn placements(v: &View) -> Placements {
         })
         .filter(|c| !c.secrets.is_empty() || c.identity.is_some())
         .collect();
-    copies.extend(crate::builtin::aws::certificate::placed(v));
+    copies.extend(crate::traffic::keys(v));
     // The node of a disk gets its key under the ID of the volume. To destroy a disk nobody has to open it.
-    copies.extend(
-        v.rows::<VolumeRow>("").into_iter().filter(|r| r.want != VolumeWant::Destroyed).filter_map(|r| {
-            // Until a volume is made from a snapshot, its node needs the key of that one too.
-            let of_source = match &r.want {
-                VolumeWant::Exists { from: Some(f), .. } => f.key.clone(),
-                _ => None,
-            };
-            // Its machine also needs the login to the Ceph cluster, and to delete an image nothing but that.
-            let login = crate::builtin::ceph::login(&r);
-            let key = r.key.filter(|_| !matches!(r.want, VolumeWant::ImageGone { .. }));
-            let secrets: Vec<VersionRef> = key.into_iter().chain(of_source).chain(login).collect();
-            (!secrets.is_empty()).then_some(PlacedCopy {
-                copy: r.volume,
-                node: r.node,
-                secrets,
-                identity: None,
-                audiences: vec![],
-                workload: String::new(),
-            })
-        }),
-    );
+    copies.extend(v.rows::<VolumeRow>("").into_iter().filter(|r| !is_over(v, r)).filter_map(|r| {
+        // Until a volume is made from a snapshot, its node needs the key of that one too.
+        let of_source = match &r.want {
+            VolumeWant::Exists { from: Some(f), .. } => f.key.clone(),
+            VolumeWant::Captured { key_of, .. } => key_of.clone(),
+            VolumeWant::Copy { from: Source::Capture { key, .. }, .. }
+            | VolumeWant::Base { from: Source::Capture { key, .. }, .. } => key.clone(),
+            _ => None,
+        };
+        // Its machine also needs the login to the Ceph cluster, and to delete an image nothing but that.
+        let login = crate::builtin::ceph::login(&r);
+        let key = r.key.filter(|_| !matches!(r.want, VolumeWant::ImageGone { .. }));
+        let secrets: Vec<VersionRef> = key.into_iter().chain(of_source).chain(login).collect();
+        (!secrets.is_empty()).then_some(PlacedCopy {
+            copy: r.volume,
+            node: r.node,
+            secrets,
+            identity: None,
+            audiences: vec![],
+            workload: String::new(),
+        })
+    }));
+    let (keys, backups) = crate::histories::placed(v);
+    copies.extend(keys);
     // A certificate has the same ID on every machine.
     copies.sort_by(|a, b| (&a.copy, &a.node).cmp(&(&b.copy, &b.node)));
     let mut uses: Vec<(Id, VersionRef)> = vec![];
@@ -99,7 +122,7 @@ pub fn placements(v: &View) -> Placements {
             );
         }
         for version in 1..=version(&s) {
-            let what = VersionRef { namespace: s.namespace.clone(), secret: s.id.clone(), version };
+            let what = crate::builtin::secret::what(&s, version);
             uses.extend(who.iter().map(|w| (w.clone(), what.clone())));
         }
     }
@@ -108,7 +131,7 @@ pub fn placements(v: &View) -> Placements {
     uses.extend(crate::storage::uses(v));
     uses.sort();
     uses.dedup();
-    Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v) }
+    Placements { revision: v.revision(), copies, uses, tokens: crate::issuer::signs(v), backups }
 }
 
 /// `/shop/Service/orders`
@@ -140,6 +163,7 @@ impl PlacementFile {
         let same = new.copies == last.copies
             && new.uses == last.uses
             && new.tokens == last.tokens
+            && new.backups == last.backups
             && last.revision != 0;
         if let Some(p) = self.path.as_ref().filter(|_| !same) {
             let dir = p.parent().unwrap_or(std::path::Path::new("."));

@@ -25,12 +25,13 @@ Run the stages in this order, each one alone first. Everything is made for one i
 | `objects` | 13 types made, changed and deleted with the writer's own rights. What a stolen writer is refused. Prices before, costs after, `cloud left` | 30 min | 0.03 |
 | `terraform` | 8 resources made by Terraform or OpenTofu, taken over with an empty plan, and given back with one | 30 min | 0.02 |
 | `group` | an image with our programs is made. Two machines join by themselves with what AWS says about them. One goes without a signature | 40 min | 0.03 |
+| `volume` | a disk of EBS and its program move from one machine of the group to the other: when a machine is emptied, and when somebody has stopped it in AWS. It grows while the program runs. It stays without a signature | 60 min | 0.05 |
 | `wayin` | a balancer reaches our proxy, and with `ZONE` and `NAME` a public name with a test certificate. The account has to be allowed to make balancers | 40 min | 0.05 |
 | `database` | the smallest PostgreSQL, that it stays without a signature, and its last snapshot | 60 min | 0.05 |
 | `OUTSIDE=<ssh target>` | a member that is not in AWS connects with a certificate for an hour | 5 min | 0 |
 
-The later ones need `machine` and start it themselves. All of them in one run: about 4 hours and 0.25 dollars. The dollars are worked out from list prices for Frankfurt of 2026-12-22, with twice the time as room. If a machine is forgotten, it costs about 0.80 dollars a day, a balancer 0.90, the database 0.60.
+The later ones need `machine` and start it themselves, and `volume` also `group`. All of them in one run: about 5 hours and 0.30 dollars. The dollars are worked out from list prices for Frankfurt of 2026-12-22, with twice the time as room. If a machine is forgotten, it costs about 0.80 dollars a day, a balancer 0.90, the database 0.60.
 
 **By hand**, when the computer was off: `ACCOUNT=… ./clean.sh trial-<number> <folder>`, with the folder of `EMPTY`. It needs only the login, and neither the machine nor the files of that run. It ends the machine first, then takes away what carries the mark of that run, then both stacks, and asks AWS whether anything is there. `run.sh` prints this command at its start.
 
-Not here yet: volumes that follow a program to another machine.
+The steps of `volume` stand in `volume.sh`. [`../volume.sh`](../volume.sh) runs the same ones on virtual machines with a simulated account.

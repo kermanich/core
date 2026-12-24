@@ -5,7 +5,7 @@
 //! is told to let go, the attachment goes, another machine is chosen, the disk is attached there. The
 //! attachment goes only with a proof that the old machine cannot write: its agent says that it has let go,
 //! or AWS says that the machine is stopped. The engine looks after that; see `machine`.
-use super::{child, have, link, not_ready, part};
+use super::{child, group, have, link, not_ready, part};
 use crate::{
     builtin::{Context, call, change, done, next, one_role, refused, retiring, set, wait, write},
     builtin::{is_workload, volume as local},
@@ -17,9 +17,10 @@ use crate::{
 };
 use kermanich_model::{Id, Loss, Object, State, Value, units};
 use kermanich_proto::{
+    Fault,
     cluster::Counted,
     engine::{Child, Effect, Machine, Next, Outcome, Perform, Step, Subject},
-    node::{EBS, ENCRYPTS, LUKS_BYTES, VolumeIs, VolumeWant},
+    node::{CoreAt, EBS, ENCRYPTS, LUKS_BYTES, VolumeIs, VolumeWant},
     secrets::{Recipe, Request, VersionRef},
 };
 use serde::{Deserialize, Serialize};
@@ -135,15 +136,24 @@ fn is_ebs(r: &VolumeRow) -> bool {
     r.cloud.as_ref().is_some_and(|c| c.ceph.is_none())
 }
 
-/// Machines that can have the disk, and why the others cannot.
-fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String> {
+const MORE: &str = "add machines with a NodeGroup: these can have such disks. Or leave `class: aws` out, and the disk is \
+                    on the machine of its program and stays there";
+
+/// Machines that can have the disk, and why the others cannot. Never one that hosts the core: its role may not touch
+/// such an instance (`access/src/template.rs`), and a disk can only be taken from a silent machine by stopping it.
+/// The label would not help there, so nobody is asked for one.
+fn able(v: &View, cores: &[CoreAt], zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String> {
     let all = nodes::machines(v);
     let rows = v.rows::<VolumeRow>("");
     let mut seen = BTreeSet::new();
     // Two machines with one label: one of them is wrong, and nobody knows which.
     let twice: BTreeSet<&str> = all.iter().filter_map(instance).filter(|i| !seen.insert(*i)).collect();
-    let (mut out, mut why) = (vec![], BTreeSet::new());
+    let (mut out, mut why, mut members) = (vec![], BTreeSet::new(), BTreeSet::new());
     for m in &all {
+        if group::hosts_core(cores, m.key.as_ref(), &group::hosts(v, &m.node, None)) == Some(true) {
+            members.insert(m.name.as_str());
+            continue;
+        }
         let used = rows.iter().filter(|r| r.node == m.node && is_ebs(r) && r.volume != *volume).count();
         let most = m.labels.get(DISKS).and_then(|n| n.parse().ok()).unwrap_or(USUAL_DISKS);
         let no = match instance(m) {
@@ -167,6 +177,10 @@ fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String>
         };
         why.insert(format!("{} {no}", m.name));
     }
+    if !members.is_empty() {
+        let names = members.into_iter().collect::<Vec<_>>().join(", ");
+        why.insert(format!("machines with the core of kermanich never get one ({names})"));
+    }
     match out.is_empty() {
         true if why.is_empty() => Err("no node has joined yet".into()),
         true => {
@@ -174,6 +188,22 @@ fn able(v: &View, zone_: &str, volume: &Id, now: u64) -> Result<Vec<Id>, String>
         }
         false => Ok(out),
     }
+}
+/// For the plan: which disks would wait, because no machine can have them now and no group is there to make one.
+pub fn waiting(v: &View, cores: &[CoreAt], wanted: &[(&str, &Object)], now: u64) -> Vec<String> {
+    let of_ours = |o: &&Object| o.kind == group::KIND && super::is_class(o) && o.state == State::Wanted;
+    let new =
+        |o: &&Object| o.kind == "Volume" && super::is_class(o) && v.row::<VolumeRow>(o.id.as_str()).is_none();
+    let all: Vec<&Object> = wanted.iter().map(|w| w.1).collect();
+    if !all.iter().copied().any(|o| new(&o))
+        || all.iter().copied().any(|o| of_ours(&o))
+        || v.of_kind(group::KIND).iter().any(|o| of_ours(&o))
+    {
+        return vec![];
+    }
+    let why = |o: &Object| able(v, cores, "", &o.id, now).err();
+    let say = |o: &Object| Some(format!("{}: {}, so it waits. To go on, {MORE}", o.label(), why(o)?));
+    all.into_iter().filter(new).filter_map(say).collect()
 }
 /// Where another disk of the same program is that this one goes to, and whether that one is a local disk.
 /// Local disks come first, and then the oldest: so two that were placed at the same moment find together.
@@ -187,7 +217,8 @@ pub fn beside(v: &View, o: &Object) -> Option<(Id, bool)> {
 }
 /// A machine for the disk, where its program has room and its other disks are.
 fn place(c: &Context, v: &View, o: &Object, zone_: &str, now: u64) -> Result<MachineRow, Outcome> {
-    let able = able(v, zone_, &o.id, now).map_err(|why| refused("NoNode", why))?;
+    let able = able(v, &c.nodes.cores(), zone_, &o.id, now)
+        .map_err(|why| Outcome::Refused { fault: Fault::new("NoNode", why).fix(MORE), permanent: false })?;
     let user = v.users(o).into_iter().find(|u| is_workload(&u.kind));
     let beside = match beside(v, o) {
         Some((n, _)) if able.contains(&n) => Some(n),
@@ -206,6 +237,7 @@ fn place(c: &Context, v: &View, o: &Object, zone_: &str, now: u64) -> Result<Mac
         node: beside.as_ref(),
         full: &full,
         spread: Spread::default(),
+        processors: user.as_ref().map(crate::loads::processors).unwrap_or_default(),
         ..Need::new(cpu_milli, memory)
     };
     let node = c.db.loads().choose(&need, &[], 0, now).map_err(|why| refused("NoNode", why))?;
@@ -265,7 +297,7 @@ pub fn look(c: &Context, s: &Subject) -> Seen {
     };
     let apart = || {
         let (n, _) = beside(&v, o).filter(|(n, _)| *n != r.node)?;
-        let able = able(&v, &cloud.zone, &o.id, now).is_ok_and(|a| a.contains(&n));
+        let able = able(&v, &c.nodes.cores(), &cloud.zone, &o.id, now).is_ok_and(|a| a.contains(&n));
         able.then(|| "another disk of its program is on another machine".to_owned())
     };
     let unfit = unfit.or_else(|| holder.is_none().then(apart).flatten());
@@ -383,10 +415,10 @@ fn live(s: &Subject, seen: &Seen) -> Step {
                 Some(_) => change("look-again", Value::map([("disk", real.into())])),
                 None => Step::Ask {
                     code: code.into(),
-                    question: format!(
-                        "the disk {real} of {} is blank, although it had content. Put an empty file system on it?",
-                        o.label()
-                    ),
+                    // The agent knows whether it is blank or was never completed.
+                    question: format!("{}: {}. Put an empty file system on it?", o.label(), {
+                        if seen.text.is_empty() { "the disk has no content" } else { &seen.text }
+                    }),
                     answers: vec!["look-again".into(), "create-empty".into()],
                 },
             }
@@ -445,6 +477,11 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
             Err(fault) => Outcome::Refused { fault, permanent: false },
         };
     }
+    if step == "release"
+        && let Err(stays) = local::may_leave(c, o).await
+    {
+        return stays;
+    }
     // Somebody has made it meanwhile. It may have data, and gets no other key.
     if step == "create" && c.db.view().row::<VolumeRow>(o.id.as_str()).is_some() {
         return done();
@@ -457,16 +494,21 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
         }
     }
     let real = p.call.request.get("disk").and_then(Value::as_text).unwrap_or_default();
-    let wants = |first| VolumeWant::Attached {
+    let decision = match local::decision(p) {
+        Ok(d) => d,
+        Err(refused) => return refused,
+    };
+    let wants = |first, anew: Option<Id>| VolumeWant::Attached {
         disk: real.into(),
         bytes: local::bytes(o),
         filesystem: o.spec.get("filesystem").and_then(Value::as_text).unwrap_or("ext4").into(),
         first,
         key: key_of(o),
+        anew: anew.filter(|_| first),
     };
     write(c, |v, tx| {
         let Some(mut r) = v.row::<VolumeRow>(o.id.as_str()) else {
-            return if step == "create" { create(c, v, tx, o, wants(true)) } else { Ok(()) };
+            return if step == "create" { create(c, v, tx, o, wants(true, None)) } else { Ok(()) };
         };
         let old = r.clone();
         let Some(cloud) = r.cloud.as_mut() else {
@@ -503,12 +545,22 @@ pub async fn act(c: &Context, p: &Perform) -> Outcome {
                 if there.is_none_or(|c| c.state != State::Wanted || text(&c, "InstanceId") != to) {
                     return Ok(()); // It is on its way elsewhere.
                 }
-                let VolumeWant::Attached { bytes, first, .. } = &old.want else { return Ok(()) };
+                let VolumeWant::Attached { bytes, first, anew, .. } = &old.want else { return Ok(()) };
+                if decision.is_some() && decision == *anew {
+                    return Ok(()); // This call was carried out before, and only its end was not written down.
+                }
+                if decision.is_some() && said(&old) != Some(VolumeIs::Missing) {
+                    return Ok(()); // It was found after all, or nobody knows. Nothing is given up for that.
+                }
                 let more = local::bytes(o).saturating_sub(*bytes);
                 if more > 0 {
                     limits::take(v, tx, &o.namespace, &Amounts::from([(Counted::Disk, more)]), 1)?;
                 }
-                r.want = wants(*first || step == "create-empty");
+                if decision.is_some() {
+                    local::stop_users(v, tx, &old);
+                }
+                // The decision of a person goes along with every later order. The machine takes each one only once.
+                r.want = wants(*first || decision.is_some(), decision.clone().or(anew.clone()));
                 cloud.released = false;
             }
             s => return Err(refused("Bug", format!("unknown step {s}"))),
@@ -536,6 +588,9 @@ fn create(c: &Context, v: &View, tx: &mut Tx, o: &Object, want: VolumeWant) -> R
         key: Some(key_of(o)),
         encrypted: None,
         snapshots: vec![],
+        closed_for: None,
+        closed: None,
+        copies: None,
         trim: None,
         cloud: Some(CloudDisk { zone: zone(&m).into(), released: true, ceph: None }),
     });
@@ -556,6 +611,10 @@ pub fn check(old: Option<&Object>, o: &Object) -> Vec<(String, String)> {
     if has("snapshots") {
         let why = "are not made for the class aws yet, and nothing else makes them. Use AWS Backup, or leave this out";
         say("spec.snapshots", why.into());
+    }
+    if has("backup") {
+        let why = "is not made for the class aws yet (planned). Use AWS Backup, or leave this out";
+        say("spec.backup", why.into());
     }
     if has("from") {
         say("spec.from", "names snapshots of local disks, and the class aws cannot begin with one".into());

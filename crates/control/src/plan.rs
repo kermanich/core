@@ -140,6 +140,20 @@ fn tokens(v: &View, o: &Object, off: Option<&Offline>) -> Option<String> {
         _ => None,
     }
 }
+/// Environments exist only in installations for tests. What the store says is enough here: whoever makes one asks all
+/// four places.
+fn test_pool(v: &View, o: &Object, off: Option<&Offline>) -> Option<&'static str> {
+    use kermanich_proto::mode::Says;
+    if o.kind != crate::pool::POOL
+        || off.is_some_and(|f| f.ask(o, "whether this installation is one for tests"))
+    {
+        return None;
+    }
+    if Says::of_identity(v.identity().as_deref()) == Says::Production {
+        return Some("exists only in an installation for tests, and this is a production installation");
+    }
+    None
+}
 /// Whether `spread` and `requires` can hold at all.
 fn apart(v: &View, o: &Object, off: Option<&Offline>) -> Option<(&'static str, String)> {
     // A core of the release before would lead and spread over machines only.
@@ -511,6 +525,21 @@ impl Planner {
                 }
             }
         }
+        let shut = crate::network::closed(v);
+        for (_, o) in &wanted {
+            let policy = |w: &(&Desired, Object)| w.1.kind == "NetworkPolicy" && w.1.namespace == o.namespace;
+            let closed = shut.covers(&v.path(&o.namespace)) || wanted.iter().any(policy);
+            if !closed {
+                continue;
+            }
+            let old = v.named(&o.namespace, &o.label());
+            let near = |l: &str| wanted.iter().find(|w| w.1.namespace == o.namespace && w.1.label() == l);
+            let from = crate::origin::source(o).and_then(|l| {
+                let old = || crate::past::find(v, &o.namespace, l).map(|r| crate::past::object(&r, o));
+                near(l).map(|w| w.1.clone()).or_else(|| v.named(&o.namespace, l)).or_else(old)
+            });
+            notes.extend(crate::network::new_way_out(v, old.as_ref(), o, from.as_ref()));
+        }
         let mut acts = Vec::new();
         for n in &spaces {
             match v.namespace(&n.id) {
@@ -526,6 +555,7 @@ impl Planner {
         }
         let near: Vec<(&str, &Object)> = wanted.iter().map(|(d, o)| (d.namespace.as_str(), o)).collect();
         notes.extend(routes::cut_off(v, &t.id, &near));
+        notes.extend(crate::builtin::aws::volume::waiting(v, &self.engines.cores(), &near, now));
         for (_, o) in wanted.iter().filter(|w| w.1.kind == "Entry") {
             let there = v.rows::<NamespaceRow>("").into_iter().chain(spaces.iter().cloned());
             let there: Vec<String> = there.map(|n| n.path).collect();
@@ -667,7 +697,9 @@ impl Planner {
             let stays = names.contains_key(&(&old.namespace, old.label()));
             // One that waits for a permit was ordered already.
             let ordered = old.state == State::Retiring || v.work(&old.id).waits.is_some();
-            if stays || old.owner.is_some() || ordered {
+            // No file ever has an environment. One that a person kept before 23 December 2026 still names the target.
+            let kept = old.kind == crate::pool::KIND;
+            if stays || old.owner.is_some() || ordered || kept {
                 continue;
             }
             if !mine(&(v.path(&old.namespace), old.label())) {
@@ -738,6 +770,7 @@ impl Planner {
                 surprise: false,
                 moves: false,
                 machine: None,
+                trial: None,
             };
             if let Verdict::NeedsPerson(why) = gate(&Declared { loss: &Loss::Nothing, ..d }, &[], recent, now)
             {
@@ -828,6 +861,8 @@ impl Planner {
                 target: t.id.clone(),
                 leaving: false,
                 formerly,
+                made_at: old.map_or(v.revision() + 1, |n| n.made_at),
+                since: old.map_or(self.db.world.now(), |n| n.since),
             });
         }
         Ok(out)
@@ -901,6 +936,8 @@ impl Planner {
             Some(o) => {
                 let mut s = subject(v, o, &v.work(&o.id), &self.installation, None, self.db.world.now());
                 s.reading = Some(b.read(&s).await);
+                // Also what only the new one names.
+                s.used.extend(crate::origin::given(v, new));
                 Some(s)
             }
         };
@@ -1023,6 +1060,9 @@ impl Planner {
                     let again = old.state == State::Retiring || new.spec_version != old.spec_version;
                     if again {
                         w.restart(plan, false);
+                    }
+                    if old.state == State::Retiring {
+                        crate::leave::parts_back(&mut tx, v, old);
                     }
                     crate::leave::list(&mut tx, v, Some(old), new, &mut w, plan);
                     if w != v.work(&new.id) {
@@ -1273,8 +1313,14 @@ pub(crate) fn between(
             };
             logins(o, v.format(), &find).into_iter().for_each(|(p, w)| bad.at(d, &p, w));
         }
+        if let Some((path, why)) = crate::words::refused(v, o) {
+            bad.at(d, &path, why);
+        }
         if let Some(circle) = circle(o, &find) {
             bad.at(d, "spec", format!("waits for itself: {circle}"));
+        }
+        if let Some(text) = test_pool(v, o, off) {
+            bad.at(d, "spec", text.to_owned());
         }
         if let Some(text) = tokens(v, o, off) {
             bad.at(d, "spec.pod.identity.tokens", text);
@@ -1323,6 +1369,8 @@ pub(crate) fn between(
                 let to = o.spec.get("to").and_then(Value::as_text).unwrap_or_default();
                 let mut found = aws::check(v, old.as_ref(), o, account);
                 found.extend(aws::domain::leads(o, find(&o.namespace, to)));
+                let near = |l: &str| find(&o.namespace, l).cloned().or_else(|| v.named(&o.namespace, l));
+                found.extend(crate::builtin::certificate::check(o, &near));
                 if aws::is_class(o)
                     && let Some(n) = crate::builtin::domain::name(o)
                     && let Some(by) = names.insert(n, o.label())
@@ -1333,7 +1381,7 @@ pub(crate) fn between(
                     bad.at(d, &path, text);
                 }
                 let n = o.spec.get("dnsName").and_then(Value::as_text).unwrap_or_default();
-                if !crate::builtin::domain::valid(n.trim_end_matches('.')) {
+                if crate::builtin::domain::name(o).is_none() {
                     bad.at(d, "spec.dnsName", "is no full name such as orders.internal.example");
                 }
                 let n = n.trim_end_matches('.').to_ascii_lowercase();
@@ -1347,6 +1395,26 @@ pub(crate) fn between(
                         d.namespace, d.namespace
                     );
                     bad.at(d, "spec.dnsName", text);
+                }
+            }
+            "Zone" => {
+                // Cores of the release before do not know this kind.
+                if v.format() < 2 {
+                    bad.at(d, "kind", "finish the upgrade first: `kermanich upgrade finish`");
+                }
+                let near = |l: &str| find(&o.namespace, l).cloned().or_else(|| v.named(&o.namespace, l));
+                for (path, text) in crate::builtin::zone::check(o, &near) {
+                    bad.at(d, &path, text);
+                }
+            }
+            "Authority" => {
+                // Cores of the release before do not know this kind.
+                if v.format() < 2 {
+                    bad.at(d, "kind", "finish the upgrade first: `kermanich upgrade finish`");
+                }
+                let near = |l: &str| find(&o.namespace, l).cloned().or_else(|| v.named(&o.namespace, l));
+                for (path, text) in crate::builtin::certificate::check_authority(o, &near) {
+                    bad.at(d, &path, text);
                 }
             }
             "Route" => {
@@ -1370,8 +1438,25 @@ pub(crate) fn between(
                     bad.at(d, "spec", "is the second Entry. Build 1 has one for the whole installation");
                 }
             }
+            "Postgres" => {
+                let find = |l: &str| find(&o.namespace, l).cloned();
+                let has = |k: &str| o.spec.get(k).is_some_and(|f| *f != Value::Null);
+                crate::origin::check_logins(o, &find).into_iter().for_each(|(p, w)| bad.at(d, p, w));
+                match off {
+                    Some(f) if has("from") || has("movedTo") => {
+                        f.ask(o, "whether the other database fits");
+                    }
+                    Some(_) => {}
+                    None => {
+                        let from = crate::origin::check(v, o, &find).map(|w| ("spec.from", w));
+                        let to = crate::origin::check_moved(v, o).map(|w| ("spec.movedTo", w));
+                        let on = crate::nodes::no_machine_for(v, o).map(|w| ("spec.class", w));
+                        from.into_iter().chain(to).chain(on).for_each(|(p, w)| bad.at(d, p, w));
+                    }
+                }
+            }
             "Volume" => {
-                for (path, what) in disk(v, o, off) {
+                for (path, what) in disk(v, o, d.namespace.as_str(), off) {
                     bad.at(d, path, what);
                 }
                 let old = v.named(&o.namespace, &o.label());
@@ -1644,10 +1729,11 @@ fn circle<'a>(start: &Object, find: &impl Fn(&Id, &str) -> Option<&'a Object>) -
 }
 
 /// Snapshots of a volume, and the one that it begins with.
-fn disk(v: &View, o: &Object, off: Option<&Offline>) -> Vec<(&'static str, String)> {
-    use crate::builtin::volume::{find_snapshot, shared, source, wrong_mode, wrong_rule};
+fn disk(v: &View, o: &Object, path: &str, off: Option<&Offline>) -> Vec<(&'static str, String)> {
+    use crate::builtin::volume::{find_backup, find_snapshot, shared, source, wrong_mode, wrong_rule};
     let mut out = wrong_mode(&o.spec);
     out.extend(wrong_rule(&o.spec));
+    out.extend(crate::histories::wrong(v, o));
     let has = |f: &str| o.spec.get(f).is_some_and(|x| *x != Value::Null);
     for (word, path) in [("snapshots", "spec.snapshots"), ("from", "spec.from")] {
         if has(word) && v.format() < 2 {
@@ -1667,8 +1753,8 @@ fn disk(v: &View, o: &Object, off: Option<&Offline>) -> Vec<(&'static str, Strin
         (Some(Err(why)), _) => out.push(("spec.from", why)),
         // It has done its work, and may stay in the file.
         (Some(Ok(_)), Some(x)) if x.spec.get("from") == o.spec.get("from") => {}
-        (Some(Ok((label, _))), Some(_)) if label == o.label() => {
-            let why = "names a snapshot of the volume itself. Nothing is written over a volume: make a new one \
+        (Some(Ok(s)), Some(_)) if s.label == o.label() => {
+            let why = "names the volume itself. Nothing is written over a volume: make a new one \
                        with this `from`, and let the program use that";
             out.push(("spec.from", why.into()));
         }
@@ -1676,8 +1762,11 @@ fn disk(v: &View, o: &Object, off: Option<&Offline>) -> Vec<(&'static str, Strin
             let why = "comes too late: this volume has its content already. Make a new one with this `from`";
             out.push(("spec.from", why.into()));
         }
-        (Some(Ok(_)), None) if off.is_some_and(|f| f.ask(o, "whether its snapshot exists")) => {}
-        (Some(Ok((label, at))), None) => match find_snapshot(v, &o.namespace, &label, at) {
+        (Some(Ok(_)), None) if off.is_some_and(|f| f.ask(o, "whether what it begins with exists")) => {}
+        (Some(Ok(s)), None) if s.backup => {
+            out.extend(find_backup(v, o, path, &s).err().map(|why| ("spec.from", why)));
+        }
+        (Some(Ok(s)), None) => match find_snapshot(v, &o.namespace, &s.label, s.at) {
             Err(why) => out.push(("spec.from", why)),
             Ok(r) if crate::builtin::ceph::has(&r) != crate::builtin::ceph::is_class(o) => {
                 let why = "names a snapshot of a volume with another `class`. Only one of the same class can \

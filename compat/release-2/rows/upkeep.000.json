@@ -1,0 +1,46 @@
+{
+  "accepted": [
+    "shop-6",
+    "shop-7"
+  ],
+  "closed_for": [
+    "shop-2",
+    "shop-3"
+  ],
+  "drained_for": [
+    "shop-4",
+    "shop-5"
+  ],
+  "last": {
+    "at": 20,
+    "skipped": "shop-21",
+    "stays": [
+      "shop-22",
+      "shop-23"
+    ]
+  },
+  "node": "01jfk3v8m20000000000000001",
+  "update": {
+    "boot": "shop-18",
+    "calm": 19,
+    "id": "shop-8",
+    "packages": [
+      {
+        "from": "shop-11",
+        "name": "shop-10",
+        "to": "shop-12"
+      },
+      {
+        "from": "shop-14",
+        "name": "shop-13",
+        "to": "shop-15"
+      }
+    ],
+    "reboot": [
+      "shop-16",
+      "shop-17"
+    ],
+    "since": 9,
+    "step": "Fetch"
+  }
+}

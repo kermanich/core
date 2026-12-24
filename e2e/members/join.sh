@@ -1,6 +1,6 @@
 #!/bin/bash
 # Members and a machine that only runs programs join as a person does it: one command, one code. What a thief of a
-# token gets. A plain machine becomes a member, and a member a plain machine. What a person sees before they call a
+# token gets. The lead goes from member to member. A plain machine becomes a member, and a member a plain machine. What a person sees before they call a
 # machine dead. Runs on the host of the virtual machines:
 #   join.sh <folder with the Linux programs>
 # VMs are clones of `kerm-base`, with 2 GiB each. `NAME` is the beginning of their names.
@@ -139,6 +139,57 @@ check "all three vote" until_ok 180 is 3 votes
 on 1 'kermanich member list'
 check "the machine is ready" until_ok 120 is ready state m3
 
+say "== the lead goes where it is told, while all three take orders"
+leads() { on ${1:-1} 'kermanich member list --json' | json 'next((m["name"] for m in d if m["leads"]), "")'; }
+to() { on "$1" "kermanich member hand-over --to $2 ${3:-}"; }
+# Each machine changes a label of its own as fast as the command goes, and notes what was confirmed and when.
+for i in 1 2 3; do
+    on $i 'cat > /root/orders.sh' <<'O'
+n=0
+while n=$((n + 1)); do
+    if timeout 20 kermanich node label "$(hostname)" n=$n >/dev/null 2>/root/fault; then r=ok; else r="fault $(head -1 /root/fault)"; fi
+    echo "$(date +%s%3N) $n $r" >> /root/orders
+done
+O
+    on $i 'rm -f /root/orders; systemd-run --quiet --collect --unit orders bash /root/orders.sh'
+done
+# The last confirmed one, the longest time between two in ms, how many, and the faults.
+orders() { on $1 'cat /root/orders' | python3 -Ic 'import sys
+l = [x.split(None, 3) for x in sys.stdin]
+ok = [(int(x[0]), int(x[1])) for x in l if x[2] == "ok"]
+bad = [x[3].strip() for x in l if x[2] != "ok"]
+print(ok[-1][1], max(b[0] - a[0] for a, b in zip(ok, ok[1:])), len(ok), len(bad), *sorted(set(bad)))'; }
+label() { on 1 'kermanich node list --json' | json "next(n['labels']['n'] for n in d if n['name']=='$1')"; }
+all_say() { is $1 leads 1 && is $1 leads 2 && is $1 leads 3; }
+sleep 3
+a=$(leads); case $a in m1) b=m2 c=m3 ;; m2) b=m3 c=m1 ;; *) b=m1 c=m2 ;; esac
+i=0 was=$a
+for next in $b $c $a $c $b $a; do
+    i=$((i % 3 + 1))
+    check "a plan, asked on m$i: from $was to $next" eval 'to $i $next --plan | grep "^$next can take the lead over from $was"'
+    check "it changed nothing" is $was leads $i
+    check "$next leads, as told on m$i" eval 'to $i $next | grep -x "$next leads now. Before it was $was"'
+    check "all three say so" all_say $next
+    check "once more there is nothing to do" eval 'to $i $next | grep "^$next leads already"'
+    was=$next; sleep 3
+done
+for i in 1 2 3; do on $i 'systemctl stop orders'; done
+for i in 1 2 3; do
+    read -r last gap good bad why < <(orders $i)
+    say "      m$i: $good orders confirmed, $bad with a fault ($why), at most $gap ms between two"
+    check "on m$i never 5 s without a confirmed order" [ "$gap" -lt 5000 ]
+    # The one that was on its way at the end may have been done too.
+    check "the last confirmed one is there" [ "$(label m$i)" -ge "$last" ]
+done
+other=$([ $was = m3 ] && echo m2 || echo m3)
+on ${other#m} 'systemctl stop kermanich-core'; sleep 5
+check "a member whose core is off does not get it, and the reason is named" eval '! to ${was#m} $other > "$LAST" 2>&1 && grep "$other does not answer" "$LAST"'
+check "$was still leads" is $was leads ${was#m}
+on ${other#m} 'systemctl start kermanich-core'
+check "all three are up to date" until_ok 120 eval '[ "$(on 1 "kermanich member list" | grep -c "up to date")" = 3 ]'
+# What comes next is written for m1.
+[ $was = m1 ] || check "m1 leads" until_ok 30 to 1 m1
+
 say "== a machine that only runs programs"
 sits kermanich node add m4
 check "it prints one command here too" until_ok 20 shows "sudo kermanich setup --join kj1."
@@ -190,6 +241,8 @@ check "setup ends well" until_ok 400 setup_ended 3 0
 check "four members" until_ok 120 is "m1 m2 m3 m4" members
 check "it does not leave while it has the recovery file" eval '! on 1 "kermanich member leave --yes" >/dev/null 2>&1'
 on 1 'rm /etc/kermanich/recovery/recovery.txt'
+[ "$(leads 1)" = m1 ] || to 1 m1 >/dev/null 2>&1
+check "m1 leads until then" until_ok 30 is m1 leads 1
 check "m1 leaves" until_ok 200 on 1 'kermanich member leave --yes'
 FROM=2
 check "three members" until_ok 60 is "m2 m3 m4" members
@@ -203,6 +256,9 @@ until_ok 600 has_code 1; on 2 "kermanich member accept m1 $(code 1)" >/dev/null
 check "a fourth member, so that one may go" until_ok 400 setup_ended 1 0
 until_ok 120 is "m1 m2 m3 m4" members
 on 4 'systemctl stop kermanich-ui kermanich-core openbao; rm -rf /var/lib/kermanich/*'
+sleep 4
+check "nobody else may go meanwhile, and the reason is named" eval '! on 2 "kermanich member retire m3" > "$LAST" 2>&1 && grep "m3 is still a member. m4 votes and is silent" "$LAST"'
+check "four members" is "m1 m2 m3 m4" members
 check "it is retired by the others" until_ok 60 on 2 'kermanich member retire m4'
 token=$(on 2 'kermanich member add m4 --json' | json 'd["token"]')
 setup 4 "kermanich setup --join $token"
@@ -247,12 +303,37 @@ check "files are applied on m2" until_ok 60 on 2 'kermanich apply /root/files </
 check "and take a secret" until_ok 60 secret before 1
 check "m2 does not go on alone while others answer" eval '! on 2 "kermanich member alone --yes" >/dev/null 2>&1'
 check "and has not stopped for that" on 2 'systemctl is-active -q kermanich-core openbao'
+say "-- the secrets of a member count as well"
+all_well() { [ "$(on 2 'kermanich member list' | grep -c 'up to date')" = "$1" ]; }
+# The dead one still has a vote in both, so with m2 off as well OpenBao would have no majority.
+check "the dead one is taken out" until_ok 60 on 2 'kermanich member retire m3'
+check "all three have all secrets, and vote" until_ok 120 eval 'all_well 3 && [ "$(on 2 "kermanich member list" | grep -cE "^m[0-9] +(votes|leads) ")" = 3 ]'
+for n in $(seq 12); do [ "$(leads 2)" != m2 ] && break; on 2 'kermanich member hand-over' >/dev/null 2>&1; sleep 5; done
+check "m2 does not lead" eval '[ -n "$(leads 2)" ] && [ "$(leads 2)" != m2 ]'
+on 2 'systemctl stop kermanich-courier openbao'
+check "the list says that the OpenBao of m2 is silent" until_ok 30 on 2 'kermanich member list | grep "^m2 .*OpenBao: silent"'
+check "so nobody else may go, and the reason is named" eval '! on 2 "kermanich member retire m4" > "$LAST" 2>&1 && grep "may not have all secrets: m2 (OpenBao: silent)" "$LAST"'
+check "a secret that m2 does not get" until_ok 60 secret missed 2
 for i in 1 4; do limactl stop -f "$(vm $i)" >/dev/null 2>&1; done
+on 2 'systemctl start openbao kermanich-courier'
+before() { on 2 'cat /var/lib/kermanich/member | sha256sum; ls -d /var/lib/kermanich/before-* /var/lib/openbao/before-* /var/lib/kermanich/trial-* /var/lib/openbao/trial-* 2>/dev/null'; }
+was=$(before)
+check "m2 does not go on alone without it, and names it" eval '! on 2 "kermanich member alone --yes" > "$LAST" 2>&1 && grep "nothing was changed.*Secret/probe version 2" "$LAST"'
+check "nothing was changed" is "$was" before
+check "and its services run again" until_ok 30 on 2 'systemctl is-active -q openbao kermanich-courier kermanich-core'
+say "-- one that has the secret comes back"
+${KERM_VM_START:-limactl --tty=false start} "$(vm 4)" >/dev/null
+check "then m2 gets it" until_ok 180 all_well 2
+limactl stop -f "$(vm 4)" >/dev/null 2>&1
 check "without the others nothing can be changed" eval '! on 2 "timeout 20 kermanich node label m2 test=2" >/dev/null 2>&1'
+check "status says it, with the last record" until_ok 30 on 2 'kermanich status | grep "no core leads: more than half of the members are missing.*The last record here is [0-9]*-[0-9]"'
+check "doctor says it too" eval 'on 2 "kermanich doctor" > "$LAST" 2>&1; grep "^problem *members: none of them leads" "$LAST"'
 check "without a terminal nobody does it" eval '! on 2 "kermanich member alone </dev/null" >/dev/null 2>&1'
 WHERE=2 sits kermanich member alone
 until_ok 30 shows "Type m2 to go on"; types m2
 check "it goes on alone" until_ok 200 ended 0
+# The files of the audit log get a day when it is over. Until then only the command can say that it was written down.
+check "and it is in the audit log" eval '! shows "the audit log does not have it"'
 check "it is the only member" until_ok 30 is m2 members
 check "the store takes changes" until_ok 60 on 2 'kermanich node label m2 test=2'
 # Three of four are silent together, so nothing moves until a person says that they are dead, as the text above says.
@@ -279,8 +360,8 @@ spec:
     - {ref: Secret/probe, at: /secret}
 Y
 check "and files" until_ok 60 on 2 'kermanich apply /root/files </dev/null'
-check "a program gets the secret from before" until_ok 120 on 2 'kermanich logs Service/reader -n /e2e | grep -qx "the word is before"'
-check "and a new secret is taken" until_ok 120 secret after 2
+check "a program gets the secret that m2 had missed" until_ok 120 on 2 'kermanich logs Service/reader -n /e2e | grep -qx "the word is missed"'
+check "and a new secret is taken" until_ok 120 secret after 3
 check "a copy of both is there" on 2 'ls -d /var/lib/kermanich/before-*/log /var/lib/openbao/before-*/raft'
 say "failed steps: $FAILED"
 [ $FAILED = 0 ] || { screen; for i in 2 3 4; do on $i 'tail -5 /root/setup.log' 2>/dev/null; done; }

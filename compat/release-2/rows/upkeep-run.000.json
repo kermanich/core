@@ -1,0 +1,8 @@
+{
+  "started": 4,
+  "stopped": {
+    "at": 1,
+    "machine": "shop-3",
+    "why": "shop-2"
+  }
+}

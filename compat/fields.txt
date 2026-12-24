@@ -1,0 +1,30 @@
+# New fields in rows that published programs know too. They pass over such a field, and it is gone when they write the row
+# again. One line for each, with the reason why that does no harm: `Type.field: reason`. `tests/words.rs` asks for it.
+CertificateRow.issued: the limit for each name counts from zero again, and programs from before have no such limit
+CertificateRow.rehearsed: only with an `Authority`, which needs format 3
+CertificateRow.renewal: the authority is asked again when it wants the renewal
+CertificateRow.sweep: only for records in a `Zone`, which needs format 3
+CertificateRow.written: the same
+Failed.not_before: programs from before wait as long as they always did, and not as long as the authority said
+Good.brought: only for a certificate that a person brings, which needs format 3
+HoldRow.missing: without it the core asks OpenBao once more, and the hold stays until it has
+NamespaceRow.made_at: 0 is "made before anybody counted", as for every namespace that is older than the field; a past database is then not offered
+NamespaceRow.since: only shown to people
+Open.again: the next try comes a little earlier
+Open.rehearsal: only with an `Authority`, which needs format 3
+Open.since: an open order counts as old, so it may be given up and made once more
+Open.tries: the pauses between tries begin with the shortest again
+Open.why: only shown to people
+Open.written: only for records in a `Zone`, which needs format 3
+Order.terms: only shown to people
+Order.token: only for the proof on port 80, and without `class: aws` that needs format 3
+Rule.role: without it the rule is for plans, which is less; `tester` is refused before format 3
+VolumeRow.closed: what the agent says again with its next report
+VolumeRow.closed_for: only for captures, which need format 3
+VolumeRow.copies: what the agent says again with its next report
+VolumeWant::Attached.anew: a decision of a person; without it the agent finds the disk blank as before, and a person is asked again
+VolumeWant::Exists.anew: the same
+VolumeWant::Image.anew: the same
+VolumeWant::Exists.backup: only a volume that begins with a backup has it, and `from: …@backup/…` needs format 3
+VolumeWant::Image.backup: the same
+Work.with_disks: only for parts of an environment of a pool, and captures and pools need format 3

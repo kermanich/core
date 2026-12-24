@@ -147,6 +147,35 @@ fn a_power_cut_is_not_the_fault_of_a_version() {
         s.node.see(|n| assert_eq!(n.wrong, Vec::<String>::new()));
     });
 }
+/// All copies run it, and half an hour of watching goes by. Whoever has made the next change asks why it does not come.
+#[test]
+fn a_person_reads_that_a_version_is_watched_and_what_follows() {
+    paused(async {
+        let mut s = running().await;
+        assert!(s.why(SHOP_SERVICE).await[0].cause.contains("as described"));
+        edit(&mut s.files, SHOP, "payByInvoice: false", "payByInvoice: true");
+        s.commit().await.unwrap();
+        s.until(1200, "the watch", async || row(&s).run.is_some_and(|r| r.stage == Stage::Watch)).await;
+        let to = row(&s).run.unwrap().to.version;
+        sleep_ms(30_000).await;
+        let why = s.why(SHOP_SERVICE).await;
+        assert!(why[0].cause.contains(&to[..8]) && why[0].cause.contains("is watched"), "{why:?}");
+        assert!(!why[0].cause.contains("follows"), "{why:?}");
+        edit(&mut s.files, SHOP, "payByInvoice: true", "payByInvoice: true, payLater: true");
+        s.commit().await.unwrap();
+        sleep_ms(30_000).await;
+        let why = s.why(SHOP_SERVICE).await;
+        assert!(
+            why[0].cause.contains("follows afterwards")
+                && why[0].cause.contains(" s left)")
+                && why[0].next.contains("rollout skip"),
+            "{why:?}"
+        );
+        s.until(7200, "the last one", async || row(&s).run.is_none()).await;
+        assert!(row(&s).stable.is_some_and(|k| k.version != to));
+        assert!(s.why(SHOP_SERVICE).await[0].cause.contains("as described"));
+    });
+}
 /// The machine stays up, and the database falls over under the new version: that may be its fault.
 #[test]
 fn a_database_that_falls_over_excuses_nothing() {
@@ -349,7 +378,7 @@ fn signatures_that_do_not_count() {
         };
         let good = fetch().await;
         let content = Content::decode(&good).unwrap();
-        assert!(content.lost[0].what.contains("no backup"), "{content:?}");
+        assert!(content.lost[0].what.contains("No backup is made"), "{content:?}");
         assert_eq!(content.lost[0].namespace, "/shop");
         let other = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
         assert!(send(&good, NAMESPACE, &other).await.contains("no approver"));

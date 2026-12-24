@@ -6,7 +6,7 @@ use crate::{
     db::{CopyRow, Db, NodeRow, Row, Tx, View},
     link::Nodes,
 };
-use kermanich_model::{Id, Value};
+use kermanich_model::{Id, Object, Value};
 use kermanich_proto::{
     Fault,
     cluster::{
@@ -442,8 +442,28 @@ pub fn join(
 fn unknown(name: &str) -> Fault {
     Fault::new("NotFound", format!("there is no node {name}"))
 }
+/// By name, or by ID. After a restore on a new machine two can have one name: then the one that is not dead is meant.
 pub(crate) fn named(v: &View, name: &str) -> Result<MachineRow, Fault> {
-    machines(v).into_iter().find(|m| m.name == name).ok_or_else(|| unknown(name))
+    let mut all = called(v, name);
+    if all.len() > 1 && all.iter().any(|m| m.dead.is_none()) {
+        all.retain(|m| m.dead.is_none());
+    }
+    the_only_one(name, all)
+}
+/// For an order that cannot be taken back: nobody guesses which one is meant.
+fn exactly(v: &View, name: &str) -> Result<MachineRow, Fault> {
+    the_only_one(name, called(v, name))
+}
+fn called(v: &View, name: &str) -> Vec<MachineRow> {
+    machines(v).into_iter().filter(|m| m.name == name || m.node.as_str() == name).collect()
+}
+fn the_only_one(name: &str, mut all: Vec<MachineRow>) -> Result<MachineRow, Fault> {
+    if all.len() < 2 {
+        return all.pop().ok_or_else(|| unknown(name));
+    }
+    let which: Vec<String> = all.iter().map(|m| format!("{} ({})", m.node, m.word())).collect();
+    let text = format!("{} machines are called {name}: {}", all.len(), which.join(", "));
+    Err(Fault::new("NotClear", text).fix("the same command with the ID in place of the name"))
 }
 /// Makes a token for a node or a member, and gives its secret once.
 pub fn token(
@@ -553,7 +573,7 @@ pub(crate) fn enroll(
     q: &JoinRequest,
 ) -> Result<Id, Fault> {
     tunnel_key_is_free(v, &q.facts.tunnel_key, None).map_err(|why| Fault::new("BadTunnelKey", why))?;
-    if named(v, name).is_ok() {
+    if !called(v, name).is_empty() {
         return Err(Fault::new("NameTaken", format!("there is a node {name} already")));
     }
     if q.facts.closed {
@@ -615,7 +635,8 @@ fn confirm_dead(v: &View, tx: &mut Tx, name: &str, boot: &str, reason: &str, who
     if now_boot != boot {
         return Err(Fault::new("OtherBoot", format!("the last boot of {name} has the ID {now_boot}")));
     }
-    let detail = Value::map([("node", name.into()), ("boot", boot.into()), ("reason", reason.into())]);
+    let detail =
+        Value::map([("node", m.name.as_str().into()), ("boot", boot.into()), ("reason", reason.into())]);
     tx.audit(None, "confirmed dead", detail);
     is_off(v, tx, m, boot, who, reason, false);
     Ok(())
@@ -644,6 +665,25 @@ pub(crate) fn is_off(v: &View, tx: &mut Tx, m: MachineRow, boot: &str, who: &str
 fn may_close(v: &View) -> Result<(), Fault> {
     finished(v, "machines without programs")
 }
+/// Why a new database of `class: production` could run nowhere. While no machine has joined nobody knows it, and one that
+/// is there already is left to the scheduler.
+pub(crate) fn no_machine_for(v: &View, o: &Object) -> Option<String> {
+    let production = o.spec.get("class").and_then(Value::as_text) == Some("production");
+    if !production || v.named(&o.namespace, &o.label()).is_some() {
+        return None;
+    }
+    let gone = |n: &NodeRow| v.row::<MachineRow>(n.hello.node.as_str()).is_some_and(|m| m.gone());
+    let want: Vec<String> = kermanich_types::pod::POSTGRES_RUNS_ON.iter().map(|p| (*p).to_owned()).collect();
+    let mut other = vec![];
+    for n in v.rows::<NodeRow>("").into_iter().filter(|n| !gone(n)) {
+        let its = crate::loads::processor(&n.hello.platform);
+        if want.iter().any(|w| w == its) {
+            return None;
+        }
+        other.push(crate::loads::has(&n.hello.name, its));
+    }
+    (!other.is_empty()).then(|| crate::loads::no_processor(&want, other))
+}
 pub(crate) fn finished(v: &View, what: &str) -> Result<(), Fault> {
     if v.format() >= 2 {
         return Ok(());
@@ -671,7 +711,7 @@ fn close(v: &View, tx: &mut Tx, name: &str, reason: &str, who: &str) -> Result<(
     Ok(())
 }
 pub(crate) fn remove(v: &View, tx: &mut Tx, name: &str) -> Result<(), Fault> {
-    let m = named(v, name)?;
+    let m = exactly(v, name)?;
     let mut left: Vec<String> = on(v, &m.node).iter().map(|c| label(v, &c.workload)).collect();
     let disks: Vec<String> = volumes_on(v, &m.node).iter().map(|i| label(v, i)).collect();
     // Draining moves copies, but no disks.
@@ -691,7 +731,11 @@ pub(crate) fn remove(v: &View, tx: &mut Tx, name: &str) -> Result<(), Fault> {
     if let Some(p) = v.row::<crate::power::PowerRow>(m.node.as_str()) {
         tx.drop_row(p);
     }
-    tx.audit(None, "node removed", Value::map([("name", name.into())]));
+    tx.audit(
+        None,
+        "node removed",
+        Value::map([("name", m.name.as_str().into()), ("id", m.node.as_str().into())]),
+    );
     tx.drop_row(m);
     Ok(())
 }
@@ -755,7 +799,9 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
         };
         let (cpu, memory) = hello.as_ref().map_or((0, 0), |h| (h.cpu_milli, h.memory_bytes));
         let program = hello.as_ref().map(|h| h.program.clone()).unwrap_or_default();
+        let processor = hello.as_ref().map(|h| crate::loads::processor(&h.platform).to_owned());
         out.push(NodeView {
+            processor: processor.unwrap_or_default(),
             name: m.name.clone(),
             id: m.node.to_string(),
             state,
@@ -776,6 +822,7 @@ pub fn list(v: &View, live: &Nodes, now: u64) -> Vec<NodeView> {
         let Some(key) = t.used.filter(|_| t.refused.is_none()) else { continue };
         let facts = t.asks.as_ref().map(|a| a.facts.clone());
         out.push(NodeView {
+            processor: String::new(),
             name: t.name.clone(),
             id: String::new(),
             state: "joining".into(),
@@ -854,8 +901,8 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
             ClusterRequest::ReplaceKey { name } => {
                 finished(v, "new keys for a node")?;
                 let m = named(v, name)?;
-                let secret = token(v, tx, name, m.labels, false, Some(m.node))?;
-                let t = JoinToken { cores: nodes.cores(), name: name.clone(), secret };
+                let secret = token(v, tx, &m.name, m.labels, false, Some(m.node))?;
+                let t = JoinToken { cores: nodes.cores(), name: m.name, secret };
                 made = Some(t.write().map_err(|e| Fault::new("Bug", e.to_string()))?);
                 Ok(())
             }
@@ -865,7 +912,7 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
                 set.iter().try_for_each(|(k, x)| plain(k).and_then(|()| plain(x)))?;
                 m.labels.retain(|k, _| !remove.contains(k));
                 m.labels.extend(set.clone());
-                tx.audit(None, "labels changed", Value::map([("node", name.as_str().into())]));
+                tx.audit(None, "labels changed", Value::map([("node", m.name.as_str().into())]));
                 tx.put(m);
                 Ok(())
             }
@@ -876,14 +923,14 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
                 let m = named(v, name)?;
                 let until = tx.now + (*for_ms).clamp(60_000, LONGEST_DRAIN_MS);
                 let d = Drain { reason: reason.clone(), by: who.into(), until };
-                let detail = [("node", name.as_str().into()), ("reason", reason.as_str().into())];
+                let detail = [("node", m.name.as_str().into()), ("reason", reason.as_str().into())];
                 tx.audit(None, "drain", Value::map(detail));
                 tx.put(MachineRow { drain: Some(d), ..m });
                 Ok(())
             }
             ClusterRequest::Undrain { name } => {
                 let m = named(v, name)?;
-                tx.audit(None, "drain ended", Value::map([("node", name.as_str().into())]));
+                tx.audit(None, "drain ended", Value::map([("node", m.name.as_str().into())]));
                 tx.put(MachineRow { drain: None, blocked: None, ..m });
                 Ok(())
             }
@@ -891,7 +938,7 @@ pub async fn answer(db: &Db, nodes: &Nodes, who: &str, q: ClusterRequest) -> Res
             ClusterRequest::OpenNode { name } => {
                 let m = named(v, name)?;
                 if m.closed.is_some() {
-                    tx.audit(None, "node opened", Value::map([("node", name.as_str().into())]));
+                    tx.audit(None, "node opened", Value::map([("node", m.name.as_str().into())]));
                     tx.put(MachineRow { closed: None, ..m });
                 }
                 Ok(())

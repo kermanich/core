@@ -1,0 +1,57 @@
+{
+  "asked": {
+    "by": "shop-66",
+    "from": "Run",
+    "reason": "shop-67"
+  },
+  "created": 65,
+  "ended": 69,
+  "id": "shop-52",
+  "input": {
+    "Int": 68
+  },
+  "kind": {
+    "Question": {
+      "answer": "shop-64",
+      "answers": [
+        "shop-62",
+        "shop-63"
+      ],
+      "code": "shop-60",
+      "question": "shop-61"
+    }
+  },
+  "label": "shop-54",
+  "loses": [
+    "shop-57",
+    "shop-58"
+  ],
+  "lost": [
+    {
+      "kind": "shop-73",
+      "name": "shop-74",
+      "namespace": "shop-72",
+      "object": "01jfk3v8m20000000000000027",
+      "what": "shop-75"
+    },
+    {
+      "kind": "shop-78",
+      "name": "shop-79",
+      "namespace": "shop-77",
+      "object": "01jfk3v8m2000000000000002c",
+      "what": "shop-80"
+    }
+  ],
+  "object": "01jfk3v8m2000000000000001n",
+  "operation": true,
+  "phase": "Running",
+  "plan": "shop-56",
+  "reason": "shop-59",
+  "result": "shop-70",
+  "signed_by": [
+    "shop-81",
+    "shop-82"
+  ],
+  "step": "shop-55",
+  "used": true
+}

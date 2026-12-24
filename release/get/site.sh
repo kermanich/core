@@ -15,7 +15,7 @@ if [ -d apt ]; then
         grep -q " $(sha256sum < $l | cut -d' ' -f1) .* main/binary-$cpu/Packages\$" apt/dists/stable/InRelease || { echo "$l is not the signed one" >&2; exit 1; }
         while read -r file sum; do
             n=$(basename "$file"); v=$(echo "$n" | cut -d_ -f2)
-            curl -fsSL --proto =https --retry 3 -o "$to/apt/pool/$n" "https://github.com/kermanich/core/releases/download/v$v/$n"
+            curl -q -fsSL --proto =https --retry 3 -o "$to/apt/pool/$n" "https://github.com/kermanich/core/releases/download/v$v/$n"
             echo "$sum  $to/apt/pool/$n" | sha256sum -c --quiet
         done < <(awk '$1 == "Filename:" { f = $2 } $1 == "SHA256:" { s = $2 } /^$/ && f { print f, s; f = "" } END { if (f) print f, s }' $l)
     done

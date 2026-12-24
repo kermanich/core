@@ -168,6 +168,10 @@ impl Hands {
                         waiting.push(f);
                     }
                     let r = self.log.append(&records);
+                    // Before openraft hears of it: that ends then, and whoever is first says why the store has stopped.
+                    if let Err(e) = &r {
+                        shared.stop(e.to_string());
+                    }
                     let same = |r: &io::Result<()>| match r {
                         Ok(()) => Ok(()),
                         Err(e) => Err(io::Error::new(e.kind(), e.to_string())),

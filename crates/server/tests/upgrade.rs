@@ -1,7 +1,7 @@
 //! Cores of the release before and of this one, on the same files and in the same cluster.
 //!
-//! `files_of_release_1` runs always, on files that the old program has written. The others need that program:
-//! `KERM_OLD=<folder> cargo test -p kermanich-core --test upgrade -- --ignored`, see `compat/README.md`.
+//! `files_of_…` run always, on files that old programs have written. The others need those programs:
+//! `KERM_OLD=<folder> KERM_FORMAT=<n> cargo test -p kermanich-core --test upgrade -- --ignored`, see `compat/README.md`.
 mod cores;
 use cores::*;
 use kermanich_proto::{
@@ -13,10 +13,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
-    },
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -29,8 +25,23 @@ fn old() -> PathBuf {
 fn tar(args: &[&str], folder: &Path) {
     assert!(Command::new("tar").args(args).current_dir(folder).status().unwrap().success());
 }
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compat/release-1")
+/// The newest format that the old programs read.
+fn old_format() -> u32 {
+    std::env::var("KERM_FORMAT").map_or(1, |f| f.parse().unwrap())
+}
+fn fixtures(format: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../compat/release-{format}"))
+}
+/// The files name their ports, so each one has its own.
+fn name_of(format: u32) -> &'static str {
+    ["kfx", "kfy"][format as usize - 1]
+}
+/// As `kermanich upgrade finish` of the old programs has left it.
+async fn has_old_format(all: &[Core]) {
+    if old_format() > 1 {
+        let q = ClusterRequest::RaiseFormat { to: old_format() };
+        until("the format of the old programs", 20, async || all[0].cluster(q.clone()).await.is_ok()).await;
+    }
 }
 /// Everything in the folder of the store, by name.
 fn files(c: &Core) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -65,32 +76,24 @@ async fn same(all: &[Core]) {
     })
     .await;
 }
-async fn whole(all: &[Core]) {
-    until("all members are up to date", 40, async || {
-        for c in all {
-            let m = c.members().await;
-            let newest = m.iter().filter_map(|m| m.applied).map(|a| a.0).max().unwrap_or_default();
-            let fit = |a: (u64, u64)| a.1 < 2000 && a.0 + 100 >= newest;
-            if m.len() != all.len() || !m.iter().all(|m| m.votes && m.applied.is_some_and(fit)) {
-                return false;
-            }
-        }
-        true
-    })
-    .await;
-}
-
 /// Three members: one ended in order, one was killed, and the third had got a snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn files_of_release_1() {
-    let mut all: Vec<Core> = (1..=3).map(|i| Core::new("kfx", i)).collect();
+    files_of(1).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_the_published_state() {
+    files_of(2).await;
+}
+async fn files_of(old: u32) {
+    let mut all: Vec<Core> = (1..=3).map(|i| Core::new(name_of(old), i)).collect();
     for (i, c) in all.iter().enumerate() {
-        let from = fixtures().join(format!("member-{}.tar.gz", i + 1));
+        let from = fixtures(old).join(format!("member-{}.tar.gz", i + 1));
         tar(&["-xzf", from.to_str().unwrap()], &c.dir);
         // Their addresses are part of the store.
         assert!(c.dir.join("data/member").is_file());
     }
-    let expected = fs::read_to_string(fixtures().join("expected")).unwrap();
+    let expected = fs::read_to_string(fixtures(old).join("expected")).unwrap();
     let [last, hash] = expected.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{expected}") };
     all.iter_mut().for_each(Core::start);
     // Their ports are part of the store too, and Linux may have given one to an outgoing connection of another
@@ -113,9 +116,13 @@ async fn files_of_release_1() {
     assert_eq!(hash, "labels");
     for c in &all {
         assert_eq!(c.read().await.unwrap().to_string(), last);
-        assert_eq!(format(c).await, Some(1), "nothing new may be written yet");
+        assert_eq!(format(c).await, Some(old), "nothing new may be written yet");
     }
     all[1].write(1_000_001).await.unwrap();
+    // The agent that wrote there was as old as the cores. All members are new now, and that is not enough.
+    let f = all[2].cluster(ClusterRequest::RaiseFormat { to: FORMAT }).await.unwrap_err();
+    assert!(f.text.contains("the agent of n1") && !f.text.contains("the core of"), "{f:?}");
+    new_agent(&all).await;
     all[2].cluster(ClusterRequest::RaiseFormat { to: FORMAT }).await.unwrap();
     until("the new format everywhere", 10, async || {
         for c in &all {
@@ -131,43 +138,6 @@ async fn files_of_release_1() {
     until("it comes back", 30, async || all[0].read().await.is_ok_and(|n| n == 1_000_001)).await;
 }
 
-/// Writes without a pause, and knows what was confirmed.
-struct Load {
-    over: Arc<AtomicBool>,
-    confirmed: Arc<AtomicU64>,
-    /// Milliseconds: the longest time without a confirmed write.
-    gap: Arc<AtomicU64>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Load {
-    fn on(all: &[Core]) -> Load {
-        let (over, confirmed, gap) = <(Arc<AtomicBool>, Arc<AtomicU64>, Arc<AtomicU64>)>::default();
-        let (o, c, g) = (over.clone(), confirmed.clone(), gap.clone());
-        let doors: Vec<Core> = all.iter().map(Core::door).collect();
-        let task = tokio::spawn(async move {
-            let (mut n, mut last) = (1000, Instant::now());
-            while !o.load(SeqCst) {
-                n += 1;
-                let d = &doors[n as usize % doors.len()];
-                if d.write(n).await.is_ok() {
-                    c.store(n, SeqCst);
-                    g.fetch_max(last.elapsed().as_millis() as u64, SeqCst);
-                    last = Instant::now();
-                }
-                let known = c.load(SeqCst);
-                if let Some(got) = doors[(n as usize + 1) % doors.len()].confirmed().await {
-                    assert!(got >= known, "{got} after {known} was confirmed");
-                }
-            }
-        });
-        Load { over, confirmed, gap, task }
-    }
-    async fn end(self) -> (u64, u64) {
-        self.over.store(true, SeqCst);
-        self.task.await.unwrap();
-        (self.confirmed.load(SeqCst), self.gap.load(SeqCst))
-    }
-}
 /// Another program for one member.
 async fn swap(all: &mut [Core], i: usize, program: Option<PathBuf>, gently: bool) {
     if gently {
@@ -181,22 +151,12 @@ async fn swap(all: &mut [Core], i: usize, program: Option<PathBuf>, gently: bool
     all[i].start();
     whole(all).await;
 }
-async fn leader(all: &[Core]) -> usize {
-    loop {
-        for c in all {
-            if let Some(i) = c.members().await.iter().position(|m| m.leads) {
-                return i;
-            }
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs KERM_OLD"]
 async fn there_and_back_and_there_for_good() {
     let old = old();
     let mut all = three_of("kup", Some(&old)).await;
+    has_old_format(&all).await;
     let load = Load::on(&all);
     // Forward with the leader last, as `kermanich upgrade` does it.
     let l = leader(&all).await;
@@ -212,7 +172,7 @@ async fn there_and_back_and_there_for_good() {
     }
     order.push(l);
     swap(&mut all, l, None, true).await;
-    assert_eq!(format(&all[0]).await, Some(1));
+    assert_eq!(format(&all[0]).await, Some(old_format()));
     // Back, in another order and without asking politely. The leader is the first one.
     for k in 0..3 {
         let i = (leader(&all).await + k) % 3;
@@ -220,7 +180,8 @@ async fn there_and_back_and_there_for_good() {
             if all[i].program.is_some() { (0..3).find(|i| all[*i].program.is_none()).unwrap() } else { i };
         swap(&mut all, i, Some(old.clone()), false).await;
     }
-    assert_eq!(format(&all[0]).await, None, "the old program does not know the question");
+    // The first release does not know the question.
+    assert_eq!(format(&all[0]).await, Some(old_format()).filter(|f| *f > 1));
     // And again, the leader first this time.
     for _ in 0..3 {
         let l = leader(&all).await;
@@ -228,6 +189,7 @@ async fn there_and_back_and_there_for_good() {
             if all[l].program.is_some() { l } else { (0..3).find(|i| all[*i].program.is_some()).unwrap() };
         swap(&mut all, i, None, false).await;
     }
+    new_agent(&all).await;
     let raised = async || all[0].cluster(ClusterRequest::RaiseFormat { to: FORMAT }).await;
     until("the new format", 20, async || raised().await.is_ok()).await;
     let (confirmed, gap) = load.end().await;
@@ -264,8 +226,11 @@ async fn there_and_back_and_there_for_good() {
     assert_eq!(Program::this().format, FORMAT);
 }
 
-/// The program from before does not show that it has the keys, so a person lets it in with its code.
+/// The first release does not show that it has the keys, so a person lets it in with its code.
 async fn let_in(a: &Core, name: &str) {
+    if old_format() > 1 {
+        return;
+    }
     until("it asks", 20, async || {
         let ClusterReply::Asking(l) = a.cluster(ClusterRequest::Asking).await.unwrap() else { panic!() };
         let Some(q) = l.iter().find(|q| q.is.name == name) else { return false };
@@ -298,11 +263,14 @@ async fn an_old_member_joins_only_before_the_new_format() {
     eprintln!("the old one said: {}", d.log().lines().last().unwrap_or_default());
 }
 
-/// An installation that began on one machine without an address. With the program from before, the second member
+/// An installation that began on one machine without an address. With the first release, the second member
 /// never got a copy of the store. The new program repairs that, also for one that is stuck.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs KERM_OLD"]
 async fn a_member_that_got_nothing_gets_everything_with_this_release() {
+    if old_format() > 1 {
+        return;
+    }
     let old = old();
     let mut a = Core::new("kst", 1);
     a.program = Some(old.clone());
@@ -335,12 +303,13 @@ async fn a_member_that_got_nothing_gets_everything_with_this_release() {
     .await;
 }
 
-/// Makes the files for `files_of_release_1`.
+/// Makes the files for `files_of`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "writes compat/release-1, needs KERM_OLD"]
+#[ignore = "writes compat/release-<format>, needs KERM_OLD"]
 async fn write_files() {
     let old = old();
-    let mut all = three_of("kfx", Some(&old)).await;
+    let mut all = three_of(name_of(old_format()), Some(&old)).await;
+    has_old_format(&all).await;
     let snapshots = |c: &Core| fs::read_dir(c.dir.join("data/snapshots")).map_or(0, Iterator::count);
     let (mut n, end) = (1, Instant::now() + Duration::from_secs(600));
     while snapshots(&all[0]) == 0 || n < 3000 {
@@ -354,10 +323,10 @@ async fn write_files() {
         all[i].signal("-TERM");
         all[i].child.take().unwrap().wait().unwrap();
     }
-    fs::create_dir_all(fixtures()).unwrap();
+    fs::create_dir_all(fixtures(old_format())).unwrap();
     for (i, c) in all.iter().enumerate() {
-        let to = fixtures().join(format!("member-{}.tar.gz", i + 1));
+        let to = fixtures(old_format()).join(format!("member-{}.tar.gz", i + 1));
         tar(&["--no-xattrs", "-czf", to.to_str().unwrap(), "data", "etc"], &c.dir);
     }
-    fs::write(fixtures().join("expected"), format!("{n} labels\n")).unwrap();
+    fs::write(fixtures(old_format()).join("expected"), format!("{n} labels\n")).unwrap();
 }

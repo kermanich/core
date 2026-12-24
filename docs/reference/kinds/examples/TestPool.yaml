@@ -1,0 +1,9 @@
+kind: TestPool
+name: shop
+spec:
+  of: /test/shop
+  capture: seeded
+  ready: 2
+  most: 6
+  longest: 4h
+  hosts: "{name}-{env}.test.example.com"

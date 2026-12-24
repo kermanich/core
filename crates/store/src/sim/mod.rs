@@ -79,6 +79,10 @@ pub enum Flaw {
     ViewAhead,
     /// The state may know records that the log has not flushed.
     StateBeforeLog,
+    /// Who leads and has lost its vote leads on, as up to the release of 23 December 2026.
+    LeadsWithoutVote,
+    /// Takes a member out although another one is away and has not got the newest list, as up to the same release.
+    RetiresBlindly,
 }
 
 /// Everything that runs on one machine.

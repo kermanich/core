@@ -2,6 +2,7 @@
 mod accounts;
 mod alone;
 mod approve;
+mod authority;
 mod backup;
 mod book;
 mod check;
@@ -14,9 +15,11 @@ mod cost;
 mod dead;
 mod dev;
 mod doctor;
+mod env;
 mod files;
 mod health;
 mod init;
+mod keeper;
 mod leave;
 mod local;
 mod logs;
@@ -30,6 +33,7 @@ mod plan;
 mod reference;
 mod release;
 mod remote;
+mod retire;
 mod schema;
 mod setup;
 mod show;
@@ -91,6 +95,9 @@ enum What {
     /// They hold everything that it needs to rise again on empty machines.
     #[command(subcommand)]
     Backup(backup::BackupCommand),
+    /// A machine outside of the installation that keeps its backups.
+    #[command(subcommand)]
+    BackupServer(keeper::KeeperCommand),
     /// Releases of kermanich: list them, get one, check one.
     ///
     /// One that was fetched here installs machines that have no internet.
@@ -172,6 +179,9 @@ enum What {
     /// Nothing of it goes to Git, and new commits of the target wait until the last patch has ended. Exit code: as for
     /// `plan` and `apply`.
     Patch(patch::Patch),
+    /// Hold what the disks of a namespace have at one moment, for tests.
+    #[command(subcommand)]
+    Env(env::EnvCommand),
     /// Fetch the repositories now, instead of within 30 seconds.
     Sync { target: Option<String> },
     /// List objects, or show one.
@@ -336,6 +346,13 @@ enum What {
         #[command(subcommand)]
         what: Option<cluster::IdentityCommand>,
     },
+    /// Who signs the certificates that no public authority signs.
+    ///
+    /// It also prints the root that browsers need.
+    Authority {
+        #[command(subcommand)]
+        what: Option<authority::AuthorityCommand>,
+    },
     /// Use kermanich from another machine, with a key.
     ///
     /// Nobody needs a login on the machines of the installation.
@@ -374,14 +391,13 @@ enum What {
     /// An installation of your own, in a small VM on this computer.
     ///
     /// The same files work as in production. Only the class of some objects differs, such as `class: dev` for a
-    /// database. Linux with KVM. A Mac with
-    /// macOS 13 or later is written and has not run a VM yet (planned).
+    /// database. For Linux with KVM, or macOS 13 or later (tried on one Mac with an Apple processor).
     #[command(subcommand)]
     Dev(dev::Dev),
     /// Print what completes commands in bash, zsh, fish or PowerShell.
     ///
     /// It completes commands, options, kinds and fields, and names of objects from the installation. The scripts
-    /// for bash and zsh are tested. Those for fish and PowerShell have not run yet.
+    /// for bash, zsh and fish are tested. The one for PowerShell may not have run yet.
     Completion(complete::Completion),
     /// Write the man pages into a folder.
     Man(man::Man),
@@ -405,12 +421,18 @@ enum What {
 }
 #[derive(Subcommand)]
 enum SecretCommand {
-    /// Store a new version. Values are typed at a hidden prompt, or one comes from standard input.
+    /// Store a new version. Values are typed at a hidden prompt, or one comes from standard input, or each from a file.
     Set {
         #[command(flatten)]
         object: Named,
-        #[arg(long = "key", required = true)]
+        #[arg(long = "key", required_unless_present_any = ["files", "map"])]
         keys: Vec<String>,
+        /// The value of a key is this file, such as tls.crt=shop.crt. More than one is possible.
+        #[arg(long = "file", value_name = "KEY=PATH")]
+        files: Vec<String>,
+        /// Standard input is one JSON object with a text for each key, as `backup-server login` writes it.
+        #[arg(long, conflicts_with_all = ["keys", "files", "exact"])]
+        map: bool,
         /// Keep a line break at the end of the input.
         #[arg(long)]
         exact: bool,
@@ -564,6 +586,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Setup(s) => setup::run(s).await,
         What::Release(c) => release::run(c, json),
         What::Backup(c) => backup::run(c, json).await,
+        What::BackupServer(c) => keeper::run(c, json).await,
         What::Upgrade(u) => upgrade::run(u).await,
         What::Machine(c) => upgrade::machine(c).await,
         What::RotateAudit { force } => {
@@ -628,6 +651,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             }
         }
         What::Patch(c) => patch::run(c, json, p).await,
+        What::Env(c) => env::run(c, json, p).await,
         What::Sync { target } => done(ask(Request::Sync { target }, 180.0).await?),
         What::Get { what, namespace, output } => {
             let output = output.as_deref().or(json.then_some("json"));
@@ -753,12 +777,18 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
             let parameters = set.iter().map(pair).collect::<Result<_, Fault>>()?;
             done(ask(Request::Run { namespace, job, parameters }, SHORT).await?)
         }
-        What::Secret(SecretCommand::Set { object, keys, exact }) => {
+        What::Secret(SecretCommand::Set { object, keys, files, map, exact }) => {
             let (namespace, label) = object.find().await?;
             let Some(name) = label.strip_prefix("Secret/").map(str::to_owned) else {
                 return Err(usage(format!("{label} is no Secret")));
             };
-            let keys = read_values(keys, exact)?;
+            let mut of_files = files.iter().map(|f| from_file(f)).collect::<Result<Vec<_>, _>>()?;
+            let mut keys = match () {
+                () if map => read_map(io::stdin())?,
+                () if keys.is_empty() => vec![],
+                () => read_values(keys, exact)?,
+            };
+            keys.append(&mut of_files);
             done(ask(Request::SetSecret { namespace, name, keys }, 30.0).await?)
         }
         What::Approve(a) => approve::approve(a).await,
@@ -797,6 +827,7 @@ async fn run(what: What, json: bool, p: &Paint) -> Out {
         What::Role(c) => cluster::roles(c, json).await,
         What::Share(c) => cluster::shares(c, json).await,
         What::Limit(c) => cluster::limits(c, json).await,
+        What::Authority { what } => authority::run(what, json).await,
         What::Alert { what } => cluster::alerts(what, json).await,
         What::Updates { what } => updates::run(what, json).await,
         What::Identity { what } => cluster::identity(what, json).await,
@@ -977,6 +1008,33 @@ fn read_values(keys: Vec<String>, exact: bool) -> Result<Vec<(String, Hidden)>, 
     }
     values_of(keys, &mut b, exact)
 }
+/// `tls.crt=shop.crt`: everything in the file, as it is.
+fn from_file(arg: &str) -> Result<(String, Hidden), Fault> {
+    let (key, path) =
+        arg.split_once('=').filter(|x| !x.0.is_empty() && !x.1.is_empty()).ok_or_else(|| {
+            usage(format!("`--file {arg}` is not like tls.crt=shop.crt: the key, `=`, and the file"))
+        })?;
+    let failed = |e: io::Error| usage(format!("{path}: {e}. Nothing was stored"));
+    let limit = (64 << 10) + 1;
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    std::fs::File::open(path).map_err(failed)?.take(limit as u64).read_to_end(&mut b).map_err(failed)?;
+    match b.len() {
+        0 => Err(usage(format!("{path} is empty. Nothing was stored"))),
+        n if n == limit => Err(usage(format!("{path} is too large: a value has at most 64 KiB"))),
+        _ => Ok((key.to_owned(), Hidden::new(std::mem::take(&mut *b)))),
+    }
+}
+fn read_map(from: impl Read) -> Result<Vec<(String, Hidden)>, Fault> {
+    let mut b = zeroize::Zeroizing::new(Vec::with_capacity(128 << 10));
+    from.take(128 << 10).read_to_end(&mut b).map_err(|e| usage(format!("standard input: {e}")))?;
+    let all: std::collections::BTreeMap<String, String> = serde_json::from_slice(&b).map_err(|_| {
+        usage("standard input is no JSON object with a text for each key. Nothing was stored")
+    })?;
+    if all.is_empty() || all.values().any(String::is_empty) {
+        return Err(usage("standard input has a key without a value. Nothing was stored"));
+    }
+    Ok(all.into_iter().map(|(k, v)| (k, Hidden::new(v.into_bytes()))).collect())
+}
 /// One value is everything that came. Several are one line each, in the order of the keys.
 fn values_of(
     keys: Vec<String>,
@@ -1006,6 +1064,31 @@ fn values_of(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    #[test]
+    fn a_value_from_a_file() {
+        let at = std::env::temp_dir().join(format!("kermanich-value-{}", std::process::id()));
+        std::fs::write(&at, "a\nb\n").unwrap();
+        let (k, v) = from_file(&format!("tls.crt={}", at.display())).unwrap();
+        assert_eq!((k.as_str(), v.reveal()), ("tls.crt", &b"a\nb\n"[..]));
+        std::fs::write(&at, "").unwrap();
+        for bad in [format!("x={}", at.display()), "x".into(), "=x".into(), "x=".into(), "x=/no/such".into()]
+        {
+            assert!(from_file(&bad).is_err(), "{bad}");
+        }
+        std::fs::remove_file(&at).unwrap();
+    }
+    #[test]
+    fn a_login_comes_whole_or_not_at_all() {
+        let ask = |t: &str| {
+            let r = read_map(t.as_bytes()).ok()?;
+            Some(r.into_iter().map(|(k, v)| (k, String::from_utf8_lossy(v.reveal()).into_owned())).collect())
+        };
+        let want: Vec<_> = [("ca", "-\n-\n"), ("key", "k")].map(|(k, v)| (k.into(), v.into())).into();
+        assert_eq!(ask(r#"{"key": "k", "ca": "-\n-\n"}"#), Some(want));
+        for bad in ["", "{}", "k", r#"{"key": ""}"#, r#"{"key": 1}"#, r#"{"key": "k""#, r#"{"key": "k"} x"#] {
+            assert_eq!(ask(bad), None, "{bad}");
+        }
+    }
     #[test]
     fn values_from_standard_input() {
         let of = |keys: &[&str], text: &str, exact| {

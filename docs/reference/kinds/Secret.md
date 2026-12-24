@@ -44,6 +44,7 @@ All of them stand below `spec`. How to read the table: [Kinds](index.md#how-to-r
 | `registry` | text |  | refused | This value is a login for a container registry, such as `ghcr.io` or `ghcr.io/acme`, and is sent only there. Needs `import` with the keys `username` and `password`. A workload names it in `pod.logins`. |
 | `loginAt` | text |  | refused | Only with `registry`: another host that may get this login, because it gives out the tokens of the registry. For registry.gitlab.com it is gitlab.com. Docker Hub needs none. |
 | `onLoss` | `ask`, `reissue` | `ask` | in place | What to do when the value is lost. |
+| `loses` | text |  | in place | What is lost together with this value, such as the backups that only it can open. The question before it is destroyed says so. |
 | `keepFor` | text |  | in place | Kind/name of an object next to this one, such as a disk that can only be read with this value. A removed secret stays until that object is gone. |
 | `keepVersions` | number, 1 to 100 | `5` | in place. Less loses older versions of the secret, so a person signs | Has no effect yet (planned): every version stays until the Secret is deleted. |
 

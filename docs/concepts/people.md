@@ -18,6 +18,7 @@ A role holds in one namespace and everything below it. Nobody has one until an o
 | Role | Sees | Plans | Changes what runs | Operates | Gives roles, `exec` |
 |---|---|---|---|---|---|
 | `viewer` | yes | | | | |
+| `tester` | yes | | in environments that they have | the same | `exec` there |
 | `developer` | yes | yes | yes | | |
 | `operator` | yes | yes | yes | yes | |
 | `owner` | yes | yes | yes | yes | yes |

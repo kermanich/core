@@ -491,6 +491,9 @@ pub fn ask_with_id(
         let text = format!("{} has no operation `{operation}`: {valid}", o.kind);
         return Err(Fault::new("UnknownOperation", text));
     };
+    if crate::words::operation(v, &o.kind, operation) {
+        crate::words::ready(v, &format!("the operation `{operation}` of {}", o.kind))?;
+    }
     if o.kind == "Volume" && operation == "snapshot" && crate::builtin::volume::shared(&o.spec).is_some() {
         let text = format!("{label} is a folder on a server that is not ours. Make the snapshot there");
         return Err(Fault::new("NotSupported", text));
@@ -516,7 +519,7 @@ pub fn ask_with_id(
     let after = open.iter().map(|x| x.created + 1).max().unwrap_or(0);
     let w = v.work(&o.id);
     let effect = if loss.is_loss() { Effect::Delete } else { Effect::Change };
-    let (kind, reason) = match ask_gate(v, &[], o, &w, operation, effect, loss, tx.now) {
+    let (kind, reason) = match ask_gate(v, &[], None, o, &w, operation, effect, loss, tx.now) {
         Verdict::Never(why) => return Err(Fault::new("Refused", why)),
         Verdict::Go(_) => (OpKind::Plain, asked.reason.clone()),
         Verdict::NeedsPerson(reason) => (OpKind::Permit { at: None }, reason),

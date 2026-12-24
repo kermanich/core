@@ -7,9 +7,11 @@ use crate::saved;
 use crate::*;
 use futures_util::future::BoxFuture;
 use kermanich_proto::tls::{Answerer, Dialer, PublicKey, Purpose, SecretKey};
-use kermanich_proto::{version::Program, wire};
+use kermanich_proto::{cluster::Beside, version::Program, wire};
 use openraft::async_runtime::WatchReceiver;
-use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::error::{
+    ClientWriteError, NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
+};
 use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
 use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, TransferLeaderRequest,
@@ -36,6 +38,13 @@ const NEAR: u64 = 1000;
 /// How long the order to take over may travel.
 const PASS: Duration = Duration::from_secs(1);
 const LOOK: Duration = Duration::from_secs(1);
+/// Whoever takes the lead over has to have all but this many records. `member list` calls it up to date.
+const CLOSE: u64 = 100;
+/// After an order that did not work, this one has to be silent for `2 * PASS`, and then it asks for votes again.
+const AGAIN: Duration = Duration::from_secs(8);
+/// Between two times that a leader gives the lead away by itself.
+const CALM: Duration = Duration::from_secs(10);
+const STRANGER: &str = "you are no member";
 /// What a member said longer ago may not be true any more.
 const FRESH: Duration = Duration::from_secs(5);
 
@@ -100,6 +109,8 @@ pub struct Status {
     pub places: Vec<Place>,
     #[serde(default)]
     pub program: Program,
+    #[serde(default)]
+    pub beside: Option<Beside>,
 }
 
 /// How to reach another member. The simulator has its own.
@@ -150,6 +161,10 @@ pub struct Peers {
     refusals: Mutex<BTreeMap<u64, String>>,
     /// One change of membership at a time.
     changing: tokio::sync::Mutex<()>,
+    /// One hand-over of the lead at a time.
+    passing: tokio::sync::Mutex<()>,
+    /// When this one last gave the lead away by itself.
+    passed: Mutex<Option<Instant>>,
 }
 impl Peers {
     pub fn new(shared: Arc<Shared>) -> Peers {
@@ -160,6 +175,8 @@ impl Peers {
             refusals: Mutex::default(),
             incoming: tokio::sync::Mutex::default(),
             changing: tokio::sync::Mutex::default(),
+            passing: tokio::sync::Mutex::default(),
+            passed: Mutex::default(),
         }
     }
     async fn ask(&self, to: u64, place: &Place, ask: Ask, limit: Duration) -> io::Result<Answer> {
@@ -173,7 +190,12 @@ impl Peers {
                 self.refusals.lock().unwrap().insert(to, why.clone());
                 Err(io::Error::other(format!("{} refuses: {why}", place.name)))
             }
-            Ok(r) => r,
+            Ok(r) => {
+                if r.is_ok() {
+                    self.refusals.lock().unwrap().remove(&to);
+                }
+                r
+            }
         }
     }
     fn note(&self, s: Status) {
@@ -313,7 +335,7 @@ impl Inner {
             return Err(format!("this is member {}, not {}", self.shared.id, e.to));
         }
         if *key == NOBODY || !self.belongs(key, e.from) {
-            return Err("you are no member".into());
+            return Err(STRANGER.into());
         }
         if let (Some(a), Some(b)) = (self.shared.history(), e.history)
             && a != b
@@ -438,6 +460,13 @@ pub enum MemberError {
 fn refused(e: impl std::fmt::Display) -> MemberError {
     MemberError::Refused(e.to_string())
 }
+/// The lead may have moved in the middle.
+fn cut_off(e: RaftError<Types, ClientWriteError<Types>>) -> MemberError {
+    match e.forward_to_leader() {
+        Some(f) => MemberError::NotLeader(f.leader_node.as_ref().map(|p| p.name.clone())),
+        None => refused(e),
+    }
+}
 
 impl DiskStore {
     /// Answers another member. The transport has proved that it has this key.
@@ -461,8 +490,56 @@ impl DiskStore {
                 true => Some(self.0.shared.o.program.clone()),
                 false => seen.get(id).map(|s| s.status.program.clone()),
             },
+            beside: match *id == m.id {
+                true => self.0.shared.beside.lock().unwrap().clone(),
+                // One that is off has said "I write" last, and nobody can tell who does now.
+                false => {
+                    seen.get(id).filter(|s| s.at.elapsed() < FRESH).and_then(|s| s.status.beside.clone())
+                }
+            },
         };
         m.membership_config.nodes().map(|(id, p)| state(id, p)).collect()
+    }
+    /// The others hear this with the next answer of this member.
+    pub fn tell_beside(&self, b: Beside) {
+        *self.0.shared.beside.lock().unwrap() = Some(b);
+    }
+    /// The last record in the log here, as (term, number). Of members without a leader, the one with the greatest pair
+    /// has everything that any of them has confirmed. The revision is behind it for a moment.
+    pub fn reaches(&self) -> (u64, u64) {
+        self.0.shared.log().records.ends().1.unwrap_or_default()
+    }
+    /// Members that are there and do not know this one. Their votes are missing here.
+    pub fn unknown_to(&self) -> Vec<String> {
+        let m = self.0.raft.metrics().borrow_watched().membership_config.clone();
+        let refusals = self.0.peers.refusals.lock().unwrap();
+        let no = |id: &u64| refusals.get(id).is_some_and(|why| why == STRANGER);
+        m.nodes().filter(|(id, _)| no(id)).map(|(_, p)| p.name.clone()).collect()
+    }
+    /// It knows none of these, so it takes nothing from them.
+    #[cfg(test)]
+    pub(crate) fn strangers(&self, all: &[PublicKey]) -> bool {
+        !all.iter().any(|k| self.0.knows(k))
+    }
+    #[cfg(test)]
+    pub(crate) async fn only_these_vote(&self, ids: BTreeSet<u64>) {
+        let _ = self.0.raft.change_membership(ChangeMembers::ReplaceAllVoters(ids), true).await;
+    }
+    /// Gives the lead to this one, whatever else is on its way.
+    #[cfg(test)]
+    pub(crate) async fn push_to(&self, id: u64) {
+        let _ = self.0.pass_to(id).await;
+    }
+    /// How many sets of voters count now, and whether this member is in the last one.
+    #[cfg(test)]
+    pub(crate) fn sets(&self) -> (usize, bool) {
+        let m = self.0.raft.metrics().borrow_watched().membership_config.clone();
+        let sets = m.get_joint_config();
+        (sets.len(), sets.last().is_some_and(|s| s.contains(&self.0.shared.id)))
+    }
+    #[cfg(test)]
+    pub(crate) fn next_leader(&self) -> Option<u64> {
+        self.0.best(|_| true)
     }
     /// No change of membership is on its way.
     #[cfg(test)]
@@ -540,10 +617,11 @@ impl DiskStore {
         let m = self.0.raft.metrics().borrow_watched().clone();
         let voters: BTreeSet<u64> = m.membership_config.voter_ids().collect();
         let mut new: BTreeSet<u64> = voters.iter().copied().filter(|v| !gone.contains(v)).collect();
-        for l in self.0.near().into_iter().filter(|l| !gone.contains(l)) {
-            if new.len() < voters.len() {
-                new.insert(l);
-            }
+        let near = self.0.near().into_iter().filter(|l| !gone.contains(l));
+        let near: Vec<u64> = near.take(voters.len() - new.len()).collect();
+        // Two of five go and only one can take a place: three vote then, and the new one waits for a second one.
+        if !(voters.len() == 5 && new.len() == 3 && near.len() == 1) {
+            new.extend(near);
         }
         if ![1, 3, 5].contains(&new.len()) {
             return Err(refused(format!(
@@ -552,20 +630,56 @@ impl DiskStore {
             )));
         }
         if new != voters {
+            self.nobody_left_behind(&voters | &new, gone).await?;
             self.0
                 .raft
                 .change_membership(ChangeMembers::ReplaceAllVoters(new), true)
                 .await
-                .map_err(refused)?;
+                .map_err(cut_off)?;
         }
         let gone: BTreeSet<u64> =
             m.membership_config.nodes().map(|n| *n.0).filter(|n| gone.contains(n)).collect();
         if !gone.is_empty() {
             let r = self.0.raft.change_membership(ChangeMembers::RemoveNodes(gone.clone()), true).await;
-            r.map_err(refused)?;
+            r.map_err(cut_off)?;
         }
         self.0.peers.seen.lock().unwrap().retain(|id, _| !gone.contains(id));
         Ok(())
+    }
+    /// Members listen only to whom they know. One that is away learns nothing of new ones, and if those that it knows
+    /// go one after the other, it is a stranger when it comes back, and its vote is missing when it is needed.
+    /// So whoever goes on voting has to have the newest list before anybody goes.
+    async fn nobody_left_behind(&self, voters: BTreeSet<u64>, gone: &[u64]) -> Result<(), MemberError> {
+        #[cfg(test)]
+        if self.0.shared.o.has(crate::sim::Flaw::RetiresBlindly) {
+            return Ok(());
+        }
+        let end = Instant::now() + FRESH;
+        loop {
+            let list = self.0.raft.metrics().borrow_watched().membership_config.clone();
+            let at = list.log_id().as_ref().map_or(0, |l| l.index());
+            let behind =
+                |id: &&u64| **id != self.0.shared.id && !(self.0.alive(**id) && self.0.has(**id) >= at);
+            let away: Vec<&u64> = voters.iter().filter(behind).collect();
+            if away.iter().all(|id| gone.contains(id)) {
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                let name = |id: &u64| list.get_node(id).map_or_else(|| id.to_string(), |p| p.name.clone());
+                let stay: Vec<_> = away.iter().filter(|id| !gone.contains(id)).map(|id| name(id)).collect();
+                let all: Vec<_> = away.iter().map(|id| name(id)).collect();
+                let silent = away.iter().any(|id| !gone.contains(id) && !self.0.alive(**id));
+                let how = if silent { "is silent" } else { "has not got the newest list of members" };
+                return Err(refused(format!(
+                    "{} votes and {how}. If another one goes now, it may know \
+                     nobody when it comes back, and then nobody may be able to lead. Bring it back first, or take \
+                     out who is away: kermanich member retire {}",
+                    stay.join(", "),
+                    all.join(" ")
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
     /// Gives the lead to another member that has everything. Before work on this machine.
     pub async fn hand_over(&self) -> Result<(), MemberError> {
@@ -581,9 +695,107 @@ impl DiskStore {
             _ => Err(refused("the other member did not take over in time")),
         }
     }
+    /// Could this member take the lead now? `false`: it leads already. Only looks. While the lead is on its way to
+    /// somebody, it waits for the end of that.
+    pub async fn may_lead(&self, name: &str) -> Result<bool, MemberError> {
+        self.0.who_leads().await;
+        match self.fit(name) {
+            Err(MemberError::NotLeader(Some(l))) if l == name => Ok(false),
+            r => r,
+        }
+    }
+    fn fit(&self, name: &str) -> Result<bool, MemberError> {
+        self.leads()?;
+        let to = self.0.id_of(name)?;
+        if to == self.0.shared.id {
+            return Ok(false);
+        }
+        let m = self.0.raft.metrics().borrow_watched().clone();
+        let mut sets = m.membership_config.get_joint_config().iter();
+        if !sets.all(|s| s.contains(&to)) {
+            return Err(refused(format!(
+                "{name} has no vote, so it cannot lead. It gets one when it has everything"
+            )));
+        }
+        let seen = self.0.peers.seen.lock().unwrap();
+        let Some(s) = seen.get(&to).filter(|s| s.at.elapsed() < 3 * LOOK) else {
+            return Err(refused(format!("{name} does not answer")));
+        };
+        if s.status.room != Room::Enough {
+            return Err(refused(format!("the disk of {name} is nearly full, so it would not keep the lead")));
+        }
+        let behind = m.last_log_index.unwrap_or(0).saturating_sub(self.0.has(to));
+        if behind > CLOSE {
+            return Err(refused(format!(
+                "{name} is {behind} records behind. Ask again when it is up to date"
+            )));
+        }
+        Ok(true)
+    }
+    /// Gives the lead to this member and to no other. `false`: it had it already. After an error this one leads again
+    /// if it can, and the error says who does.
+    pub async fn hand_over_to(&self, name: &str) -> Result<bool, MemberError> {
+        // Nobody loses their vote meanwhile.
+        let _members = self.0.peers.changing.lock().await;
+        match self.fit(name) {
+            Ok(true) => {}
+            // Another order was faster.
+            Err(MemberError::NotLeader(Some(l))) if l == name => return Ok(false),
+            r => return r,
+        }
+        let (to, me) = (self.0.id_of(name)?, self.0.shared.o.place.clone());
+        let asked = self.0.pass_to(to).await;
+        // This one says that it leads only when the other one can no longer take over.
+        let now = self.0.who_leads().await.and_then(|l| l.leader);
+        let why = asked.err().unwrap_or_else(|| format!("{name} did not take over in time"));
+        match now {
+            Some(p) if p.name == name => Ok(true),
+            Some(p) if p.key == me.key => Err(refused(format!("{why}. {} leads as before", p.name))),
+            Some(p) => Err(refused(format!("{why}. {} leads now", p.name))),
+            None => Err(refused(format!("{why}, and nobody leads at the moment"))),
+        }
+    }
+}
+
+/// This member does not say that it leads. If the other one was never asked to take over, that ends at once, also when
+/// nobody waits for the hand-over any more.
+struct Quiet<'a> {
+    shared: &'a Shared,
+    term: u64,
+    asked: bool,
+}
+impl Quiet<'_> {
+    fn until(&self, t: Option<Instant>) {
+        *self.shared.quiet_until.lock().unwrap() = t.map(|t| (t, self.term));
+        self.shared.wake.notify_waiters();
+    }
+}
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        if !self.asked {
+            self.until(None);
+        }
+    }
 }
 
 impl Inner {
+    /// Waits until this one leads or somebody else does. `None`: nobody for `AGAIN`.
+    async fn who_leads(&self) -> Option<Leading> {
+        let (mut l, me) = (self.leading.clone(), self.shared.o.place.key);
+        let known = l.wait_for(|l| l.me.is_some() || l.leader.as_ref().is_some_and(|p| p.key != me));
+        tokio::time::timeout(AGAIN, known).await.ok()?.ok().map(|l| l.clone())
+    }
+    fn id_of(&self, name: &str) -> Result<u64, MemberError> {
+        let m = self.raft.metrics().borrow_watched().membership_config.clone();
+        let found = m.nodes().find(|(_, p)| p.name == name).map(|(id, _)| *id);
+        found.ok_or_else(|| refused(format!("there is no member {name}")))
+    }
+    /// The last record that this member is known to have.
+    fn has(&self, id: u64) -> u64 {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let at = m.replication.as_ref().and_then(|r| r.get(&id).cloned()).flatten();
+        at.map_or(0, |l| l.index())
+    }
     /// Answered a moment ago.
     fn alive(&self, id: u64) -> bool {
         self.peers.seen.lock().unwrap().get(&id).is_some_and(|s| s.at.elapsed() < 3 * LOOK)
@@ -618,10 +830,26 @@ impl Inner {
     }
 
     async fn pass_to(&self, to: u64) -> Result<(), String> {
-        *self.shared.quiet_until.lock().unwrap() = Some(Instant::now() + 2 * PASS);
-        self.shared.wake.notify_waiters();
+        let _one = self.peers.passing.lock().await;
+        // Also true while the order before this one is still on its way.
+        let Some(term) = self.leading().me else {
+            return Err("another member was asked to take the lead just now".into());
+        };
+        let mut quiet = Quiet { shared: &self.shared, term, asked: false };
+        quiet.until(Some(Instant::now() + 4 * PASS));
         let mut l = self.leading.clone();
         l.wait_for(|l| l.me.is_none()).await.map_err(|e| e.to_string())?;
+        // Nothing new is written now, so the other one can have everything. Asked before that it would refuse, and
+        // then nobody leads until the next vote.
+        let end = Instant::now() + PASS;
+        while self.has(to) < self.raft.metrics().borrow_watched().last_log_index.unwrap_or(0) {
+            if Instant::now() >= end {
+                return Err("it did not get the last records in time".into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        quiet.until(Some(Instant::now() + 2 * PASS));
+        quiet.asked = true;
         self.raft.trigger().transfer_leader(to).await.map_err(|e| e.to_string())
     }
     /// What the leader does for the group of members.
@@ -647,9 +875,21 @@ impl Inner {
                 let _ = self.raft.change_membership(ChangeMembers::ReplaceAllVoters(new), true).await;
             }
         }
-        if self.shared.room() != Room::Enough
+        // Its vote was taken away while it led, and openraft lets it lead as long as it is in the list. It is not
+        // among those that catch up either, so the other one that lost its vote would wait for a second one for ever.
+        // Not before a majority has that change: until then it may still be taken back.
+        let settled = sets.len() == 1 && m.membership_config == m.committed_membership_config;
+        let voteless = settled && !sets[0].contains(&self.shared.id);
+        #[cfg(test)]
+        let voteless = voteless && !self.shared.o.has(crate::sim::Flaw::LeadsWithoutVote);
+        // An order that fails costs a moment without a leader, so not again at once. Until then it leads on.
+        let again = self.peers.passed.lock().unwrap().is_none_or(|t| t.elapsed() > CALM);
+        if (voteless || self.shared.room() != Room::Enough)
+            && again
             && let Some(to) = self.best(|s| s.room == Room::Enough)
+            && m.last_log_index.unwrap_or(0) <= self.has(to) + CLOSE
         {
+            *self.peers.passed.lock().unwrap() = Some(Instant::now());
             let _ = self.pass_to(to).await;
         }
     }
@@ -909,7 +1149,15 @@ mod tests {
         let status = |applied, keys: &[u8]| {
             let place = |n: &u8| Place { name: format!("m{n}"), address: "127.0.0.1:1".into(), key: key(*n) };
             let places = keys.iter().map(place).collect();
-            Status { id: 1, applied, room: Room::Enough, digests: vec![], places, program: Program::this() }
+            Status {
+                id: 1,
+                applied,
+                room: Room::Enough,
+                digests: vec![],
+                places,
+                program: Program::this(),
+                beside: None,
+            }
         };
         let mut t = Told::default();
         t.hear(&status(10, &[1, 2, 3]));

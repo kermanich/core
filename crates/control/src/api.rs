@@ -58,6 +58,30 @@ pub fn not_found(text: String) -> Fault {
 }
 pub use crate::operations::describe as operation;
 
+/// `from-backup` may carry the moment: `from-backup@2026-12-22T14:20:00Z`.
+fn possible(answers: &[String], choice: &str) -> bool {
+    let has = |w: &str| answers.iter().any(|a| a == w);
+    let moment = |at: &str| at.ends_with('Z') && at.parse::<jiff::Timestamp>().is_ok();
+    has(choice) || choice.split_once('@').is_some_and(|(w, at)| w == "from-backup" && has(w) && moment(at))
+}
+#[test]
+fn from_backup_may_carry_a_moment() {
+    let all = ["wait", "from-backup"].map(String::from);
+    for good in ["wait", "from-backup", "from-backup@2026-12-22T14:20:00Z"] {
+        assert!(possible(&all, good), "{good}");
+    }
+    for bad in [
+        "",
+        "recreate",
+        "wait@2026-12-22T14:20:00Z",
+        "from-backup@",
+        "from-backup@today",
+        "from-backup@2026-12-22T14:20:00+01:00",
+    ] {
+        assert!(!possible(&all, bad), "{bad}");
+    }
+    assert!(!possible(&all[..1], "from-backup@2026-12-22T14:20:00Z"));
+}
 impl Api {
     pub fn db(&self) -> &Db {
         &self.c.db
@@ -336,6 +360,9 @@ impl Api {
                 if let Some(r) = crate::backup::answer(self.db(), &self.c.nodes, who, &q).await {
                     return r.map(Reply::Cluster);
                 }
+                if let Some(r) = crate::histories::answer(&self.c, who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
                 if let Some(r) = crate::storage::answer(self.db(), who, &q).await {
                     return r.map(Reply::Cluster);
                 }
@@ -349,6 +376,9 @@ impl Api {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = self.power.answer(who, &q).await {
+                    return r.map(Reply::Cluster);
+                }
+                if let Some(r) = crate::builtin::own::answer(&self.c, who, &q).await {
                     return r.map(Reply::Cluster);
                 }
                 if let Some(r) = self.alerts.answer(who, &q).await {
@@ -407,6 +437,7 @@ impl Api {
                     }
                     let new = Object { state: State::Wanted, ..old.clone() };
                     tx.save(Some(&old), &new);
+                    crate::leave::parts_back(tx, v, &old);
                     let mut w = v.work(&old.id);
                     w.restart(&w.plan.clone(), false);
                     tx.put(w);
@@ -463,14 +494,16 @@ impl Api {
                     Fault::new("NotAQuestion", "this needs a permit").fix(format!("kermanich approve {id}"))
                 );
             };
-            if !answers.iter().any(|a| a == choice) {
+            // A volume offers one moment, and a database leaves it to the person.
+            let picked = crate::histories::chosen(v, &op.object, answers, choice);
+            let Some(choice) = picked.or_else(|| possible(answers, choice).then(|| choice.to_owned())) else {
                 return Err(Fault::new("BadAnswer", format!("possible answers are {}", answers.join(", "))));
-            }
-            *answer = Some(choice.into());
+            };
+            *answer = Some(choice.clone());
             tx.audit(
                 v.object(&op.object).as_ref(),
                 "answered",
-                Value::map([("question", op.step.as_str().into()), ("answer", choice.into())]),
+                Value::map([("question", op.step.as_str().into()), ("answer", choice.as_str().into())]),
             );
             tx.put(op);
             Ok(())
@@ -528,6 +561,13 @@ impl Api {
         let o = self.find(&self.db().view(), namespace, &label)?;
         if o.state != State::Wanted {
             return Err(Fault::new("NotActive", format!("{label} is detached or being deleted")));
+        }
+        if crate::courier::reference(&o).is_some() {
+            return Err(Fault::new(
+                "InEnvironment",
+                format!("{label} has the value of the capture, and all environments of the pool share it"),
+            )
+            .fix("set it in the namespace that was captured, and make another capture"));
         }
         let declared: BTreeSet<&str> = o
             .spec
@@ -743,7 +783,7 @@ impl Api {
         let text = |s: &str| Value::text(s);
         let count = |n: usize| Value::Int(n as i64);
         let (mut total, mut ready, mut detached, mut failed, mut moving) = (0, 0, 0, 0, 0);
-        let mut problems: Vec<Value> = vec![];
+        let (mut problems, mut later): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
         let is_problem = |c: &&Condition| match c.name.as_str() {
             "Ready" => c.answer != Answer::Yes && c.reason != "Waiting",
             _ => c.answer == Answer::Yes,
@@ -757,7 +797,16 @@ impl Api {
             if o.state == State::Detached {
                 continue;
             }
-            let late = crate::compile::until_the_next_plan(v, &o, self.db().world.now());
+            let now = self.db().world.now();
+            later.extend(crate::why::after_the_watch(&o, now).map(|(why, next)| {
+                Value::map([
+                    ("object", o.label().into()),
+                    ("namespace", v.path(&o.namespace).into()),
+                    ("text", text(&why)),
+                    ("fix", text(&next)),
+                ])
+            }));
+            let late = crate::compile::until_the_next_plan(v, &o, now);
             problems.extend(o.conditions.iter().chain(&late).filter(is_problem).map(|c| {
                 Value::map([
                     ("object", o.label().into()),
@@ -836,6 +885,7 @@ impl Api {
             .each(|id, l| (id.clone(), l.pulse.clone(), l.strays.len(), l.network_refused.clone()));
         let mut notes = crate::people::alerts(v, self.db().world.now());
         notes.extend(crate::backup::notes(v, self.db().world.now()));
+        notes.extend(crate::words::note(v, &self.db().late()));
         if let crate::mode::Mode::Unclear(why) = &mode {
             notes.push(format!(
                 "it is not clear that this is a test installation, so it counts as production: {why}"
@@ -909,6 +959,7 @@ impl Api {
             ("waits", Value::List(waits.clone())),
             ("waiting", Value::List(waits)),
             ("problems", Value::List(problems)),
+            ("later", Value::List(later)),
             ("alerts", Value::List(alerts)),
             ("notes", Value::List(notes.into_iter().map(Value::Text).collect())),
         ])

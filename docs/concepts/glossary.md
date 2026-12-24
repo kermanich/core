@@ -10,6 +10,10 @@ Words as these pages use them. In brackets: what comes near to it in Kubernetes 
 
 **Approver** – A person whose signature allows that data is destroyed.
 
+**Backup server** – A machine outside of the installation that keeps [the backups of databases](../operate/backup-server.md), with their older versions. No database uses it yet (planned).
+
+**Capture** – The state of a namespace with its disks, held as the beginning of [test environments](../develop/test.md).
+
 **Check** – A question to a program, again and again: do you work? (K: probe)
 
 **Class** – Which way of doing it an object takes, such as `ceph` for a volume.
@@ -29,6 +33,8 @@ Words as these pages use them. In brackets: what comes near to it in Kubernetes 
 **Drift** – Something is not as the files say, because somebody changed it outside. (T: drift)
 
 **Entry** – Where requests from outside arrive. (K: Gateway, or a Service of the type LoadBalancer)
+
+**Environment** – A copy of a whole namespace that one test has for itself. It is reset before the next test gets it.
 
 **Gate** – The one place in the code that every delete goes through.
 
@@ -70,7 +76,7 @@ Words as these pages use them. In brackets: what comes near to it in Kubernetes 
 
 **Plan** – What would change, without a change. (T: plan)
 
-**Pool** – The room on the disks of a machine from which volumes are made.
+**Pool** – Of a machine: the room on its disks from which volumes are made. For tests: [environments that are made ahead](../develop/test.md#2-make-a-pool).
 
 **Proxy** – Envoy, started by kermanich. Carries requests from outside, and `http` and `grpc` between programs.
 

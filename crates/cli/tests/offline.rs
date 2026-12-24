@@ -131,6 +131,23 @@ fn check_finds_what_somebody_means() {
     assert!(p.run("check targets").1.contains("is the ID of targets/a already"));
 }
 
+/// A mistake in them shows only after minutes on three machines.
+#[test]
+fn the_files_of_the_tests_on_machines_are_good() {
+    let p = Place::new("machines");
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/testing/shop");
+    for f in ["target.yaml", "hello.yaml", "counter.yaml"] {
+        let text = std::fs::read_to_string(from.join(f)).unwrap();
+        p.put(&format!("targets/a/{f}"), &text.replace("DIGEST", &format!("sha256:{}", "1".repeat(64))));
+    }
+    let (code, out, err) = p.run("check targets/a");
+    assert_eq!(code, 0, "{out}{err}");
+    let counter = std::fs::read_to_string(from.join("counter.yaml")).unwrap();
+    p.put("targets/a/counter.yaml", &counter.replace("  access: [{to: Service/counter}]\n", ""));
+    let (code, out, err) = p.run("check targets/a");
+    assert!(code != 0 && (out.clone() + &err).contains("does not list Service/counter"), "{out}{err}");
+}
+
 #[test]
 fn a_pinned_package_is_read_from_git() {
     let p = Place::new("pins");
@@ -301,5 +318,43 @@ fn nobody_to_ask() {
     ] {
         let err = p.run(args).2;
         assert!(err.contains(want), "{args}: {want} not in {err}");
+    }
+}
+
+/// `kermanich member alone` runs these two on a copy of the store, each as a program of its own.
+#[test]
+fn a_store_that_does_not_run_says_which_secrets_it_names() {
+    use kermanich_control::{db::Db, histories::HistoryRow, world::World};
+    use kermanich_store::{DiskStore, Options};
+    let place = Place::new("secrets");
+    let data = place.0.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let id = |n: u8| format!("01k9x3m7q2v8r4t6w0y1z5ab{n:02}");
+    let row: HistoryRow = serde_json::from_value(serde_json::json!({
+        "volume": id(1), "number": 1, "name": "/shop/Volume/uploads", "keep": 1, "key_made": true,
+        "key": {"namespace": id(2), "secret": id(3), "version": 1},
+    }))
+    .unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = std::sync::Arc::new(DiskStore::open(&data, Options::default()).await.unwrap());
+        store.raise_format(kermanich_proto::version::FORMAT).await.unwrap();
+        let db = Db::new(store.clone(), World::real());
+        let mut tx = db.tx("test");
+        tx.put(row);
+        db.commit(tx).await.unwrap();
+        store.close().await;
+    });
+    let at = [("KERMANICH_DATA", data.to_str().unwrap())];
+    for what in ["store recover --yes", "store secrets"] {
+        let (code, out, err) = place.with(what, &at);
+        assert_eq!((code, err.as_str()), (0, ""), "{what}: {out}");
+        if what == "store secrets" {
+            let all: Json = serde_json::from_str(&out).unwrap();
+            let one = serde_json::json!({"namespace": id(2), "secret": id(3), "version": 1});
+            assert_eq!(
+                all,
+                serde_json::json!([["the password of the backups of /shop/Volume/uploads", one]])
+            );
+        }
     }
 }

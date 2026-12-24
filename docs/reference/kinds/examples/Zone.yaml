@@ -1,0 +1,14 @@
+kind: Zone
+name: example
+spec:
+  dnsName: example.com
+  rfc2136:
+    server: 192.0.2.53:53
+    key: kermanich-proof
+    secret: Secret/dns-key
+---
+kind: Secret
+name: dns-key
+spec:
+  source: {import: {keys: [key]}}
+  access: [{to: Zone/example}]

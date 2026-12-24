@@ -19,7 +19,9 @@ An alert means that a person is needed. There are few of them, and each has a pa
 |---|---|---|
 | [Something waits for a person](question.md) | no, except for a machine that shall be switched off | `question:<namespace>/<object>#<operation>` |
 | [Something is not ready](not-ready.md) | yes | `ready:<namespace>/<object>` |
+| [Another machine took a disk](volume-taken.md) | yes | `volume:<volume>/taken` |
 | [A certificate or token is not renewed](renewal.md) | yes | `renewal:<namespace>/<object>/<what>` |
+| [A certificate is not renewed](certificate.md) | no, and yes when a tenth of its life is left | `certificate:<namespace>/Domain/<name>`, `certificate:<namespace>/Route/<name>` |
 | [A rule of yours is broken](own-rule.md) | as `urgent` in the rule says, or else yes | `alert:<namespace>/Alert/<name>` |
 | [A rule of yours has no numbers](own-rule-blind.md) | as `urgent` in the rule says, or else yes | `alert:<namespace>/Alert/<name>/blind` |
 
@@ -71,6 +73,10 @@ An alert means that a person is needed. There are few of them, and each has a pa
 | Alert | Urgent | Name |
 |---|---|---|
 | [The last backup is too old](backup.md) | no | `backup:store` |
+| [No new backups of a volume](volume-backup-behind.md) | no | `volume-backup:<volume>/behind` |
+| [Nobody knows whether a backup of a volume can come back](volume-backup-unproven.md) | if it did not come back yes, otherwise no | `volume-backup:<volume>/test` and `/check` |
+| [The backup of a database or volume does not work](backup-data.md) | yes | `backup:<namespace>/<object>/data` |
+| [A backup did not pass its test](backup-test.md) | no | `backup:<namespace>/<object>/test` |
 | [Alerts do not reach somebody](receiver.md) | yes | `receiver:<name>` |
 
 ## How you are told

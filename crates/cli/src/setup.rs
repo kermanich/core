@@ -48,6 +48,10 @@ pub struct Setup {
     /// A new machine that only keeps the store. Later: `kermanich node close` and `open`.
     #[arg(long)]
     no_programs: bool,
+    /// Make this machine ready to be an image, for the machines of a NodeGroup: only packages and programs. Nothing
+    /// runs here, and it gets no name and no keys.
+    #[arg(long, conflicts_with_all = ["installation", "test", "sources", "address", "join", "kit", "restore", "store_disk", "no_programs"])]
+    image: bool,
 }
 
 pub async fn run(s: Setup) -> Out {
@@ -96,6 +100,7 @@ pub async fn run(s: Setup) -> Out {
         origin: programs.as_ref().map(|p| p.origin.clone()).unwrap_or_default(),
         store_disk: s.store_disk,
         no_programs: s.no_programs,
+        image: s.image,
     };
     kermanich_setup::run(o, &mut |l| eprintln!("{l}")).await?;
     if let Some(p) = programs {

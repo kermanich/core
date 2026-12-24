@@ -106,7 +106,7 @@ fn children(o: &Object, all: impl Iterator<Item = u32>) -> Vec<Child> {
     all.flat_map(|n| {
         volumes(o).map(move |(name, spec)| {
             let mut s: BTreeMap<String, Value> = spec.as_map().cloned().unwrap_or_default();
-            let its = ["class", "ceph", "size", "filesystem", "keepAfterDelete", "snapshots"];
+            let its = ["class", "ceph", "size", "filesystem", "keepAfterDelete", "snapshots", "backup"];
             s.retain(|k, _| its.contains(&k.as_str()));
             Child { kind: "Volume".into(), name: disk(o, name, n), spec: Value::Map(s), shared: false }
         })
@@ -364,12 +364,15 @@ fn decide(s: &Subject, seen: &Seen, st: &mut Numbers) -> Step {
     st.lost.retain(|n| seen.places.get(n).is_none_or(|p| p.dead || p.destroyed));
     st.lost.extend(st.retired.iter().filter(|n| seen.places.get(n).is_some_and(|p| p.dead && !p.follow)));
     let parts = children(o, st.now.iter().chain(st.retired.difference(&st.lost)).copied());
+    // With all defaults, so that a line that is taken away counts as well. What cannot be read is said by whoever makes them.
     let same = |p: &Child| {
-        s.children.iter().any(|c| {
-            let fields = p.spec.as_map().into_iter().flatten();
-            c.name == p.name
-                && c.state == State::Wanted
-                && fields.into_iter().all(|(k, x)| c.spec.get(k) == Some(x))
+        kermanich_types::get(&p.kind).is_some_and(|d| {
+            d.check(&p.spec).is_ok_and(|want| {
+                let mut all = s.children.iter();
+                all.any(|c| {
+                    c.name == p.name && c.state == State::Wanted && d.changes(&c.spec, &want).is_empty()
+                })
+            })
         })
     };
     if !parts.iter().all(same) {

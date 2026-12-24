@@ -126,7 +126,7 @@ async fn healthy(i: usize, members: usize) -> Result<String, String> {
 }
 /// The shop answers through the door of this machine: its proxy runs, and its keys and its tunnel are open.
 async fn answers(i: usize) -> Result<String, String> {
-    on(i, &format!("curl -sS --fail --max-time 3 -H 'Host: shop.test' http://{}/who", address(i))).await
+    on(i, &format!("curl -q -sS --fail --max-time 3 -H 'Host: shop.test' http://{}/who", address(i))).await
 }
 /// How many power cuts the TPM of this machine took for guesses. One may be, if it came just when a key was
 /// opened. After the third the TPMs of this test open nothing for 1000 s.
@@ -390,7 +390,7 @@ async fn later(t: &mut Test) {
 async fn spread(t: &mut Test) {
     let from = clocks(&VMS).await;
     let even = until(1500, async || {
-        let s = on(1, "for i in $(seq 30); do curl -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.1/who; done | awk '{print $2}' | sort -u | xargs").await?;
+        let s = on(1, "for i in $(seq 30); do curl -q -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.1/who; done | awk '{print $2}' | sort -u | xargs").await?;
         if s.trim() == "m1 m2 m3" { Ok(s) } else { Err(s) }
     });
     t.check("1 the shop spreads over the new machines", even.await);
@@ -644,7 +644,7 @@ async fn volumes(t: &mut Test) {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..12 {
             seen.insert(
-                on(1, "curl -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.1/who").await?,
+                on(1, "curl -q -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.1/who").await?,
             );
         }
         if seen.len() == 3 { Ok(String::new()) } else { Err(format!("{seen:?}")) }
@@ -677,7 +677,7 @@ async fn minority(t: &mut Test, minutes: u64) {
     // A machine that was off just before has no copy yet: they move one by one, after 10 calm minutes. What
     // is not on the third machine cannot go on there.
     let there = until(1500, async || {
-        let s = on(3, "for i in $(seq 30); do curl -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.3/who; done | awk '{print $2}' | sort -u | xargs").await?;
+        let s = on(3, "for i in $(seq 30); do curl -q -sS --fail --max-time 3 -H 'Host: shop.test' http://10.77.0.3/who; done | awk '{print $2}' | sort -u | xargs").await?;
         if s.split_whitespace().any(|n| n == "m3") { Ok(s) } else { Err(s) }
     });
     t.check("3 the third machine has a copy", there.await);

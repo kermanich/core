@@ -17,6 +17,13 @@ pub fn uses(kind: &str, spec: &Value) -> Vec<(String, String)> {
     {
         out.push(("spec.to".into(), to.into()));
     }
+    // A certificate cannot be renewed without the one that signs it.
+    if kind == "Domain"
+        && let Some(a) = spec.get("certificate.authority").and_then(Value::as_text)
+        && a.starts_with("Authority/")
+    {
+        out.push(("spec.certificate.authority".into(), a.into()));
+    }
     for (i, u) in spec.get("uses").and_then(Value::as_list).unwrap_or_default().iter().enumerate() {
         if let Some(r) = u.get("ref").and_then(Value::as_text) {
             out.push((format!("spec.uses.{i}.ref"), r.into()));

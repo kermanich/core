@@ -338,7 +338,7 @@ pub fn for_agent() -> [(&'static str, String); 2] {
 }
 
 /// Looks at the size of OpenBao's audit files every five minutes, and makes a backup every 15.
-pub fn timer() -> [(&'static str, String); 4] {
+pub fn timer() -> [(&'static str, String); 8] {
     let service = "# Written by `kermanich setup`.
 [Unit]
 Description=Start new audit files for OpenBao when they are large
@@ -346,6 +346,7 @@ Description=Start new audit files for OpenBao when they are large
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/kermanich/kermanich rotate-audit
+TimeoutStartSec=2min
 ";
     let timer = "# Written by `kermanich setup`.
 [Unit]
@@ -354,6 +355,33 @@ Description=Start new audit files for OpenBao when they are large
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+";
+    // The login lies below /run. After a start of the machine nothing can be saved or brought back before it is there
+    // again, so this does not wait five minutes, and tries again soon when the network is not there yet.
+    let login = "# Written by `kermanich setup`.
+[Unit]
+Description=Give the courier the login of the place where backups go
+After=network-online.target kermanich-courier.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kermanich/kermanich backup login
+TimeoutStartSec=2min
+Restart=on-failure
+RestartSec=20
+ProtectHome=read-only
+LimitCORE=0
+";
+    let login_often = "# Written by `kermanich setup`.
+[Unit]
+Description=Give the courier the login of the place where backups go
+
+[Timer]
+OnBootSec=5
+OnUnitInactiveSec=5min
 
 [Install]
 WantedBy=timers.target
@@ -388,11 +416,44 @@ RandomizedDelaySec=30
 [Install]
 WantedBy=timers.target
 ";
+    let volumes = "# Written by `kermanich setup`.
+[Unit]
+Description=Backups of volumes: make a place for them, and take old ones away, if this member leads
+ConditionPathExists=|/etc/kermanich/backup.yaml
+ConditionPathExists=|/etc/kermanich/backup-old.yaml
+ConditionPathExists=/usr/local/lib/kermanich/restic/restic
+After=network-online.target kermanich-core.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kermanich/kermanich backup volumes
+TimeoutStartSec=13h
+Nice=10
+CPUWeight=20
+ProtectHome=read-only
+LimitCORE=0
+";
+    let volumes_often = "# Written by `kermanich setup`.
+[Unit]
+Description=Backups of volumes: make a place for them, and take old ones away, if this member leads
+
+[Timer]
+OnBootSec=6min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target
+";
     [
         ("kermanich-audit.service", service.into()),
         ("kermanich-audit.timer", timer.into()),
+        ("kermanich-backup-login.service", login.into()),
+        ("kermanich-backup-login.timer", login_often.into()),
         ("kermanich-backup.service", backup.into()),
         ("kermanich-backup.timer", often.into()),
+        ("kermanich-volume-backups.service", volumes.into()),
+        ("kermanich-volume-backups.timer", volumes_often.into()),
     ]
 }
 
@@ -401,6 +462,7 @@ pub const TMPFILES: &str = "\
 # Written by `kermanich setup`.
 d /run/kermanich 1775 root kermanich-run -
 d /run/kermanich/engines 1775 root kermanich-engines -
+d /run/kermanich-backup 0750 root kermanich-secrets -
 ";
 
 #[cfg(test)]

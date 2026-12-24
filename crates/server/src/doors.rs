@@ -5,7 +5,7 @@
 use crate::{
     leader::{self, Crown, Places},
     members::{self, Here},
-    name_of, on_behalf,
+    name_of, on_behalf, openbao,
 };
 use kermanich_control::{
     api::Api,
@@ -14,18 +14,21 @@ use kermanich_control::{
     newcomers::{self, Stage},
     nodes, people,
     signin::COMPUTER,
+    words,
 };
 use kermanich_model::{Id, Value};
 use kermanich_proto::{
     Fault,
     client::{Input, Reply, Request},
     cluster::{
-        AskAnswer, AskingView, ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView, token_hash,
+        AskAnswer, AskingView, ClusterReply, ClusterRequest, JoinMember, MemberToken, MemberView, SecretsOf,
+        token_hash,
     },
     join::JoinToken,
     node::{CoreAt, FromNode, ToNode},
     secrets, signin,
     tls::{Accepted, Answerer, Dialer, PublicKey, Purpose, SecretKey},
+    version::FORMAT,
     wire::{self, Link},
 };
 use kermanich_store::{DiskStore, MemberError, Place, Store, net::Strangers};
@@ -404,6 +407,8 @@ impl Doors {
                 let far = tokio::select! {
                     f = dial.dial(&address, &keys, Purpose::Person) => f.ok(),
                     _ = &mut gone => None,
+                    // A machine that is off refuses nothing, and without a majority nobody ever takes its place.
+                    () = tokio::time::sleep_until(end) => None,
                 };
                 if let Some(mut far) = far {
                     let joins = from_a_newcomer(&q);
@@ -437,14 +442,18 @@ impl Doors {
                             .map(|()| Reply::Cluster(ClusterReply::Members(self.known_members()))),
                         false => ask(&api, &name, q, early, more).await,
                     };
-                    let r = r.map(without_leader);
+                    let (strangers, reaches) = (self.store.unknown_to(), self.store.reaches());
+                    let r = r.map(|r| without_leader(r, &strangers, reaches));
                     // Reading works on what this member has. Anything else says why it does not.
                     r.map_err(|f| match f.code.as_str() {
                         "NotLeader" | "Unclear" => Fault::new(
                             "NoLeader",
-                            "more than half of the members are missing, so nothing can be changed now",
+                            format!("{}, so nothing can be changed now", why_none(&strangers)),
                         )
-                        .fix("bring one of them back. Everything that runs goes on meanwhile"),
+                        .fix(match strangers.is_empty() {
+                            true => "bring one of them back. Everything that runs goes on meanwhile",
+                            false => "kermanich doctor. Everything that runs goes on meanwhile",
+                        }),
                         _ => f,
                     })
                 })
@@ -515,18 +524,10 @@ impl Doors {
             .fix("wait a moment, and do it again. kermanich member list shows the address"))
     }
     async fn members(&self, c: &Crown, who: &str, q: ClusterRequest) -> Result<ClusterReply, Fault> {
-        let find = |name: &str| {
-            let found = self.store.members().into_iter().find(|m| m.place.name == name);
-            found.ok_or_else(|| Fault::new("NotFound", format!("there is no member {name}")))
-        };
-        let no = |e: MemberError| match e {
-            MemberError::NotLeader(_) => Fault::new("NotLeader", e.to_string()),
-            MemberError::Refused(_) => Fault::new("Refused", e.to_string()),
-        };
         let db = &c.links.db;
         match q {
             ClusterRequest::AddMember { name } => {
-                if find(&name).is_ok() {
+                if self.store.members().iter().any(|m| m.place.name == name) {
                     return Err(Fault::new("NameTaken", format!("there is a member {name} already")));
                 }
                 let (mut secret, mut node) = (Ok(String::new()), Err(Fault::new("Bug", "")));
@@ -611,48 +612,61 @@ impl Doors {
                 let members = self.store.members().iter().map(|m| m.place.key).collect();
                 return Ok(ClusterReply::Joined { installation: self.at.installation.clone(), members });
             }
-            ClusterRequest::RetireMember { name } => {
-                // An address: the store has forgotten the machine already, and OpenBao has not.
-                let address = match name.parse::<std::net::Ipv4Addr>() {
-                    Ok(a) if !self.store.members().iter().any(|m| m.place.address.starts_with(&name)) => a,
-                    _ => {
-                        let m = find(&name)?;
-                        // First, so that it cannot come back if we stop in between.
-                        change(db, who, |v, tx| {
-                            nodes::forget_member_tokens(v, tx, &name, &m.place.key);
-                        })
-                        .await?;
-                        self.store.retire_members(&[m.id]).await.map_err(no)?;
-                        match m.place.address.parse() {
-                            Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
-                            _ => std::net::Ipv4Addr::LOCALHOST,
-                        }
-                    }
-                };
-                // Members on one machine, as in tests, have no OpenBao each.
-                if !address.is_loopback() {
-                    let q = secrets::Request::RetireMember { address: address.to_string() };
-                    let done = Courier::ask(&Socket(self.at.run.join("courier.sock")), q).await;
-                    done.map_err(|f| {
-                        let text =
-                            format!("the store counts without it now, but OpenBao does not: {}", f.text);
-                        Fault::new(&f.code, text).fix(format!("kermanich member retire {address}"))
-                    })?;
-                }
-            }
+            ClusterRequest::RetireMember { name } => self.retire(db, who, vec![name]).await?,
+            ClusterRequest::RetireMembers { names } => self.retire(db, who, names).await?,
             ClusterRequest::HandOver => self.store.hand_over().await.map_err(no)?,
+            ClusterRequest::HandOverTo { name, plan } => {
+                let no = |e| match e {
+                    MemberError::NotLeader(Some(l)) => {
+                        let text =
+                            format!("{l} leads now, and {name} was not asked. Another order was faster");
+                        Fault::new("Refused", text).fix("kermanich member list")
+                    }
+                    e => no(e),
+                };
+                let mut before = self.here.name.clone();
+                let moves = self.store.may_lead(&name).await.map_err(no)?;
+                if moves && !plan {
+                    // Before it, because afterwards this one writes nothing.
+                    let detail = Value::map([("from", before.as_str().into()), ("to", name.as_str().into())]);
+                    change(db, who, |_, tx| tx.audit(None, "lead ordered to a member", detail.clone()))
+                        .await?;
+                    let (store, to) = (self.store.clone(), name.clone());
+                    // It goes on to its end, also when nobody waits for the answer any more.
+                    let r = tokio::spawn(async move {
+                        let r = store.hand_over_to(&to).await;
+                        eprintln!("core: the lead was ordered to {to}: {r:?}");
+                        r
+                    });
+                    if !r.await.map_err(|e| Fault::new("Bug", e.to_string()))?.map_err(no)? {
+                        before = name.clone();
+                    }
+                } else if !moves {
+                    before = name.clone();
+                }
+                return Ok(ClusterReply::Lead { before, now: name });
+            }
             ClusterRequest::Format => {
-                return Ok(ClusterReply::Format { now: self.store.format(), members: self.known_members() });
+                let (now, behind) = (self.store.format(), self.behind(c).await);
+                return Ok(ClusterReply::Format { now, members: self.known_members(), behind });
             }
             ClusterRequest::RaiseFormat { to } => {
                 let before = self.store.format();
+                // The store itself asks only the members.
+                let behind = if to > before { self.behind(c).await } else { vec![] };
+                if !behind.is_empty() {
+                    let text = format!("format {to} is not allowed yet: {}", behind.join("; "));
+                    return Err(Fault::new("Refused", text).fix("kermanich upgrade"));
+                }
                 let now = self.store.raise_format(to).await.map_err(no)?;
                 if now > before {
                     let detail =
                         Value::map([("from", i64::from(before).into()), ("to", i64::from(now).into())]);
                     change(db, who, |_, tx| tx.audit(None, "newer format allowed", detail.clone())).await?;
+                    // What waited for it. If this member dies before, the next one that leads does the same.
+                    db.upgrade().await?;
                 }
-                return Ok(ClusterReply::Format { now, members: self.known_members() });
+                return Ok(ClusterReply::Format { now, members: self.known_members(), behind });
             }
             _ => {}
         }
@@ -673,21 +687,153 @@ impl Doors {
     fn asking(&self, c: &Crown) -> ClusterReply {
         ClusterReply::Asking(self.asking_now(c))
     }
+    /// Takes members out, all in one step.
+    async fn retire(
+        &self,
+        db: &kermanich_control::db::Db,
+        who: &str,
+        names: Vec<String>,
+    ) -> Result<(), Fault> {
+        if names.is_empty() {
+            return Err(Fault::new("BadRequest", "no member is named"));
+        }
+        let (mut ids, mut addresses) = (vec![], vec![]);
+        let all = self.store.members();
+        for name in &names {
+            // An address: the store has forgotten the machine already, and OpenBao has not.
+            if let Ok(a) = name.parse::<std::net::Ipv4Addr>()
+                && !all.iter().any(|m| m.place.address.starts_with(name))
+            {
+                addresses.push(a);
+                continue;
+            }
+            let m = all.iter().find(|m| m.place.name == *name);
+            let m = m.ok_or_else(|| Fault::new("NotFound", format!("there is no member {name}")))?;
+            ids.push((m.id, name, m.place.key));
+            addresses.push(match m.place.address.parse() {
+                Ok(std::net::SocketAddr::V4(a)) => *a.ip(),
+                _ => std::net::Ipv4Addr::LOCALHOST,
+            });
+        }
+        if !ids.is_empty() {
+            self.others_have_the_secrets(&ids.iter().map(|x| x.0).collect::<Vec<_>>()).await?;
+            // First, so that none can come back if we stop in between.
+            change(db, who, |v, tx| {
+                ids.iter().for_each(|(_, name, key)| nodes::forget_member_tokens(v, tx, name, key));
+            })
+            .await?;
+            let ids: Vec<u64> = ids.iter().map(|x| x.0).collect();
+            self.store.retire_members(&ids).await.map_err(|e| match e {
+                MemberError::NotLeader(l) => {
+                    let who = l.map_or("the lead was lost".into(), |l| format!("{l} leads now"));
+                    Fault::new("Interrupted", format!("{who}, and the order was cut off"))
+                }
+                e => no(e),
+            })?;
+        }
+        // Members on one machine, as in tests, have no OpenBao each.
+        addresses.retain(|a| !a.is_loopback());
+        while let Some(address) = addresses.first() {
+            let up = Some(openbao::answers(&self.store.members()).await);
+            let q = secrets::Request::RetireMember { address: address.to_string(), up };
+            let done = Courier::ask(&Socket(self.at.run.join("courier.sock")), q).await;
+            done.map_err(|f| {
+                let left: Vec<_> = addresses.iter().map(|a| a.to_string()).collect();
+                let text = format!("the store counts without it now, but OpenBao does not: {}", f.text);
+                Fault::new(&f.code, text).fix(format!("kermanich member retire {}", left.join(" ")))
+            })?;
+            addresses.remove(0);
+        }
+        Ok(())
+    }
+    /// Whoever goes may be the last one that has a secret, or whose vote OpenBao needs. One that is silent as a whole is
+    /// the business of the store, which counts the same way.
+    async fn others_have_the_secrets(&self, gone: &[u64]) -> Result<(), Fault> {
+        // Longer than a new one needs for its vote.
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let all = self.store.members();
+            let heard =
+                |m: &&kermanich_store::MemberState| m.applied.is_some_and(|a| a.1 < Duration::from_secs(5));
+            let not = all.iter().filter(|m| !gone.contains(&m.id)).filter(heard).filter_map(|m| {
+                let s = openbao::secrets_of(m, &all).filter(|s| *s != SecretsOf::Whole)?;
+                Some(format!("{} ({s})", m.place.name))
+            });
+            let mut not: Vec<String> = not.collect();
+            if not.is_empty() {
+                // An OpenBao needs seconds to notice that it is cut off, and its core some more to tell it. So the way
+                // is tried now as well.
+                let up = openbao::answers(&all).await;
+                let stay = all.iter().filter(|m| !gone.contains(&m.id)).filter(heard);
+                not.extend(stay.filter_map(|m| {
+                    let at = m.place.address.parse::<std::net::SocketAddr>().ok()?.ip();
+                    let closed = !at.is_loopback() && !up.contains(&at.to_string());
+                    closed.then(|| format!("{} (OpenBao: no connection to {at}:8201)", m.place.name))
+                }));
+            }
+            if not.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= end {
+                let text = format!(
+                    "a member that stays may not have all secrets: {}. Whoever goes now could be the last one that has \
+                     them",
+                    not.join(", ")
+                );
+                return Err(Fault::new("Refused", text).fix(
+                    "kermanich member list, until all others are `up to date`. On a member with a fault: kermanich doctor",
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    /// Everybody who cannot read the newest format of this program, or has not said it.
+    async fn behind(&self, c: &Crown) -> Vec<String> {
+        let mut no = vec![];
+        for m in self.known_members() {
+            let who = format!("the core of {}", m.name);
+            match &m.program {
+                Some(p) if p.format >= FORMAT => {}
+                Some(p) => no.push(words::reads(&who, p)),
+                None => no.push(format!("{who} has not said yet what it reads")),
+            }
+        }
+        no.extend(words::behind(&c.links.db.view(), &c.links.engines).await);
+        no
+    }
     fn known_members(&self) -> Vec<MemberView> {
-        let view = |m: kermanich_store::MemberState| MemberView {
-            name: m.place.name,
+        let all = self.store.members();
+        let view = |m: &kermanich_store::MemberState| MemberView {
+            secrets: openbao::secrets_of(m, &all),
+            name: m.place.name.clone(),
             id: m.id,
-            address: m.place.address,
+            address: m.place.address.clone(),
             leads: m.leads,
             votes: m.voter,
             applied: m.applied.map(|(r, ago)| (r, ago.as_millis() as u64)),
-            program: m.program,
+            program: m.program.clone(),
         };
-        self.store.members().into_iter().map(view).collect()
+        all.iter().map(view).collect()
+    }
+}
+fn no(e: MemberError) -> Fault {
+    match e {
+        MemberError::NotLeader(_) => Fault::new("NotLeader", e.to_string()),
+        MemberError::Refused(_) => Fault::new("Refused", e.to_string()),
+    }
+}
+/// Why nobody leads, as far as this member can tell. `strangers` are there and do not know it.
+fn why_none(strangers: &[String]) -> String {
+    match strangers {
+        [] => "more than half of the members are missing".into(),
+        l => format!(
+            "the votes of others are missing, and {} is there and does not know this member",
+            l.join(", ")
+        ),
     }
 }
 /// What was true when somebody led must not look as if it were true now.
-fn without_leader(r: Reply) -> Reply {
+fn without_leader(r: Reply, strangers: &[String], (term, number): (u64, u64)) -> Reply {
     match r {
         Reply::Status(Value::Map(mut m)) => {
             m.insert("settled".into(), false.into());
@@ -695,8 +841,11 @@ fn without_leader(r: Reply) -> Reply {
                 Some(Value::List(l)) => l,
                 _ => vec![],
             };
-            let text = "no core leads: more than half of the members are missing. All of this is old, and nothing \
-                        can be changed. Programs go on";
+            let text = format!(
+                "no core leads: {}. All of this is old, and nothing can be changed. Programs go on. The last record \
+                 here is {term}-{number}",
+                why_none(strangers)
+            );
             notes.insert(0, text.into());
             m.insert("notes".into(), Value::List(notes));
             Reply::Status(Value::Map(m))
@@ -717,8 +866,8 @@ fn without_leader(r: Reply) -> Reply {
     }
 }
 fn own_question(q: &secrets::Request, me: &Id) -> bool {
-    use secrets::Request::{Certificate, Envelope, NodeKey, Token};
-    matches!(q, Envelope { node, .. } | Certificate { node, .. } | Token { node, .. } | NodeKey { node, .. } if node == me)
+    use secrets::Request::{BackupFile, Certificate, Envelope, NodeKey, Token};
+    matches!(q, Envelope { node, .. } | Certificate { node, .. } | Token { node, .. } | NodeKey { node, .. } | BackupFile { node, .. } if node == me)
 }
 /// They show a token, which is checked where the list of members is, and TLS has proven their key.
 fn from_a_newcomer(q: &Request) -> bool {
@@ -731,8 +880,8 @@ fn from_a_newcomer(q: &Request) -> bool {
 }
 fn about_members(q: &ClusterRequest) -> bool {
     use ClusterRequest::{
-        AcceptMember, AddMember, AskMember, Asking, Format, HandOver, JoinMember, Members, RaiseFormat,
-        RetireMember, StillMember,
+        AcceptMember, AddMember, AskMember, Asking, Format, HandOver, HandOverTo, JoinMember, Members,
+        RaiseFormat, RetireMember, RetireMembers, StillMember,
     };
     matches!(
         q,
@@ -746,7 +895,9 @@ fn about_members(q: &ClusterRequest) -> bool {
             | Asking
             | AcceptMember { .. }
             | RetireMember { .. }
+            | RetireMembers { .. }
             | HandOver
+            | HandOverTo { .. }
     )
 }
 async fn change(

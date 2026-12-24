@@ -923,6 +923,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -996,6 +997,8 @@ dependencies = [
  "fastrand",
  "jiff",
  "kermanich-acme",
+ "kermanich-courier",
+ "kermanich-dns",
  "kermanich-docs",
  "kermanich-file",
  "kermanich-github",
@@ -1006,9 +1009,11 @@ dependencies = [
  "kermanich-store",
  "kermanich-types",
  "libc",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
  "zeroize",
 ]
@@ -1048,16 +1053,30 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kermanich-backup",
  "kermanich-file",
  "kermanich-model",
  "kermanich-proto",
  "rcgen",
  "ring",
+ "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
+ "tokio-rustls",
  "zeroize",
+]
+
+[[package]]
+name = "kermanich-dns"
+version = "0.1.0"
+dependencies = [
+ "kermanich-proto",
+ "ring",
+ "tokio",
 ]
 
 [[package]]
@@ -1173,7 +1192,9 @@ dependencies = [
  "kermanich-proto",
  "kermanich-sign",
  "rustix",
+ "serde_json",
  "sha2 0.10.9",
+ "tar",
 ]
 
 [[package]]
@@ -1185,6 +1206,7 @@ dependencies = [
  "kermanich-backup",
  "kermanich-courier",
  "kermanich-file",
+ "kermanich-gate",
  "kermanich-gitsync",
  "kermanich-model",
  "kermanich-proto",

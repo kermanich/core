@@ -4,7 +4,8 @@ use super::{
     node::FakeNode,
     *,
 };
-use crate::world::sleep_ms;
+use crate::{db::RolloutRow, world::sleep_ms};
+use kermanich_proto::change::RolloutOrder;
 use kermanich_proto::env::{EnvReply, EnvRequest, NotYet, PatchOf};
 
 const WORDS: &str = "---\nkind: Config\nname: words\nspec: {values: {a: one}}\n";
@@ -13,9 +14,15 @@ fn web() -> String {
         "  copies: 2\n  uses: [{ref: Config/words, as: W_}]\n  rollout: {firstCopyFor: 5s, watch: 10s}\n";
     WORDS.to_owned() + &program("Service", "web", "web", about)
 }
+fn rollout(w: &World4) -> Option<RolloutRow> {
+    w.core().db.view().row(w.object("Service/web").id.as_str())
+}
 async fn ask(w: &World4, q: EnvRequest) -> Reply {
+    ask_any(w, Request::Env(q)).await
+}
+async fn ask_any(w: &World4, q: Request) -> Reply {
     let (tx, _rx) = mpsc::channel(16);
-    w.core().api.answer("ann", Request::Env(q), &tx).await.unwrap()
+    w.core().api.answer("ann", q, &tx).await.unwrap()
 }
 async fn patch(w: &World4, label: &str, path: &str, to: Value) {
     let set = vec![(path.split('.').map(String::from).collect(), to)];
@@ -120,5 +127,43 @@ fn a_version_that_went_back_is_said_to_have_ended() {
             sleep_ms(1_000).await;
         }
         panic!("{:?}", left(&w, "Service/web").await);
+    });
+}
+/// The second change within the time of the watch waits, and that is what a person reads. With either order it comes.
+#[test]
+fn a_change_that_waits_for_the_watch_says_so() {
+    paused(async {
+        for order in [RolloutOrder::Skip, RolloutOrder::Back] {
+            let w = World4::of(Machine::for_tests(9).await, 3).await;
+            w.apply(&web().replace("watch: 10s", "watch: 20m")).await;
+            w.ready(200, "Service/web").await;
+            w.until(3_000, "the first one is stable", || rollout(&w).is_some_and(|r| r.run.is_none())).await;
+            patch(&w, "Service/web", "env.TEXT", "one".into()).await;
+            all_serve(&w).await;
+            let status = async || match ask_any(&w, Request::Status).await {
+                Reply::Status(v) => v.get("later").and_then(Value::as_list).unwrap().to_vec(),
+                r => panic!("{r:?}"),
+            };
+            assert!(status().await.is_empty(), "nothing waits yet");
+            patch(&w, "Service/web", "env.TEXT", "two".into()).await;
+            sleep_ms(60_000).await;
+            let l = left(&w, "Service/web").await;
+            assert!(!l[0].ended && l[0].why.contains("20 min in all"), "{l:?}");
+            let both = |t: &str| {
+                t.contains("kermanich rollout skip Service/web")
+                    && t.contains("kermanich rollout back Service/web")
+            };
+            assert!(both(&l[0].why), "{l:?}");
+            let s = status().await;
+            let said = |k: &str| s[0].get(k).and_then(Value::as_text).unwrap().to_owned();
+            assert_eq!((s.len(), said("object"), said("namespace")), (1, "Service/web".into(), "/x".into()));
+            assert!(said("text").contains("waits for that") && both(&said("fix")), "{s:?}");
+            let before = met(&w);
+            let (namespace, label, reason) = ("/x".into(), "Service/web".into(), "seen".into());
+            ask_any(&w, Request::Rollout { namespace, label, order, reason }).await;
+            all_serve(&w).await;
+            assert!(met(&w).keys().all(|v| !before.contains_key(v)), "{order:?}");
+            assert!(status().await.is_empty());
+        }
     });
 }

@@ -42,7 +42,7 @@ nfs() {
 nfs_down() {
     # This one waits in the kernel, and comes back with its answer when the server does.
     local p; p=$(pid one)
-    nohup nsenter -t "$p" -n curl -sS --fail --max-time 900 http://127.0.0.1:8080/uploads -X POST --data "through the outage" \
+    nohup nsenter -t "$p" -n curl -q -sS --fail --max-time 900 http://127.0.0.1:8080/uploads -X POST --data "through the outage" \
         > /root/late.out 2> /root/late.err & echo $! > /root/late.pid
     sleep 5
     check "nfs: (control) the write waits" kill -0 "$(cat /root/late.pid)"

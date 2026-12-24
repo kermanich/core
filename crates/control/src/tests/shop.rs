@@ -42,6 +42,7 @@ impl Engine for Postgres {
             child_kinds: ["Service", "Volume", "Secret"].map(Into::into).into(),
             needs_network: false,
             in_cloud: false,
+            program: kermanich_proto::version::Program::this(),
         }
     }
     fn check(&self, _: &kermanich_model::Object) -> Vec<Fault> {
@@ -403,6 +404,31 @@ fn the_shop_from_a_commit() {
         let v = s.core().db.view();
         let all = format!("{:?} {:?} {:?}", v.all_objects(), v.audit(), s.core().status().await);
         assert!(!all.contains("marker-1234") && all.contains("planted"));
+        s.fine();
+
+        // Twelve: the secret store has lost it. The question says how to end it, and the running copies are left alone.
+        let v = s.core().db.view();
+        let ns = v.namespace_at("/shop").unwrap();
+        let lost = crate::builtin::secret::what(&v.named(&ns.id, "Secret/planted").unwrap(), 1);
+        assert!(s.m.courier.there.lock().unwrap().remove(&lost));
+        let running = s.node.ready("Service/shop");
+        let asked = |s: &Shop| {
+            s.core().db.view().rows::<OpRow>("").into_iter().find_map(|o| match o.kind {
+                OpKind::Question { code, question, answer: None, .. } if code == "SecretLost" => {
+                    Some(question)
+                }
+                _ => None,
+            })
+        };
+        s.until(900, "a question", async || asked(&s).is_some()).await;
+        assert!(asked(&s).unwrap().contains("kermanich secret set Secret/planted -n /shop --key value"));
+        assert_eq!(s.node.ready("Service/shop"), running);
+        let keys = vec![("value".to_owned(), Hidden::new(b"marker-1234".to_vec()))];
+        let again = Request::SetSecret { namespace: "/shop".into(), name: "planted".into(), keys };
+        s.core().ask(again).await.unwrap();
+        s.until(600, "nobody is asked any more", async || asked(&s).is_none()).await;
+        s.settles(180).await;
+        assert_eq!(s.node.ready("Service/shop").len(), 3);
         s.fine();
     });
 }
@@ -842,6 +868,35 @@ fn a_database_that_comes_back_still_has_its_password() {
         s.settles(300).await;
         assert_eq!(admin(&s), before);
         s.fine();
+    });
+}
+
+/// The server of a database fails and comes back with nothing in it. What was read while it failed is about the one
+/// before, so nobody hears "ready" about a database that is gone.
+#[test]
+fn a_server_that_comes_back_empty_is_looked_at_again() {
+    paused(async {
+        let pg = Arc::new(Postgres::default());
+        let mut s = Shop::new(6);
+        s.m.engines = vec![("postgres", pg.clone())];
+        s.start(i64::MAX, false);
+        s.commit().await.unwrap();
+        s.settles(300).await;
+        sleep_ms(120_000).await;
+        let ready = |s: &Shop, l: &str| s.core().db.view().named(&target_id(), l).unwrap().is_ready();
+        s.node.state.lock().unwrap().falls_over("Service/pg", s.m.world.now());
+        s.until(60, "it is not ready", async || !ready(&s, "Postgres/orders")).await;
+        assert_eq!(std::mem::take(&mut *pg.0.lock().unwrap()).len(), 1);
+        s.until(60, "the server is back", async || ready(&s, "Service/pg")).await;
+        let asks = |s: &Shop| {
+            let all = s.core().db.view().rows::<OpRow>("");
+            all.iter().any(|o| matches!(&o.kind, OpKind::Question { code, .. } if code == "DataMissing"))
+        };
+        for _ in 0..180 {
+            assert!(!ready(&s, "Postgres/orders"), "it is gone, and is called ready");
+            sleep_ms(500).await;
+        }
+        assert!(asks(&s) && pg.0.lock().unwrap().is_empty(), "a person decides about an empty one");
     });
 }
 

@@ -8,9 +8,13 @@ Read the [known faults](../reference/known-faults.md) first.
 
 Decide whether you can live with it:
 
-- **Certificates that browsers trust** on your own servers. You need a proxy of yours in front: [Names and certificates](certificates.md).
+- **Certificates that browsers trust** are built, but no real service has given us one yet: our tests use a simulated one. Try yours early, with `rehearse`: [Names and certificates](certificates.md).
 - **Copies of a database** on several machines, and going back to a point in time. Run Postgres yourself: [Storage](storage.md#postgres).
-- **Backups of volumes and databases.** kermanich makes none.
+- **Backups of databases.** kermanich makes none. (planned) For databases with `class: production`, which is refused so far. You can set up [the server for them](backup-server.md) already.
+- **Backups of volumes** are new, and nobody has relied on them for real data yet. They need a bucket: [what they can do](volume-backup.md).
+- **Numbers for your own monitoring.** kermanich gives none to Prometheus and sends none over OTLP (planned). It keeps them for an hour: [Numbers](../reference/numbers.md).
+- **A published release** (planned). Until then you [build the programs](https://github.com/kermanich/core#build-it-from-source) yourself, for each upgrade too.
+- **Trials in a real AWS account.** Nearly all of what kermanich does in AWS has only met a simulated one.
 - **An independent look at the security.** Nobody outside has checked it.
 - **Time.** No installation has run for months yet.
 

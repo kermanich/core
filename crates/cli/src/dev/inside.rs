@@ -124,6 +124,7 @@ async fn answer(mut s: UnixStream, word: &str, r: &Rooms) {
             Err(_) => Err(fault("no such port")),
         },
         "time" => set_time(rest),
+        "outside" => outside(rest),
         "image" | "upgrade" => {
             if s.write_all(b"ok\n").await.is_err() {
                 return;
@@ -221,6 +222,20 @@ fn set_time(ms: &str) -> Result<String, Fault> {
             .map_err(|e| fault(format!("cannot set the clock: {e}")))?;
     }
     Ok(String::new())
+}
+/// At which port of the laptop people reach https. Without it a redirect from http would lead to 443, where nobody
+/// listens. The agent starts anew only if the number is another one, and what runs goes on.
+fn outside(port: &str) -> Result<String, Fault> {
+    let port: u16 = port.parse().map_err(|_| fault("no such port"))?;
+    let file = Path::new("/etc/systemd/system/kermanich-node.service.d/outside.conf");
+    let text = format!("[Service]\nEnvironment=KERMANICH_HTTPS_OUTSIDE={port}\n");
+    if fs::read_to_string(file).is_ok_and(|t| t == text) {
+        return Ok(String::new());
+    }
+    fs::create_dir_all(file.parent().unwrap_or(file)).map_err(at(file))?;
+    put(file, text.as_bytes(), 0o644)?;
+    shell("systemctl", &["daemon-reload"])?;
+    shell("systemctl", &["try-restart", "--no-block", "kermanich-node.service"]).map(|_| String::new())
 }
 /// What the first start has said so far, then more as it comes, and at last how it ended.
 async fn first_start(mut s: UnixStream, state: &Path) {

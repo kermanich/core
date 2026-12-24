@@ -64,15 +64,7 @@ pub async fn run(o: Of) -> Out {
     let (to, mut lines) = mpsc::channel::<Line>(256);
     let mut tasks: JoinSet<Result<(), kermanich_proto::Fault>> = JoinSet::new();
     let begin = |tasks: &mut JoinSet<_>, copy: &str, tail: u32| {
-        let q = Request::Logs {
-            namespace: o.namespace.clone(),
-            label: o.label.clone(),
-            container: o.container.clone(),
-            copy: Some(copy.to_owned()),
-            tail,
-            follow: o.follow,
-        };
-        tasks.spawn(read(copy.to_owned(), q, to.clone()));
+        tasks.spawn(read(copy.to_owned(), of_copy(&o, copy, tail, o.follow), to.clone()));
     };
     let first = names(&copies().await?);
     if first.is_empty() {
@@ -137,6 +129,46 @@ pub async fn run(o: Of) -> Out {
                 }
             }
         }
+    }
+}
+/// The last lines of all copies that there are now, for a report.
+pub async fn past(o: &Of) -> Result<String, kermanich_proto::Fault> {
+    let Reply::Copies(copies) = ask(copies_of(o), SHORT).await? else { return Err(unexpected()) };
+    let all = names(&copies);
+    let (to, mut lines) = mpsc::channel::<Line>(256);
+    let mut tasks = JoinSet::new();
+    for id in all.keys().take(MOST) {
+        tasks.spawn(read(id.clone(), of_copy(o, id, o.tail, false), to.clone()));
+    }
+    drop(to);
+    let mut got = vec![];
+    while let Some(l) = lines.recv().await {
+        got.push(l);
+    }
+    got.sort_by_key(|l| l.at);
+    let mut out = String::new();
+    for l in got {
+        if all.len() > 1 {
+            out += &format!("{}  ", all.get(&l.copy).map_or("?", String::as_str));
+        }
+        out += &String::from_utf8_lossy(&l.bytes);
+    }
+    // What can be read is worth more than a complaint about a copy that is just going.
+    while let Some(r) = tasks.join_next().await {
+        if let (Ok(Err(f)), true) = (r, out.is_empty()) {
+            return Err(f);
+        }
+    }
+    Ok(out)
+}
+fn of_copy(o: &Of, copy: &str, tail: u32, follow: bool) -> Request {
+    Request::Logs {
+        namespace: o.namespace.clone(),
+        label: o.label.clone(),
+        container: o.container.clone(),
+        copy: Some(copy.to_owned()),
+        tail,
+        follow,
     }
 }
 fn copies_of(o: &Of) -> Request {

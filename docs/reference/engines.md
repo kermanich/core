@@ -2,7 +2,7 @@
 
 An engine is a program that looks after objects outside of the core: databases, or a cloud. This page is for people who want to understand one, or who think of writing one.
 
-> **You cannot install an engine of your own yet** (planned). Those that exist come with a release: `postgres` and `aws`. The protocol can still change with every release.
+> **You cannot install an engine of your own yet** (planned). Those that exist come with a release: `postgres` and `aws`. The protocol can still change with every release. An engine that was built with an older SDK then has to be built again, or `kermanich upgrade finish` is refused.
 
 ## The idea
 

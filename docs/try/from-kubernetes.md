@@ -26,7 +26,7 @@ Where the things that you know are here, what works differently, and what is mis
 | Kustomize: base and overlay | [Package and target](../develop/packages.md) |
 | Argo CD, Flux | Built in: the core reads Git by itself |
 | Argo Rollouts | `rollout.steps` in the Service |
-| cert-manager | For names in AWS. [On own servers (planned)](../operate/certificates.md) |
+| cert-manager | `Domain` and `Authority`, over port 80 or through your DNS: Route 53, Cloudflare, or a server that takes signed changes. [Tried only with simulated services](../operate/certificates.md) |
 | etcd, `kubeadm` | Members, `kermanich setup` |
 | `kubectl apply`, `get`, `describe`, `logs`, `exec` | `kermanich apply`, `get`, `why`, `logs`, `exec` |
 | `kubectl port-forward` | `kermanich connect Service/shop`, also to a database. It ends by itself after 8 hours |

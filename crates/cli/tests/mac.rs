@@ -28,6 +28,9 @@ fn macos_accepts_the_vm() {
         return;
     }
     assert!(o.status.success() && text(&o).contains("macOS accepts the VM"), "{}", text(&o));
+    // Without this it would keep its memory for ever, and nobody would notice.
+    let old = text(&o).contains("only macOS 14");
+    assert!(old || text(&o).contains("It can sleep"), "{}", text(&o));
     // Its address and its identity stay the same, or the network and a saved state would not fit.
     let id = fs::read(f.join("machine.id")).unwrap();
     assert!(ask().unwrap().status.success());

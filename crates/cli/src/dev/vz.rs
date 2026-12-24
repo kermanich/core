@@ -198,18 +198,20 @@ fn describe(
         Ok(c)
     }
 }
-/// Whether its state can go to the disk: since macOS 14.
-fn can_sleep(c: &VZVirtualMachineConfiguration) -> bool {
-    // SAFETY: only reads the description, and only where the method exists.
-    c.respondsToSelector(sel!(validateSaveRestoreSupportWithError:))
-        && unsafe { c.validateSaveRestoreSupportWithError() }.is_ok()
+/// Why its state cannot go to the disk. `None`: it can.
+fn cannot_sleep(c: &VZVirtualMachineConfiguration) -> Option<String> {
+    if !c.respondsToSelector(sel!(validateSaveRestoreSupportWithError:)) {
+        return Some("only macOS 14 and later can put a VM on the disk".into());
+    }
+    // SAFETY: only reads the description, and the method exists.
+    unsafe { c.validateSaveRestoreSupportWithError() }.err().map(|e| format!("macOS says: {}", text(&e)))
 }
-/// Everything up to the start, without the start. Says whether the VM could sleep.
-pub fn check(folder: &Path, s: &Settings) -> Result<bool, Fault> {
+/// Everything up to the start, without the start. Says why the VM could not sleep.
+pub fn check(folder: &Path, s: &Settings) -> Result<Option<String>, Fault> {
     if let Some(f) = missing() {
         return Err(f);
     }
-    describe(folder, s, true).map(|c| can_sleep(&c))
+    describe(folder, s, true).map(|c| cannot_sleep(&c))
 }
 
 struct Machine {
@@ -301,14 +303,15 @@ pub struct Vm {
     machine: Option<Machine>,
     folder: PathBuf,
     settings: Settings,
-    pub can_sleep: bool,
+    /// Why it cannot sleep.
+    pub sleepless: Option<String>,
 }
 impl Vm {
     pub async fn start(folder: &Path, s: &Settings) -> Result<Vm, Fault> {
         if let Some(f) = missing() {
             return Err(f);
         }
-        let mut vm = Vm { machine: None, folder: folder.into(), settings: s.clone(), can_sleep: false };
+        let mut vm = Vm { machine: None, folder: folder.into(), settings: s.clone(), sleepless: None };
         // From a process that is gone. The disks may have changed since then, so it must never be used.
         super::remove_file(&vm.state())?;
         vm.cold().await?;
@@ -320,7 +323,7 @@ impl Vm {
     async fn cold(&mut self) -> Result<(), Fault> {
         let m = {
             let c = describe(&self.folder, &self.settings, true)?;
-            self.can_sleep = can_sleep(&c);
+            self.sleepless = cannot_sleep(&c);
             Machine::new(&c)
         };
         // SAFETY: on the queue of the VM, and the framework keeps the block.
@@ -355,7 +358,7 @@ impl Vm {
     pub async fn sleep(&mut self) -> io::Result<()> {
         let (to, m) = (self.state(), self.awake()?);
         m.pause().await?;
-        // SAFETY: `can_sleep` has said that the method exists. The rest as above.
+        // SAFETY: `sleepless` has said that the method exists. The rest as above.
         let saved =
             m.finish(|vm, end| unsafe { vm.saveMachineStateToURL_completionHandler(&url(&to), end) }).await;
         if let Err(e) = saved {

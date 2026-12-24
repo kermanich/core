@@ -1,0 +1,26 @@
+kind: Volume
+name: numbers
+spec: {size: 1Gi}
+---
+kind: Secret
+name: word
+spec:
+  source: {generate: {keys: {word: {password: 20}}}}
+  access: [{to: Service/counter}]
+---
+kind: Service
+name: counter
+spec:
+  copies: 1
+  oneVersionOnly: true
+  uses:
+    - {ref: Volume/numbers, at: /data}
+    - {ref: Secret/word, as: W_}
+  pod:
+    containers:
+      main:
+        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        command: [sh, -c]
+        args: ['trap "exit 0" TERM; n=$(cat /data/n 2>/dev/null || echo 0); echo "begins with $n"; while :; do n=$((n+1)); echo $n > /data/new && mv /data/new /data/n; sleep 0.1; done']
+        user: 1000
+        resources: {cpu: 50m, memory: 16Mi}

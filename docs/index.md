@@ -6,7 +6,7 @@ kermanich runs your programs on your own servers and in AWS. You describe in fil
 
 | You want to | Go to |
 |---|---|
-| see it run on your own computer, with Linux | [Try it on your own computer](develop/laptop.md) |
+| see it run on your own computer, with Linux or a Mac | [Try it on your own computer](develop/laptop.md) |
 | see it run on a server, in 5 minutes | [First service on one server](try/first-service.md) |
 | see it survive | [Survive the loss of a server](try/lose-a-server.md) |
 | know what is different | Coming from [Kubernetes](try/from-kubernetes.md) or [Terraform](try/from-terraform.md) |

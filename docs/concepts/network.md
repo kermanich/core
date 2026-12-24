@@ -51,6 +51,7 @@ Each machine answers these names itself, also when the core is away. Other names
 **A new installation is closed.** A connection needs a reason in your files:
 
 - **`uses`** in the program that calls. It opens exactly that way, and nothing back.
+- **`backup.to`** of a database: its own programs may reach that port of that backup server, and nothing else outside.
 - **A [NetworkPolicy](../reference/kinds/NetworkPolicy.md)** for everything else, such as a way to the outside. Each line has a `why`.
 
 ```yaml

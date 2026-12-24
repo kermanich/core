@@ -1,0 +1,11 @@
+{
+  "from": {
+    "member": "shop-3",
+    "name": "shop-1",
+    "revision": 5,
+    "size": 6,
+    "time": 4,
+    "to": "shop-2"
+  },
+  "since": 7
+}

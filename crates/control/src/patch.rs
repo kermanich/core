@@ -32,10 +32,11 @@ use std::{
 
 /// Path of the namespace, and `Kind/name`.
 pub(crate) type Key = (String, String);
-type Objects = BTreeMap<Key, Raw>;
+pub(crate) type Objects = BTreeMap<Key, Raw>;
 
 /// These count for the whole installation, or reach other ones.
-const NEVER: [&str; 7] = ["Entry", "Telemetry", "Upkeep", "NodeService", "Domain", "Promotion", "TargetSet"];
+const NEVER: [&str; 8] =
+    ["Entry", "Telemetry", "Upkeep", "NodeService", "Domain", "Promotion", "TargetSet", "TestPool"];
 /// Fields of the main container that need no long path: `image=…`.
 const SHORT: [&str; 4] = ["image", "command", "args", "env"];
 const TICK_MS: u64 = 5_000;
@@ -43,10 +44,10 @@ const TICK_MS: u64 = 5_000;
 /// An object without everything that the core adds while it runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Raw {
-    kind: String,
-    name: String,
+    pub(crate) kind: String,
+    pub(crate) name: String,
     /// Complete, with defaults.
-    spec: Value,
+    pub(crate) spec: Value,
     origin: Origin,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -382,6 +383,7 @@ impl Planner {
                 new.patches.push(Patch { number: last, files, at: now, until: now + for_ms, changes });
             }
             let after = laid(&beneath, &new.patches).map_err(other)?;
+            crate::pool::may_patch(v, target, who, &beneath, &after).map_err(Refusal::Other)?;
             if matches!(wish, Wish::Fields(..)) && after == before {
                 return Err(Refusal::Other(Fault::new("NothingChanges", "it has these values already")));
             }
@@ -630,6 +632,10 @@ impl Api {
         let rights = Rights::of(v, who);
         // Commits of the whole target wait for a patch, so the right has to reach all of it.
         let whole = |target: &Id| {
+            // What somebody has for a test is theirs, and nobody else's.
+            if let Some(e) = crate::pool::of_namespace(v, target).filter(|e| !e.kept) {
+                return crate::pool::held(v, who, &e.path).map(drop);
+            }
             let its = v.rows::<NamespaceRow>("").into_iter().filter(|n| n.target == *target);
             its.map(|n| n.path).try_for_each(|p| rights.need(Role::Developer, &p))
         };
@@ -642,13 +648,7 @@ impl Api {
             }
             EnvRequest::Patch { what, for_ms, plan } => {
                 mode::look(&self.c).await.needed()?;
-                if v.format() < 2 {
-                    return Err(Fault::new(
-                        "OldFormat",
-                        "the store still has the format of the release before",
-                    )
-                    .fix("finish the upgrade first: `kermanich upgrade finish`"));
-                }
+                crate::nodes::finished(v, "patches")?;
                 let for_ms = if for_ms == 0 { PATCH_MS } else { for_ms };
                 if for_ms > PATCH_MAX_MS {
                     return Err(Fault::new("TooLong", "a patch lasts 7 days at most. It can be laid again"));
@@ -666,6 +666,12 @@ impl Api {
                         let l = self.load(files, &target, who, |r, p| r.need(Role::Developer, p))?.0;
                         (l.target.id.clone(), Wish::Files(from_files(v, &l)?))
                     }
+                    PatchOf::Into { files, target, environment } => {
+                        let l = self.load(files, &target, who, |r, p| r.need(Role::Viewer, p))?.0;
+                        let (to, all) =
+                            crate::pool::of_files(v, &environment, &l.target.id, from_files(v, &l)?)?;
+                        (to, Wish::Files(all))
+                    }
                 };
                 whole(&target)?;
                 Ok(Reply::Plan(self.planner.over(who, &target, &wish, for_ms, plan).await?))
@@ -676,6 +682,47 @@ impl Api {
                     its.flat_map(|s| crate::serves::waits(&self.c, v, &s, &objects)).collect();
                 all.retain(|n| rights.may(Role::Viewer, &n.namespace));
                 Ok(Reply::Env(EnvReply::Serves(all)))
+            }
+            EnvRequest::Capture { namespace, name, without, plan } => {
+                let c = self.begin_capture(who, &namespace, &name, &without, plan).await?;
+                Ok(Reply::Env(EnvReply::Captures(vec![c])))
+            }
+            EnvRequest::Captures { namespace } => {
+                let mut all = crate::capture::list(v);
+                all.retain(|c| rights.may(Role::Viewer, &c.namespace));
+                all.retain(|c| namespace.as_ref().is_none_or(|n| within(n, &c.namespace)));
+                Ok(Reply::Env(EnvReply::Captures(all)))
+            }
+            EnvRequest::DropCapture { namespace, name } => {
+                Ok(Reply::Done(self.drop_capture(who, &namespace, &name).await?))
+            }
+            EnvRequest::Pools { namespace } => {
+                let all = crate::pool::list(v, &rights, namespace.as_deref(), self.db().world.now());
+                if all.is_empty() {
+                    // "There is none" would send people in production to look for one.
+                    mode::look(&self.c).await.needed()?;
+                }
+                Ok(Reply::Env(EnvReply::Pools(all)))
+            }
+            EnvRequest::Take { namespace, pool, request, for_ms } => {
+                let wish =
+                    crate::pool::Wish { namespace: &namespace, pool: &pool, request: &request, for_ms };
+                Ok(Reply::Env(self.take(who, wish).await?))
+            }
+            EnvRequest::Renew { environment, for_ms } => {
+                Ok(Reply::Env(self.renew(who, &environment, for_ms).await?))
+            }
+            EnvRequest::Reset { environment, give } => {
+                Ok(Reply::Env(self.reset(who, &environment, give).await?))
+            }
+            EnvRequest::DropEnvironment { environment } => {
+                Ok(Reply::Done(self.drop_env(who, &environment).await?))
+            }
+            EnvRequest::Secret { namespace, label, key } => {
+                Ok(Reply::Env(self.show_secret(who, &namespace, &label, &key).await?))
+            }
+            EnvRequest::Keep { environment, why } => {
+                Ok(Reply::Env(self.keep_env(who, &environment, &why).await?))
             }
             // Not only in test mode: whatever lies there must be able to go.
             EnvRequest::DropPatch { namespace, number, plan } => {
@@ -735,7 +782,7 @@ impl Api {
         Ok(Reply::Done(format!("nobody could read these patches: {why}. They are forgotten, and {next}")))
     }
 }
-fn within(outer: &str, path: &str) -> bool {
+pub(crate) fn within(outer: &str, path: &str) -> bool {
     outer == "/" || path == outer || path.strip_prefix(outer).is_some_and(|r| r.starts_with('/'))
 }
 /// The objects of local files, complete, after the checks that need no other object.

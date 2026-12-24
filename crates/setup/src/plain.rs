@@ -8,6 +8,8 @@ use kermanich_proto::{
 pub(crate) const PROGRAMS: [&str; 3] = ["kermanich", "kermanich-node", "kermanich-hold"];
 /// A member reads repositories and calls other machines. This one does not.
 const NOT_NEEDED: [&str; 2] = ["git", "openssh-client"];
+/// The keys of the agent, its name, and what it holds.
+const AGENT: &str = "/var/lib/kermanich-node";
 const JOINED: &str = "/var/lib/kermanich-node/joined";
 /// The agent reads it for as long as it has not joined.
 const GROUP: &str = "/var/lib/kermanich-node/group";
@@ -45,12 +47,16 @@ pub(crate) fn joined() -> Result<Option<Accepted>, Fault> {
 }
 
 impl Setup<'_> {
+    /// It gets the agent and nothing of a member.
+    pub(crate) fn only_runs_programs(&self) -> bool {
+        self.o.join.is_some() || self.o.image
+    }
     pub(crate) fn wanted(&self) -> &'static [&'static str] {
-        if self.o.join.is_some() { &PROGRAMS } else { &crate::PROGRAMS }
+        if self.only_runs_programs() { &PROGRAMS } else { &crate::PROGRAMS }
     }
     pub(crate) fn packages_wanted(&self) -> Vec<&'static str> {
         let all = PACKAGES.into_iter();
-        all.filter(|p| self.o.join.is_none() || !NOT_NEEDED.contains(p)).collect()
+        all.filter(|p| !self.only_runs_programs() || !NOT_NEEDED.contains(p)).collect()
     }
     /// Can be cut off anywhere and run again, also with a token that is used up.
     pub(crate) async fn plain(&mut self, t: &Joins) -> Done {
@@ -66,7 +72,7 @@ impl Setup<'_> {
         }
         let programs = self.programs_to_copy()?;
         self.packages()?;
-        for (path, mode) in [(LIB, 0o755), (ETC, 0o755), ("/var/lib/kermanich-node", 0o700)] {
+        for (path, mode) in [(LIB, 0o755), (ETC, 0o755), (AGENT, 0o700)] {
             make_folder(Path::new(path), "root", "root", mode)?;
         }
         let left = read_if_there(Path::new(PENDING))?.unwrap_or_default();
@@ -111,6 +117,31 @@ impl Setup<'_> {
         });
         Ok(())
     }
+    /// What an image needs, so that `setup --join` finds everything on each machine that is made from it. Two machines
+    /// with the same key or name would be one to the others, so nothing that makes them runs here.
+    pub(crate) fn image(&mut self) -> Done {
+        self.machine()?;
+        let _lock = alone()?;
+        let of_agent = match fs::read_dir(AGENT) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(fault(format!("{AGENT}: {e}"))),
+            Ok(mut d) => d.next().is_some(),
+        };
+        if of_agent || Path::new(ETC).join("installation.yaml").exists() {
+            return Err(fault(
+                "this machine belongs to an installation, or did. Its keys would be in every copy",
+            )
+            .fix("make the image on a new Debian 13"));
+        }
+        let programs = self.programs_to_copy()?;
+        self.packages()?;
+        make_folder(Path::new(LIB), "root", "root", 0o755)?;
+        make_folder(Path::new(ETC), "root", "root", 0o755)?;
+        self.agent_programs(programs)?;
+        self.agent_units()?;
+        (self.say)("Ready to be an image. Nothing runs here, and it has no name and no keys".into());
+        Ok(())
+    }
     fn agent_programs(&mut self, copy: Option<Copy>) -> Done {
         if let Some(Copy { manifest, programs }) = copy {
             let programs: Vec<_> =
@@ -125,7 +156,7 @@ impl Setup<'_> {
             self.vouched(&manifest)?;
         }
         if let Some(from) = self.o.from.clone() {
-            upgrade::gobgp(&from)?;
+            upgrade::others(&from)?;
         }
         self.links()
     }

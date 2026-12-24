@@ -28,13 +28,15 @@ const CORE: &str = "/var/lib/kermanich";
 const PRECIOUS: [&str; 6] =
     [CORE, "/var/lib/kermanich-courier", "/var/lib/openbao", "/var/log/openbao", "/etc/openbao", ETC];
 /// What another setup, or a download, makes again.
-const OTHERS: [&str; 7] = [
+const OTHERS: [&str; 9] = [
     NODE,
     "/var/lib/kermanich-ui",
     "/var/cache/kermanich",
     "/var/lib/kermanich-releases",
     "/run/kermanich",
     "/run/kermanich-node",
+    "/run/kermanich-backup",
+    crate::backup::LOCK,
     "/run/openbao",
 ];
 const LINKS: [&str; 2] = ["/usr/local/bin/kermanich", "/usr/local/bin/kerm"];
@@ -425,16 +427,23 @@ pub async fn run(f: &Found, s: &Steps, say: &mut (dyn FnMut(String) + Send)) -> 
     }
     let all = units::all();
     // Whoever could start something again goes first.
-    let names = ["kermanich-audit.timer", "kermanich-backup.timer"]
-        .into_iter()
-        .chain([
-            "kermanich-ui",
-            "kermanich-node",
-            "kermanich-engine-postgres",
-            "kermanich-courier",
-            "kermanich-core",
-        ])
-        .chain(all.iter().map(|u| u.name));
+    let names = [
+        "kermanich-audit.timer",
+        "kermanich-backup-login.timer",
+        "kermanich-backup-login",
+        "kermanich-backup.timer",
+        "kermanich-volume-backups.timer",
+        "kermanich-volume-backups",
+    ]
+    .into_iter()
+    .chain([
+        "kermanich-ui",
+        "kermanich-node",
+        "kermanich-engine-postgres",
+        "kermanich-courier",
+        "kermanich-core",
+    ])
+    .chain(all.iter().map(|u| u.name));
     for u in names {
         let there = is_active(u);
         let _ = Command::new("systemctl").args(["disable", "--quiet", "--now", u]).output();
@@ -606,6 +615,7 @@ mod tests {
             votes: true,
             applied: None,
             program: None,
+            secrets: None,
         };
         let is = |m: Vec<MemberView>, n: &[&str]| besides("m1", m, n.iter().map(|n| n.to_string()).collect());
         assert_eq!(is(vec![at("local", "local")], &["m1"]), Ok(vec![]));
@@ -688,6 +698,32 @@ mod tests {
         signed(&more, &c2, &kermanich_sign::sign(&c2, NAMESPACE, &key(1)), &all, now).unwrap();
         let purpose = kermanich_sign::sign(&c, "something else", &key(1));
         assert!(signed(&f, &c, &purpose, &all, now).is_err());
+    }
+    /// Every backup leaves its lock, and `uninstall` did not know it.
+    #[test]
+    fn everything_in_run_is_known_here() {
+        // The first two belong to a backup server, which stays, and to a disk that is only mounted while it is prepared.
+        let mut known = vec!["/run/kermanich-backup-server.lock", "/run/kermanich-store-disk", crate::LOCK];
+        known.extend(OTHERS);
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut found = 0;
+        // In two parts, or it would find itself.
+        let word = ["/run/", "kerm"].concat();
+        while let Some(d) = dirs.pop() {
+            for f in fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                if f.is_dir() {
+                    dirs.push(f);
+                    continue;
+                }
+                for part in fs::read_to_string(&f).unwrap().split(&format!("\"{word}")).skip(1) {
+                    let p = format!("{word}{}", part.split(['"', '{']).next().unwrap());
+                    let it = known.iter().any(|k| p == *k || p.starts_with(&format!("{k}/")));
+                    assert!(it, "{}: uninstall does not take {p} away", f.display());
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 5, "{found}");
     }
     #[test]
     fn nothing_that_is_mounted_is_deleted() {

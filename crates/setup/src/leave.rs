@@ -27,6 +27,8 @@ const OLD_LOGS: &str = "/var/lib/kermanich-old";
 pub struct Leaves {
     pub name: String,
     pub installation: String,
+    /// Where OpenBao knows it.
+    pub address: Ipv4Addr,
     others: Vec<CoreAt>,
 }
 impl Leaves {
@@ -55,7 +57,7 @@ impl Leaves {
             return Err(fault("the agent of this machine knows no other member")
                 .fix("journalctl -u kermanich-node -n 50"));
         }
-        Ok(Leaves { name: here.name, installation: installation()?, others })
+        Ok(Leaves { name: here.name, installation: installation()?, address: here.address, others })
     }
     pub async fn is_member(&self) -> Result<bool, Fault> {
         handing::still_member(Path::new(handing::MEMBER_KEY), &self.others).await
@@ -158,6 +160,7 @@ fn gone() -> Vec<PathBuf> {
         "state.yaml",
         "accounts.yaml",
         "backup.yaml",
+        "backup-old.yaml",
         "ui.yaml",
         "join",
         "joining.key",
@@ -172,7 +175,10 @@ fn gone() -> Vec<PathBuf> {
     let files = files.chain(units::timer().map(|(f, _)| f.to_owned()));
     let mut all: Vec<PathBuf> = etc.iter().map(|f| Path::new(ETC).join(f)).collect();
     all.extend(files.map(|f| Path::new("/etc/systemd/system").join(f)));
-    all.extend(["/etc/tmpfiles.d/kermanich.conf", "/run/kermanich"].map(PathBuf::from));
+    // The login of the place for backups is in the last one.
+    all.extend(
+        ["/etc/tmpfiles.d/kermanich.conf", "/run/kermanich", "/run/kermanich-backup"].map(PathBuf::from),
+    );
     all.push(Path::new(LIB).join("openbao"));
     debug_assert!(!all.iter().any(|p| p == Path::new(SEAL)));
     all
@@ -214,6 +220,8 @@ mod tests {
         let all = gone();
         let has = |p: &str| all.iter().any(|x| x == Path::new(p));
         assert!(has("/etc/kermanich/installation.yaml") && has("/etc/systemd/system/openbao.service"));
+        assert!(has("/run/kermanich-backup"), "the login for the bucket is only for members");
+        assert!(has("/etc/systemd/system/kermanich-volume-backups.timer"));
         for stays in [
             "/etc/kermanich",
             "/etc/kermanich/node.yaml",

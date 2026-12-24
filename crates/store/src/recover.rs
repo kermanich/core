@@ -121,6 +121,19 @@ pub fn prove(snapshot: &Path, empty: &Path) -> Result<(u64, u64), OpenError> {
     Ok((revision, rows))
 }
 
+/// Everything that a store holds that does not run. Of one that was just recovered this is all that it has.
+/// It can be read only as long as the file is open, so `read` has to give all that is wanted.
+pub fn content<T>(
+    dir: &Path,
+    o: &Options,
+    read: impl FnOnce(std::sync::Arc<dyn Snapshot>) -> T,
+) -> Result<T, OpenError> {
+    let _lock = take_lock(&*o.files, dir)?;
+    let Opened { state, .. } = open_files(&Dirs::new(&*o.files, dir)?, o)?;
+    let wrong = |e: String| OpenError::Io { path: dir.into(), error: other(e) };
+    Ok(read(state.view().map_err(wrong)?.as_snapshot()))
+}
+
 /// Orders this member to leave out what a record writes. The same has to be done on every member, or
 /// their content differs.
 pub fn skip(dir: &Path, o: &Options, number: u64) -> Result<(), OpenError> {

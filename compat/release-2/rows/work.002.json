@@ -1,0 +1,75 @@
+{
+  "begun": true,
+  "connection": {
+    "default_role": "shop-97",
+    "roles": {
+      "shop-91": {
+        "shop-92": "Null",
+        "shop-93": "Null"
+      },
+      "shop-94": {
+        "shop-95": "Null",
+        "shop-96": "Null"
+      }
+    }
+  },
+  "done": [
+    {
+      "at": 87,
+      "step": "shop-86"
+    },
+    {
+      "at": 89,
+      "step": "shop-88"
+    }
+  ],
+  "expected": [
+    {
+      "action": "Replace",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 101,
+      "loss": "Nothing",
+      "object": "shop-98",
+      "path": "shop-99",
+      "why": "shop-100"
+    },
+    {
+      "action": "Delete",
+      "after": "Null",
+      "before": "Null",
+      "certainty": "Exact",
+      "downtime_seconds": 105,
+      "loss": "Nothing",
+      "object": "shop-102",
+      "path": "shop-103",
+      "why": "shop-104"
+    }
+  ],
+  "failed": [
+    106,
+    {
+      "code": "shop-107",
+      "fix": "shop-109",
+      "text": "shop-108"
+    }
+  ],
+  "given_up": "shop-84",
+  "handle": "shop-83",
+  "list": {
+    "plan": "shop-112",
+    "surprise": true
+  },
+  "object": "01jfk3v8m2000000000000002h",
+  "operation": "shop-85",
+  "over": "shop-113",
+  "plan": "shop-82",
+  "removed": "shop-90",
+  "settled": 110,
+  "surprise": true,
+  "waits": {
+    "plan": "shop-111",
+    "surprise": true
+  }
+}

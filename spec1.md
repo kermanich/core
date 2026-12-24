@@ -101,7 +101,7 @@ They implement the same `Plan` and `Next` as engines, in the same process. Their
 A field that is not supported yet is refused in the plan with the number of the build that brings it.
 
 ### Scheduler
-A function from (copies to place, table of nodes) to proposals. It checks CPU type, reserved memory and CPU, and address slots. The commit fails if the room has gone meanwhile, and the copy is tried again. With one node this is short, but the interface is the one for many.
+A function from (copies to place, table of nodes) to proposals. It checks the processor (if the pod says for which ones its images exist), reserved memory and CPU, and address slots. The commit fails if the room has gone meanwhile, and the copy is tried again. With one node this is short, but the interface is the one for many.
 
 ## 5. Planning
 
@@ -162,6 +162,7 @@ The gate has its own tests with every combination of these inputs, and nobody ma
 | The files name it again | The order and its question are gone. Nothing starts again, because nothing had stopped |
 | Somebody says no (`kermanich cancel`, `kermanich undelete`) | The object stays, with what it needs. The files still do not name it, so the next plan asks again |
 | Somebody signs a question whose reason has just gone | Nothing is done, and they are told so. A permit is only stored if the object, read in the same write, still waits for it: as an order that waits, or because its status names this very question. And a question is only written together with the object, so whoever takes the delete back at that moment sees it or has to look again |
+| The object is wanted again while one of its parts waits for a permit of its own | The part is wanted again in the same write, and its question is gone. That does not depend on its class. It holds as long as nothing of the delete has happened: no step done, no call open, nothing removed, not in the trash. The class can order such a delete anew with its next step. What has begun is a matter for the class, which names the part again |
 | A permit is older than an hour before its turn comes | It is asked again |
 | `allow` of an `Entry` that takes many Routes out | The same gate and the same question: [`spec4.md`](spec4.md), section 22 |
 

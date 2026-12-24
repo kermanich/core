@@ -23,6 +23,65 @@ kermanich node health m3
 
 The other programs of the machine go on. Here it is `m3` with the group `data`.
 
+<!-- test m3
+set -e
+truncate -s 2G /var/lib/old.img
+vgcreate data "$(losetup --find --show /var/lib/old.img)"
+grep -q volumeGroup /etc/kermanich/node.yaml 2>/dev/null || echo 'volumeGroup: data' >> /etc/kermanich/node.yaml
+systemctl restart kermanich-node
+-->
+
+<!-- test m1
+set -e
+mkdir -p /root/full/targets/home
+printf 'target: %s\ninstallation: home\nnamespace: /full\n' "$(kermanich id)" > /root/full/targets/home/target.yaml
+cat > /root/full/targets/home/volume.yaml <<'Y'
+kind: Volume
+name: big
+spec: {size: 200Mi}
+Y
+cat > /root/full/targets/home/big.yaml <<'Y'
+kind: Service
+name: big
+spec:
+  copies: 1
+  oneVersionOnly: true
+  pod:
+    containers:
+      main:
+        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        command: [sleep, "1000000"]
+        user: 1000
+        resources: {cpu: 50m, memory: 64Mi}
+  uses:
+    - {ref: Volume/big, at: /data}
+Y
+kermanich node close m1 --why "the disk of this test belongs on m3"
+kermanich node close m2 --why "the disk of this test belongs on m3"
+kermanich apply /root/full/targets/home
+-->
+
+<!-- test m1 until=5m
+kermanich get Service/big -n /full
+---
+Service/big in /full: ready
+…
+-->
+
+<!-- test m1
+kermanich exec Service/big -n /full -- sh -c 'echo old > /data/old; sync; ls /data/old'
+kermanich get Volume/big -n /full -o json | grep '^  "id"'
+---
+/data/old
+  "id": "<id>",
+-->
+
+<!-- test m3
+lvs -a --noheadings -o vg_name,lv_name | grep <id>
+---
+  data…vol-<id>…
+-->
+
 ### 1. Let nothing new in
 
 ```sh m1
@@ -45,9 +104,8 @@ Switch the machine off, change the disk, and switch it on again.
 
 <!-- test m3
 set -e
-rm -f /var/lib/first.img /var/lib/second.img
-truncate -s 4G /var/lib/third.img
-losetup --find --show /var/lib/third.img | sed 's|/dev/|disk |'
+truncate -s 4G /var/lib/new.img
+losetup --find --show /var/lib/new.img | sed 's|/dev/|disk |'
 ---
 disk <disk>
 -->
@@ -69,7 +127,7 @@ If the old disk was only one of several in the group, the rest of the group is d
 
 ### 4. Decide about each volume
 
-kermanich makes no empty disk where data was, without asking:
+kermanich makes no empty disk where data was, without asking. **If the volume has a [backup](volume-backup.md), answer `from-backup`** and it comes back with its files. This one has none:
 
 ```sh m1 until=5m
 kermanich status
@@ -82,11 +140,6 @@ Volume/big in /full: DataMissing waits for a person
 kermanich answer <question>
 …
 ```
-
-<!-- test m1
-kermanich node close m1 --why "the new disk of this test belongs on m3"
-kermanich node close m2 --why "the new disk of this test belongs on m3"
--->
 
 ```sh m1
 kermanich answer <question> create-empty
@@ -101,13 +154,38 @@ Service/big in /full: ready
 -->
 
 <!-- test m1
+kermanich exec Service/big -n /full -- sh -c '[ -e /data/old ] && echo "the old data" || echo empty'
+kermanich get Volume/big -n /full -o json | grep '^  "id"'
 kermanich node open m1
 kermanich node open m2
+---
+empty
+  "id": "<id>",
+…
 -->
 
-**If the same question comes back at once**, that is a [known fault](../reference/known-faults.md#after-a-dead-disk-create-empty-does-nothing). Do not go on answering. Read there what you can do, and what to check first.
+A new disk is made only while nothing of the old one is found on the machine. If something is found, the question comes again and says what. If it says that the agent is too old, [bring it up to date](upgrade.md) first.
 
 Then bring your data back from your own copy. For numbered copies and databases the answers are different: [the table](dead-machine.md#4-decide-about-the-disks).
+
+**If the old disk comes back later**, it is not used, and nothing deletes it. If its volume group has the same name as the new one, nothing new can be made in that group until you give the old one another name. Programs that run go on. `pvs -o pv_name,vg_name,vg_uuid` shows both, and `vgrename <uuid of the old one> data-old` does it.
+
+<!-- test m3
+l=$(losetup --find --show /var/lib/old.img); sleep 5
+lvs -a --noheadings -o vg_name,lv_name 2>/dev/null | grep -c <id>
+vgrename "$(pvs --noheadings -o pv_name,vg_uuid 2>/dev/null | awk -v l="$l" '$1 == l {print $2}')" data-old > /dev/null 2>&1
+vgs --noheadings -o vg_name 2>/dev/null | tr -d ' ' | sort
+---
+2
+data
+data-old
+-->
+
+<!-- test m1
+kermanich exec Service/big -n /full -- sh -c 'echo new > /data/new; ls /data/new'
+---
+/data/new
+-->
 
 ### 5. When is it over?
 
@@ -130,10 +208,10 @@ Only if the store had [a disk of its own](install.md#3-the-first-member). The co
 **If it is dead**, change it. The machine stays, with its programs and its volumes. It only becomes a member anew:
 
 1. **First another member.** With only three, `retire` is refused, because two would remain. A machine that runs programs is enough: `kermanich member add m5` on a member, and on `m5` the command that it prints.
-2. Wait at least a minute after `m5` has joined. Then look at `kermanich member list`: `m5` and every other member that stays have to say `up to date`. Take `m3` out only then: `kermanich member retire m3`. [Why](../reference/known-faults.md#two-members-are-up-and-nobody-leads).
+2. When that one is `up to date` in `kermanich member list`: `kermanich member retire m3`.
 3. Mount the new, empty disk at `/var/lib/kermanich`.
 4. `kermanich member add m3`, and on `m3` the command that it prints: [as with any new member](../try/lose-a-server.md#2-add-the-second-server). What is left of the old data is moved into a folder `before-…`.
 
-This is tested with real cores, but not on a machine with a dead disk yet.
+Tried on virtual machines with an emptied folder, and not yet with a dead disk that was changed.
 
 With **one** member and no other there is only the [backup](restore.md).

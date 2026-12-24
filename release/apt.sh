@@ -7,6 +7,11 @@
 # <key>: fingerprint of an OpenPGP key that `gpg` of this machine can use. Without it the lists stay unsigned, and
 # `apt.sh --sign <folder>/apt <key>` signs them later, on the machine that reaches the key.
 set -euo pipefail
+# Before anything is made: half a repository looks like a whole one.
+need() {
+    local t m=""; for t in "$@"; do command -v "$t" > /dev/null || m="$m $t"; done
+    [ -z "$m" ] || { echo "missing:$m. On Debian and Ubuntu: sudo apt-get install apt-utils gnupg xz-utils" >&2; exit 1; }
+}
 sign() {
     (cd "$1/dists/stable" && rm -f InRelease Release.gpg
         gpg --batch --yes --local-user "$2!" --digest-algo SHA512 --clearsign -o InRelease Release
@@ -23,6 +28,7 @@ release() {
 }
 if [ "$1" = --renew ]; then rm -f "$2/dists/stable/InRelease" "$2/dists/stable/Release.gpg" "$2/dists/stable/Release"; release "$2"; sign "$2" "$3"; exit; fi
 if [ "$1" = --sign ]; then sign "$2" "$3"; exit; fi
+need apt-ftparchive gzip xz; [ -z "${3:-}" ] || need gpg
 debs=$(cd "$1" && pwd); mkdir -p "$2"; r=$(cd "$2" && pwd)/apt; mkdir -p "$r/pool"
 cp "$debs"/*.deb "$r/pool/"; cd "$r"
 for cpu in amd64 arm64; do

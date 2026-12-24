@@ -66,7 +66,8 @@ fn docs_name_every_fault() {
             }
         }
         // What the agent says about a copy is a pair: the name, and the sentence.
-        if file.components().any(|c| c.as_os_str() == "node") {
+        // By the repository: the folder around all of them may be called `node` too.
+        if file.starts_with(folder().join("../../node/crates")) {
             for (at, _) in t.match_indices("(\"") {
                 let n = literal(&t[at + 1..]).unwrap_or_default();
                 let after =
@@ -160,6 +161,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("AsSignedIn", ""),
     ("Limits", "limit list"),
     ("SetLimit", "limit set|remove"),
+    ("Authorities", "authority list|root"),
+    ("NewAuthority", "authority new"),
+    ("UseAuthority", "authority use"),
     ("Nodes", "node list"),
     ("Alerts", "alert list"),
     ("Health", "node health"),
@@ -186,6 +190,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("CheckPower", "node power check"),
     ("SwitchOn", "node power on"),
     ("HandOver", "member hand-over"),
+    ("HandOverTo", "member hand-over --to"),
     ("AddNode", "node add"),
     ("ReplaceKey", "node replace-key"),
     ("AcceptNode", "node accept"),
@@ -197,6 +202,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("AddMember", "member add"),
     ("AcceptMember", "member accept"),
     ("RetireMember", "member retire"),
+    ("RetireMembers", "member retire"),
     ("RaiseFormat", "upgrade finish"),
     ("Grant", "role grant"),
     ("Ungrant", "role revoke"),
@@ -206,6 +212,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Unshare", "share zone|account"),
     ("SaveStore", "backup now"),
     ("BackedUp", ""),
+    ("WentAlone", ""),
+    ("WithoutBackup", ""),
+    ("BackupChore", ""),
+    ("BackupChoreDone", ""),
     ("SetIssuer", "identity issuer <address>"),
     ("NewIssuerKey", "identity new-key"),
     ("UseIssuerKey", "identity use-key"),
@@ -216,6 +226,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("CiForget", "ci forget"),
     ("SetProvider", "person provider|no-provider"),
     ("ChangePerson", "person accept|block|unblock|remove"),
+    ("AdoptBackups", "backup adopt"),
+    ("CheckBackups", "backup check"),
+    ("BackupKeys", "backup key"),
+    ("BackupsIn", "backup forget-old"),
     ("Release", "backup release"),
 ];
 /// Who may do what, read from the function that decides: `needs` in `control/src/people.rs`.
@@ -287,8 +301,10 @@ const PROMISES: &[&str] = &[
     "Service.rollout.onFailure",
     "StatefulService.maxDown",
     "StatefulService.volumes.*.keepAfterDelete",
+    "StatefulService.volumes.*.backup.",
     "StatefulService.volumes.*.snapshots.",
     "Volume.keepAfterDelete",
+    "Volume.backup.",
     "Volume.snapshots.",
     "Bucket.versions.",
     "Job.guarantee",
@@ -430,4 +446,33 @@ fn docs_of_the_limits_are_those_of_the_code() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Everything that waits for `kermanich upgrade finish` stands in the page for people, from the lists that the core itself
+/// goes by. Below a new field there is nothing more to say.
+#[test]
+fn what_waits_for_the_end_of_an_upgrade_is_named() {
+    use kermanich_types::words::{KNOWN, all};
+    let known: BTreeSet<&str> = KNOWN.lines().filter_map(|l| l.split_once(" spec ")).map(|x| x.1).collect();
+    let above = |w: &str| w.rfind(['.', '=', '!']).map(|i| w[..i].to_owned());
+    let new: Vec<String> = all().into_iter().filter(|w| !known.contains(w.as_str())).collect();
+    let top = |w: &&String| above(w).is_none_or(|a| known.contains(a.as_str()));
+    // Hand rules of `words::refused`: new meanings of old words.
+    let more = ["Postgres.class=production", "Volume.from=@backup/", "Domain.certificate"].map(str::to_owned);
+    let text = page("operate/upgrade.md");
+    let part = text.split("**New things of the release wait until you finish**").nth(1).unwrap();
+    let part = part.split("\n## ").next().unwrap();
+    // `Kind.field=word` is named by its kind and its last part, both in backquotes in the same line.
+    let named = |w: &String| {
+        let last = w.rsplit(['.', '=', '!']).next().unwrap();
+        let kind = w.split(['.', '!']).next().unwrap();
+        let said = |l: &str, x: &str| l.split('`').skip(1).step_by(2).any(|s| s.contains(x));
+        // Only the core writes that one, into the key of a backup.
+        w == "Secret.loses" || part.lines().any(|l| said(l, kind) && said(l, last))
+    };
+    let missing: Vec<&String> = new.iter().filter(top).chain(&more).filter(|w| !named(w)).collect();
+    assert!(
+        missing.is_empty(),
+        "say in operate/upgrade.md that these wait for `kermanich upgrade finish`: {missing:?}"
+    );
 }

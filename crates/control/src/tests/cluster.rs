@@ -69,10 +69,11 @@ impl World4 {
         sleep_ms(3_000).await;
         let all: Vec<FakeNode> = w.nodes.iter().map(|n| n.0.clone()).collect();
         let wrong = w.wrong.clone();
-        // Never two programs with one name, wherever they run.
+        // Never two programs with one name in one namespace, wherever they run.
         w._checker.spawn(async move {
             loop {
-                sleep_ms(100).await;
+                let slow = all.iter().map(|n| n.see(|s| s.step)).max();
+                sleep_ms(slow.unwrap_or(0).max(100)).await;
                 let mut names: BTreeMap<String, usize> = BTreeMap::new();
                 for n in &all {
                     n.see(|s| {
@@ -80,7 +81,8 @@ impl World4 {
                             s.copies.values().filter(|c| !s.off && c.asks.is_none() && c.phase != Phase::Gone)
                         {
                             if let Some(name) = &c.a.name {
-                                *names.entry(name.clone()).or_default() += 1;
+                                let full = format!("{name} of {}", c.a.namespace_path);
+                                *names.entry(full).or_default() += 1;
                             }
                         }
                     });
@@ -101,6 +103,11 @@ impl World4 {
         for i in 0..self.nodes.len() {
             self.connect(i);
         }
+    }
+    /// The core is off, and with it its side of all connections, which lives in the machines here.
+    pub fn stop(&mut self) {
+        self.core = None;
+        (0..self.nodes.len()).for_each(|i| self.cut(i));
     }
     pub fn add(&mut self, n: u8) {
         let (node, life) = FakeNode::numbered(&self.m, n, Some(self.net.clone()));
@@ -149,6 +156,16 @@ impl World4 {
             println!("{} on {} {:?} ready={} {:?} {}", c.id, c.node, c.phase, c.ready, c.stop, c.text);
         }
         panic!("{what}: not within {seconds} s");
+    }
+    /// A long time in which nothing much is expected. The machines go on, with larger steps.
+    pub async fn pass(&self, ms: u64) {
+        let slow = |step| self.nodes.iter().for_each(|n| n.0.state.lock().unwrap().step = step);
+        let step = if self.core.is_some() { 5_000 } else { 60_000 };
+        slow(step);
+        sleep_ms(ms).await;
+        slow(0);
+        // The last large step ends.
+        sleep_ms(step + 1_000).await;
     }
     pub fn object(&self, label: &str) -> Object {
         self.core().db.view().named(&target_id(), label).unwrap_or_else(|| panic!("no {label}"))
@@ -996,6 +1013,149 @@ spec:
     });
 }
 
+/// Seen on four machines: the core and the engine that worked were on one, the database on another. The engine gives its
+/// orders to a port that is not published, and was refused there for ever.
+#[test]
+fn an_inner_port_is_for_the_engine_alone() {
+    use kermanich_proto::{network::NetworkState, node::CoreAt};
+    paused(async {
+        let w = World4::new(43, 4).await;
+        let a = program("Service", "a", "a", "").replace("{web: 80}", "{web: 80, agent: 8099}");
+        let b = program("Service", "b", "b", "  uses: [{ref: Service/a, as: A}]\n");
+        w.apply(&(a + &b + &program("Service", "c", "c", ""))).await;
+        for l in ["Service/a", "Service/b", "Service/c"] {
+            w.ready(120, l).await;
+        }
+        let ids = ["a", "b", "c"].map(|n| w.object(&format!("Service/{n}")).id);
+        let own = |id: &Id| End::Workload(id.clone());
+        let (a, b, c) = (own(&ids[0]), own(&ids[1]), own(&ids[2]));
+        // `a` is a part of a database now, and `c` is in another namespace.
+        let service = w.object("Service/a");
+        let db = Object {
+            id: Id::fresh(),
+            kind: "Postgres".into(),
+            name: "orders".into(),
+            owner: None,
+            spec: Value::Null,
+            ..service.clone()
+        };
+        let far = Id::fresh();
+        let mut tx = w.core().db.tx("test");
+        tx.save(None, &db);
+        tx.save(Some(&service), &Object { owner: Some(db.id.clone()), ..service.clone() });
+        let old = w.object("Service/c");
+        tx.save(Some(&old), &Object { namespace: far.clone(), ..old.clone() });
+        w.core().db.commit(tx).await.unwrap();
+
+        // In this small world machines come over the socket of the core and have no key, which means a core. In a real
+        // installation they have one, and say their address.
+        let v = w.core().db.view();
+        let mut tx = w.core().db.tx("test");
+        let mut m: Vec<MachineRow> = nodes::machines(&v);
+        assert_eq!(m.len(), 4);
+        let ip = |i: usize| std::net::SocketAddr::from(([192, 0, 2, i as u8 + 1], 14600));
+        for (i, m) in m.iter_mut().enumerate() {
+            m.key = Some(SecretKey::fresh().public());
+            tx.put(m.clone());
+            let row: NodeRow = v.row(m.node.as_str()).unwrap();
+            tx.put(NodeRow { hello: Hello { endpoint: Some(ip(i)), ..row.hello.clone() }, ..row });
+        }
+        w.core().db.commit(tx).await.unwrap();
+        // A member and the agent beside it have different keys, so the address tells.
+        let member = |i: usize| CoreAt { key: SecretKey::fresh().public(), address: ip(i) };
+        let now = |members: &[CoreAt]| crate::network::picture(&w.core().db.view(), members, "e2e", 0);
+        let senders = |s: &NetworkState| {
+            let mut l: Vec<_> =
+                s.copies.iter().filter(|x| own(&x.workload) == own(&crate::network::cores())).collect();
+            l.sort_by_key(|x| x.address);
+            l.iter().map(|x| x.address).collect::<Vec<_>>()
+        };
+        let at = |l: &[usize]| {
+            let mut l: Vec<_> = l.iter().map(|i| m[*i].address).collect();
+            l.sort();
+            l
+        };
+        let may = |s: &NetworkState, from: &End, port: u16| {
+            assert!(s.enforce);
+            let any = matches!(from, End::Workload(x) if *x != crate::network::cores());
+            let sends = |x: &End| x == from || any && *x == End::AnyWorkload;
+            let gets = |x: &End| *x == a || *x == End::AnyWorkload;
+            s.allows
+                .iter()
+                .any(|x| sends(&x.from) && gets(&x.to) && x.port.is_none_or(|p| p == port) && !x.udp)
+        };
+        let engine = End::Workload(crate::network::cores());
+        let everybody = [&b, &c, &End::Nodes, &End::Outside, &End::Edge];
+        let closed = |s: &NetworkState| {
+            assert!(may(s, &engine, 8099));
+            for from in everybody {
+                assert!(!may(s, from, 8099), "{from:?} reaches the port of the engine: {:#?}", s.allows);
+            }
+        };
+        let s = now(&[member(0), member(1)]);
+        closed(&s);
+        assert_eq!(senders(&s), at(&[0, 1]), "only the machines with a core");
+        assert!(may(&s, &b, 80) && may(&s, &End::Nodes, 80) && !may(&s, &c, 80));
+        // Members come and go. If no list was ever known, the engine must not lose its database.
+        assert_eq!(senders(&now(&[member(1), member(2)])), at(&[1, 2]));
+        assert_eq!(senders(&now(&[])), at(&[0, 1, 2, 3]));
+
+        // Whatever people write, it opens what is published.
+        let to =
+            |t: &str| Value::map([("from", Value::from("any")), ("to", t.into()), ("why", "a test".into())]);
+        let with = |v: Value, port: i64| {
+            let Value::Map(mut m) = v else { panic!() };
+            m.insert("port".into(), Value::Int(port));
+            Value::Map(m)
+        };
+        let policy = |n: &str, namespace: &Id, spec: Value| Object {
+            id: Id::fresh(),
+            kind: "NetworkPolicy".into(),
+            name: n.into(),
+            namespace: namespace.clone(),
+            owner: None,
+            spec,
+            ..service.clone()
+        };
+        let from = |f: &str, v: Value| {
+            let Value::Map(mut m) = v else { panic!() };
+            m.insert("from".into(), f.into());
+            Value::Map(m)
+        };
+        let l = [
+            to("Postgres/orders"),
+            to("any"),
+            with(to("Postgres/orders"), 8099),
+            with(to("any"), 8099),
+            from("outside", to("Postgres/orders")),
+            from("Service/b", to("Service/a")),
+        ];
+        let rules = policy("p", &service.namespace, Value::map([("allow", Value::List(l.to_vec()))]));
+        let root = w.core().db.view().namespace_at("/").map_or_else(|| service.namespace.clone(), |n| n.id);
+        let above = policy(
+            "all",
+            &root,
+            Value::map([("allow", Value::List(vec![to("any"), with(to("any"), 8099)]))]),
+        );
+        let mut tx = w.core().db.tx("test");
+        tx.save(None, &rules);
+        tx.save(None, &above);
+        w.core().db.commit(tx).await.unwrap();
+        let s = now(&[member(0), member(1)]);
+        closed(&s);
+        assert!(may(&s, &c, 80) && may(&s, &End::Outside, 80), "the published one is open as written");
+        assert!(s.allows.iter().any(|x| x.to == b && x.port.is_none()), "and other programs as before");
+
+        // It is still there while the database goes, for what the engine has to end in it.
+        let mut tx = w.core().db.tx("test");
+        let db = w.core().db.view().object(&db.id).unwrap();
+        tx.save(Some(&db), &Object { state: State::Retiring, ..db.clone() });
+        w.core().db.commit(tx).await.unwrap();
+        let s = now(&[member(0)]);
+        closed(&s);
+        assert!(may(&s, &End::Nodes, 80));
+    });
+}
 /// Without a word from anybody, only what files say is open. A policy that reports opens its own namespace.
 #[test]
 fn a_new_installation_begins_closed() {
@@ -1593,6 +1753,115 @@ fn a_disk_on_a_dead_machine_is_asked_about() {
     });
 }
 
+/// The disk of a machine dies and the machine lives. An answer of a person makes one empty disk there, and no second.
+#[test]
+fn an_empty_disk_takes_the_place_of_a_dead_one_on_the_same_machine() {
+    use crate::db::{OpKind, OpRow, VolumeRow};
+    use kermanich_proto::node::{ANEW, VolumeIs, VolumeWant};
+    paused(async {
+        let mut w = World4::new(31, 3).await;
+        let disk = |size: &str| format!("---\nkind: Volume\nname: files\nspec: {{size: {size}}}\n");
+        let web = "  copies: 1\n  oneVersionOnly: true\n  uses: [{ref: Volume/files, at: /data}]\n";
+        let all = |size: &str| program("Service", "web", "web", web) + &disk(size);
+        w.apply(&all("1Gi")).await;
+        w.ready(120, "Service/web").await;
+        let i = w.on("Service/web")[0];
+        let id = w.object("Volume/files").id;
+        let row = |w: &World4| w.core().db.view().row::<VolumeRow>(id.as_str()).unwrap();
+        let asked = |w: &World4| {
+            let ops = w.core().db.view().rows::<OpRow>("");
+            ops.into_iter().find_map(|o| match o.kind {
+                OpKind::Question { code, answer: None, answers, question } if code == "DataMissing" => {
+                    Some((o.id, answers, question))
+                }
+                _ => None,
+            })
+        };
+        let answer = async |w: &World4, choice: &str| {
+            let question = asked(w).unwrap().0;
+            w.core().ask(Request::Answer { question, choice: choice.into() }).await.unwrap();
+        };
+        // The machine is switched off, gets a new disk with an empty group of the same name, and comes back.
+        let change_disk = async |w: &mut World4| {
+            w.power_off(i);
+            sleep_ms(10_000).await;
+            w.nodes[i].0.state.lock().unwrap().lose_disks();
+            w.power_on(i);
+            w.until(600, "a question", || asked(w).is_some()).await;
+            assert_eq!(w.nodes[i].0.see(|s| s.volumes[&id].1), VolumeIs::Missing);
+        };
+        change_disk(&mut w).await;
+        assert_eq!(asked(&w).unwrap().1, ["look-again", "create-empty"]);
+        answer(&w, "look-again").await;
+        sleep_ms(60_000).await;
+        assert!(asked(&w).is_some() && !w.object("Volume/files").is_ready(), "to look again makes nothing");
+        answer(&w, "create-empty").await;
+        w.ready(300, "Service/web").await;
+        assert_eq!(w.on("Service/web"), [i], "on the machine where it was");
+        let decision = |w: &World4| match row(w).want {
+            VolumeWant::Exists { first, anew, .. } => (first, anew.unwrap()),
+            x => panic!("{x:?}"),
+        };
+        let one = decision(&w);
+        assert!(!one.0, "the core has seen that it is there");
+        // The same once more. The old answer does not count for it, also not when the size changes meanwhile.
+        change_disk(&mut w).await;
+        w.apply(&all("2Gi")).await;
+        sleep_ms(600_000).await;
+        assert!(asked(&w).is_some() && !w.object("Volume/files").is_ready());
+        assert_eq!(w.nodes[i].0.see(|s| s.volumes[&id].1), VolumeIs::Missing);
+        // Now the agent is one that would not understand the answer. The question changes with it, so whoever has the
+        // old one on the screen is refused.
+        w.power_off(i);
+        sleep_ms(10_000).await;
+        w.nodes[i].0.state.lock().unwrap().lacks = vec![ANEW];
+        w.power_on(i);
+        let knows = |w: &World4| {
+            let r = w.core().db.view().row::<crate::db::NodeRow>(w.nodes[i].0.id.as_str()).unwrap();
+            r.hello.features.iter().any(|f| f == ANEW)
+        };
+        w.until(120, "the hello of the old agent", || !knows(&w)).await;
+        let (before, before_that) = (row(&w).order, decision(&w));
+        w.until(600, "another question", || asked(&w).is_some_and(|a| a.1.len() == 1)).await;
+        let (question, answers, text) = asked(&w).unwrap();
+        let late = Request::Answer { question, choice: "create-empty".into() };
+        assert_eq!(w.core().ask(late).await.unwrap_err().code, "BadAnswer");
+        assert!(
+            answers == ["look-again"] && text.contains("too old") && text.contains(&format!("on n{}", i + 1)),
+            "{text}"
+        );
+        assert_eq!((row(&w).order, decision(&w)), (before, before_that), "nothing was ordered");
+        // It is brought up to date.
+        w.power_off(i);
+        sleep_ms(10_000).await;
+        w.nodes[i].0.state.lock().unwrap().lacks.clear();
+        w.power_on(i);
+        w.until(120, "the hello of the new agent", || knows(&w)).await;
+        answer(&w, "look-again").await;
+        w.until(120, "the real question", || asked(&w).is_some_and(|a| a.1.len() == 2)).await;
+        // The machine is off when the answer comes, and the size changes before it hears of it.
+        w.power_off(i);
+        answer(&w, "create-empty").await;
+        sleep_ms(3_000).await;
+        w.apply(&all("3Gi")).await;
+        sleep_ms(10_000).await;
+        w.power_on(i);
+        w.ready(600, "Service/web").await;
+        assert_ne!(decision(&w).1, one.1, "another answer, another decision");
+        assert!(asked(&w).is_none());
+        // The disk dies under a program that goes on without it. The answer ends that program too.
+        let copy = w.nodes[i].0.ready("Service/web")[0].clone();
+        w.nodes[i].0.state.lock().unwrap().lose_disks();
+        w.until(600, "a question", || asked(&w).is_some()).await;
+        assert_eq!(w.nodes[i].0.ready("Service/web"), std::slice::from_ref(&copy));
+        answer(&w, "create-empty").await;
+        w.until(300, "the old copy ends", || !w.nodes[i].0.see(|s| s.copies.contains_key(&copy))).await;
+        w.ready(300, "Service/web").await;
+        assert!(asked(&w).is_none() && w.on("Service/web") == [i]);
+        w.fine();
+    });
+}
+
 /// After a restore nobody gets an order, and only named machines count as dead.
 #[test]
 fn a_restored_core_waits_for_a_person() {
@@ -1632,6 +1901,46 @@ fn a_restored_core_waits_for_a_person() {
         sleep_ms(120_000).await;
         assert!(w.nodes[0].0.see(|s| s.changes) > 0, "lists go out as changes");
         w.fine();
+    });
+}
+
+/// A backup may lack secrets that its store names. A person sees which, before the work goes on.
+#[test]
+fn a_restored_core_names_the_secrets_that_are_gone() {
+    use kermanich_proto::{cluster::BackupView, secrets};
+    paused(async {
+        let w = World4::new(6, 1).await;
+        let made = |n: &str| {
+            format!(
+                "---\nkind: Secret\nname: {n}\nspec: {{source: {{generate: {{keys: {{k: {{password: 32}}}}}}}}}}\n"
+            )
+        };
+        w.apply(&(made("one") + &made("two"))).await;
+        w.ready(120, "Secret/one").await;
+        w.ready(120, "Secret/two").await;
+        let from = BackupView { name: "b".into(), member: "n1".into(), ..BackupView::default() };
+        let db = &w.core().db;
+        crate::backup::hold(db, &from).await.unwrap();
+        let notes = || crate::backup::notes(&db.view(), 0).join(" | ");
+        assert!(notes().contains("not known yet"), "{}", notes());
+
+        let two = w.object("Secret/two");
+        let what =
+            secrets::VersionRef { namespace: two.namespace.clone(), secret: two.id.clone(), version: 1 };
+        w.m.courier.there.lock().unwrap().remove(&what);
+        // Whoever cannot tell has not lost anything.
+        w.m.courier.standby.store(true, std::sync::atomic::Ordering::SeqCst);
+        let look = crate::backup::look_for_secrets(db, &*w.m.courier);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(60), look).await.is_err());
+        assert!(notes().contains("not known yet"), "{}", notes());
+        w.m.courier.standby.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::backup::look_for_secrets(db, &*w.m.courier).await;
+        assert!(
+            notes().contains("names 1 secrets") && notes().contains("Secret/two version 1"),
+            "{}",
+            notes()
+        );
+        assert!(!notes().contains("Secret/one"), "{}", notes());
     });
 }
 
@@ -1843,4 +2152,54 @@ fn machines_are_closed_only_after_the_upgrade() {
         let f = Machine::new(36).run().ask(close()).await.unwrap_err();
         assert_eq!(f.code, "NotFound", "{f:?}");
     });
+}
+
+/// After a full restore onto a new machine with the name of the dead one.
+#[tokio::test(start_paused = true)]
+async fn a_name_means_the_machine_that_lives() {
+    let w = World4::new(71, 3).await;
+    let db = &w.core().db;
+    let rows = || db.view().rows::<MachineRow>("");
+    let id = |name: &str| rows().into_iter().find(|m| m.name == name).unwrap().node;
+    let (old, new) = (id("n1"), id("n2"));
+    let dead =
+        crate::nodes::Dead { boot: "b".into(), by: "ann".into(), reason: "burnt".into(), at: 1, off: false };
+    let two = async |is_dead: bool| {
+        let mut tx = db.tx("test");
+        for m in rows() {
+            let m = if m.node == new { MachineRow { name: "n1".into(), ..m } } else { m };
+            let gone = is_dead && m.node == old;
+            tx.put(MachineRow { dead: if gone { Some(dead.clone()) } else { m.dead.clone() }, ..m });
+        }
+        db.commit(tx).await.unwrap();
+    };
+    let label = |name: &str, to: &str| ClusterRequest::Label {
+        name: name.into(),
+        set: [("place".to_owned(), to.to_owned())].into(),
+        remove: vec![],
+    };
+    let place = |node: &Id| rows().iter().find(|m| m.node == *node).unwrap().labels.get("place").cloned();
+    two(false).await;
+    let f = w.ask(label("n1", "a")).await.unwrap_err();
+    assert!(f.code == "NotClear" && f.text.contains(old.as_str()) && f.text.contains(new.as_str()), "{f:?}");
+    assert_eq!((place(&old), place(&new)), (None, None), "nobody guesses");
+    two(true).await;
+    w.ask(label("n1", "b")).await.unwrap();
+    assert_eq!((place(&old), place(&new)), (None, Some("b".into())));
+    w.ask(label(old.as_str(), "c")).await.unwrap();
+    assert_eq!(place(&old), Some("c".into()), "an ID always means one");
+    // This cannot be taken back.
+    let remove = |name: &str| ClusterRequest::RemoveNode { name: name.into() };
+    let f = w.ask(remove("n1")).await.unwrap_err();
+    assert!(f.code == "NotClear" && f.text.contains(&format!("{old} (")) && !f.fix.is_empty(), "{f:?}");
+    w.ask(remove(old.as_str())).await.unwrap();
+    assert_eq!(
+        rows().iter().map(|m| &m.node).filter(|n| **n == old || **n == new).collect::<Vec<_>>(),
+        [&new]
+    );
+    w.ask(label("n1", "d")).await.unwrap();
+    // And no third one gets in, however many there are.
+    two(false).await;
+    let add = ClusterRequest::AddNode { name: "n1".into(), labels: Default::default() };
+    assert_eq!(w.ask(add).await.unwrap_err().code, "NameTaken");
 }

@@ -4,10 +4,17 @@ A copy of a program ends, and what it wrote is gone with it. What shall stay bel
 
 ## 1. A disk for one copy
 
-```yaml m1:/root/diary/targets/home/target.yaml
-target: 01kd1zq8m4s6v0x2y4z6a8b0d6
-installation: home
-namespace: /diary
+`kermanich init` makes the folder and names a small program that comes with kermanich. It answers each request.
+
+```sh m1
+kermanich init /root/diary --starter service --installation home --name diary
+cd /root/diary
+grep image: targets/home/diary.yaml
+```
+
+```out
+…
+        image: <image>
 ```
 
 ```yaml m1:/root/diary/targets/home/diary.yaml
@@ -21,14 +28,18 @@ kind: Service
 name: diary
 spec:
   oneVersionOnly: true
+  ports:
+    - {port: 80, to: http, protocol: http}
   pod:
     containers:
       main:
-        image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c, "echo started >> /pages/diary; exec sleep 1000000"]
-        user: 1000
-        env: {NOTE: one}
-        resources: {cpu: 10m, memory: 16Mi}
+        image: <image>
+        env: {TEXT: one, DATA: /pages}
+        user: 10001
+        ports: {http: 8080}
+        resources: {cpu: 10m, memory: 32Mi}
+        checks:
+          ready: {http: /health, every: 1s}
   uses:
     - {ref: Volume/pages, at: /pages}
   rollout: {firstCopyFor: 5s, watch: 30s}
@@ -37,33 +48,69 @@ spec:
 A disk has one copy that writes. So a change stops the old copy first and then starts the new one, and the program is away for some seconds. `oneVersionOnly` says that this is meant.
 
 ```sh m1
-cd /root/diary
 kermanich apply targets/home
 ```
 
 ```sh m1 until=3m
-kermanich exec Service/diary -- cat /pages/diary
+kermanich get Service/diary
 ```
 
 ```out
-started
+Service/diary in /diary: ready
+…
+```
+
+The program counts its visits in a file on the volume. Visit it:
+
+```sh m1 until=1m
+kermanich connect Service/diary --local 18090 --for 1m &
+sleep 2
+curl -sS --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18090/
+kill $!
+```
+
+```out
+…
+one from …
+…
+volume: visit …
+…
 ```
 
 ## 2. It is still there after a change
 
 ```sh m1
-sed -i 's/NOTE: one/NOTE: two/' targets/home/diary.yaml
+sed -i 's/TEXT: one/TEXT: two/' targets/home/diary.yaml
 kermanich apply targets/home
 ```
 
 ```sh m1 until=3m
-kermanich exec Service/diary -- cat /pages/diary
+kermanich connect Service/diary --local 18090 --for 1m &
+sleep 2
+curl -sS --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18090/
+kill $!
 ```
 
 ```out
-started
-started
+…
+two from …
+…
+volume: visit …
+…
 ```
+
+It is a new copy, and it goes on counting where the old one stopped.
+
+<!-- test m1
+kermanich connect Service/diary --local 18091 --for 1m > /dev/null 2>&1 &
+sleep 2
+n=$(curl -sS --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18091/ | sed -n 's/^volume: visit //p')
+kill $!
+# The third visit at least. On an empty disk it would be the second.
+[ "$n" -ge 3 ] && echo "goes on"
+---
+goes on
+-->
 
 ## 3. Before something risky
 

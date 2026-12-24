@@ -1,13 +1,16 @@
 //! Looks at this machine itself, so it also helps when the core does not run.
 use crate::show::{Paint, clean};
-use kermanich_courier::bao::{Bao, Health};
+use kermanich_courier::bao::{Bao, Health, NO_LEADER};
 use kermanich_file::known;
 use kermanich_gitsync::trust::read_sources;
 use kermanich_proto::{
+    Fault,
+    client::{Reply, Request},
     cloud::{BrokerReply, BrokerRequest},
+    cluster::{ClusterReply, ClusterRequest, MemberView},
     secrets, wire,
 };
-use kermanich_setup::units;
+use kermanich_setup::{units, upgrade};
 use serde_json::{Value as Json, json};
 use std::path::Path;
 use std::time::Duration;
@@ -69,6 +72,72 @@ fn names(etc: &Path) -> Vec<Finding> {
     out
 }
 
+/// People have to install another root after an upgrade. They hear it before, and until it is done.
+fn roots(core: Option<Result<ClusterReply, Fault>>, before: bool) -> Option<(Grade, String, String)> {
+    match core {
+        Some(Err(f)) if f.code == "UpgradeNotFinished" => {
+            let text = "each machine signs with a root of its own until the upgrade is finished";
+            Some((Grade::Good, text.into(), "kermanich upgrade finish, and then kermanich authority".into()))
+        }
+        Some(Ok(ClusterReply::Authorities(all))) if all.iter().all(|a| !a.signs) => {
+            let first = all.first()?.number;
+            let text = "each machine still signs with a root of its own. One root for all machines waits for you";
+            let next = format!(
+                "install it wherever a root of a machine is now: kermanich authority root {first}. \
+                 Then: kermanich authority use {first}"
+            );
+            Some((Grade::Warning, text.into(), next))
+        }
+        Some(Ok(_)) => None,
+        None | Some(Err(_)) => before.then(|| {
+            let text = "this machine signs with a root of its own. The next release has one root for all machines, \
+                        and does not use it until you say so";
+            let next = "after `kermanich upgrade finish` see `kermanich authority`. Now there is nothing to do";
+            (Grade::Good, text.into(), next.into())
+        }),
+    }
+}
+/// No member of OpenBao leads, as far as this one knows: cut off, or too few of them are there. Both look the same from
+/// here, so it says what can be seen and where to look next.
+fn alone(silent: Option<&[std::net::Ipv4Addr]>) -> (String, String) {
+    let what = "unlocked, but it sees no member that leads. No secret can be stored here, and one that it gives can be old";
+    match silent {
+        None => (what.into(), "sudo kermanich doctor says which members it cannot reach".into()),
+        Some([]) => (
+            format!("{what}. The others take connections at port 8201"),
+            "kermanich doctor on the other members. If all is good there, open 8201/tcp to this one".into(),
+        ),
+        Some(l) => {
+            let l: Vec<String> = l.iter().map(|a| a.to_string()).collect();
+            (
+                format!("{what}. No connection to port 8201 of {}", l.join(", ")),
+                "start those machines, or open 8201/tcp between all members".into(),
+            )
+        }
+    }
+}
+
+/// Whether somebody leads the store, and who is not heard.
+fn members(all: &[MemberView]) -> (bool, String, &'static str) {
+    if let Some(l) = all.iter().find(|m| m.leads) {
+        return (true, format!("{} leads", l.name), "");
+    }
+    let heard = |m: &&MemberView| m.applied.is_some_and(|a| a.1 < 5_000);
+    let votes = || all.iter().filter(|m| m.votes);
+    let names = |l: Vec<&MemberView>| l.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
+    let text = format!(
+        "none of them leads, so nothing can be changed. This one hears {} of {} that vote, itself included, and not {}",
+        votes().filter(heard).count(),
+        votes().count(),
+        names(votes().filter(|m| !heard(m)).collect())
+    );
+    (
+        false,
+        text,
+        "kermanich status says why. Start those machines. If they run: docs, operate, \"Members are lost\"",
+    )
+}
+
 /// The report, and whether there is a problem.
 pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
     let mut l: Vec<Finding> = Vec::new();
@@ -93,6 +162,15 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
                 "kermanich doctor as root, then the log of the program",
             ),
         }
+    }
+    // Whoever may not ask learns it from the others.
+    let (path, ask) = (sockets.join("client.sock"), Request::Cluster(ClusterRequest::Members));
+    let ask = wire::call::<_, Reply>(&path, &ask);
+    if let Ok(Ok(Reply::Cluster(ClusterReply::Members(all)))) =
+        tokio::time::timeout(Duration::from_secs(20), ask).await
+    {
+        let (good, text, next) = members(&all);
+        add(if good { Good } else { Problem }, "members", text, next);
     }
     for d in ["/var/lib/kermanich", "/var/lib/kermanich-node", "/var/lib/openbao", "/var/log/openbao"] {
         // The folder may be closed to us, and its parent is on the same disk nearly always.
@@ -149,7 +227,23 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         }
     }
     let limit = Duration::from_secs(3);
-    match tokio::time::timeout(limit, Bao::new(kermanich_setup::SOCKET).health()).await {
+    let asked = tokio::time::timeout(limit, crate::cluster::cluster(ClusterRequest::Authorities)).await.ok();
+    // A core of the release before does not know the question, and then the files say it.
+    if let Some((grade, text, next)) = roots(asked, upgrade::has_root_of_before()) {
+        add(grade, "certificates of pages", text, &next);
+    }
+    let bao = tokio::time::timeout(limit, Bao::new(kermanich_setup::SOCKET).health()).await;
+    let path = sockets.join("courier.sock");
+    let ask = wire::call::<_, secrets::Reply>(&path, &secrets::Request::Health);
+    // It asks OpenBao several times.
+    let courier = tokio::time::timeout(limit * 3, ask).await;
+    let alone = matches!(&courier, Ok(Ok(secrets::Reply::Health(Err(f)))) if f.code == NO_LEADER)
+        .then(|| alone(kermanich_setup::member::silent().as_deref()));
+    match bao {
+        Ok(Ok(Health::Active | Health::Standby)) if alone.is_some() => {
+            let (text, next) = alone.clone().unwrap_or_default();
+            add(Problem, "OpenBao", text, &next)
+        }
         Ok(Ok(Health::Active)) => add(Good, "OpenBao", "unlocked".into(), ""),
         // With several members only one of them answers, and the others pass requests on to it.
         Ok(Ok(Health::Standby)) => add(Good, "OpenBao", "unlocked, and another member leads".into(), ""),
@@ -157,9 +251,10 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
         Ok(Err(e)) => add(Problem, "OpenBao", e.text, "systemctl status openbao, and look as root"),
         Err(_) => add(Problem, "OpenBao", "does not answer".into(), "look at the space for its audit files"),
     }
-    let path = sockets.join("courier.sock");
-    let ask = wire::call::<_, secrets::Reply>(&path, &secrets::Request::Health);
-    match tokio::time::timeout(limit, ask).await {
+    match courier {
+        _ if alone.is_some() => {
+            add(Warning, "courier", "answers, and waits for a leader of OpenBao".into(), "")
+        }
         Ok(Ok(secrets::Reply::Health(Ok(t)))) => add(Good, "courier", t, ""),
         Ok(Ok(secrets::Reply::Health(Err(f)))) | Ok(Err(f)) => add(Problem, "courier", f.text, &f.fix),
         _ => add(Problem, "courier", "does not answer".into(), "journalctl -u kermanich-courier -n 50"),
@@ -259,7 +354,53 @@ pub async fn run(sockets: &Path, p: &Paint, as_json: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kermanich_proto::cluster::AuthorityView;
 
+    #[test]
+    fn another_root_is_said_before_the_upgrade_and_until_it_is_done() {
+        let one = |signs| AuthorityView { number: 1, root: String::new(), only: vec![], made: 0, signs };
+        let says = |all| roots(Some(Ok(ClusterReply::Authorities(all))), false);
+        let late = Fault::new("UpgradeNotFinished", "");
+        let (grade, _, next) = roots(Some(Err(late)), false).unwrap();
+        assert!(grade == Grade::Good && next.starts_with("kermanich upgrade finish"));
+        let strange = Fault::new("BadRequest", "a core from before");
+        assert!(
+            roots(Some(Err(strange.clone())), false).is_none() && roots(Some(Err(strange)), true).is_some()
+        );
+        assert!(roots(None, false).is_none() && says(vec![]).is_none() && says(vec![one(true)]).is_none());
+        let (grade, _, next) = roots(None, true).unwrap();
+        assert!(grade == Grade::Good && next.contains("Now there is nothing to do"));
+        let (grade, _, next) = says(vec![one(false)]).unwrap();
+        assert!(grade == Grade::Warning && next.contains("kermanich authority use 1"));
+    }
+    #[test]
+    fn an_openbao_without_a_leader_says_whom_it_cannot_reach() {
+        let two = ["192.0.2.2".parse().unwrap(), "192.0.2.3".parse().unwrap()];
+        let (text, next) = alone(Some(&two));
+        assert!(text.contains("sees no member that leads") && text.contains("8201 of 192.0.2.2, 192.0.2.3"));
+        assert!(next.contains("start those machines"));
+        // They can be reached from here, so it is the way to this one.
+        assert!(alone(Some(&[])).1.contains("open 8201/tcp to this one"));
+        assert!(alone(None).1.starts_with("sudo kermanich doctor"));
+    }
+    #[test]
+    fn a_store_without_a_leader_is_a_problem() {
+        let one = |name: &str, leads, applied| MemberView {
+            name: name.into(),
+            id: 1,
+            address: String::new(),
+            leads,
+            votes: true,
+            applied,
+            program: None,
+            secrets: None,
+        };
+        let all =
+            [one("m1", false, Some((9, 0))), one("m2", false, None), one("m3", false, Some((8, 60_000)))];
+        let (good, text, _) = members(&all);
+        assert!(!good && text.contains("hears 1 of 3 that vote") && text.ends_with("not m2, m3"), "{text}");
+        assert!(members(&[one("m1", true, None)]).0);
+    }
     #[test]
     fn a_wrong_name_in_a_setting_file_is_found() {
         let dir = std::env::temp_dir().join(format!("doctor-{}", std::process::id()));

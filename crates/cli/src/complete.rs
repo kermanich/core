@@ -316,7 +316,7 @@ impl<'a> Place<'a> {
             // These name something new.
             ("node add" | "member add", _) => return None,
             (_, "name") if first == "node" => Names::Nodes,
-            ("member retire", "name") => Names::Members,
+            ("member retire", "names") => Names::Members,
             ("sync" | "source accept", "target") => Names::Targets,
             ("cancel" | "operations", "id") | ("approve", "operations") | ("answer", "question") => {
                 Names::Waiting

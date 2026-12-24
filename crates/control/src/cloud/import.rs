@@ -272,6 +272,7 @@ impl Api {
             now: self.c.db.world.now(),
             cloud: Some(InCloud { credential: None, target: target.to_string(), ..cloud.clone() }),
             machine: None,
+            copied_from: None,
         };
         let n = b.next(s).await.map_err(|f| f.text)?;
         match n.step {

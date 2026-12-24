@@ -5,7 +5,7 @@ use kermanich_proto::{
 };
 use kermanich_setup::{
     bundle::Manifest,
-    upgrade::{Installed, Machine, Part},
+    upgrade::{Installed, Machine, Part, Way},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +17,9 @@ pub struct Core {
     pub nodes: Vec<NodeView>,
     pub settled: bool,
     pub format: u32,
+    /// Members, agents and engines that it knows of and that cannot read the newest format, in words.
+    #[serde(default)]
+    pub behind: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Seen {
@@ -33,6 +36,14 @@ pub enum Goal {
     Forward(BTreeMap<String, Manifest>),
     /// The ones from before.
     Back,
+}
+impl Goal {
+    pub fn brings(&self, cpu: &str) -> Option<&Manifest> {
+        match self {
+            Goal::Forward(to) => to.get(cpu),
+            Goal::Back => None,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -72,7 +83,7 @@ fn chief(all: &All) -> Option<&Core> {
 }
 /// `None` also while two members answer differently. One without a vote is not asked: its list can be from before it
 /// was taken in.
-fn leader(all: &All) -> Option<String> {
+pub fn leader(all: &All) -> Option<String> {
     let silent = |n: &String| {
         let own = cores(all).filter(|(l, c)| *l != n && leads(c).any(|x| x == *l));
         own.flat_map(|(_, c)| &c.members).any(|m| m.name == *n && !m.votes)
@@ -99,7 +110,7 @@ impl Start {
         })
     }
 }
-fn part_of(m: &Machine, p: Part) -> Option<&Installed> {
+pub fn part_of(m: &Machine, p: Part) -> Option<&Installed> {
     match p {
         Part::Secrets => None,
         Part::Services => m.services.as_ref(),
@@ -171,9 +182,23 @@ impl Ills {
         self.bad.into_iter().chain(self.empty.into_iter().map(|(n, t)| (Some(n), t)))
     }
 }
+/// Members whose OpenBao sees nobody that leads, and what a person reads about each.
+pub fn cut_off(all: &All) -> Vec<(&String, String)> {
+    let one = |(n, s): (_, &Result<Seen, String>)| {
+        let silent = s.as_ref().ok()?.machine.cut_off.as_ref()?;
+        let who: Vec<String> = silent.iter().map(|a| a.to_string()).collect();
+        let no = match who.is_empty() {
+            true => String::new(),
+            false => format!(", and gets no connection to port 8201 of {}", who.join(", ")),
+        };
+        Some((n, format!("its OpenBao sees no member that leads{no}")))
+    };
+    all.iter().filter_map(one).collect()
+}
 fn ill(start: &Start, all: &All) -> Ills {
     let (mut bad, mut empty) = (vec![], vec![]);
     let listen = listeners(start, all);
+    bad.extend(cut_off(all).into_iter().map(|(n, t)| (Some(n.clone()), t)));
     for (n, s) in all {
         let mut no = |t: String| bad.push((Some(n.clone()), t));
         let s = match s {
@@ -187,7 +212,8 @@ fn ill(start: &Start, all: &All) -> Ills {
         if let Some((_, h)) = s.machine.openbao.as_ref().filter(|o| !["Active", "Standby"].contains(&&*o.1)) {
             no(format!("OpenBao: {h}"));
         }
-        if let Some(e) = &s.machine.courier {
+        // What the courier says then is only what follows from it.
+        if let Some(e) = s.machine.courier.as_ref().filter(|_| s.machine.cut_off.is_none()) {
             no(format!("the courier: {e}"));
         }
         if let Some(Err(e)) = &s.core {
@@ -267,7 +293,9 @@ pub fn next(goal: &Goal, start: &Start, all: &All, again: Option<&(String, Strin
         // While one machine is ill only the work on this one goes on: it may be what heals it. With two, a
         // wrong step could take the majority.
         let who: BTreeSet<&String> = bad.iter().filter_map(|b| b.0.as_ref()).collect();
-        let own = left.iter().find(|s| who.len() == 1 && who.contains(&s.machine));
+        // New programs do not bring a member of OpenBao back to the others.
+        let cut = *goal != Goal::Back && !cut_off(all).is_empty();
+        let own = left.iter().find(|s| !cut && who.len() == 1 && who.contains(&s.machine));
         return match own {
             Some(s) => Next::Do(s.clone()),
             None => {
@@ -298,6 +326,8 @@ pub fn next(goal: &Goal, start: &Start, all: &All, again: Option<&(String, Strin
 pub fn reasons(goal: &Goal, all: &All, without: &[String]) -> Vec<String> {
     let mut no = BTreeSet::new();
     let format = cores(all).map(|(_, c)| c.format).max();
+    // What the way back would bring and cannot read the store, and where.
+    let mut old: BTreeMap<(&String, u32), BTreeSet<&str>> = BTreeMap::new();
     for (n, s) in all {
         let Ok(s) = s else { continue };
         let m = &s.machine;
@@ -318,16 +348,36 @@ pub fn reasons(goal: &Goal, all: &All, without: &[String]) -> Vec<String> {
                 Goal::Back => {
                     let late = i.before.as_ref().filter(|b| format.is_some_and(|f| f > b.format));
                     if let Some(b) = late {
-                        no.insert(format!(
-                            "the upgrade was finished: the store has format {}, and release {} reads up to {}. \
-                             Only a backup from before leads back",
-                            format.unwrap_or_default(),
-                            b.name,
-                            b.format
-                        ));
+                        old.entry((&b.name, b.format)).or_default().insert(n.as_str());
                     }
                 }
             }
+        }
+    }
+    for ((name, reads), who) in old {
+        let who = who.into_iter().collect::<Vec<_>>().join(", ");
+        no.insert(format!(
+            "the upgrade was finished: the store has format {}, and release {name}, which {who} would get back, reads \
+             up to {reads}. Only a backup from before leads back",
+            format.unwrap_or_default(),
+        ));
+    }
+    if *goal != Goal::Back {
+        let cut = cut_off(all);
+        let members = all.values().flatten().filter(|s| s.machine.member).count();
+        if !cut.is_empty() && cut.len() == members {
+            no.insert(
+                "no member of OpenBao leads, so no secret can be stored. `kermanich doctor` on each member says \
+                 why"
+                    .into(),
+            );
+        } else {
+            no.extend(cut.into_iter().map(|(n, t)| {
+                format!(
+                    "{n}: {t}. Open 8201/tcp between all members, and look with `kermanich doctor` on {n}. \
+                     `--without {n}` leaves this member out"
+                )
+            }));
         }
     }
     if *goal == Goal::Back && format.is_none() {
@@ -411,15 +461,34 @@ fn others(all: &All) -> Vec<String> {
     }
     no
 }
+/// What a program says about itself that is not enough for the new format. The programs of two builds can have the same
+/// release and the same name, so the format is what counts.
+fn too_old(p: &Program) -> Option<String> {
+    let this = Program::this();
+    if p.release != this.release {
+        return Some(format!("release {}", p.name));
+    }
+    (p.format < this.format).then(|| format!("{} of a build that reads formats up to {}", p.name, p.format))
+}
 /// Why the new format may not be allowed yet.
 pub fn unfinished(all: &All, without: &[String]) -> Vec<String> {
-    let this = Program::this();
     let mut no = BTreeSet::new();
     for (n, s) in all {
         let Ok(s) = s else { continue };
         for p in [Part::Services, Part::Agent] {
-            if let Some(i) = part_of(&s.machine, p).filter(|i| i.program.release != this.release) {
-                no.insert(format!("{n}: the {} has release {}", p.name(), i.program.name));
+            if let Some(old) = part_of(&s.machine, p).and_then(|i| too_old(&i.program)) {
+                no.insert(format!("{n}: the {} has {old}", p.name()));
+            }
+            let Some(a) = &s.machine.awaits else { continue };
+            if let Some(i) = part_of(&s.machine, p).filter(|i| i.id != a.id) {
+                no.insert(format!(
+                    "{n}: the {} has not got {} ({}) yet, it has {} ({}). The same `kermanich upgrade` again brings it",
+                    p.name(),
+                    a.name,
+                    a.id,
+                    i.program.name,
+                    i.id
+                ));
             }
         }
         for u in s.machine.units.iter().filter(|u| u.stale) {
@@ -430,15 +499,61 @@ pub fn unfinished(all: &All, without: &[String]) -> Vec<String> {
         }
     }
     for n in cores(all).next().into_iter().flat_map(|(_, c)| &c.nodes) {
-        if n.program.release != this.release && n.state != "joining" {
-            no.insert(format!("{}: its agent said last that it has release {}", n.name, n.program.name));
+        if let Some(old) = too_old(&n.program).filter(|_| n.state != "joining") {
+            no.insert(format!("{}: its agent said last that it has {old}", n.name));
         }
     }
+    // The same once more from the one that leads, and the engines too. It asks everybody again before it takes the order.
+    let known = |t: &&String| {
+        !no.iter().any(|n| t.contains(&format!("agent of {} ", n.split(':').next().unwrap_or(""))))
+    };
+    let more: Vec<String> = chief(all).iter().flat_map(|c| &c.behind).filter(known).cloned().collect();
+    no.extend(more);
     no.extend(others(all));
     no.extend(without.iter().map(|n| format!("{n} was left out: upgrade it, or remove it")));
     let start = Start::of(all, without).unwrap_or_default();
     no.extend(ill(&start, all).all().map(|(n, t)| n.map_or(t.clone(), |n| format!("{n}: {t}"))));
     no.into_iter().collect()
+}
+
+/// What people who installed the root of a machine have to know. Empty: nobody can have done so.
+pub fn pages(all: &All) -> String {
+    let own: Vec<&str> = all
+        .iter()
+        .filter(|(_, s)| s.as_ref().is_ok_and(|s| s.machine.own_root))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if own.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nCertificates of pages: today {} with a root of its own (/var/lib/kermanich-node/edge-ca.pem). This\n\
+         release has one root for all machines. It is not used until you say so, so browsers notice nothing now.\n\
+         It is made after `kermanich upgrade finish`: then install it wherever you installed one of a machine, and switch.\n\
+         `kermanich authority` shows both commands. Domains with a certificate of a public authority are not concerned.\n",
+        match own.as_slice() {
+            [one] => format!("{one} signs"),
+            l => format!("each of {} signs", l.join(", ")),
+        }
+    )
+}
+/// What `back` says when no machine has programs from before. Only one case is good: they are in place already. A script
+/// must not take the others for a way back that worked.
+pub fn nothing_from_before(all: &All) -> Result<String, String> {
+    if let Some((n, e)) = all.iter().find_map(|(n, s)| Some((n, s.as_ref().err()?))) {
+        return Err(format!("{n} does not say whether it has programs from before: {e}"));
+    }
+    match all.values().flatten().filter_map(|s| s.machine.way).max() {
+        Some(Way::Finished) => {
+            Err("the upgrade was finished, there is no way back. Only a backup from before leads back".into())
+        }
+        Some(Way::Used) => Ok("Every machine has the release from before already.\n".into()),
+        None => Err(
+            "no machine has programs from before an upgrade, so there is no way back. Either there was no \
+                     upgrade, or it was finished. Only a backup from before leads back"
+                .into(),
+        ),
+    }
 }
 
 pub fn show_plan(goal: &Goal, all: &All) -> String {
@@ -473,10 +588,12 @@ pub fn show_plan(goal: &Goal, all: &All) -> String {
         t += &format!(
             "\nNOT A MEMBER YET: {}. It was taken in, and never got the whole store, so it has no vote and nothing \
              depends on it.\nThe new release repairs that. So its core comes first, and the members that have the \
-             store stay up until it has everything.\nUntil then the store has fewer copies than it seems. Make a \
-             backup before you begin: kermanich backup now\n",
+             store stay up until it has everything.\nUntil then the store has fewer copies than it seems.\n",
             who.into_iter().collect::<Vec<_>>().join(", ")
         );
+    }
+    if matches!(goal, Goal::Forward(_)) {
+        t += &pages(all);
     }
     t += "\nIn this order, each one only when everything is well after the one before:\n";
     let one = all.values().flatten().filter(|s| s.machine.member).count() == 1;

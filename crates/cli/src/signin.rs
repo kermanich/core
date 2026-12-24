@@ -131,9 +131,7 @@ pub async fn people(c: PersonCommand, json: bool) -> Out {
     let q = match c {
         PersonCommand::List => ClusterRequest::People,
         PersonCommand::Accept { code, name } => {
-            next = Some(format!(
-                "They see nothing before they have a role:\n\n  kermanich role grant {name} viewer\n\n"
-            ));
+            next = Some(first_role(&name));
             change(name, PersonChange::Accept { code })
         }
         PersonCommand::Block { name } => change(name, PersonChange::Block),
@@ -160,6 +158,13 @@ pub async fn people(c: PersonCommand, json: bool) -> Out {
         return Ok((format!("{:#}\n", serde_json::to_value(&p).map_err(|e| usage(e.to_string()))?), 0));
     }
     Ok((next.unwrap_or_default() + &show(&p), 0))
+}
+/// The narrow form: whoever copies the line gives away no more than they read.
+pub(crate) fn first_role(name: &str) -> String {
+    format!(
+        "They see nothing before they have a role:\n\n  kermanich role grant {name} viewer --namespace /<namespace>\n\n\
+         Without --namespace the role counts for everything in this installation.\n\n"
+    )
 }
 fn show(p: &PeopleView) -> String {
     let Some(x) = &p.provider else {

@@ -1,0 +1,36 @@
+{
+  "by": "shop-8",
+  "checked": {
+    "at": 10,
+    "hardware": "shop-13",
+    "reset": "shop-12",
+    "same": true,
+    "system": "shop-11"
+  },
+  "cut": {
+    "boot": "shop-16",
+    "by": "shop-17",
+    "last": 21,
+    "sent": 20,
+    "since": 19,
+    "until": 18
+  },
+  "id": "01jfk3v8m20000000000000002",
+  "is": {
+    "address": "shop-3",
+    "automatic": true,
+    "certificate": "shop-7",
+    "secret": [
+      "shop-5",
+      "shop-6"
+    ],
+    "system": "shop-4"
+  },
+  "node": "01jfk3v8m20000000000000001",
+  "said": "shop-22",
+  "since": 9,
+  "wrong": [
+    14,
+    "shop-15"
+  ]
+}

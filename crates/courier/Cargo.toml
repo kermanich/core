@@ -5,11 +5,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 [dependencies]
+kermanich-backup.workspace = true
 kermanich-file.workspace = true
 kermanich-model.workspace = true
 kermanich-proto.workspace = true
 rcgen.workspace = true
 ring.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
@@ -20,6 +24,7 @@ hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+time.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 [lints]

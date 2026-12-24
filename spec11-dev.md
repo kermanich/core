@@ -84,6 +84,7 @@ Inside, systemd listens on one port and starts `kermanich __inside door`, which 
 | Line | What |
 |---|---|
 | `core` | on to the socket of the core |
+| `outside <n>` | the port of the laptop that leads to 443, so that redirects from http lead there. The agent starts anew if it is another one than before |
 | `port <n>` | on to a port of the machine: 80 and 443 of the proxies |
 | `time <ms>` | set the clock |
 | `ui` | on to the socket where `kermanich ui` gets its login |

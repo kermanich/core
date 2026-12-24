@@ -53,6 +53,7 @@ fn release(version: &str, files: &[(&str, &[u8])]) -> Release {
         compiler: "rustc 1.100.1 (0123abcd 2026-11-01)".into(),
         commits: BTreeMap::from([("core".into(), "ab".repeat(20))]),
         files: files.iter().map(entry).collect(),
+        proxy: None,
     }
 }
 
@@ -142,7 +143,9 @@ fn versions() {
 }
 #[test]
 fn both_files_come_back_as_they_were() {
-    let r = release("0.3.0", &[("a.tar.gz", b"x"), ("b", b"")]);
+    let mut r = release("0.3.0", &[("a.tar.gz", b"x"), ("b", b"")]);
+    assert_eq!(Release::read(r.text().as_bytes()).unwrap(), r);
+    r.proxy = Some(format!("docker.io/envoyproxy/envoy@sha256:{}", "ab".repeat(32)));
     assert_eq!(Release::read(r.text().as_bytes()).unwrap(), r);
     let mut i = index(7, "0.3.1", &["0.2.0", "0.3.0", "0.3.1"]);
     i.withdrawn =
@@ -170,6 +173,9 @@ fn a_file_with_anything_odd_is_refused_whole() {
         good.replace(" a\n", " a b\n"),
         good.replace(" a\n", " \n"),
         good.replace(" a\n", " a\r\n"),
+        format!("{good}proxy docker.io/envoyproxy/envoy:v1\n"),
+        format!("{good}proxy docker.io/../envoy@sha256:{}\n", "ab".repeat(32)),
+        format!("{good}proxy a.example/b@sha256:{0}\nproxy a.example/c@sha256:{0}\n", "ab".repeat(32)),
     ] {
         assert!(Release::read(bad.as_bytes()).is_err(), "{bad}");
     }
@@ -401,4 +407,22 @@ fn a_page_with_https_cannot_send_us_to_one_without() {
     assert_eq!(ways("https://example.com/x"), ("=https".into(), "=https".into()));
     // A mirror in the own network, because every file is signed.
     assert_eq!(ways("http://192.0.2.1/x"), ("=http,https".into(), "=http,https".into()));
+}
+/// The `curl` of Debian 13 says 0 when a server that limits us names a moment that is hours away.
+#[test]
+fn an_answer_that_refuses_is_no_download() {
+    use std::os::unix::process::ExitStatusExt;
+    let ended = |code: i32, said: &str| {
+        let status = std::process::ExitStatus::from_raw(code << 8);
+        crate::fetch::ended(&std::process::Output { status, stdout: vec![], stderr: said.into() })
+    };
+    let refused = "curl: (22) The requested URL returned error: 429";
+    assert_eq!(ended(0, &format!("{refused}\n\n429")), (429, Some(refused.into())));
+    assert_eq!(ended(22, &format!("{refused}\n\n429")), (429, Some(refused.into())));
+    assert_eq!(ended(0, "\n503"), (503, Some("the server answered with 503".into())));
+    assert_eq!(ended(0, "\n200"), (200, None));
+    assert_eq!(ended(0, "\n206"), (206, None));
+    // It never got as far as an answer.
+    assert_eq!(ended(6, "curl: (6) no such host\n\n000"), (0, Some("curl: (6) no such host".into())));
+    assert!(ended(127, "").1.is_some());
 }

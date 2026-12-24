@@ -3,6 +3,7 @@
 //!
 //! Only `gate` can make a `Pass`, and nothing is performed or removed without one, so a second
 //! route to a delete does not compile.
+use crate::mode::TestMode;
 use kermanich_model::{Id, Loss, State};
 use kermanich_proto::engine::Effect;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ pub struct Declared<'a> {
     pub moves: bool,
     /// Only for an instance of a machine group, read again right before the call.
     pub machine: Option<&'a MachineFacts>,
+    /// Only for a disk that a pool of test environments made, read again right before the order.
+    pub trial: Option<&'a TrialFacts>,
 }
 /// The owner's decision of 2026-12-21: a cloud machine may be deleted without a signature only if a machine
 /// group created it, it has been drained, it holds no volume, and it is off the list of machines; never one
@@ -53,6 +56,39 @@ impl MachineFacts {
             && yes(self.off_the_list)
             && self.core_member == Some(false)
             && yes(self.shrinks)
+    }
+}
+/// The owner's decision of 2026-12-22, for test installations only: the copies of an environment, the volumes that a
+/// patch adds inside one, and its base may go without a signature. Everything else needs one there too. `None` is "cannot
+/// tell", and that is no. `core/spec15-test-environments.md`, section 8.
+#[derive(Clone, Debug, Default)]
+pub struct TrialFacts {
+    /// All four places say that this is a test installation.
+    pub mode: Option<TestMode>,
+    /// The store: a copy, a base or a volume of a patch, of an environment that is in this pool, by ID and number.
+    pub made_by_pool: Option<bool>,
+    /// The store: nobody keeps the environment.
+    pub kept: Option<bool>,
+    /// The store: it is an older number than the one in use, or the environment is leaving.
+    pub used_up: Option<bool>,
+    /// The machine: nobody has it open.
+    pub closed: Option<bool>,
+    /// The machine, from LVM: the mark names this installation, pool, environment and volume.
+    pub marked: Option<bool>,
+    /// The machine, from LVM: it was made from the base or the capture that the store names. For a volume of a patch: from
+    /// nothing, and the store knows the patch.
+    pub origin: Option<bool>,
+}
+impl TrialFacts {
+    pub fn all_hold(&self) -> bool {
+        let yes = |x: Option<bool>| x == Some(true);
+        self.mode.is_some()
+            && yes(self.made_by_pool)
+            && self.kept == Some(false)
+            && yes(self.used_up)
+            && yes(self.closed)
+            && yes(self.marked)
+            && yes(self.origin)
     }
 }
 /// What a signature becomes.
@@ -100,8 +136,9 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
     if (deletes || call.loss.is_loss()) && (call.plan.is_empty() || call.state == State::Gone) {
         return Verdict::Never("no readable plan orders this");
     }
-    // The one exception to signatures for a loss. Nothing else about the call is waived.
-    let free = deletes && call.machine.is_some_and(MachineFacts::all_hold);
+    // The two exceptions to signatures for a loss. Nothing else about the call is waived.
+    let free = deletes
+        && (call.machine.is_some_and(MachineFacts::all_hold) || call.trial.is_some_and(TrialFacts::all_hold));
     // A permit from the future means that a clock jumped: it does not count.
     let mine = |p: &&Permit| {
         p.object == *call.object && p.plan == call.plan && p.at <= now && now - p.at < PERMIT_MS
@@ -118,7 +155,7 @@ pub fn gate(call: &Declared, permits: &[Permit], recent: DeleteCounts, now: u64)
             return Verdict::NeedsPerson("the plan that was expected did not contain this delete".into());
         }
         let DeleteCounts { deletes: n, objects } = recent;
-        // A group shrinks one machine at a time and has its own brakes.
+        // A group shrinks one machine at a time and has its own brakes. A reset throws copies away each time.
         if !free && (n > MAX_DELETES || n * 100 > objects * MAX_SHARE) {
             return Verdict::NeedsPerson(format!(
                 "{n} of {objects} objects of this target are to be deleted, those of the last hour and those that wait"
@@ -180,6 +217,7 @@ mod tests {
                                         surprise,
                                         moves: false,
                                         machine: None,
+                                        trial: None,
                                     };
                                     let got = gate(&d, p, DeleteCounts { deletes, objects }, now);
                                     let del = effect == Effect::Delete;
@@ -221,6 +259,7 @@ mod tests {
             surprise: false,
             moves: false,
             machine: None,
+            trial: None,
         };
         assert!(matches!(gate(&d, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
         // A move is no surprise and no mass delete, but whatever it loses is still signed.
@@ -257,6 +296,7 @@ mod tests {
                 surprise: false,
                 moves: false,
                 machine: Some(f),
+                trial: None,
             };
             gate(&d, &[], DeleteCounts { deletes: 50, objects: 50 }, 0)
         };
@@ -287,12 +327,74 @@ mod tests {
             surprise: false,
             moves: false,
             machine: Some(&all),
+            trial: None,
         };
         assert!(matches!(gate(&base, &[], DeleteCounts::default(), 0), Verdict::Never(_)));
         let surprise = Declared { plan: "p", surprise: true, ..base };
         assert!(matches!(gate(&surprise, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
         let change = Declared { plan: "p", effect: Effect::Change, ..base };
         assert!(matches!(gate(&change, &[], DeleteCounts::default(), 0), Verdict::NeedsPerson(_)));
+    }
+
+    /// The owner's decision of 2026-12-22: each fact missing on its own, or unknown, means a signature. All of them
+    /// waive the signature for the disk and the brake, nothing else.
+    #[test]
+    fn a_pool_deletes_its_disk_only_when_all_hold() {
+        let id = Id::from_parts(1, 1);
+        let all = TrialFacts {
+            mode: Some(crate::mode::for_tests()),
+            made_by_pool: Some(true),
+            kept: Some(false),
+            used_up: Some(true),
+            closed: Some(true),
+            marked: Some(true),
+            origin: Some(true),
+        };
+        let loss = Loss::Named("copy 7 of Volume/uploads".into());
+        fn base<'a>((id, loss): (&'a Id, &'a Loss), f: Option<&'a TrialFacts>) -> Declared<'a> {
+            Declared {
+                object: id,
+                state: State::Retiring,
+                step: "discard",
+                effect: Effect::Delete,
+                loss,
+                plan: "p",
+                surprise: false,
+                moves: false,
+                machine: None,
+                trial: f,
+            }
+        }
+        let what = (&id, &loss);
+        let many = DeleteCounts { deletes: 50, objects: 50 };
+        let person = |d: &Declared| matches!(gate(d, &[], many, 0), Verdict::NeedsPerson(_));
+        assert!(matches!(gate(&base(what, Some(&all)), &[], many, 0), Verdict::Go(_)));
+        assert!(person(&base(what, None)));
+        assert!(person(&base(what, Some(&TrialFacts::default()))));
+        assert!(person(&base(what, Some(&TrialFacts { mode: None, ..all.clone() }))));
+        let one_off: [fn(&mut TrialFacts, Option<bool>); 6] = [
+            |f, x| f.made_by_pool = x,
+            |f, x| f.kept = x.map(|b| !b),
+            |f, x| f.used_up = x,
+            |f, x| f.closed = x,
+            |f, x| f.marked = x,
+            |f, x| f.origin = x,
+        ];
+        for set in one_off {
+            for x in [Some(false), None] {
+                let mut f = all.clone();
+                set(&mut f, x);
+                assert!(person(&base(what, Some(&f))), "{f:?}");
+            }
+        }
+        let f = Some(&all);
+        for d in
+            [Declared { plan: "", ..base(what, f) }, Declared { state: State::Detached, ..base(what, f) }]
+        {
+            assert!(matches!(gate(&d, &[], many, 0), Verdict::Never(_)));
+        }
+        assert!(person(&Declared { surprise: true, ..base(what, f) }));
+        assert!(person(&Declared { effect: Effect::Change, ..base(what, f) }));
     }
 
     /// Nothing outside the driver may perform a call, and only the store layer may remove objects.

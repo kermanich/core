@@ -32,7 +32,7 @@ The programs of kermanich are protected from yours: they have memory that nobody
 
 ## Which machine a copy goes to
 
-1. **Where it fits:** enough CPU and memory, the kind of processor of the image, the volume that it needs, a machine that is neither closed nor being emptied.
+1. **Where it fits:** enough CPU and memory, the processor if [`processors`](../reference/kinds/Pod.md) names one, the volume that it needs, a machine that is neither closed nor being emptied.
 2. **Apart from the others:** first another zone, then another machine. Without room it gives way, unless `requires: {survives: machine}` says that it must not.
 3. **Of these, the emptier one.**
 

@@ -23,7 +23,7 @@ for p in sys.argv[1].split("."): v = v.get(p) if isinstance(v, dict) else None
 print(json.dumps(v))' "$2"; }
 # The program of the only running copy of a service, and a request from inside of its network.
 pid() { local c p; for p in $(pgrep -x shop); do grep -qz "NAME=$1" "/proc/$p/environ" && echo "$p" && return; done; return 1; }
-ask() { local p; p=$(pid "$1") && nsenter -t "$p" -n curl -sS --fail --max-time 5 "http://127.0.0.1:8080$2" "${@:3}"; }
+ask() { local p; p=$(pid "$1") && nsenter -t "$p" -n curl -q -sS --fail --max-time 5 "http://127.0.0.1:8080$2" "${@:3}"; }
 is() { [ "$(ask "$1" /uploads 2>/dev/null)" = "$2" ]; }
 # service <name> <image> <more lines of the spec>
 service() {
@@ -68,7 +68,7 @@ Before=kermanich-node.service
 Type=oneshot
 RemainAfterExit=yes
 # Early in a start the kernel may not have its loop devices yet.
-ExecStart=/bin/sh -c 'for i in $(seq 100); do losetup --associated /var/lib/disk.img | grep -q . && exit 0; losetup --find /var/lib/disk.img; sleep 0.2; done; exit 1'
+ExecStart=/bin/sh -c 'for i in $(seq 100); do losetup --associated /var/lib/disk.img | grep -q . && exit 0; losetup --find --direct-io=on /var/lib/disk.img; sleep 0.2; done; exit 1'
 [Install]
 WantedBy=multi-user.target
 U

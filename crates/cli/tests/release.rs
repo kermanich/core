@@ -56,6 +56,32 @@ impl Mirror {
         fs::write(format!("{}.sig", p.display()), sign(text.as_bytes(), purpose, &key(by))).unwrap();
     }
     fn release(&self, version: &str, files: &[(&str, &[u8])], by: u8) {
+        self.release_with(version, files, by, "");
+    }
+    /// An image for both kinds of servers, as a registry without a login gives it out. Its name.
+    fn image(&self) -> String {
+        let put = |what: &str, b: String| {
+            let d = format!("sha256:{}", sum(b.as_bytes()));
+            let p = self.folder.join("www/v2/envoyproxy/envoy").join(what);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join(&d), &b).unwrap();
+            serde_json::json!({"digest": d, "size": b.len()})
+        };
+        let one = |cpu: &str| {
+            let (config, layer) =
+                (put("blobs", format!("{{\"for\": \"{cpu}\"}}")), put("blobs", cpu.repeat(99)));
+            let mut m =
+                put("manifests", serde_json::json!({"config": config, "layers": [layer]}).to_string());
+            m["platform"] = serde_json::json!({"os": "linux", "architecture": cpu});
+            m
+        };
+        let all = serde_json::json!({"manifests": [one("amd64"), one("arm64")]});
+        format!(
+            "docker.io/envoyproxy/envoy@{}",
+            put("manifests", all.to_string())["digest"].as_str().unwrap()
+        )
+    }
+    fn release_with(&self, version: &str, files: &[(&str, &[u8])], by: u8, more: &str) {
         let dir = self.folder.join("www").join(format!("v{version}"));
         fs::create_dir_all(&dir).unwrap();
         let mut t = format!(
@@ -66,6 +92,7 @@ impl Mirror {
             t += &format!("file {} {} {n}\n", sum(b), b.len());
             fs::write(dir.join(n), b).unwrap();
         }
+        t += more;
         self.signed(&format!("v{version}/release.txt"), &t, FOR_RELEASE, by);
     }
     fn index(&self, number: u64, lines: &str) {
@@ -97,7 +124,9 @@ fn has(p: &Path) -> Vec<String> {
 fn a_release_for_a_machine_without_internet() {
     let m = Mirror::new("get");
     let (arm, amd) = ("kermanich-0.3.0-linux-arm64.tar.gz", "kermanich-0.3.0-linux-amd64.tar.gz");
-    m.release("0.3.0", &[(arm, b"arm"), (amd, b"amd"), ("kermanich-0.3.0.spdx.json", b"{}")], 1);
+    let (s3, s3_arm) = ("versitygw_v9.9.9_Linux_x86_64.tar.gz", "versitygw_v9.9.9_Linux_arm64.tar.gz");
+    let json = "kermanich-0.3.0.spdx.json";
+    m.release("0.3.0", &[(arm, b"arm"), (amd, b"amd"), (s3, b"s3"), (s3_arm, b"for arm"), (json, b"{}")], 1);
     m.index(3, "newest 0.3.0\nversion 0.2.0\nversion 0.3.0\nwithdrawn 0.2.0 use 0.3.0 why it loses logs\n");
 
     let (code, out, _) = m.run("release list");
@@ -108,9 +137,17 @@ fn a_release_for_a_machine_without_internet() {
     assert!(out.contains("kermanich setup --from"), "{out}");
     assert_eq!(has(&m.folder.join("usb/v0.3.0")), [arm, "release.txt", "release.txt.sig"]);
     let (code, out, _) = m.run("release check <at>/usb/v0.3.0");
-    assert!(code == 0 && out.contains("1 of its 3 files are here"), "{out}");
+    assert!(code == 0 && out.contains("1 of its 5 files are here"), "{out}");
     let (_, out, _) = m.run("--json release check <at>/usb/v0.3.0");
     assert!(out.contains("\"version\": \"0.3.0\""), "{out}");
+
+    // Few need it, so it comes only when somebody asks. The release says what it is called.
+    let (code, _, err) = m.run("release get --for linux-arm64 --backup-server --to <at>/usb");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(has(&m.folder.join("usb/v0.3.0")), [arm, "release.txt", "release.txt.sig", s3_arm]);
+    let (code, _, err) = m.run("release get --backup-server --to <at>/both");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(has(&m.folder.join("both/v0.3.0")), [amd, arm, "release.txt", "release.txt.sig", s3_arm, s3]);
 
     fs::write(m.folder.join("usb/v0.3.0").join(arm), "evil").unwrap();
     let (code, _, err) = m.run("release check <at>/usb/v0.3.0");
@@ -126,6 +163,59 @@ fn a_release_for_a_machine_without_internet() {
     let (code, _, err) = m.run("release get 0.3.0 --to <at>/stranger");
     assert!(code == 1 && err.contains("may not sign releases"), "{err}");
     assert!(!m.folder.join("stranger/v0.3.0").exists());
+}
+/// The machine for backups takes its S3 program out of the folder that somebody carried there.
+#[test]
+fn the_backup_server_comes_from_the_same_folder() {
+    let m = Mirror::new("keeper");
+    let names = ["x86_64", "arm64"].map(|cpu| format!("versitygw_v1.12.0_Linux_{cpu}.tar.gz"));
+    let folder = m.folder.join("www/v0.3.0");
+    // The folder for the backups is not there, so nothing begins on this machine.
+    let setup = || m.run("backup-server setup --name keeper.test --at <at>/none --from <at>/www/v0.3.0");
+    m.release("0.3.0", &[(&names[0], b"s3"), (&names[1], b"s3")], 1);
+    let (code, _, err) = setup();
+    assert!(code == 1 && !err.contains("release") && !err.contains("instead of"), "{err}");
+    names.iter().for_each(|n| fs::write(folder.join(n), "evil").unwrap());
+    let (code, _, err) = setup();
+    assert!(code == 1 && err.contains("4 bytes instead of 2"), "{err}");
+    m.release("0.3.0", &[(&names[0], b"s3"), (&names[1], b"s3")], 7);
+    let (code, _, err) = setup();
+    assert!(code == 1 && err.contains("may not sign releases"), "{err}");
+}
+/// We do not give out the image of the proxy. Whoever carries a release to a machine without internet gets it on the way.
+#[test]
+fn the_image_of_the_proxy_comes_along() {
+    let m = Mirror::new("proxy");
+    let (arm, amd) = ("kermanich-0.3.0-linux-arm64.tar.gz", "kermanich-0.3.0-linux-amd64.tar.gz");
+    let image = m.image();
+    m.release_with("0.3.0", &[(arm, b"arm"), (amd, b"amd")], 1, &format!("proxy {image}\n"));
+    m.index(3, "newest 0.3.0\nversion 0.3.0\n");
+    let usb = m.folder.join("usb/v0.3.0");
+    let get = |from: &str| m.run(&format!("release get --for linux-arm64 --to <at>/usb --registry {from}"));
+
+    // A registry that has no such image. The programs are there all the same, and the text says what is not.
+    let (code, _, err) = get(&format!("{}/elsewhere", m.address));
+    assert!(
+        code == 1 && err.contains("does not have elsewhere/envoyproxy/envoy") && err.contains("--registry"),
+        "{err}"
+    );
+    assert!(err.contains("is complete except for this image") && err.contains("Route"), "{err}");
+    assert_eq!(has(&usb), [arm, "proxy.part", "release.txt", "release.txt.sig"]);
+    let (code, out, _) = m.run("release check <at>/usb/v0.3.0");
+    assert!(code == 0 && out.contains("image of the proxy for linux-arm64 is not here"), "{out}");
+
+    let (code, _, err) = get(&m.address);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(has(&usb), [arm, "proxy-linux-arm64.tar", "release.txt", "release.txt.sig"]);
+    let (code, out, _) = m.run("release check <at>/usb/v0.3.0");
+    assert!(code == 0 && out.contains("is here, unchanged: proxy-linux-arm64.tar"), "{out}");
+    let (_, out, _) = m.run("--json release check <at>/usb/v0.3.0");
+    assert!(out.contains("\"proxy-linux-arm64.tar\""), "{out}");
+
+    // Something else under its name is not carried into an installation.
+    fs::write(usb.join("proxy-linux-arm64.tar"), "evil").unwrap();
+    let (code, _, err) = m.run("release check <at>/usb/v0.3.0");
+    assert!(code == 1 && err.contains("is not the proxy of this release"), "{err}");
 }
 #[test]
 fn programs_that_nobody_signed_need_a_word() {
@@ -146,7 +236,11 @@ fn the_new_program_takes_over() {
     let m = Mirror::new("over");
     let dir = m.folder.join("in");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("kermanich"), "#!/bin/sh\necho \"new: $*\"\nexit 7\n").unwrap();
+    fs::write(
+        dir.join("kermanich"),
+        "#!/bin/sh\necho \"new: $*\"\ntest -f \"${0%/*}/proxy.tar\" || exit 8\nexit 7\n",
+    )
+    .unwrap();
     fs::write(
         dir.join("manifest.json"),
         r#"{"program": {"release": 3, "name": "0.3.0", "format": 2}, "cpu": "x", "sums": {}}"#,
@@ -162,13 +256,16 @@ fn the_new_program_takes_over() {
     // On a Mac there are no programs for this kind, and the command says where to run it.
     let name =
         format!("kermanich-0.3.0-{}.tar.gz", if kind.starts_with("linux") { &kind } else { "linux-arm64" });
-    m.release("0.3.0", &[(&name, &b)], 1);
+    m.release_with("0.3.0", &[(&name, &b)], 1, &format!("proxy {}\n", m.image()));
+    let (code, _, err) =
+        m.run(&format!("release get 0.3.0 --for {} --to <at>/usb --registry {}", &name[16..27], m.address));
+    assert_eq!(code, 0, "{err}");
     // A folder with another release than the one that was named.
     let (code, _, err) = m.run("upgrade --plan --version 0.3.1 --from <at>/www/v0.3.0");
     assert!(code == 1 && err.contains("has release 0.3.0, not 0.3.1"), "{err}");
-    let (code, out, err) = m.run("upgrade --plan --from <at>/www/v0.3.0 --patience 5");
+    let (code, out, err) = m.run("upgrade --plan --from <at>/usb/v0.3.0 --patience 5");
     if kind.starts_with("linux") {
-        let from = m.folder.join("www/v0.3.0");
+        let from = m.folder.join("usb/v0.3.0");
         assert_eq!(
             (code, out),
             (7, format!("new: upgrade --plan --patience 5 --from {}\n", from.display())),

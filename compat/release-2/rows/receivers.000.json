@@ -1,0 +1,13 @@
+{
+  "last": 7,
+  "name": "shop-1",
+  "sending": "shop-6",
+  "told": {
+    "shop-2": 3,
+    "shop-4": 5
+  },
+  "wrong": [
+    8,
+    "shop-9"
+  ]
+}

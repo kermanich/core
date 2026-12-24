@@ -18,10 +18,10 @@
     "seconds": 0
   },
   "develop/change.md": {
-    "day": "2026-12-22",
-    "hash": "e29d11e549363219",
+    "day": "2026-12-23",
+    "hash": "7dc068bddb7bae47",
     "on": "Debian 13",
-    "seconds": 32
+    "seconds": 31
   },
   "develop/check.md": {
     "day": "2026-12-22",
@@ -66,16 +66,16 @@
     "seconds": 5
   },
   "develop/volumes.md": {
-    "day": "2026-12-22",
-    "hash": "523dee3a6b89bb6b",
+    "day": "2026-12-23",
+    "hash": "696935b19c0d530c",
     "on": "Debian 13",
-    "seconds": 39
+    "seconds": 12
   },
   "develop/web.md": {
-    "day": "2026-12-22",
-    "hash": "e35cec286b5b11fc",
+    "day": "2026-12-23",
+    "hash": "5fe3afd424953fe3",
     "on": "Debian 13",
-    "seconds": 13
+    "seconds": 12
   },
   "operate/add-machine.md": {
     "day": "2026-12-22",
@@ -95,6 +95,12 @@
     "on": "Debian 13",
     "seconds": 1
   },
+  "operate/dead-disk.md": {
+    "day": "2026-12-23",
+    "hash": "ebf909ed0a3c45cb",
+    "on": "Debian 13",
+    "seconds": 34
+  },
   "operate/dead-machine.md": {
     "day": "2026-12-22",
     "hash": "b5c634ea84e1e7e3",
@@ -113,22 +119,16 @@
     "on": "Debian 13",
     "seconds": 109
   },
-  "reference/known-faults.md": {
-    "day": "2026-12-22",
-    "hash": "327e4cec32b4de22",
-    "on": "Debian 13",
-    "seconds": 52
-  },
   "try/first-service.md": {
-    "day": "2026-12-22",
-    "hash": "49fca9244d74e697",
+    "day": "2026-12-23",
+    "hash": "57fe6cd5e96e3a81",
     "on": "Debian 13",
-    "seconds": 87
+    "seconds": 83
   },
   "try/lose-a-server.md": {
-    "day": "2026-12-22",
-    "hash": "471f1614fb57740c",
+    "day": "2026-12-23",
+    "hash": "3af029975d86cd5a",
     "on": "Debian 13",
-    "seconds": 307
+    "seconds": 269
   }
 }

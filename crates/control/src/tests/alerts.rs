@@ -531,8 +531,41 @@ fn every_alert_has_a_page() {
         ("updates:m3/old", "updates-old"),
         ("alert:/shop/Alert/blind", "own-rule"),
         ("alert:/shop/Alert/slow/blind", "own-rule-blind"),
+        ("volume:/shop/Volume/data/taken", "volume-taken"),
+        ("volume-backup:/shop/Volume/taken", "volume-backup-unproven"),
         ("something new", "index"),
     ] {
         assert_eq!(page_of(alert), slug, "{alert}");
     }
+}
+
+/// What an engine wrote into the status decides, and a word that nobody understands is not "good".
+#[test]
+fn a_backup_that_does_not_work_is_told() {
+    use crate::alerts::backup_of;
+    use serde_json::json;
+    const DAY: u64 = 24 * 60 * M;
+    let now = 100 * DAY;
+    let of = |status: serde_json::Value, created: u64| {
+        let all = backup_of(&Value::from_json(&status), created, now);
+        all.into_iter().map(|(what, text, since, after)| (what, text, since + after)).collect::<Vec<_>>()
+    };
+    let good =
+        json!({"backup": {"word": "good"}, "backupTest": {"word": "good", "lastGood": now - 13 * DAY}});
+    assert_eq!(of(good, 0), []);
+    assert_eq!(of(json!({"backup": null, "backupTest": null}), 0), [], "it has none, and the plan said so");
+    for word in ["behind", "never", "not known", "something new"] {
+        let all = of(json!({"backup": {"word": word, "trouble": "the login was refused"}}), now);
+        assert_eq!(all.len(), 1, "{word}");
+        assert!(
+            all[0].0 == "data" && all[0].1.contains("the login was refused") && all[0].2 > now,
+            "{all:?}"
+        );
+    }
+    let failed = json!({"backupTest": {"word": "failed", "text": "an index", "lastGood": now}});
+    assert!(matches!(&of(failed, 0)[..], [("test", t, at)] if t.contains("an index") && *at == now));
+    let old = json!({"backup": {"word": "good"}, "backupTest": {"word": "good", "lastGood": now - 15 * DAY}});
+    assert_eq!(of(old, 0).len(), 1);
+    let never = json!({"backupTest": {"word": "never"}});
+    assert_eq!((of(never.clone(), now - 13 * DAY).len(), of(never, now - 15 * DAY).len()), (0, 1));
 }
